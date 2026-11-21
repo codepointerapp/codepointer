@@ -1143,6 +1143,7 @@ qmdiClientState qmdiEditor::getState() const {
     state[StateConstants::READ_ONLY] =
         reloadPromptPending ? readOnlyBeforeReloadPrompt : textEditor->isReadOnly();
     state[StateConstants::BASE_DIR] = diffMetadata.baseDir;
+    state[StateConstants::SCROLL] = textEditor->verticalScrollBar()->value();
 
     if (!uid.isEmpty()) {
         state[StateConstants::UUID] = uid;
@@ -1196,6 +1197,9 @@ void qmdiEditor::setState(const qmdiClientState &state) {
 
     if (state.contains(StateConstants::READ_ONLY)) {
         setReadOnly(state[StateConstants::READ_ONLY].toBool());
+    }
+    if (state.contains(StateConstants::SCROLL)) {
+        textEditor->verticalScrollBar()->setValue(state[StateConstants::SCROLL].toInt());
     }
     diffMetadata.baseDir = state[StateConstants::BASE_DIR].toString();
 }
@@ -2534,6 +2538,9 @@ bool qmdiEditor::saveFile(const QString &newFileName, bool makeExecutable, bool 
 
     textEditor->setModified(false);
     updateClientName();
+    if (filenameChanged) {
+        emit fileNameChanged(newFileName);
+    }
     QApplication::restoreOverrideCursor();
     return true;
 }
@@ -2627,6 +2634,8 @@ void qmdiEditor::fileMessage_clicked(const QString &s) {
     } else if (s == ":forcerw") {
         hideBannerMessage();
         setReadOnly(false);
+    } else if (s == ":reopen-here") {
+        emit reopenRequested();
     }
 }
 
