@@ -15,7 +15,7 @@
 #include <QIcon>
 #include <QStackedWidget>
 
-class QTextBrowser;
+class QLiteHtmlWidget;
 class QLabel;
 class QTreeView;
 class QVBoxLayout;
@@ -46,7 +46,7 @@ class TextPreview : public QStackedWidget {
   private:
     QString fileName;
 
-    QTextBrowser *markdownPreview = nullptr;
+    QLiteHtmlWidget *markdownPreview = nullptr;
     pal::ImageViewer *imagePreview = nullptr;
     QTreeView *treeView = nullptr;
 
