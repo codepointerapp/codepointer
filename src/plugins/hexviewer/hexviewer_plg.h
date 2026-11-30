@@ -20,5 +20,6 @@ class HexViewrPlugin : public IPlugin {
 
     QStringList myExtensions() override;
     int canOpenFile(const QString &fileName) override;
-    qmdiClient *openFile(const QString &fileName, int x = -1, int y = -1, int z = -1) override;
+    qmdiClient *openFile(const QString &fileName, int line = -1, int column = -1,
+                         int extra = -1) override;
 };

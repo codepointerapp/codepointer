@@ -105,7 +105,8 @@ class ProjectManagerPlugin : public IPlugin {
                                                    const QString &filePath) override;
 
     int canOpenFile(const QString &fileName) override;
-    qmdiClient *openFile(const QString &fileName, int = -1, int = -1, int = -1) override;
+    qmdiClient *openFile(const QString &fileName, int line = -1, int column = -1,
+                         int extra = -1) override;
     std::shared_ptr<ProjectBuildConfig> getCurrentConfig() const;
     const KitDefinition *getCurrentKit() const;
 

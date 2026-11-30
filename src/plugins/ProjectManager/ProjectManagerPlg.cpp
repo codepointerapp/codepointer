@@ -500,8 +500,8 @@ void ProjectManagerPlugin::on_client_merged(qmdiHost *host) {
                              << link.toString();
                     return;
                 }
-                auto row = -1;
-                auto col = -1;
+                auto lineNumber = -1;
+                auto column = -1;
                 auto fragment = link.fragment();
 
                 if (!fragment.isEmpty()) {
@@ -509,23 +509,23 @@ void ProjectManagerPlugin::on_client_merged(qmdiHost *host) {
                     auto parts = fragment.split(',');
                     auto ok = false;
                     if (!parts.isEmpty()) {
-                        row = parts[0].toInt(&ok);
+                        lineNumber = parts[0].toInt(&ok);
                         if (!ok) {
-                            row = -1;
+                            lineNumber = -1;
                         } else {
-                            row--;
+                            lineNumber--;
                         }
                     }
                     if (parts.size() > 1) {
-                        col = parts[1].toInt(&ok);
+                        column = parts[1].toInt(&ok);
                         if (!ok) {
-                            col = -1;
+                            column = -1;
                         } else {
-                            col--;
+                            column--;
                         }
                     }
                 }
-                getManager()->openFile(fileName, col, row);
+                getManager()->openFile(fileName, lineNumber, column);
             });
 
     connect(outputPanel->clearOutput, &QAbstractButton::clicked, this,
@@ -1011,7 +1011,7 @@ int ProjectManagerPlugin::canOpenFile(const QString &fileName) {
     return 0;
 }
 
-qmdiClient *ProjectManagerPlugin::openFile(const QString &requestedUri, int x, int, int) {
+qmdiClient *ProjectManagerPlugin::openFile(const QString &requestedUri, int lineNumber, int, int) {
     auto uri = QUrl(requestedUri);
     auto filename = uri.path();
     auto fi = QFileInfo(filename);
@@ -1023,7 +1023,7 @@ qmdiClient *ProjectManagerPlugin::openFile(const QString &requestedUri, int x, i
     }
 
     if (uri.scheme() == "projectmanager") {
-        tryScrollOutput(x);
+        tryScrollOutput(lineNumber);
         return nullptr;
     }
 

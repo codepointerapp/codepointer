@@ -1,3 +1,11 @@
+/**
+ * \file CommitForm.cpp
+ * \brief Git commit form for CodePointer
+ * \author Diego Iastrubni diegoiast@gmail.com
+ */
+
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 #include <QAbstractButton>
 #include <QAbstractListModel>
 #include <QAbstractTableModel>
@@ -21,7 +29,6 @@
 #include "GlobalCommands.hpp"
 #include "plugins/texteditor/texteditor_plg.h"
 #include "ui_CommitForm.h"
-#include "widgets/codeeditorfactory.h"
 #include "widgets/qmdieditor.h"
 
 class PathElideDelegate : public QStyledItemDelegate {
@@ -475,16 +482,20 @@ CommitForm::~CommitForm() { delete ui; }
 QString CommitForm::mdiClientFileName() { return QString("git:%1").arg(repoRoot); }
 
 qmdiClientState CommitForm::getState() const {
+    using Keys = qmdiEditor::StateConstants;
+
     auto state = qmdiClientState();
     if (commitMessageEditor) {
-        state["COLUMN"] = commitMessageEditor->cursorColumn();
-        state["ROW"] = commitMessageEditor->cursorLine();
+        state[Keys::COLUMN] = commitMessageEditor->cursorColumn();
+        state[Keys::LINE] = commitMessageEditor->cursorLine();
         state["TEXT"] = commitMessageEditor->text();
     }
     return state;
 }
 
 void CommitForm::setState(const qmdiClientState &state) {
+    using Keys = qmdiEditor::StateConstants;
+
     if (!commitMessageEditor) {
         return;
     }
@@ -493,15 +504,23 @@ void CommitForm::setState(const qmdiClientState &state) {
         commitMessageEditor->setText(state["TEXT"].toString());
     }
 
-    auto col = 0;
-    auto row = 0;
-    if (state.contains("COLUMN")) {
-        col = state["COLUMN"].toInt();
-    }
-    if (state.contains("ROW")) {
-        row = state["ROW"].toInt();
-    }
-    commitMessageEditor->setCursorPosition(commitMessageEditor->positionAt(row, col));
+    auto readCoordinate = [&state](const char *newKey, const char *oldLowerKey,
+                                   const char *oldUpperKey) -> int {
+        if (state.contains(newKey)) {
+            return state[newKey].toInt();
+        }
+        if (state.contains(oldLowerKey)) {
+            return state[oldLowerKey].toInt();
+        }
+        if (state.contains(oldUpperKey)) {
+            return state[oldUpperKey].toInt();
+        }
+        return 0;
+    };
+
+    auto line = readCoordinate(Keys::LINE, Keys::OLD_LINE, "ROW");
+    auto column = readCoordinate(Keys::COLUMN, Keys::OLD_COLUMN, "COLUMN");
+    commitMessageEditor->setCursorPosition(commitMessageEditor->positionAt(line, column));
 }
 
 bool CommitForm::event(QEvent *e) {

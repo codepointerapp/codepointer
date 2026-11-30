@@ -563,15 +563,15 @@ int TextEditorPlugin::canOpenFile(const QString &fileName) {
     return 1;
 }
 
-qmdiClient *TextEditorPlugin::openFile(const QString &fileName, int x, int y, int zoom) {
+qmdiClient *TextEditorPlugin::openFile(const QString &fileName, int line, int column, int extra) {
     auto *factory = chooseFactory(fileName);
     auto editor = createEditor(factory);
 
-    // In the future - the zoom, will be used to set state to the lines, if the value is really
-    // large. I will assume that font size bigger than 500 is not really existent.
-    if (0 < zoom && zoom < 1000000) {
+    // `extra` is used as a font size. Assume font sizes bigger than 500 are not
+    // really existent.
+    if (0 < extra && extra < 1000000) {
         auto f = editor->font();
-        f.setPointSize(zoom);
+        f.setPointSize(extra);
         editor->setFont(f);
     }
 
@@ -588,18 +588,18 @@ qmdiClient *TextEditorPlugin::openFile(const QString &fileName, int x, int y, in
     editor->setPreviewVisible(canOpenPreview && shouldAutoPreview);
     editor->setHistoryModel(historyModel);
     mdiServer->addClient(editor);
-    if (x >= 0 || y >= 0) {
+    if (line >= 0 || column >= 0) {
         editor->loadContent(true);
-        editor->goTo(x, y);
+        editor->goTo(line, column);
     }
     return editor;
 }
 
-qmdiClient *TextEditorPlugin::navigateFile(qmdiClient *client, int x, int y, int z) {
-    Q_UNUSED(z);
+qmdiClient *TextEditorPlugin::navigateFile(qmdiClient *client, int line, int column, int extra) {
+    Q_UNUSED(extra);
     auto *editor = dynamic_cast<qmdiEditor *>(client);
     if (editor) {
-        editor->goTo(x, y);
+        editor->goTo(line, column);
     }
     return editor;
 }
