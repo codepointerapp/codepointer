@@ -42,8 +42,8 @@ class GitPlugin : public IPlugin {
     virtual void on_client_unmerged(qmdiHost *host) override;
     virtual void loadConfig(QSettings &settings) override;
     virtual int canOpenFile(const QString &fileName) override;
-    virtual qmdiClient *openFile(const QString &fileName, int x = -1, int y = -1,
-                                 int z = -1) override;
+    virtual qmdiClient *openFile(const QString &fileName, int line = -1, int column = -1,
+                                 int extra = -1) override;
 
   public slots:
     void logFileHandler();

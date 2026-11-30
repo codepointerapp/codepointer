@@ -360,8 +360,8 @@ void LspPlugin::on_client_merged(qmdiHost *host) {
                     return;
                 }
                 editor->loadContent(true);
-                editor->goTo(columnNumber > 0 ? columnNumber - 1 : 0,
-                             lineNumber > 0 ? lineNumber - 1 : 0);
+                editor->goTo(lineNumber > 0 ? lineNumber - 1 : 0,
+                             columnNumber > 0 ? columnNumber - 1 : 0);
                 editor->setFocus();
             });
 

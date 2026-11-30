@@ -191,6 +191,20 @@ class qmdiEditor : public QWidget, public qmdiClient {
     void autoSave();
 
   public:
+    struct StateConstants {
+        static constexpr const char *LINE = "line";
+        static constexpr const char *COLUMN = "column";
+        static constexpr const char *OLD_LINE = "row";
+        static constexpr const char *OLD_COLUMN = "col";
+        static constexpr const char *ZOOM = "zoom";
+        static constexpr const char *SEL_ANCHOR = "sel-anchor";
+        static constexpr const char *SEL_POSITION = "sel-position";
+        static constexpr const char *UUID = "uuid";
+        static constexpr const char *READ_ONLY = "read-only";
+        static constexpr const char *BASE_DIR = "basedir";
+        static constexpr const char *SCROLL = "scroll";
+    };
+
     QString originalLineEnding = "\n";
     EndLineStyle endLineStyle = EndLineStyle::KeepOriginalEndline;
     FormatCodeOnSave formatOnSave = FormatCodeOnSave::Never;
@@ -199,7 +213,7 @@ class qmdiEditor : public QWidget, public qmdiClient {
     bool autoPreview = true;
 
     // No longer inheriting Qutepart, instead use "static inheritance"
-    void goTo(int x, int y);
+    void goTo(int line, int column);
     inline void setLineWrapMode(CodeEditor::WrapMode mode) { textEditor->setLineWrapMode(mode); }
     inline void setDrawAnyWhitespace(bool b) { textEditor->setDrawAnyWhitespace(b); }
     inline void setDrawIndentations(bool b) { textEditor->setDrawIndentations(b); }
@@ -377,18 +391,6 @@ class qmdiEditor : public QWidget, public qmdiClient {
     bool documentHasBeenLoaded = true;
 
     qmdiClientState savedState;
-
-    struct StateConstants {
-        static constexpr const char *COLUMN = "col";
-        static constexpr const char *ROW = "row";
-        static constexpr const char *ZOOM = "zoom";
-        static constexpr const char *SEL_ANCHOR = "sel-anchor";
-        static constexpr const char *SEL_POSITION = "sel-position";
-        static constexpr const char *UUID = "uuid";
-        static constexpr const char *READ_ONLY = "read-only";
-        static constexpr const char *BASE_DIR = "basedir";
-        static constexpr const char *SCROLL = "scroll";
-    };
 
     QString fileName;
     QMenu *bookmarksMenu;

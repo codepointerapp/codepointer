@@ -222,7 +222,7 @@ static auto openSymbolTag(const QVariantHash &tag, PluginManager *manager) -> vo
     auto const lineNumber = tag[GlobalArguments::LineNumber].toInt();
     if (lineNumber > 0) {
         auto const columnNumber = tag[GlobalArguments::ColumnNumber].toInt();
-        editor->goTo(columnNumber > 0 ? columnNumber - 1 : 0, lineNumber - 1);
+        editor->goTo(lineNumber - 1, columnNumber > 0 ? columnNumber - 1 : 0);
     } else {
         auto const address = addressFromSymbolTag(tag);
         if (!address.isEmpty()) {
@@ -885,8 +885,8 @@ static auto createSubReferencesSubmenu(const CommandArgs &data, QMenu *menu, Plu
                                      return;
                                  }
                                  editor->loadContent(true);
-                                 editor->goTo(columnNumber > 0 ? columnNumber - 1 : 0,
-                                              lineNumber > 0 ? lineNumber - 1 : 0);
+                                 editor->goTo(lineNumber > 0 ? lineNumber - 1 : 0,
+                                              columnNumber > 0 ? columnNumber - 1 : 0);
                                  editor->setFocus();
                              });
             menu->addAction(action);
@@ -1120,22 +1120,22 @@ void qmdiEditor::showContextMenu(const QPoint &localPosition, const QPoint &glob
 
 /**
  * @brief Return status of editor
- * @return row, column,  zoom
+ * @return line, column, extra
  */
 std::optional<std::tuple<int, int, int>> qmdiEditor::get_coordinates() const {
-    auto row = textEditor->cursorLine();
-    auto col = textEditor->cursorColumn();
-    auto zoom = font().pointSize();
-    return std::make_tuple(row, col, zoom);
+    auto line = textEditor->cursorLine();
+    auto column = textEditor->cursorColumn();
+    auto extra = font().pointSize();
+    return std::make_tuple(line, column, extra);
 }
 
 qmdiClientState qmdiEditor::getState() const {
-    auto row = textEditor->cursorLine();
-    auto col = textEditor->cursorColumn();
+    auto line = textEditor->cursorLine();
+    auto column = textEditor->cursorColumn();
     auto zoom = font().pointSize();
     auto state = qmdiClientState();
-    state[StateConstants::COLUMN] = col;
-    state[StateConstants::ROW] = row;
+    state[StateConstants::LINE] = line;
+    state[StateConstants::COLUMN] = column;
     state[StateConstants::ZOOM] = zoom;
     // A pending reload prompt locks the editor only while the user is deciding.
     // That lock is not a property of the file, so do not persist it: a restored
@@ -1161,47 +1161,56 @@ qmdiClientState qmdiEditor::getState() const {
 
 void qmdiEditor::setState(const qmdiClientState &state) {
     savedState = state;
+
+    // Older sessions saved these keys as "row"/"col". Normalize them before
+    // using the state, and drop the old keys so the next save writes the new
+    // format only.
+    auto migrateCoordinate = [this](const char *oldKey, const char *newKey) {
+        if (savedState.contains(oldKey)) {
+            if (!savedState.contains(newKey)) {
+                savedState[newKey] = savedState[oldKey];
+            }
+            savedState.remove(oldKey);
+        }
+    };
+    migrateCoordinate(StateConstants::OLD_LINE, StateConstants::LINE);
+    migrateCoordinate(StateConstants::OLD_COLUMN, StateConstants::COLUMN);
+
     if (!documentHasBeenLoaded) {
         return;
     }
 
-    if (state.contains(StateConstants::UUID)) {
-        uid = state[StateConstants::UUID].toString();
+    if (savedState.contains(StateConstants::UUID)) {
+        uid = savedState[StateConstants::UUID].toString();
     }
 
-    if (state.contains(StateConstants::ZOOM)) {
-        auto zoom = state[StateConstants::ZOOM].toInt();
+    if (savedState.contains(StateConstants::ZOOM)) {
+        auto zoom = savedState[StateConstants::ZOOM].toInt();
         auto f = font();
         f.setPointSize(zoom);
         setFont(f);
     }
 
     {
-        auto col = 0;
-        auto row = 0;
-        if (state.contains(StateConstants::COLUMN)) {
-            col = state[StateConstants::COLUMN].toInt();
-        }
-        if (state.contains(StateConstants::ROW)) {
-            row = state[StateConstants::ROW].toInt();
-        }
-        textEditor->goTo(row, col);
+        auto line = savedState.value(StateConstants::LINE, 0).toInt();
+        auto column = savedState.value(StateConstants::COLUMN, 0).toInt();
+        textEditor->goTo(line, column);
     }
 
-    if (state.contains(StateConstants::SEL_ANCHOR) &&
-        state.contains(StateConstants::SEL_POSITION)) {
-        auto anchor = state[StateConstants::SEL_ANCHOR].toInt();
-        auto position = state[StateConstants::SEL_POSITION].toInt();
+    if (savedState.contains(StateConstants::SEL_ANCHOR) &&
+        savedState.contains(StateConstants::SEL_POSITION)) {
+        auto anchor = savedState[StateConstants::SEL_ANCHOR].toInt();
+        auto position = savedState[StateConstants::SEL_POSITION].toInt();
         textEditor->setSelection(anchor, position);
     }
 
-    if (state.contains(StateConstants::READ_ONLY)) {
-        setReadOnly(state[StateConstants::READ_ONLY].toBool());
+    if (savedState.contains(StateConstants::READ_ONLY)) {
+        setReadOnly(savedState[StateConstants::READ_ONLY].toBool());
     }
-    if (state.contains(StateConstants::SCROLL)) {
-        textEditor->verticalScrollBar()->setValue(state[StateConstants::SCROLL].toInt());
+    if (savedState.contains(StateConstants::SCROLL)) {
+        textEditor->verticalScrollBar()->setValue(savedState[StateConstants::SCROLL].toInt());
     }
-    diffMetadata.baseDir = state[StateConstants::BASE_DIR].toString();
+    diffMetadata.baseDir = savedState[StateConstants::BASE_DIR].toString();
 }
 
 void qmdiEditor::on_client_unmerged(qmdiHost *host) {
@@ -1560,12 +1569,12 @@ void qmdiEditor::onTextModified() {
     emit contentChanged();
 }
 
-void qmdiEditor::goTo(int x, int y) {
+void qmdiEditor::goTo(int line, int column) {
     if (documentHasBeenLoaded) {
-        textEditor->goTo(y, x);
+        textEditor->goTo(line, column);
     } else {
-        savedState[StateConstants::ROW] = y;
-        savedState[StateConstants::COLUMN] = x;
+        savedState[StateConstants::LINE] = line;
+        savedState[StateConstants::COLUMN] = column;
     }
 }
 
@@ -1676,9 +1685,9 @@ bool qmdiEditor::eventFilter(QObject *watched, QEvent *event) {
                     if (pluginManager) {
                         // Lines start on the editor from 0
                         if (l.newLine >= 0) {
-                            pluginManager->openFile(filename, 0, l.newLine - 1);
+                            pluginManager->openFile(filename, l.newLine - 1, 0);
                         } else {
-                            pluginManager->openFile(filename, 0, l.oldLine - 1);
+                            pluginManager->openFile(filename, l.oldLine - 1, 0);
                         }
                     } else {
                         qDebug() << "qmdiEditor::eventFilter - cannot open file from diff/patch";
