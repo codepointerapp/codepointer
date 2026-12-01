@@ -17,9 +17,7 @@
 #include "plugins/LSP/LspPlugin.hpp"
 #include "plugins/PlainText/PlainTextEditorPlugin.h"
 #include "plugins/ProjectManager/ProjectManagerPlg.h"
-#ifdef CODEPOINTER_USE_QUTEPART
-#include "plugins/QutepartEditor/QutepartEditorPlugin.h"
-#endif
+#include "plugins/ProjectManagerV2/ProjectManagerV2Plugin.hpp"
 #include "plugins/SplitTabsPlugin/SplitTabsPlugin.hpp"
 #include "plugins/Terminal/TerminalPlugin.hpp"
 #include "plugins/filesystem/filesystembrowser.h"
@@ -28,6 +26,10 @@
 #include "plugins/hexviewer/hexviewer_plg.h"
 #include "plugins/imageviewer/imageviewer_plg.h"
 #include "plugins/texteditor/texteditor_plg.h"
+
+#ifdef CODEPOINTER_USE_QUTEPART
+#include "plugins/QutepartEditor/QutepartEditorPlugin.h"
+#endif
 
 int main(int argc, char *argv[]) {
     QCoreApplication::setApplicationName(CODEPOINTER_APP_NAME);
@@ -107,6 +109,7 @@ int main(int argc, char *argv[]) {
     pluginManager.addPlugin(new ImageViewrPlugin);
     pluginManager.addPlugin(new HexViewrPlugin);
     pluginManager.addPlugin(new GitPlugin);
+    pluginManager.addPlugin(new ProjectManagerV2Plugin);
 
     // Those are defaults, restore will override them
     splitPlugin->setLoadingFinished(false);
