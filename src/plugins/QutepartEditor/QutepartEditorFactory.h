@@ -1,5 +1,5 @@
 /**
- * \file quteparteditorfactory.h
+ * \file QutepartEditorFactory.h
  * \brief CodeEditorFactory implementation for Qutepart.
  * \author Diego Iastrubni diegoiast@gmail.com
  */

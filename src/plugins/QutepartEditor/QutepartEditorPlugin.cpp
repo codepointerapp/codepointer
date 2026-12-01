@@ -9,6 +9,12 @@
 #include "QutepartEditorPlugin.h"
 
 QutepartEditorPlugin::QutepartEditorPlugin() {
+    // The backend's syntax files and themes live in Qutepart's static resources.
+    // Nothing else references them, so they are initialised here, with the plugin
+    // that actually needs them.
+    Q_INIT_RESOURCE(qutepart_syntax_files);
+    Q_INIT_RESOURCE(qutepart_theme_data);
+
     name = QStringLiteral("QutepartEditor");
     author = tr("Diego Iastrubni <diegoiast@gmail.com>");
     iVersion = 0;

@@ -1,5 +1,5 @@
 /**
- * \file quteparteditor.h
+ * \file QutepartEditor.h
  * \brief CodeEditorInterface implementation backed by Qutepart.
  * \author Diego Iastrubni diegoiast@gmail.com
  */

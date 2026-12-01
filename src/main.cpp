@@ -17,7 +17,9 @@
 #include "plugins/LSP/LspPlugin.hpp"
 #include "plugins/PlainText/PlainTextEditorPlugin.h"
 #include "plugins/ProjectManager/ProjectManagerPlg.h"
+#ifdef CODEPOINTER_USE_QUTEPART
 #include "plugins/QutepartEditor/QutepartEditorPlugin.h"
+#endif
 #include "plugins/SplitTabsPlugin/SplitTabsPlugin.hpp"
 #include "plugins/Terminal/TerminalPlugin.hpp"
 #include "plugins/filesystem/filesystembrowser.h"
@@ -28,9 +30,6 @@
 #include "plugins/texteditor/texteditor_plg.h"
 
 int main(int argc, char *argv[]) {
-    Q_INIT_RESOURCE(qutepart_syntax_files);
-    Q_INIT_RESOURCE(qutepart_theme_data);
-
     QCoreApplication::setApplicationName(CODEPOINTER_APP_NAME);
     QCoreApplication::setApplicationVersion("0.1.10");
     QApplication app(argc, argv);
@@ -95,7 +94,9 @@ int main(int argc, char *argv[]) {
     pluginManager.addPlugin(textEditorPlugin);
     pluginManager.addPlugin(splitPlugin);
     pluginManager.addPlugin(helpPlugin);
+#ifdef CODEPOINTER_USE_QUTEPART
     pluginManager.addPlugin(new QutepartEditorPlugin);
+#endif
     pluginManager.addPlugin(new PlainTextEditorPlugin);
     pluginManager.addPlugin(new CodeFormatPlugin);
     pluginManager.addPlugin(new CTagsPlugin);
