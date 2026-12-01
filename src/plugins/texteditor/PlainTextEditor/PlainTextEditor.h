@@ -24,8 +24,8 @@ class QMenu;
  *
  * Everything that maps naturally onto QPlainTextEdit is implemented directly.
  * Features the plain widget cannot provide (syntax highlighting, folding,
- * completion, call tips) are safe no-ops, so the rest of the application can
- * run against a tiny editor while a richer backend is being developed.
+ * completion, call tips) are safe no-ops.
+ *
  */
 class PlainTextCodeEditor : public QPlainTextEdit, public CodeEditorInterface {
     Q_OBJECT

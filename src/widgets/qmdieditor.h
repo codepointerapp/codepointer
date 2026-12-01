@@ -203,6 +203,7 @@ class qmdiEditor : public QWidget, public qmdiClient {
         static constexpr const char *READ_ONLY = "read-only";
         static constexpr const char *BASE_DIR = "basedir";
         static constexpr const char *SCROLL = "scroll";
+        static constexpr const char *TEXT = "scroll";
     };
 
     QString originalLineEnding = "\n";
