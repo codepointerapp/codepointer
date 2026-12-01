@@ -8,8 +8,8 @@
 
 #pragma once
 
-#include "iplugin.h"
 #include "QutepartEditorFactory.h"
+#include "iplugin.h"
 
 class QutepartEditorPlugin : public IPlugin, public QutepartEditorFactory {
     Q_OBJECT
