@@ -455,6 +455,7 @@ void GitPlugin::logHandler(GitLog log, const QString &filename) {
         auto [repoRoot, exitCode] = res;
         if (exitCode != 0 || repoRoot.isEmpty()) {
             form->label->setText(tr("No commits or not a git repo"));
+            form->label->setToolTip(tr("No commits or not a git repo"));
             form->newBranchButton->setEnabled(true);
             form->deleteBranchButton->setEnabled(true);
             return;
@@ -477,6 +478,7 @@ void GitPlugin::logHandler(GitLog log, const QString &filename) {
 
         getConfig().setGitLastDir(repoRoot);
         form->label->setText(labelText);
+        form->label->setToolTip(labelText);
         getConfig().setGitLastCommand(args.join(" "));
 
         runGit(args).then(this, [this](const std::tuple<QString, int> &res) {
@@ -618,6 +620,7 @@ void GitPlugin::restoreGitLog() {
 
     auto args = cmd.split(" ");
     form->label->setText(cmd);
+    form->label->setToolTip(cmd);
     runGit(args).then(this, [this](const std::tuple<QString, int> &res) {
         auto [output, exitCode] = res;
         auto model = new CommitModel(this);
