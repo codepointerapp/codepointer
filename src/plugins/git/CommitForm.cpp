@@ -488,7 +488,7 @@ qmdiClientState CommitForm::getState() const {
     if (commitMessageEditor) {
         state[Keys::COLUMN] = commitMessageEditor->cursorColumn();
         state[Keys::LINE] = commitMessageEditor->cursorLine();
-        state["TEXT"] = commitMessageEditor->text();
+        state[Keys::TEXT] = commitMessageEditor->text();
     }
     return state;
 }
@@ -500,26 +500,27 @@ void CommitForm::setState(const qmdiClientState &state) {
         return;
     }
 
-    if (state.contains("TEXT")) {
-        commitMessageEditor->setText(state["TEXT"].toString());
+    if (state.contains(Keys::TEXT)) {
+        commitMessageEditor->setText(state[Keys::TEXT].toString());
     }
 
-    auto readCoordinate = [&state](const char *newKey, const char *oldLowerKey,
-                                   const char *oldUpperKey) -> int {
+    auto readCoordinate = [&state](const char *newKey, const char *oldLowerKey) -> int {
         if (state.contains(newKey)) {
             return state[newKey].toInt();
         }
         if (state.contains(oldLowerKey)) {
             return state[oldLowerKey].toInt();
         }
+
+        auto oldUpperKey = QString(oldLowerKey).toUpper();
         if (state.contains(oldUpperKey)) {
             return state[oldUpperKey].toInt();
         }
         return 0;
     };
 
-    auto line = readCoordinate(Keys::LINE, Keys::OLD_LINE, "ROW");
-    auto column = readCoordinate(Keys::COLUMN, Keys::OLD_COLUMN, "COLUMN");
+    auto line = readCoordinate(Keys::LINE, Keys::OLD_LINE);
+    auto column = readCoordinate(Keys::COLUMN, Keys::OLD_COLUMN);
     commitMessageEditor->setCursorPosition(commitMessageEditor->positionAt(line, column));
 }
 
