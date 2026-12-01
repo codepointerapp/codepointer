@@ -1,5 +1,5 @@
 /**
- * \file quteparteditor.cpp
+ * \file QutepartEditor.cpp
  * \brief CodeEditorInterface implementation backed by Qutepart.
  * \author Diego Iastrubni diegoiast@gmail.com
  */
@@ -20,7 +20,7 @@
 #include <qutepart/qutepart.h>
 #include <qutepart/theme.h>
 
-#include "quteparteditor.h"
+#include "QutepartEditor.h"
 #include "widgets/lsp_rename_geometry.h"
 #include "widgets/qttextoperationsadapter.h"
 

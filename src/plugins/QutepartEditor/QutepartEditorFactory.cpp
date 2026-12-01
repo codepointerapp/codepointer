@@ -1,5 +1,5 @@
 /**
- * \file quteparteditorfactory.cpp
+ * \file QutepartEditorFactory.cpp
  * \brief CodeEditorFactory implementation for Qutepart.
  * \author Diego Iastrubni diegoiast@gmail.com
  */
@@ -13,8 +13,8 @@
 #include <qutepart/qutepart.h>
 #include <qutepart/theme.h>
 
-#include "quteparteditor.h"
-#include "quteparteditorfactory.h"
+#include "QutepartEditor.h"
+#include "QutepartEditorFactory.h"
 
 namespace Qutepart {
 extern QMap<QString, QString> languageNameToXmlFileName;

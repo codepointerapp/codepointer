@@ -103,7 +103,6 @@ include(cmake/mold-linker.cmake)
 
 set(QMDILIB_BUILD_EXAMPLES off)
 set(QMDILIB_TESTS off)
-set(DISABLE_QUTEPART_TESTS on)
 set(QHEXVIEW_ENABLE_DIALOGS on)
 set(LSP_USE_SANITIZERS off)
 
@@ -112,10 +111,6 @@ set(BUILD_EXAMPLES OFF)
 
 # QHexView
 set(QHEXVIEW_BUILD_EXAMPLE OFF)
-
-# Qutepart
-set(QUTEPART_TESTS OFF)
-set(QUTEPART_DEMO  OFF)
 
 set(WINUI3STYLE_BUILD_BENCHMARKS OFF)
 set(WINUI3STYLE_BUILD_DEMO OFF)
@@ -128,6 +123,7 @@ set(WINUI3STYLE_STATIC ON)
 option(CODEPOINTER_WORK_OFFLINE OFF)
 option(CODEPOINTER_BUNDLE_ICON_THEME "Download and install the Breeze icon theme (needed when no system icon theme is present, e.g. bare Linux installs or Windows)" ON)
 option(CODEPOINTER_DISABLE_UPDATES "Disable the in-app update checker (e.g. for Flatpak/store builds, where the store manages updates)" OFF)
+option(CODEPOINTER_USE_QUTEPART "Build the Qutepart text editor backend (can be disabled to remove the Qutepart dependency)" ON)
 
 # Disable testing for tree-sitter to avoid "ts-test" target collision between grammars
 set(OLD_BUILD_TESTING ${BUILD_TESTING})
@@ -139,7 +135,6 @@ if (CODEPOINTER_WORK_OFFLINE)
     # On Linux/macOS, you can run the script `get-code.sh`. Tested also on
     # git/bash form Git on Windows.
     add_subdirectory("lib/qmdilib")
-    add_subdirectory("lib/qutepart-cpp")
     add_subdirectory("lib/command-palette-widget")
     add_subdirectory("lib/KodoTerm")
     add_subdirectory("lib/image-viewer")
@@ -152,7 +147,6 @@ else()
     include(cmake/CPM.cmake)
     include(cmake/icons-breeze.cmake)
 
-    CPMAddPackage("gh:diegoiast/qutepart-cpp#5dffbcf3071cccbb641eba1ca0e171a543c1f926")
     CPMAddPackage("gh:diegoiast/qmdilib#c110d0d24820808dbd16c20c79d6512e3a6aef66")
     CPMAddPackage("gh:diegoiast/command-palette-widget#941f275b76cddb80a0e54e09095fe1150401b97d")
     CPMAddPackage("gh:diegoiast/KodoTerm#9d016815076a451ad639fa021d46602585e91247")
@@ -231,22 +225,14 @@ set(codepointer_sources
 
     src/plugins/CodeFormat/CodeFormat.cpp
     src/plugins/CodeFormat/CodeFormat.hpp
-    src/plugins/texteditor/QutepartEditor/quteparteditor.cpp
-    src/plugins/texteditor/QutepartEditor/quteparteditor.h
     src/plugins/PlainText/PlainTextEditorPlugin.cpp
     src/plugins/PlainText/PlainTextEditorPlugin.h
-    src/plugins/QutepartEditor/QutepartEditorPlugin.cpp
-    src/plugins/QutepartEditor/QutepartEditorPlugin.h
-    src/plugins/texteditor/QutepartEditor/quteparteditorfactory.cpp
-    src/plugins/texteditor/QutepartEditor/quteparteditorfactory.h
     src/plugins/texteditor/PlainTextEditor/PlainTextEditor.cpp
     src/plugins/texteditor/PlainTextEditor/PlainTextEditor.h
     src/plugins/texteditor/PlainTextEditor/PlainTextEditorFactory.cpp
     src/plugins/texteditor/PlainTextEditor/PlainTextEditorFactory.h
     src/plugins/texteditor/texteditor_plg.cpp
     src/plugins/texteditor/texteditor_plg.h
-    src/plugins/texteditor/thememanager.cpp
-    src/plugins/texteditor/thememanager.h
     src/plugins/help/help_plg.cpp
     src/plugins/help/help_plg.h
     src/plugins/imageviewer/imageviewer_plg.cpp
@@ -380,7 +366,6 @@ target_include_directories(codepointer PUBLIC
 )
 target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Svg Qt6::Xml
     qmdilib
-    qutepart
     CommandPaletteWidget
     KodoTerm::KodoTerm
     Pal::ImageViewer
@@ -391,6 +376,13 @@ target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent 
     winui3style
 )
 set_target_properties(codepointer PROPERTIES OUTPUT_NAME ${CODEPOINTER_BINARY})
+
+# Optional Qutepart text editor backend. The dependency, sources and link
+# interface live in the plugin's own CMake file so that turning this off leaves
+# the rest of the build with no Qutepart dependency at all.
+if(CODEPOINTER_USE_QUTEPART)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/QutepartEditor/CMakeLists.txt")
+endif()
 
 if(APPLE)
     # The icon is generated rather than committed: .icns is a format only macOS
