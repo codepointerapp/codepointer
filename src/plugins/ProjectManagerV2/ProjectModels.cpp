@@ -13,6 +13,8 @@
 #include "ProjectDefinition.hpp"
 #include "ProjectModels.hpp"
 
+namespace ProjectManagerV2 {
+
 namespace {
 const ProjectDefinition kEmptyProject;
 const TaskInfo kEmptyTask;
@@ -125,3 +127,5 @@ QVariant ProjectsTasksModel::data(const QModelIndex &index, int role) const {
         return {};
     }
 }
+
+} // namespace ProjectManagerV2

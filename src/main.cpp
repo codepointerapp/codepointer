@@ -109,7 +109,7 @@ int main(int argc, char *argv[]) {
     pluginManager.addPlugin(new ImageViewrPlugin);
     pluginManager.addPlugin(new HexViewrPlugin);
     pluginManager.addPlugin(new GitPlugin);
-    pluginManager.addPlugin(new ProjectManagerV2Plugin);
+    pluginManager.addPlugin(new ProjectManagerV2::Plugin);
 
     // Those are defaults, restore will override them
     splitPlugin->setLoadingFinished(false);

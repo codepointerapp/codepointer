@@ -11,11 +11,13 @@
 
 #include "iplugin.h"
 
-class ProjectsDock;
+namespace ProjectManagerV2 {
+
+class Dock;
 class ProjectDefinitionModel;
 class QDockWidget;
 
-class ProjectManagerV2Plugin : public IPlugin {
+class Plugin : public IPlugin {
 
     struct Config {
         // TODO - migration code - we need to use the terminal plugin soon.
@@ -38,8 +40,8 @@ class ProjectManagerV2Plugin : public IPlugin {
 
     Q_OBJECT
   public:
-    ProjectManagerV2Plugin();
-    ~ProjectManagerV2Plugin();
+    Plugin();
+    ~Plugin();
 
     virtual void on_client_merged(qmdiHost *host) override;
     virtual void configurationHasBeenModified() override;
@@ -56,6 +58,8 @@ class ProjectManagerV2Plugin : public IPlugin {
   protected:
     void addProjectFromDir(const QString &projectDir);
 
-    ProjectsDock *dockGUI = nullptr;
+    Dock *dockGUI = nullptr;
     ProjectDefinitionModel *model = nullptr;
 };
+
+} // namespace ProjectManagerV2

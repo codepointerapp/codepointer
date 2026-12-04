@@ -19,7 +19,9 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
-ProjectsDock::ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *parent)
+namespace ProjectManagerV2 {
+
+Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
     : QWidget(parent), projectsModel(projectsModel) {
     // TODO maybe port to a box layout?
     auto vl = new QVBoxLayout(this);
@@ -43,9 +45,8 @@ ProjectsDock::ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *paren
 
         connect(addProject, &QAbstractButton::clicked, addProject,
                 [this]() { emit newProjectRequested(); });
-        connect(delProject, &QAbstractButton::clicked, delProject, [this]() {
-            emit projectRemovalRequested(projectsCombo->currentIndex());
-        });
+        connect(delProject, &QAbstractButton::clicked, delProject,
+                [this]() { emit projectRemovalRequested(projectsCombo->currentIndex()); });
 
         addProject->setAutoRaise(true);
         addProject->setObjectName("addProjectToolButton");
@@ -130,10 +131,12 @@ ProjectsDock::ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *paren
     }
 }
 
-void ProjectsDock::selectProject(int index) {
+void Dock::selectProject(int index) {
     if (index < 0 || index >= projectsModel.rowCount(QModelIndex())) {
         projectsCombo->setCurrentIndex(-1);
         return;
     }
     projectsCombo->setCurrentIndex(index);
 }
+
+} // namespace ProjectManagerV2

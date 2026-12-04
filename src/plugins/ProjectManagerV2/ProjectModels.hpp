@@ -13,6 +13,8 @@
 
 #include "ProjectDefinition.hpp"
 
+namespace ProjectManagerV2 {
+
 // This owns all the projects in the project plugin
 class ProjectDefinitionModel : public QAbstractListModel {
     QList<ProjectDefinition> projects;
@@ -43,3 +45,5 @@ class ProjectsTasksModel : public QAbstractListModel {
     virtual int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     virtual QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 };
+
+} // namespace ProjectManagerV2

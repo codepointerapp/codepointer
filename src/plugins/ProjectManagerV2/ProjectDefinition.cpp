@@ -18,6 +18,8 @@
 
 #include "ProjectDefinition.hpp"
 
+namespace ProjectManagerV2 {
+
 namespace {
 
 using StringHash = QHash<QString, QString>;
@@ -245,6 +247,36 @@ auto static cargoListBinUnits(const QString &metaData) -> StringHash {
 }
 
 } // namespace
+
+bool ExecutableInfo::operator==(const ExecutableInfo &other) const {
+    /* clang-format off */
+    return
+        this->name == other.name &&
+        this->runDirectory == other.runDirectory &&
+        this->executables == other.executables;
+    /* clang-format on */
+}
+
+bool TaskInfo::operator==(const TaskInfo &other) const {
+    /* clang-format off */
+    return
+        this->name == other.name &&
+        this->commands == other.commands &&
+        this->isBuild == other.isBuild &&
+        this->tooltip == other.tooltip &&
+        this->runDirectory == other.runDirectory;
+    /* clang-format on */
+}
+
+QString TaskInfo::getTooltip() const {
+    if (!tooltip.isEmpty()) {
+        return tooltip;
+    }
+
+    auto platform = PLATFORM_CURRENT;
+    auto platFormCommands = commands.value(platform);
+    return commands.isEmpty() ? "" : platFormCommands.first();
+}
 
 std::optional<ProjectDefinition> ProjectDefinition::tryGuessFromCMake(const QString &fileName) {
     auto fi = QFileInfo(fileName);
@@ -841,3 +873,5 @@ bool ProjectDefinition::operator==(const ProjectDefinition &other) const {
     return this->name == other.name && this->buildDir == other.buildDir &&
            this->executables == other.executables && this->tasksInfo == other.tasksInfo;
 }
+
+} // namespace ProjectManagerV2
