@@ -262,6 +262,10 @@ set(codepointer_sources
     src/plugins/ProjectManager/ProjectSearch.h
     src/plugins/ProjectManager/ProjectSearchGUI.ui
     
+    src/plugins/ProjectManagerV2/KitDefinitionModel.cpp
+    src/plugins/ProjectManagerV2/KitDefinitionModel.hpp   
+    src/plugins/ProjectManagerV2/KitDefinitions.cpp
+    src/plugins/ProjectManagerV2/KitDefinitions.hpp   
     src/plugins/ProjectManagerV2/ProjectDefinition.cpp
     src/plugins/ProjectManagerV2/ProjectDefinition.hpp
     src/plugins/ProjectManagerV2/ProjectModels.cpp

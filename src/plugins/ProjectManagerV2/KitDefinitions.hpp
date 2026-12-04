@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+namespace ProjectManagerV2 {
+
 struct KitDefinition {
     std::string filePath;
     std::string name;
@@ -20,4 +22,6 @@ struct KitDefinition {
         : filePath(filePath), name(name), author(author) {}
 };
 
-auto findKitDefinitionsV2(const std::string_view directoryPath = {}) -> std::vector<KitDefinition>;
+auto findKitDefinitions(const std::string_view directoryPath = {}) -> std::vector<KitDefinition>;
+
+} // namespace ProjectManagerV2

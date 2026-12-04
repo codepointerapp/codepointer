@@ -14,6 +14,8 @@
 
 #include <optional>
 
+namespace ProjectManagerV2 {
+
 [[maybe_unused]] auto constexpr PLATFORM_LINUX = "linux";
 [[maybe_unused]] auto constexpr PLATFORM_WINDOWS = "windows";
 [[maybe_unused]] auto constexpr PLATFORM_MACOS = "macos";
@@ -96,3 +98,5 @@ struct ProjectDefinition {
     const QHash<QString, QString> getConfigDictionary() const;
     bool operator==(const ProjectDefinition &other) const;
 };
+
+} // namespace ProjectManagerV2

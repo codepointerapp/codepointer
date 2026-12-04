@@ -11,14 +11,16 @@
 class QAbstractItemModel;
 class QComboBox;
 
+namespace ProjectManagerV2 {
+
 struct ProjectDefinition;
 class ProjectDefinitionModel;
 class ProjectsTasksModel;
 
-class ProjectsDock : public QWidget {
+class Dock : public QWidget {
     Q_OBJECT
   public:
-    ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *parent);
+    Dock(ProjectDefinitionModel &projectsModel, QWidget *parent);
     void selectProject(int index);
 
   signals:
@@ -32,3 +34,5 @@ class ProjectsDock : public QWidget {
     QComboBox *tasksCombo = nullptr;
     ProjectsTasksModel *tasksModel = nullptr;
 };
+
+} // namespace ProjectManagerV2

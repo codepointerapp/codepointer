@@ -15,7 +15,9 @@
 #include "ProjectModels.hpp"
 #include "ProjectsDock.hpp"
 
-ProjectManagerV2Plugin::ProjectManagerV2Plugin() {
+namespace ProjectManagerV2 {
+
+Plugin::Plugin() {
     name = "ProjectManagerV2";
     author = tr("Diego Iastrubni <diegoiast@gmail.com>");
     iVersion = 2;
@@ -44,19 +46,19 @@ ProjectManagerV2Plugin::ProjectManagerV2Plugin() {
             .build());
 }
 
-ProjectManagerV2Plugin::~ProjectManagerV2Plugin() {
+Plugin::~Plugin() {
     // TODO
 }
 
-void ProjectManagerV2Plugin::on_client_merged(qmdiHost *host) {
+void Plugin::on_client_merged(qmdiHost *host) {
     IPlugin::on_client_merged(host);
     auto manager = dynamic_cast<PluginManager *>(host);
 
     model = new ProjectDefinitionModel(this);
-    dockGUI = new ProjectsDock(*model, manager);
+    dockGUI = new Dock(*model, manager);
     manager->createNewPanel(Panels::East, "ProjectManagerV2", tr("Project v2"), dockGUI);
 
-    connect(dockGUI, &ProjectsDock::newProjectRequested, dockGUI, [this]() {
+    connect(dockGUI, &Dock::newProjectRequested, dockGUI, [this]() {
         auto manager = getManager();
         auto dirName = QFileDialog::getExistingDirectory(manager, tr("Add directory"));
         auto projects = ProjectDefinition::findProjects(dirName);
@@ -70,26 +72,25 @@ void ProjectManagerV2Plugin::on_client_merged(qmdiHost *host) {
 
         manager->saveSettings();
     });
-    connect(dockGUI, &ProjectsDock::projectRemovalRequested, dockGUI, [this](int index) {
+    connect(dockGUI, &Dock::projectRemovalRequested, dockGUI, [this](int index) {
         auto manager = getManager();
         model->removeProject(index);
         manager->saveSettings();
     });
-    connect(dockGUI, &ProjectsDock::projectSelected, dockGUI, [this](int index) {
+    connect(dockGUI, &Dock::projectSelected, dockGUI, [this](int index) {
         if (index < 0) {
             return;
         }
         const auto &project = model->getProject(index);
-        (void)project;
         // TODO: persist selected project, emit ProjectLoaded-like state.
     });
 }
 
-void ProjectManagerV2Plugin::configurationHasBeenModified() {
+void Plugin::configurationHasBeenModified() {
     // TODO
 }
 
-void ProjectManagerV2Plugin::loadConfig(QSettings &settings) {
+void Plugin::loadConfig(QSettings &settings) {
     name = "ProjectManager";
     IPlugin::loadConfig(settings);
     name = "ProjectManagerV2";
@@ -103,30 +104,27 @@ void ProjectManagerV2Plugin::loadConfig(QSettings &settings) {
     // TODO - select current project in the GUI
 }
 
-void ProjectManagerV2Plugin::saveConfig(QSettings &settings) {
+void Plugin::saveConfig(QSettings &settings) {
     IPlugin::saveConfig(settings);
     // TODO
 }
 
-int ProjectManagerV2Plugin::canHandleAsyncCommand(const QString &command,
-                                                  const CommandArgs &args) const {
+int Plugin::canHandleAsyncCommand(const QString &command, const CommandArgs &args) const {
     // TODO
     return CommandPriority::CannotHandle;
 }
 
-QFuture<CommandArgs> ProjectManagerV2Plugin::handleCommandAsync(const QString &command,
-                                                                const CommandArgs &args) {
+QFuture<CommandArgs> Plugin::handleCommandAsync(const QString &command, const CommandArgs &args) {
     // TODO
     return {};
 }
 
-qmdiActionGroup *ProjectManagerV2Plugin::getContextMenuActions(const QString &menuId,
-                                                               const QString &filePath) {
+qmdiActionGroup *Plugin::getContextMenuActions(const QString &menuId, const QString &filePath) {
     // TODO
     return nullptr;
 }
 
-void ProjectManagerV2Plugin::addProjectFromDir(const QString &projectDir) {
+void Plugin::addProjectFromDir(const QString &projectDir) {
     // TODO notifiy GUI about loaded project
     if (!model) {
         return;
@@ -140,3 +138,5 @@ void ProjectManagerV2Plugin::addProjectFromDir(const QString &projectDir) {
         dockGUI->selectProject(model->rowCount(QModelIndex()) - 1);
     }
 }
+
+} // namespace ProjectManagerV2

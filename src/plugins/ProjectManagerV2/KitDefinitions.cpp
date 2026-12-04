@@ -16,6 +16,8 @@
 
 #include "KitDefinitions.hpp"
 
+namespace ProjectManagerV2 {
+
 static auto getExtensionPrefixMap() -> const std::unordered_map<std::string, std::string_view> & {
     static const std::unordered_map<std::string, std::string_view> EXTENSION_PREFIX_MAP = {
 #ifdef _WIN32
@@ -103,3 +105,5 @@ auto findKitDefinitionsV2(const std::string_view directoryPath) -> std::vector<K
     std::sort(fileInfoList.begin(), fileInfoList.end(), compareKitDefinitions);
     return fileInfoList;
 }
+
+} // namespace ProjectManagerV2
