@@ -16,11 +16,11 @@
 #include <QIcon>
 #include <QLabel>
 #include <QListView>
-#include <QTextLine>
 #include <QToolButton>
 #include <QVBoxLayout>
 
-ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
+ProjectsDock::ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *parent)
+    : QWidget(parent), projectsModel(projectsModel) {
     // TODO maybe port to a box layout?
     auto vl = new QVBoxLayout(this);
     vl->setContentsMargins(0, 0, 0, 0);
@@ -32,6 +32,7 @@ ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
         auto addProject = new QToolButton(this);
         auto delProject = new QToolButton(this);
         this->projectsCombo = new QComboBox(this);
+        this->projectsCombo->setModel(&this->projectsModel);
         hl->setContentsMargins(0, 0, 0, 0);
         hl->setSpacing(0);
         hl->addWidget(projectsCombo);
@@ -42,27 +43,14 @@ ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
 
         connect(addProject, &QAbstractButton::clicked, addProject,
                 [this]() { emit newProjectRequested(); });
-        connect(delProject, &QAbstractButton::clicked, delProject,
-                [this]() { emit newProjectRequested(); });
-        connect(projectsCombo, &QComboBox::activated, projectsCombo, [this](int index) {
-            // get project from model
-            auto model1 = dynamic_cast<ProjectDefinitionModel *>(projectsCombo->model());
-            if (!model1) {
-                return;
-            }
-            auto model2 = dynamic_cast<ProjectsTasksModel *>(tasksCombo->model());
-            if (!model2) {
-                return;
-            }
-
-            auto project = model1->getProject(index);
-            qDebug() << "New project selected" << project->name;
-            model2->setProject(project);
+        connect(delProject, &QAbstractButton::clicked, delProject, [this]() {
+            emit projectRemovalRequested(projectsCombo->currentIndex());
         });
 
         addProject->setAutoRaise(true);
         addProject->setObjectName("addProjectToolButton");
         addProject->setIcon(QIcon::fromTheme(QIcon::ThemeIcon::ListAdd));
+
         addProject->setToolTip(tr("Load a new project"));
         delProject->setAutoRaise(true);
         delProject->setObjectName("delProjectToolButton");
@@ -75,6 +63,8 @@ ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
         auto configureTasks = new QToolButton(this);
         auto delBuildDir = new QToolButton(this);
         this->tasksCombo = new QComboBox(this);
+        this->tasksModel = new ProjectsTasksModel(this->projectsModel, this);
+        this->tasksCombo->setModel(this->tasksModel);
         hl->setContentsMargins(0, 0, 0, 0);
         hl->setSpacing(0);
         hl->addWidget(tasksCombo);
@@ -92,6 +82,18 @@ ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
         delBuildDir->setIcon(QIcon::fromTheme(QString::fromUtf8("edit-delete")));
         delBuildDir->setToolTip(tr("Delete build dir"));
     }
+
+    connect(projectsCombo, &QComboBox::currentIndexChanged, projectsCombo, [this](int index) {
+        if (index < 0 || index >= this->projectsModel.rowCount(QModelIndex())) {
+            tasksModel->clearProject();
+            emit projectSelected(-1);
+            return;
+        }
+
+        const auto projectIndex = this->projectsModel.index(index, 0);
+        tasksModel->setProject(projectIndex);
+        emit projectSelected(index);
+    });
 
     {
         auto hl = new QHBoxLayout(this);
@@ -128,10 +130,10 @@ ProjectsDock::ProjectsDock(QWidget *parent) : QWidget(parent) {
     }
 }
 
-void ProjectsDock::setProjectsModel(QAbstractItemModel *model) { projectsCombo->setModel(model); }
-
-void ProjectsDock::selectProject(std::shared_ptr<ProjectDefinition> project) {
-    // FIXME: we need to find from the model the project index.
-    auto i = 0;
-    projectsCombo->setCurrentIndex(i);
+void ProjectsDock::selectProject(int index) {
+    if (index < 0 || index >= projectsModel.rowCount(QModelIndex())) {
+        projectsCombo->setCurrentIndex(-1);
+        return;
+    }
+    projectsCombo->setCurrentIndex(index);
 }

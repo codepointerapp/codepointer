@@ -7,7 +7,6 @@
 
 // SPDX-License-Identifier: MIT
 
-#include <QAbstractListModel>
 #include <QDir>
 #include <QFileDialog>
 
@@ -53,10 +52,8 @@ void ProjectManagerV2Plugin::on_client_merged(qmdiHost *host) {
     IPlugin::on_client_merged(host);
     auto manager = dynamic_cast<PluginManager *>(host);
 
-    dockGUI = new ProjectsDock(manager);
-    model = new ProjectDefinitionModel();
-    dockGUI->setProjectsModel(model);
-    // auto projectDock =
+    model = new ProjectDefinitionModel(this);
+    dockGUI = new ProjectsDock(*model, manager);
     manager->createNewPanel(Panels::East, "ProjectManagerV2", tr("Project v2"), dockGUI);
 
     connect(dockGUI, &ProjectsDock::newProjectRequested, dockGUI, [this]() {
@@ -64,20 +61,27 @@ void ProjectManagerV2Plugin::on_client_merged(qmdiHost *host) {
         auto dirName = QFileDialog::getExistingDirectory(manager, tr("Add directory"));
         auto projects = ProjectDefinition::findProjects(dirName);
 
-        for (auto p : projects) {
-            model->addProject(p);
+        for (auto &project : projects) {
+            model->addProject(std::move(project));
         }
-        if (!projects.empty()) {
-            dockGUI->selectProject(projects.last());
+        if (model->rowCount(QModelIndex()) > 0) {
+            dockGUI->selectProject(model->rowCount(QModelIndex()) - 1);
         }
 
         manager->saveSettings();
     });
-    connect(dockGUI, &ProjectsDock::projectRemovalRequested, dockGUI, [](auto project, auto index) {
-        // TODO
+    connect(dockGUI, &ProjectsDock::projectRemovalRequested, dockGUI, [this](int index) {
+        auto manager = getManager();
+        model->removeProject(index);
+        manager->saveSettings();
     });
-    connect(dockGUI, &ProjectsDock::newProjectSelected, dockGUI, [](auto project, auto index) {
-        // TODO
+    connect(dockGUI, &ProjectsDock::projectSelected, dockGUI, [this](int index) {
+        if (index < 0) {
+            return;
+        }
+        const auto &project = model->getProject(index);
+        (void)project;
+        // TODO: persist selected project, emit ProjectLoaded-like state.
     });
 }
 
@@ -124,12 +128,15 @@ qmdiActionGroup *ProjectManagerV2Plugin::getContextMenuActions(const QString &me
 
 void ProjectManagerV2Plugin::addProjectFromDir(const QString &projectDir) {
     // TODO notifiy GUI about loaded project
+    if (!model) {
+        return;
+    }
 
     auto projects = ProjectDefinition::findProjects(projectDir);
-    for (auto p : projects) {
-        model->addProject(p);
+    for (auto &project : projects) {
+        model->addProject(std::move(project));
     }
-    if (!projects.empty()) {
-        dockGUI->selectProject(projects.last());
+    if (dockGUI && model->rowCount(QModelIndex()) > 0) {
+        dockGUI->selectProject(model->rowCount(QModelIndex()) - 1);
     }
 }
