@@ -36,8 +36,6 @@ class ProjectManagerV2Plugin : public IPlugin {
         return configObject;
     }
 
-    ProjectsDock *dockGUI;
-
     Q_OBJECT
   public:
     ProjectManagerV2Plugin();
@@ -57,5 +55,7 @@ class ProjectManagerV2Plugin : public IPlugin {
 
   protected:
     void addProjectFromDir(const QString &projectDir);
-    ProjectDefinitionModel *model;
+
+    ProjectsDock *dockGUI = nullptr;
+    ProjectDefinitionModel *model = nullptr;
 };

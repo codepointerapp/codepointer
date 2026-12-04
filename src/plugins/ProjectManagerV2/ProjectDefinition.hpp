@@ -9,7 +9,10 @@
 #pragma once
 
 #include <QHash>
+#include <QList>
 #include <QString>
+
+#include <optional>
 
 [[maybe_unused]] auto constexpr PLATFORM_LINUX = "linux";
 [[maybe_unused]] auto constexpr PLATFORM_WINDOWS = "windows";
@@ -76,12 +79,12 @@ struct ProjectDefinition {
     QString name;
     QString fileName;
 
-    static std::shared_ptr<ProjectDefinition> tryGuessFromCMake(const QString &fileName);
-    static std::shared_ptr<ProjectDefinition> tryGuessFromCargo(const QString &fileName);
-    static std::shared_ptr<ProjectDefinition> tryGuessFromGo(const QString &fileName);
-    static std::shared_ptr<ProjectDefinition> tryGuessFromMeson(const QString &fileName);
-    static std::shared_ptr<ProjectDefinition> tryLoadFromCodePointer(const QString &jsonFileName);
-    static QList<std::shared_ptr<ProjectDefinition>> findProjects(const QString &dirName);
+    static std::optional<ProjectDefinition> tryGuessFromCMake(const QString &fileName);
+    static std::optional<ProjectDefinition> tryGuessFromCargo(const QString &fileName);
+    static std::optional<ProjectDefinition> tryGuessFromGo(const QString &fileName);
+    static std::optional<ProjectDefinition> tryGuessFromMeson(const QString &fileName);
+    static std::optional<ProjectDefinition> tryLoadFromCodePointer(const QString &jsonFileName);
+    static QList<ProjectDefinition> findProjects(const QString &dirName);
 
     void updateBinariesCMake();
     void updateBinariesCargo();

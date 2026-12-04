@@ -10,30 +10,36 @@
 // SPDX-License-Identifier: MIT
 
 #include <QAbstractListModel>
-#include <memory>
 
-class ProjectDefinition;
+#include "ProjectDefinition.hpp"
 
+// This owns all the projects in the project plugin
 class ProjectDefinitionModel : public QAbstractListModel {
-    QList<std::shared_ptr<ProjectDefinition>> projects;
+    QList<ProjectDefinition> projects;
 
   public:
-    void addProject(std::shared_ptr<ProjectDefinition> project);
-    void removeConfig(std::shared_ptr<ProjectDefinition> project);
-    virtual int rowCount(const QModelIndex &) const override { return projects.count(); }
-    virtual QVariant data(const QModelIndex &index, int role) const override;
+    explicit ProjectDefinitionModel(QObject *parent = nullptr);
 
-    std::shared_ptr<ProjectDefinition> getProject(int i);
+    void addProject(ProjectDefinition project);
+    void removeProject(int row);
+    const ProjectDefinition &getProject(int row) const;
+
+    virtual int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    virtual QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 };
 
+// This just shows/references the task from the project list
 class ProjectsTasksModel : public QAbstractListModel {
+    ProjectDefinitionModel &projects;
+    QPersistentModelIndex currentProjectIndex;
+
   public:
-    virtual int rowCount(const QModelIndex &) const override;
-    virtual QVariant data(const QModelIndex &index, int role) const override;
+    explicit ProjectsTasksModel(ProjectDefinitionModel &projects, QObject *parent = nullptr);
 
-    void setProject(std::shared_ptr<ProjectDefinition> p);
-    std::shared_ptr<ProjectDefinition> getProject() const { return project; };
+    void setProject(const QModelIndex &projectIndex);
+    void clearProject();
+    const TaskInfo &getTask(int i) const;
 
-  private:
-    std::shared_ptr<ProjectDefinition> project;
+    virtual int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    virtual QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 };

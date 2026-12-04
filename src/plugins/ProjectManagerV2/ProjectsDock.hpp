@@ -7,27 +7,28 @@
 // SPDX-License-Identifier: MIT
 
 #include <QWidget>
-#include <memory>
 
 class QAbstractItemModel;
 class QComboBox;
 
-class ProjectDefinition;
-class SearchableMenuButton;
+struct ProjectDefinition;
+class ProjectDefinitionModel;
+class ProjectsTasksModel;
 
 class ProjectsDock : public QWidget {
     Q_OBJECT
   public:
-    ProjectsDock(QWidget *parent);
-    void setProjectsModel(QAbstractItemModel *model);
-    void selectProject(std::shared_ptr<ProjectDefinition> project);
+    ProjectsDock(ProjectDefinitionModel &projectsModel, QWidget *parent);
+    void selectProject(int index);
 
   signals:
     void newProjectRequested();
-    void projectRemovalRequested(std::shared_ptr<ProjectDefinition> project, int index);
-    void newProjectSelected(std::shared_ptr<ProjectDefinition> project, int index);
+    void projectRemovalRequested(int index);
+    void projectSelected(int index);
 
   private:
-    QComboBox *projectsCombo;
-    QComboBox *tasksCombo;
+    ProjectDefinitionModel &projectsModel;
+    QComboBox *projectsCombo = nullptr;
+    QComboBox *tasksCombo = nullptr;
+    ProjectsTasksModel *tasksModel = nullptr;
 };
