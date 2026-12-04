@@ -44,6 +44,18 @@ Plugin::Plugin() {
             .setType(qmdiConfigItem::Bool)
             .setDefaultValue(false)
             .build());
+    config.configItems.push_back(qmdiConfigItem::Builder()
+                                     .setKey(Config::OpenDirsKey)
+                                     .setType(qmdiConfigItem::StringList)
+                                     .setDefaultValue(QStringList())
+                                     .setUserEditable(false)
+                                     .build());
+    config.configItems.push_back(qmdiConfigItem::Builder()
+                                     .setKey(Config::SelectedDirectoryKey)
+                                     .setType(qmdiConfigItem::String)
+                                     .setDefaultValue(QString{})
+                                     .setUserEditable(false)
+                                     .build());
 }
 
 Plugin::~Plugin() {
@@ -91,11 +103,12 @@ void Plugin::configurationHasBeenModified() {
 }
 
 void Plugin::loadConfig(QSettings &settings) {
-    name = "ProjectManager";
+    config.pluginName = "Project manager";
     IPlugin::loadConfig(settings);
-    name = "ProjectManagerV2";
+    config.pluginName = tr("Project manager V2");
 
-    auto dirsToLoad = getConfig().getOpenProjects();
+    // auto dirsToLoad = getConfig().getOpenProjects();
+    auto dirsToLoad = getConfig().getOpenDirs();
     for (auto const &d : std::as_const(dirsToLoad)) {
         addProjectFromDir(d);
     }

@@ -23,6 +23,8 @@ class Plugin : public IPlugin {
         // TODO - migration code - we need to use the terminal plugin soon.
         CONFIG_DEFINE(BlackConsole, bool);
         CONFIG_DEFINE(ConsoleFont, QString)
+        CONFIG_DEFINE(OpenDirs, QStringList);
+        CONFIG_DEFINE(SelectedDirectory, QString);
 
         // Actual user config,
         CONFIG_DEFINE(SaveBeforeTask, bool);
