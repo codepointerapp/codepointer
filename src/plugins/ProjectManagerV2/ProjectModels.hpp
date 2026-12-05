@@ -46,4 +46,20 @@ class ProjectsTasksModel : public QAbstractListModel {
     virtual QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 };
 
+// This just shows/references the task from the project list
+class ProjectsBinariesModel : public QAbstractListModel {
+    ProjectDefinitionModel &projects;
+    QPersistentModelIndex currentProjectIndex;
+
+  public:
+    explicit ProjectsBinariesModel(ProjectDefinitionModel &projects, QObject *parent = nullptr);
+
+    void setProject(const QModelIndex &projectIndex);
+    void clearProject();
+    const ExecutableInfo &getExecutable(int i) const;
+
+    virtual int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    virtual QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+};
+
 } // namespace ProjectManagerV2
