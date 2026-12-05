@@ -7,9 +7,12 @@
 // SPDX-License-Identifier: MIT
 
 #include <QWidget>
+#include <optional>
 
 class QAbstractItemModel;
 class QComboBox;
+
+class FilesList;
 
 namespace ProjectManagerV2 {
 
@@ -28,7 +31,7 @@ class Dock : public QWidget {
   signals:
     void newProjectRequested();
     void projectRemovalRequested(int index);
-    void projectSelected(int index);
+    void projectSelected(const ProjectDefinition *project);
 
   private:
     ProjectDefinitionModel &projectsModel;
@@ -37,6 +40,7 @@ class Dock : public QWidget {
     QComboBox *binariesCombo = nullptr;
     ProjectsTasksModel *tasksModel = nullptr;
     ProjectsBinariesModel *binariesModel = nullptr;
+    FilesList *filesList = nullptr; 
 };
 
 } // namespace ProjectManagerV2

@@ -89,11 +89,7 @@ void Plugin::on_client_merged(qmdiHost *host) {
         model->removeProject(index);
         manager->saveSettings();
     });
-    connect(dockGUI, &Dock::projectSelected, dockGUI, [this](int index) {
-        if (index < 0) {
-            return;
-        }
-        const auto &project = model->getProject(index);
+    connect(dockGUI, &Dock::projectSelected, dockGUI, [](auto project) {
         // TODO: persist selected project, emit ProjectLoaded-like state.
     });
 }
@@ -102,7 +98,7 @@ void Plugin::on_client_unmerged(qmdiHost *host) {
     IPlugin::on_client_unmerged(host);
     delete model;
     delete dockGUI;
-    
+
     model = nullptr;
     dockGUI = nullptr;
 }

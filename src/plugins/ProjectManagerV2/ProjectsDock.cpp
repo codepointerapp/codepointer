@@ -86,15 +86,17 @@ Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
     connect(projectsCombo, &QComboBox::currentIndexChanged, projectsCombo, [this](int index) {
         if (index < 0 || index >= this->projectsModel.rowCount(QModelIndex())) {
             tasksModel->clearProject();
-            emit projectSelected(-1);
+            emit projectSelected(nullptr);
             return;
         }
 
         const auto projectIndex = this->projectsModel.index(index, 0);
-        // projectIndex.
+        const auto &project = this->projectsModel.getProject(index);
+        
         tasksModel->setProject(projectIndex);
         binariesModel->setProject(projectIndex);
-        emit projectSelected(index);
+        filesList->setDir(project.sourceDir);
+        emit projectSelected(&project);
     });
 
     {
@@ -117,7 +119,9 @@ Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
     }
 
     {
-        auto filesList = new FilesList(this);
+        this->filesList = new FilesList(this);
+        // FIXME: load from config file
+        this->filesList->setExcludeList(".git;.vscode;.vs;cbuild;dist;out;build");
         vl->addWidget(filesList);
     }
 
