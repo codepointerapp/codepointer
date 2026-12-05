@@ -98,6 +98,15 @@ void Plugin::on_client_merged(qmdiHost *host) {
     });
 }
 
+void Plugin::on_client_unmerged(qmdiHost *host) {
+    IPlugin::on_client_unmerged(host);
+    delete model;
+    delete dockGUI;
+    
+    model = nullptr;
+    dockGUI = nullptr;
+}
+
 void Plugin::configurationHasBeenModified() {
     // TODO
 }
