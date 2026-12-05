@@ -394,12 +394,18 @@ void QutepartCodeEditor::setCompletionCallback(CodeEditor::CompletionCallback ca
                 return {};
             }
             auto future = callback(prefix, previousWord, separator);
-            if (!future.isValid()) {
+            // A pending QFuture::then() continuation reports isValid() == false until
+            // its source completes, so validity alone cannot distinguish "still
+            // running" from "no provider answered". A default-constructed
+            // (no-provider) future is already finished; a pending one is not. Only
+            // short-circuit the finished case, otherwise the real result would be
+            // discarded here and Qutepart would keep showing its fallback words.
+            if (!future.isValid() && future.isFinished()) {
                 return {};
             }
             return future.then([](const QFuture<QSet<CodeEditor::CompletionItem>> &f) {
                 auto items = QSet<Qutepart::CompletionItem>();
-                if (!f.isFinished() || !f.isValid()) {
+                if (!f.isFinished() || f.isCanceled() || f.resultCount() == 0) {
                     return items;
                 }
                 for (auto const &item : f.result()) {
