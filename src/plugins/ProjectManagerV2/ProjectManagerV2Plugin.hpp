@@ -46,6 +46,7 @@ class Plugin : public IPlugin {
     ~Plugin();
 
     virtual void on_client_merged(qmdiHost *host) override;
+    virtual void on_client_unmerged(qmdiHost *host) override;
     virtual void configurationHasBeenModified() override;
     virtual void loadConfig(QSettings &settings) override;
     virtual void saveConfig(QSettings &settings) override;
