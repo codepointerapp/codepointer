@@ -18,6 +18,7 @@ namespace ProjectManagerV2 {
 namespace {
 const ProjectDefinition kEmptyProject;
 const TaskInfo kEmptyTask;
+const ExecutableInfo kEmptyExecutable;
 
 bool isValidCurrentProject(const ProjectDefinitionModel &projects,
                            const QPersistentModelIndex &projectIndex) {
@@ -123,6 +124,61 @@ QVariant ProjectsTasksModel::data(const QModelIndex &index, int role) const {
         return task.name;
     case Qt::ToolTipRole:
         return task.getTooltip();
+    default:
+        return {};
+    }
+}
+
+ProjectsBinariesModel::ProjectsBinariesModel(ProjectDefinitionModel &projects, QObject *parent)
+    : QAbstractListModel(parent), projects(projects) {
+    //  todo
+}
+
+void ProjectsBinariesModel::setProject(const QModelIndex &projectIndex) {
+    beginResetModel();
+    currentProjectIndex = projectIndex;
+    endResetModel();
+}
+
+void ProjectsBinariesModel::clearProject() { setProject(QModelIndex()); }
+
+const ExecutableInfo &ProjectsBinariesModel::getExecutable(int i) const {
+    if (!isValidCurrentProject(projects, currentProjectIndex)) {
+        return kEmptyExecutable;
+    }
+
+    const auto &project = projects.getProject(currentProjectIndex.row());
+    if (i < 0 || i >= project.tasksInfo.size()) {
+        return kEmptyExecutable;
+    }
+    return project.executables.at(i);
+}
+
+int ProjectsBinariesModel::rowCount(const QModelIndex &parent) const {
+    if (parent.isValid() || !isValidCurrentProject(projects, currentProjectIndex)) {
+        return 0;
+    }
+    const auto &project = projects.getProject(currentProjectIndex.row());
+    return project.executables.size();
+}
+
+QVariant ProjectsBinariesModel::data(const QModelIndex &index, int role) const {
+
+    if (!index.isValid() || !isValidCurrentProject(projects, currentProjectIndex)) {
+        return {};
+    }
+
+    const auto &project = projects.getProject(currentProjectIndex.row());
+    if (index.row() < 0 || index.row() >= project.tasksInfo.size()) {
+        return {};
+    }
+
+    const auto &executable = project.executables.at(index.row());
+    switch (role) {
+    case Qt::DisplayRole:
+        return executable.name;
+    case Qt::ToolTipRole:
+        return executable.name;
     default:
         return {};
     }

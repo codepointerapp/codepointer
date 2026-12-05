@@ -14,8 +14,10 @@ class QComboBox;
 namespace ProjectManagerV2 {
 
 struct ProjectDefinition;
+
 class ProjectDefinitionModel;
 class ProjectsTasksModel;
+class ProjectsBinariesModel;
 
 class Dock : public QWidget {
     Q_OBJECT
@@ -32,7 +34,9 @@ class Dock : public QWidget {
     ProjectDefinitionModel &projectsModel;
     QComboBox *projectsCombo = nullptr;
     QComboBox *tasksCombo = nullptr;
+    QComboBox *binariesCombo = nullptr;
     ProjectsTasksModel *tasksModel = nullptr;
+    ProjectsBinariesModel *binariesModel = nullptr;
 };
 
 } // namespace ProjectManagerV2

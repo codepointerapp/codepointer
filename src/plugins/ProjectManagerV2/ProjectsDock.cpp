@@ -7,7 +7,6 @@
 // SPDX-License-Identifier: MIT
 
 #include "ProjectsDock.hpp"
-#include "ProjectDefinition.hpp"
 #include "ProjectModels.hpp"
 #include "widgets/FilesList.hpp"
 
@@ -40,7 +39,7 @@ Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
         hl->addWidget(projectsCombo);
         hl->addWidget(addProject);
         hl->addWidget(delProject);
-        vl->addWidget(new QLabel("Current project"));
+        vl->addWidget(new QLabel(tr("Current project")));
         vl->addLayout(hl);
 
         connect(addProject, &QAbstractButton::clicked, addProject,
@@ -71,7 +70,7 @@ Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
         hl->addWidget(tasksCombo);
         hl->addWidget(configureTasks);
         hl->addWidget(delBuildDir);
-        vl->addWidget(new QLabel("Current task"));
+        vl->addWidget(new QLabel(tr("Current task")));
         vl->addLayout(hl);
 
         configureTasks->setAutoRaise(true);
@@ -92,14 +91,19 @@ Dock::Dock(ProjectDefinitionModel &projectsModel, QWidget *parent)
         }
 
         const auto projectIndex = this->projectsModel.index(index, 0);
+        // projectIndex.
         tasksModel->setProject(projectIndex);
+        binariesModel->setProject(projectIndex);
         emit projectSelected(index);
     });
 
     {
         auto hl = new QHBoxLayout(this);
-        auto binariesCombo = new QComboBox(this);
         auto reload = new QToolButton(this);
+
+        this->binariesModel = new ProjectsBinariesModel(this->projectsModel, this);
+        this->binariesCombo = new QComboBox(this);
+        this->binariesCombo->setModel(this->binariesModel);
 
         reload->setIcon(QIcon::fromTheme("view-refresh"));
         reload->setAutoRaise(true);
