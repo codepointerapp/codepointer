@@ -61,6 +61,8 @@ auto constexpr isWindows = false;
 #define TESTING_CHANNEL "windows-testing"
 #elif defined(__APPLE__)
 #define TESTING_CHANNEL "osx-testing"
+#elif defined(__FreeBSD__)
+#define TESTING_CHANNEL "freebsd-testing"
 #else
 #error This platform is not supported yet, feel free to help! PRs are welcomed!
 #endif

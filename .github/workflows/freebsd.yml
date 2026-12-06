@@ -1,0 +1,199 @@
+name: Build FreeBSD packages
+
+# FreeBSD build, kept in its own workflow rather than in build.yml's matrix
+# because almost nothing is shared with the native builds there:
+#
+#   * GitHub has no FreeBSD runner, so this runs inside a QEMU FreeBSD VM
+#     (vmactions/freebsd-vm) on a regular Ubuntu host runner. The
+#     install-qt-action / get-cmake steps of build.yml do not work in a VM.
+#   * Inside the VM, Qt comes from FreeBSD's own packages (qt6-base/qt6-svg)
+#     - aqtinstall has no FreeBSD binaries, and the ports Qt is what a
+#     FreeBSD user would have installed anyway. The Qt version is therefore
+#     whatever FreeBSD ships, not the pinned version build.yml uses.
+#   * Scripts inside the VM run under FreeBSD's sh, not bash.
+#
+# On a tag push the last step attaches the tarball to the same draft release
+# build.yml creates. The two workflows run in parallel, so either may create
+# that draft first - both tolerate the release already existing.
+#
+# The version job below duplicates build.yml's on purpose (workflows cannot
+# share a job without a reusable-workflow refactor). Keep the two in sync.
+
+on:
+  push:
+    branches:
+      - main
+      - github-actions
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  APP_NAME: codepointer
+
+# Uploading to the release on tags needs write access to the repo contents.
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Compute version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.set-version.outputs.version }}
+      mac_version: ${{ steps.set-version.outputs.mac_version }}
+    steps:
+      - name: Set version tag or commit SHA
+        id: set-version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF##refs/tags/}"
+          else
+            tag="${GITHUB_SHA::7}"
+          fi
+          echo "version=${tag}" >> $GITHUB_OUTPUT
+          # See build.yml: empty unless this is a tag, so that branch builds
+          # fall back to the version in src/main.cpp.
+          mac_version=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            mac_version="${tag#v}"
+          fi
+          echo "mac_version=${mac_version}" >> $GITHUB_OUTPUT
+
+  build-freebsd:
+    name: Build FreeBSD (${{ matrix.asset_arch }})
+    needs: version
+    # The host runner stays a plain x86_64 Ubuntu runner even for the aarch64
+    # leg: that VM is QEMU-emulated on it and runs considerably slower than
+    # the native x86_64 one, hence the generous timeout and fail-fast: false
+    # (a slow or failed aarch64 leg must not lose the x86_64 tarball).
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        # arch is vmactions' name for the VM; asset_arch is the name other
+        # release assets use (x86_64), for the -freebsd-$ARCH suffix. Inside
+        # the VM `uname -m` says amd64/arm64 instead - the script below maps
+        # it back and refuses to build if the two disagree, so an artifact
+        # can never be silently mislabelled.
+        include:
+          - arch: x86_64
+            asset_arch: x86_64
+          - arch: aarch64
+            asset_arch: aarch64
+    env:
+      # Repeated at job level (it is also workflow-level above) so that it is
+      # in this step's environment for vmactions to forward into the VM.
+      APP_NAME: codepointer
+      VERSION: ${{ needs.version.outputs.version }}
+      # Empty unless this is a tag build, which is what makes cmake read the
+      # version out of src/main.cpp instead. Named mac_version only because
+      # build.yml's version job calls it that; it is the release version.
+      MAC_VERSION: ${{ needs.version.outputs.mac_version }}
+      ASSET_ARCH: ${{ matrix.asset_arch }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: ${{ matrix.arch }}
+          # Newest 14.x. Building on the oldest supported branch means the
+          # tarball also runs on newer FreeBSD versions, not only on the one
+          # it was built on. Bump when 14 reaches end of life.
+          release: "14"
+          mem: 8192
+          # Local files are synced into the VM before, and back from it
+          # after, this step, so the tarball created inside the VM is on the
+          # host for the upload steps below.
+          sync: rsync
+          envs: 'APP_NAME VERSION MAC_VERSION ASSET_ARCH'
+          prepare: |
+            pkg update
+            pkg install -y cmake ninja git pkgconf qt6-base qt6-svg
+          run: |
+            set -eu
+            echo "FreeBSD $(freebsd-version) $(uname -m)"
+            case "$(uname -m)" in
+              amd64) VM_ARCH=x86_64 ;;
+              arm64) VM_ARCH=aarch64 ;;
+              *) VM_ARCH=$(uname -m) ;;
+            esac
+            if [ "$VM_ARCH" != "$ASSET_ARCH" ]; then
+              echo "VM arch $VM_ARCH does not match matrix arch $ASSET_ARCH" >&2
+              exit 1
+            fi
+
+            # cc/c++ is the base-system Clang - the compiler FreeBSD ports
+            # build with. -lutil is for forkpty() in KodoTerm (see the
+            # temporary patches below).
+            cmake -B build/freebsd -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=cc \
+              -DCMAKE_CXX_COMPILER=c++ \
+              -DCMAKE_EXE_LINKER_FLAGS=-lutil \
+              -DCMAKE_SHARED_LINKER_FLAGS=-lutil \
+              -DCMAKE_MODULE_LINKER_FLAGS=-lutil \
+              -DBUILD_VERSION=OFFICIAL \
+              -DCODEPOINTER_VERSION="$MAC_VERSION"
+
+            # Temporary FreeBSD patches for the CPM-pinned dependencies in
+            # CMakeLists.txt. CPM downloads them during the configure above,
+            # so they can only be patched now, before anything is compiled.
+            # Delete these lines once the pins move past upstream fixes:
+            #   * KodoTerm 9d01681 includes <util.h> on FreeBSD, where
+            #     forkpty() is declared in <libutil.h> (macOS has <util.h>,
+            #     FreeBSD does not).
+            #   * lsp-framework db64fac only enables its (portable, plain
+            #     POSIX) process/socket code for __APPLE__/__linux__/
+            #     __HAIKU__, which would leave lsp::Process undefined here.
+            sed -i '' 's|#include <util.h>|#include <libutil.h>|' \
+              build/freebsd/_deps/kodoterm-src/src/PtyProcess_unix.cpp
+            sed -i '' 's/defined(__HAIKU__)/defined(__HAIKU__) || defined(__FreeBSD__)/' \
+              build/freebsd/_deps/lsp-framework-src/lsp/process.h \
+              build/freebsd/_deps/lsp-framework-src/lsp/io/socket.h
+
+            cmake --build build/freebsd --parallel --verbose
+            cmake --install build/freebsd --prefix dist/freebsd/usr
+
+            # Tar up the installed dist tree. The VM_ARCH/ASSET_ARCH check
+            # above means this name is also the name the host steps expect.
+            ARCHIVE="${APP_NAME}-${VERSION}-freebsd-${ASSET_ARCH}.tar.gz"
+            tar -czf "$ARCHIVE" dist/freebsd
+            ls -lh "$ARCHIVE"
+            ls -lh dist/freebsd/usr/bin/
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd-${{ matrix.asset_arch }}.tar.gz
+          path: ${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd-${{ matrix.asset_arch }}.tar.gz
+          if-no-files-found: error
+
+      # Same draft release build.yml creates - see the header comment. This
+      # workflow may finish first, so create the draft if it is not there
+      # yet; if build.yml won the race, `view` succeeds and this is a no-op.
+      - name: Upload tarball to release (tags)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          FILE="${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd-${{ matrix.asset_arch }}.tar.gz"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --generate-notes --draft || true
+          # Retried because the release may still be propagating when the
+          # other workflow created it; --clobber makes a re-run a replace
+          # rather than a duplicate-asset failure.
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$TAG" "$FILE" --clobber; then
+              exit 0
+            fi
+            echo "release upload attempt $attempt failed, retrying..." >&2
+            sleep 10
+          done
+          exit 1
