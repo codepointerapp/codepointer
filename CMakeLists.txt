@@ -161,7 +161,7 @@ else()
     endif()
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg Xml Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg Xml Concurrent UiTools)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
@@ -364,7 +364,7 @@ target_include_directories(codepointer PUBLIC
     src/plugins/TreeSitter/tree-sitter/lib/include
     src
 )
-target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Svg Qt6::Xml
+target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::Svg Qt6::Xml Qt6::UiTools
     qmdilib
     CommandPaletteWidget
     KodoTerm::KodoTerm

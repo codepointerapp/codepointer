@@ -91,9 +91,10 @@ class qmdiEditor : public QWidget, public qmdiClient {
     bool isSVGDocument() const;
     bool isXMLDocument() const;
     bool isJSONDocument() const;
+    bool isQtUiDocument() const;
     inline bool hasPreview() const {
         return isMarkDownDocument() || isXPMDocument() || isSVGDocument() || isXMLDocument() ||
-               isJSONDocument();
+               isJSONDocument() || isQtUiDocument();
     }
 
     QString getSelectedText() const;

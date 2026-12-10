@@ -1505,6 +1505,10 @@ bool qmdiEditor::isJSONDocument() const {
     return syntaxLangID.contains("json", Qt::CaseInsensitive);
 }
 
+bool qmdiEditor::isQtUiDocument() const {
+    return fileName.endsWith(".ui", Qt::CaseInsensitive);
+}
+
 void qmdiEditor::on_fileChanged(const QString &filename) {
     if (this->fileName != filename || !fileModifications) {
         return;
@@ -3062,6 +3066,8 @@ void qmdiEditor::updatePreview() {
         textPreview->previewText(mdiClientFileName(), textEditor->text(), TextPreview::XPM);
     } else if (isJSONDocument()) {
         textPreview->previewText(mdiClientFileName(), textEditor->text(), TextPreview::JSON);
+    } else if (isQtUiDocument()) {
+        textPreview->previewText(mdiClientFileName(), textEditor->text(), TextPreview::QtUI);
     } else if (isXMLDocument()) {
         textPreview->previewText(mdiClientFileName(), textEditor->text(), TextPreview::XML);
     }
