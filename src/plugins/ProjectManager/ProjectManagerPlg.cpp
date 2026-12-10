@@ -883,6 +883,9 @@ int ProjectManagerPlugin::canHandleAsyncCommand(const QString &command, const Co
     if (command == GlobalCommands::GetProjectForFile) {
         return true;
     }
+    if (command == GlobalCommands::RunQtDesigner) {
+        return true;
+    }
     return false;
 }
 
@@ -997,6 +1000,37 @@ QFuture<CommandArgs> ProjectManagerPlugin::handleCommandAsync(const QString &com
         }
         return QtFuture::makeReadyValueFuture(out);
     }
+
+    if (command == GlobalCommands::RunQtDesigner) {
+        getManager()->saveSettings();
+
+        auto filename = args[GlobalArguments::FileName].toString();
+        auto di = QFileInfo(filename);
+        auto sourceDirectory = di.absoluteDir().absolutePath();
+        auto executablePath = QString();
+        auto arguments = QStringList();
+        auto env = QProcessEnvironment::systemEnvironment();
+
+        if (auto kit = getCurrentKit()) {
+            // Run the designer app, as a task inside a kit
+            auto taskCommand = QString("designer %1").arg(filename);
+
+            executablePath = QString::fromStdString(kit->filePath);
+            env.insert("run_directory", sourceDirectory);
+            env.insert("build_directory", sourceDirectory);
+            env.insert("source_directory", sourceDirectory);
+            env.insert("task", taskCommand);
+        } else {
+            // Run the designer app directly, without a kit. Still trace its output
+            executablePath = "designer";
+            arguments = {filename};
+        }
+
+        auto capture = true;
+        runCommand(sourceDirectory, executablePath, arguments, env, capture);
+        return {};
+    }
+
     return {};
 }
 

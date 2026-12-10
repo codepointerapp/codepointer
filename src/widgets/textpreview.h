@@ -18,6 +18,9 @@
 class QTextBrowser;
 class QLabel;
 class QTreeView;
+class QVBoxLayout;
+class QPushButton;
+class PluginManager;
 
 namespace pal {
 class ImageViewer;
@@ -38,10 +41,18 @@ class TextPreview : public QStackedWidget {
     };
 
     auto previewText(const QString &filename, const QString &str, PreviewType type) -> void;
+    PluginManager *manager = nullptr;
 
   private:
+    QString fileName;
+
     QTextBrowser *markdownPreview = nullptr;
     pal::ImageViewer *imagePreview = nullptr;
     QTreeView *treeView = nullptr;
+
+    // QtUI preview parts
+    QWidget *uiPreviewContainer = nullptr;
     QWidget *uiPreview = nullptr;
+    QVBoxLayout *previewLayout = nullptr;
+    QPushButton *openInDesignerButton = nullptr;
 };

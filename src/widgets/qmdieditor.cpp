@@ -28,11 +28,9 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
-
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPointer>
-
 #include <QPromise>
 #include <QPushButton>
 #include <QRandomGenerator>
@@ -52,7 +50,6 @@
 #include <QTreeView>
 #include <QtConcurrent>
 
-#include <QToolTip>
 #include <pluginmanager.h>
 #include <qmdiserver.h>
 
@@ -1213,10 +1210,18 @@ void qmdiEditor::setState(const qmdiClientState &state) {
     diffMetadata.baseDir = savedState[StateConstants::BASE_DIR].toString();
 }
 
+void qmdiEditor::on_client_merged(qmdiHost *host) {
+    qmdiClient::on_client_merged(host);
+    auto pluginManager = dynamic_cast<PluginManager *>(host);
+    textPreview->manager = pluginManager;
+}
+
 void qmdiEditor::on_client_unmerged(qmdiHost *host) {
     qmdiClient::on_client_unmerged(host);
 
     auto pluginManager = dynamic_cast<PluginManager *>(host);
+    textPreview->manager = nullptr;
+
     // clang-format off
     auto result = pluginManager->handleCommandAsync(GlobalCommands::ClosedFile, {
         {GlobalArguments::FileName, mdiClientFileName()},

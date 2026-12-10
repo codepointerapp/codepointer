@@ -46,6 +46,9 @@ inline constexpr const char *KeywordTooltip = "KeywordTooltip";
 // is a rendered tooltip under GlobalArguments::Tooltip.
 inline constexpr const char *SignatureHelp = "SignatureHelp";
 
+// Plugins can query the project manager and find the current kit
+inline constexpr const char *RunQtDesigner = "RunQtDesigner";
+
 // Editor requests a rename of the symbol at the given position. The editor owns
 // the prompt and passes the chosen new name in GlobalArguments::NewName; the
 // plugin applies it through the server and, on rejection, returns the reason
@@ -134,6 +137,9 @@ inline constexpr const char *ErrorMessage = "ErrorMessage";
 // NewName - all 0-based, end-exclusive, as LSP states them. All six are needed:
 // an edit missing its end arrives as an inverted range and is silently refused.
 inline constexpr const char *Actions = "Actions";
+
+// Used by the project manager to tell current kit
+inline constexpr const char *CurrentKit = "CurrentKit";
 } // namespace GlobalArguments
 
 namespace GlobalResults {
