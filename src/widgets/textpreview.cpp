@@ -10,13 +10,16 @@
 #include "xmltreemodel.h"
 
 #include <QAbstractItemModel>
+#include <QBuffer>
 #include <QHeaderView>
 #include <QJsonModel.hpp>
+#include <QLabel>
 #include <QPainter>
 #include <QScrollBar>
 #include <QSvgRenderer>
 #include <QTextBrowser>
 #include <QTreeView>
+#include <QUiLoader>
 #include <QVector>
 #include <pal/image-viewer.h>
 
@@ -24,6 +27,8 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     markdownPreview = new QTextBrowser(this);
     imagePreview = new pal::ImageViewer(this);
     treeView = new QTreeView(this);
+    uiPreview = new QWidget(this);
+
     markdownPreview->setOpenExternalLinks(true);
     imagePreview->zoomOriginal();
     treeView->setEditTriggers(QAbstractItemView::EditTrigger::NoEditTriggers);
@@ -31,6 +36,7 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     addWidget(markdownPreview);
     addWidget(imagePreview);
     addWidget(treeView);
+    addWidget(uiPreview);
 }
 
 auto TextPreview::previewText(const QString &filename, const QString &str, PreviewType type)
@@ -73,12 +79,32 @@ auto TextPreview::previewText(const QString &filename, const QString &str, Previ
         treeView->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
         break;
     }
-    case XML:
+    case XML: {
         setCurrentIndex(2);
         auto model = new XmlTreeModel(str, this);
         treeView->setModel(model);
         treeView->expandAll();
         treeView->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        break;
+    }
+
+    case QtUI:
+        QUiLoader loader;
+        auto data = str.toUtf8();
+        auto buffer = QBuffer(&data);
+
+        this->removeWidget(uiPreview);
+        this->uiPreview = nullptr;
+        buffer.open(QIODevice::ReadOnly);
+
+        if (buffer.open(QIODevice::ReadOnly)) {
+            uiPreview = loader.load(&buffer, this);
+        }
+        if (!uiPreview) {
+            uiPreview = new QLabel("Could not load UI file");
+        }
+        this->addWidget(uiPreview);
+        setCurrentIndex(3);
         break;
     }
 }
