@@ -1,33 +1,77 @@
 /**
  * \file textpreview.cpp
- * \brief Definition of a a preview widget
+ * \brief Definition of a preview widget
  * \author Diego Iastrubni diegoiast@gmail.com
  */
 
 // SPDX-License-Identifier: MIT
 
-#include "textpreview.h"
-#include "xmltreemodel.h"
-
 #include <QAbstractItemModel>
 #include <QBuffer>
+#include <QFuture>
+#include <QFutureWatcher>
 #include <QHeaderView>
 #include <QJsonModel.hpp>
 #include <QLabel>
 #include <QPainter>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSvgRenderer>
 #include <QTextBrowser>
 #include <QTreeView>
 #include <QUiLoader>
+#include <QVBoxLayout>
 #include <QVector>
 #include <pal/image-viewer.h>
+
+#include "GlobalCommands.hpp"
+#include "pluginmanager.h"
+#include "textpreview.h"
+#include "xmltreemodel.h"
 
 TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     markdownPreview = new QTextBrowser(this);
     imagePreview = new pal::ImageViewer(this);
     treeView = new QTreeView(this);
-    uiPreview = new QWidget(this);
+
+    uiPreviewContainer = new QWidget(this);
+    previewLayout = new QVBoxLayout(uiPreviewContainer);
+    uiPreview = new QLabel("placeholder", uiPreviewContainer);
+
+    {
+        auto previewLabel = new QLabel(QString("<b>%1</b>").arg(tr("UI preview")));
+        openInDesignerButton = new QPushButton(tr("Open in qt designer"));
+        openInDesignerButton->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+
+        auto l1 = new QHBoxLayout(uiPreviewContainer);
+        l1->addWidget(previewLabel);
+        l1->addWidget(openInDesignerButton);
+
+        previewLabel->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        previewLayout->addLayout(l1);
+
+        connect(openInDesignerButton, &QPushButton::clicked, this, [this]() {
+            if (!manager) {
+                qDebug() << "No manager found cannot send command to the project manager";
+                return;
+            }
+            // The plugin manager will run this under the current kit, which
+            // should let the user the option to choose Qt version if he desires
+            manager->handleCommandAsync(GlobalCommands::RunQtDesigner,
+                                        {{GlobalArguments::FileName, this->fileName}});
+        });
+    }
+
+    {
+        auto line = new QFrame(this);
+        line->setFrameShape(QFrame::HLine);
+        line->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        previewLayout->addWidget(line);
+    }
+
+    previewLayout->addStretch();
+    previewLayout->addWidget(uiPreview);
+    uiPreviewContainer->setLayout(previewLayout);
 
     markdownPreview->setOpenExternalLinks(true);
     imagePreview->zoomOriginal();
@@ -36,11 +80,13 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     addWidget(markdownPreview);
     addWidget(imagePreview);
     addWidget(treeView);
-    addWidget(uiPreview);
+    addWidget(uiPreviewContainer);
 }
 
 auto TextPreview::previewText(const QString &filename, const QString &str, PreviewType type)
     -> void {
+
+    this->fileName = filename;
     switch (type) {
     case Markdown: {
         auto scrollBar = markdownPreview->verticalScrollBar();
@@ -93,17 +139,18 @@ auto TextPreview::previewText(const QString &filename, const QString &str, Previ
         auto data = str.toUtf8();
         auto buffer = QBuffer(&data);
 
-        this->removeWidget(uiPreview);
+        this->previewLayout->removeWidget(uiPreview);
+        this->uiPreview->deleteLater();
         this->uiPreview = nullptr;
         buffer.open(QIODevice::ReadOnly);
 
         if (buffer.open(QIODevice::ReadOnly)) {
-            uiPreview = loader.load(&buffer, this);
+            this->uiPreview = loader.load(&buffer);
         }
         if (!uiPreview) {
-            uiPreview = new QLabel("Could not load UI file");
+            uiPreview = new QLabel(tr("Could not load UI file"));
         }
-        this->addWidget(uiPreview);
+        this->previewLayout->addWidget(uiPreview);
         setCurrentIndex(3);
         break;
     }
