@@ -32,6 +32,7 @@ class TextPreview : public QStackedWidget {
         XPM,
         JSON,
         XML,
+        QtUI,
         // YML
         // TOML
     };
@@ -42,4 +43,5 @@ class TextPreview : public QStackedWidget {
     QTextBrowser *markdownPreview = nullptr;
     pal::ImageViewer *imagePreview = nullptr;
     QTreeView *treeView = nullptr;
+    QWidget *uiPreview = nullptr;
 };
