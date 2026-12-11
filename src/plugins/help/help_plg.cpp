@@ -802,8 +802,10 @@ void HelpPlugin::updateTheme() {
         auto style = new WinUI3::Style;
         style->setDensityMode(WinUI3::DensityMode::Compact);
         app.setStyle(new ThemeProxyStyle(style));
+        getManager()->setProperty("winuiBackdrop", QStringLiteral("mica") );
     } else {
         app.setStyle(new ThemeProxyStyle(defaultStyleName));
+        getManager()->setProperty("winuiBackdrop", QStringLiteral("none") );
     }
 }
 
