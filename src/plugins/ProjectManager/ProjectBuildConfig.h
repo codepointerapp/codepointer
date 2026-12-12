@@ -6,6 +6,7 @@
 [[maybe_unused]] auto constexpr PLATFORM_LINUX = "linux";
 [[maybe_unused]] auto constexpr PLATFORM_WINDOWS = "windows";
 [[maybe_unused]] auto constexpr PLATFORM_MACOS = "macos";
+[[maybe_unused]] auto constexpr PLATFORM_FREEBSD = "freebsd";
 
 #if defined(_WIN32)
 auto constexpr PLATFORM_CURRENT = PLATFORM_WINDOWS;
@@ -13,6 +14,8 @@ auto constexpr PLATFORM_CURRENT = PLATFORM_WINDOWS;
 auto constexpr PLATFORM_CURRENT = PLATFORM_LINUX;
 #elif defined(__APPLE__)
 auto constexpr PLATFORM_CURRENT = PLATFORM_MACOS;
+#elif defined(__FreeBSD__)
+auto constexpr PLATFORM_CURRENT = PLATFORM_FREEBSD;
 #endif
 
 struct ExecutableInfo {
