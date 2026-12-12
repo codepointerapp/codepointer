@@ -9,9 +9,10 @@ name: Build FreeBSD packages
 #   * Inside the VM, Qt comes from FreeBSD's own packages (qt6-base/qt6-svg)
 #     - aqtinstall has no FreeBSD binaries. The Qt version is therefore
 #     whatever FreeBSD ships, not the pinned version build.yml uses. The
-#     needed Qt libraries and plugins are then copied into the tarball
-#     (the "qtdeploy" step below), so it runs on a FreeBSD machine that has
-#     no Qt installed - only base-system libraries come from the host.
+#     needed Qt libraries and plugins are then copied into the tarball by
+#     package-tarball.sh (shared with build-tarball.sh, which also packs
+#     Linux/macOS builds), so it runs on a FreeBSD machine that has no Qt
+#     installed - only base-system libraries come from the host.
 #   * Scripts inside the VM run under FreeBSD's sh, not bash.
 #
 # On a tag push the last step attaches the tarball to the same draft release
@@ -36,7 +37,6 @@ on:
 env:
   APP_NAME: codepointer
 
-# Uploading to the release on tags needs write access to the repo contents.
 permissions:
   contents: write
 
@@ -68,20 +68,11 @@ jobs:
   build-freebsd:
     name: Build FreeBSD (${{ matrix.asset_arch }})
     needs: version
-    # The host runner is a plain x86_64 Ubuntu runner; the FreeBSD VM runs
-    # on it. fail-fast: false and the generous timeout are so that one slow
-    # or failed leg cannot lose the other legs' tarballs (see the
-    # commented-out aarch64 leg in the matrix below).
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        # arch is vmactions' name for the VM; asset_arch is the name other
-        # release assets use (x86_64), for the -freebsd-$ARCH suffix. Inside
-        # the VM `uname -m` says amd64/arm64 instead - the script below maps
-        # it back and refuses to build if the two disagree, so an artifact
-        # can never be silently mislabelled.
         include:
           - arch: x86_64
             asset_arch: x86_64
@@ -91,13 +82,8 @@ jobs:
           # - arch: aarch64
           #   asset_arch: aarch64
     env:
-      # Repeated at job level (it is also workflow-level above) so that it is
-      # in this step's environment for vmactions to forward into the VM.
       APP_NAME: codepointer
       VERSION: ${{ needs.version.outputs.version }}
-      # Empty unless this is a tag build, which is what makes cmake read the
-      # version out of src/main.cpp instead. Named mac_version only because
-      # build.yml's version job calls it that; it is the release version.
       MAC_VERSION: ${{ needs.version.outputs.mac_version }}
       ASSET_ARCH: ${{ matrix.asset_arch }}
     steps:
@@ -107,17 +93,12 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           arch: ${{ matrix.arch }}
-          # Newest 14.x. Building on the oldest supported branch means the
-          # tarball also runs on newer FreeBSD versions, not only on the one
-          # it was built on. Bump when 14 reaches end of life.
           release: "14"
           mem: 8192
-          # Local files are synced into the VM before, and back from it
-          # after, this step, so the tarball created inside the VM is on the
-          # host for the upload steps below.
           sync: rsync
           envs: 'APP_NAME VERSION MAC_VERSION ASSET_ARCH'
-          # patchelf rewrites RUNPATHs to $ORIGIN/... in the qtdeploy step.
+          
+          # patchelf rewrites RUNPATHs to $ORIGIN/... in package-tarball.sh.
           # qt6-wayland provides the Wayland platform plugin and
           # qt6-imageformats the jpeg/png/webp/... imageformat plugins,
           # which live in separate packages on FreeBSD.
@@ -137,9 +118,6 @@ jobs:
               exit 1
             fi
 
-            # cc/c++ is the base-system Clang - the compiler FreeBSD ports
-            # build with. -lutil is for forkpty() in KodoTerm (see the
-            # temporary patches below).
             cmake -B build/freebsd -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_COMPILER=cc \
@@ -150,138 +128,12 @@ jobs:
               -DBUILD_VERSION=OFFICIAL \
               -DCODEPOINTER_VERSION="$MAC_VERSION"
 
-            # Temporary FreeBSD patches for the CPM-pinned dependencies in
-            # CMakeLists.txt. CPM downloads them during the configure above,
-            # so they can only be patched now, before anything is compiled.
-            # Delete these lines once the pins move past upstream fixes:
-            #   * KodoTerm 9d01681 includes <util.h> on FreeBSD, where
-            #     forkpty() is declared in <libutil.h> (macOS has <util.h>,
-            #     FreeBSD does not).
-            #   * lsp-framework db64fac only enables its (portable, plain
-            #     POSIX) process/socket code for __APPLE__/__linux__/
-            #     __HAIKU__, which would leave lsp::Process undefined here.
-            sed -i '' 's|#include <util.h>|#include <libutil.h>|' \
-              build/freebsd/_deps/kodoterm-src/src/PtyProcess_unix.cpp
-            sed -i '' 's/defined(__HAIKU__)/defined(__HAIKU__) || defined(__FreeBSD__)/' \
-              build/freebsd/_deps/lsp-framework-src/lsp/process.h \
-              build/freebsd/_deps/lsp-framework-src/lsp/io/socket.h
-
             cmake --build build/freebsd --parallel --verbose
-
-            # Stage the install tree, with no usr/ prefix: the tarball's
-            # top-level directory is codepointer-<version> and contains the
-            # install prefix contents directly, plus the launcher script
-            # and the docs at its root:
-            #   codepointer-<version>/bin/codepointer     (+ qt.conf)
-            #   codepointer-<version>/lib/...             (deployed below)
-            #   codepointer-<version>/lib/qt6/plugins/...
-            #   codepointer-<version>/share/...
-            #   codepointer-<version>/codepointer.sh
-            #   codepointer-<version>/README.md, LICENSE
-            STAGE="dist/${APP_NAME}-${VERSION}"
-            PREFIX_DIR="$STAGE"
+            PREFIX_DIR="build/freebsd-install"
             cmake --install build/freebsd --prefix "$PREFIX_DIR"
-
-            # Launcher at the top of the package, so the user does not have
-            # to know (or type) the bin/ path. bin/ is resolved relative to
-            # this script's own directory, and "$@" forwards every argument
-            # this script was given to the binary, unchanged.
-            printf '%s\n' \
-              '#!/bin/sh' \
-              '# Runs the bundled binary, forwarding all arguments to it.' \
-              'exec "$(dirname "$0")/bin/codepointer" "$@"' \
-              > "$STAGE/codepointer.sh"
-            chmod +x "$STAGE/codepointer.sh"
-            cp README.md LICENSE "$STAGE/"
-
-            # --- qtdeploy -------------------------------------------------
-            # There is no qtdeployqt for FreeBSD/Linux (macdeployqt and
-            # windeployqt are macOS/Windows only), and Qt's generic CMake
-            # deployment tool needs file(GET_RUNTIME_DEPENDENCIES), which
-            # CMake only learned on FreeBSD in 4.4 - the pkg cmake is 3.31.
-            # So do the same steps here with FreeBSD-native tools:
-            # copy the Qt plugins in, bundle every library under the Qt
-            # prefix that the executable or a plugin needs (recursively,
-            # via ldd; base-system libraries in /lib and /usr/lib are not
-            # copied and are expected on the target machine), point Qt at
-            # the bundled plugins with a qt.conf, and rewrite RUNPATHs to
-            # $ORIGIN-relative paths with patchelf so the bundled libraries
-            # are found wherever the tarball was unpacked.
-            QT_PREFIX=$(qmake6 -query QT_INSTALL_PREFIX)
-            QT_PLUGINS="$PREFIX_DIR/lib/qt6/plugins"
-            mkdir -p "$PREFIX_DIR/lib" "$QT_PLUGINS"
-            cp -a "$(qmake6 -query QT_INSTALL_PLUGINS)/." "$QT_PLUGINS/"
-
-            DEPLOY_WORK="build/freebsd/qtdeploy"
-            mkdir -p "$DEPLOY_WORK"
-            QUEUE="$DEPLOY_WORK/queue"
-            DONE="$DEPLOY_WORK/done"
-            MISSING="$DEPLOY_WORK/missing"
-            printf '%s\n' "$PREFIX_DIR/bin/codepointer" > "$QUEUE"
-            find "$QT_PLUGINS" -name '*.so' >> "$QUEUE"
-            : > "$DONE"
-            : > "$MISSING"
-            LINE=0
-            while [ "$LINE" -lt "$(wc -l < "$QUEUE" | tr -d ' ')" ]; do
-              LINE=$((LINE + 1))
-              CURRENT=$(sed -n "${LINE}p" "$QUEUE")
-              [ -n "$CURRENT" ] || continue
-              grep -qxF -- "$CURRENT" "$DONE" && continue
-              printf '%s\n' "$CURRENT" >> "$DONE"
-              ldd "$CURRENT" > "$DEPLOY_WORK/ldd.out" 2>/dev/null || true
-              while IFS= read -r ENTRY; do
-                case "$ENTRY" in
-                  *" => not found"*)
-                    printf '%s\n' "unresolved dependency: $ENTRY (needed by $CURRENT)" >> "$MISSING" ;;
-                  *" => "*)
-                    DEP=${ENTRY#* => }
-                    DEP=${DEP%% *}
-                    case "$DEP" in
-                      "$QT_PREFIX"/lib/*)
-                        DEST="$PREFIX_DIR/lib/$(basename "$DEP")"
-                        if [ ! -e "$DEST" ]; then
-                          cp -p "$DEP" "$DEST"
-                          printf '%s\n' "$DEP" >> "$QUEUE"
-                        fi ;;
-                    esac ;;
-                esac
-              done < "$DEPLOY_WORK/ldd.out"
-            done
-            if [ -s "$MISSING" ]; then
-              cat "$MISSING" >&2
-              exit 1
-            fi
-            find "$PREFIX_DIR/lib" -maxdepth 1 -name 'libQt6Core.so*' | grep -q . || {
-              echo "libQt6Core was not bundled into $PREFIX_DIR/lib" >&2
-              exit 1
-            }
-
-            printf '%s\n' '[Paths]' 'Prefix = ..' 'Libraries = lib' \
-              'Plugins = lib/qt6/plugins' > "$PREFIX_DIR/bin/qt.conf"
-
-            # $ORIGIN is expanded by rtld to the directory of the object
-            # being loaded, so these work from any unpack location.
-            patchelf --set-rpath '$ORIGIN/../lib' "$PREFIX_DIR/bin/codepointer"
-            find "$PREFIX_DIR/lib" -maxdepth 1 -type f -name '*.so*' \
-              -exec patchelf --set-rpath '$ORIGIN' {} +
-            find "$QT_PLUGINS" -type f -name '*.so' \
-              -exec patchelf --set-rpath '$ORIGIN/../../..' {} +
-
-            if ldd "$PREFIX_DIR/bin/codepointer" | grep -q 'not found'; then
-              echo "bundled binary still has unresolved dependencies:" >&2
-              ldd "$PREFIX_DIR/bin/codepointer" >&2
-              exit 1
-            fi
-
-            # Tar up the staged tree (top-level dir is codepointer-<version>).
-            # The VM_ARCH/ASSET_ARCH check above means the archive name is
-            # also the name the host steps expect.
             ARCHIVE="${APP_NAME}-${VERSION}-freebsd-${ASSET_ARCH}.tar.gz"
-            tar -czf "$ARCHIVE" -C dist "${APP_NAME}-${VERSION}"
+            sh ./package-tarball.sh "$PREFIX_DIR" "$VERSION" "$ARCHIVE"
             ls -lh "$ARCHIVE"
-            du -sh "$STAGE"
-            ls "$STAGE"
-            ls "$PREFIX_DIR/bin"
 
       - name: Upload tarball artifact
         uses: actions/upload-artifact@v7.0.1
@@ -290,9 +142,6 @@ jobs:
           path: ${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd-${{ matrix.asset_arch }}.tar.gz
           if-no-files-found: error
 
-      # Same draft release build.yml creates - see the header comment. This
-      # workflow may finish first, so create the draft if it is not there
-      # yet; if build.yml won the race, `view` succeeds and this is a no-op.
       - name: Upload tarball to release (tags)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
