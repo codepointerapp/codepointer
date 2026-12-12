@@ -47,8 +47,8 @@ APP_NAME=${APP_NAME:-codepointer}
 
 case $(uname -s) in
     Darwin)           OS=macos ;;
-    FreeBSD|Linux)    OS=elf ;;
-    *BSD|DragonFly)   OS=elf ;;
+    FreeBSD|*BSD|DragonFly) OS=elf; IS_BSD=yes ;;
+    Linux)            OS=elf ;;
     *)
         echo "package-tarball.sh supports ELF (FreeBSD/Linux/BSD) and macOS;" >&2
         echo "for Windows packaging see build.yml / build.bat." >&2
@@ -166,10 +166,11 @@ macos)
     # only learned on FreeBSD in 4.4 - the pkg cmake is 3.31. So do the
     # same steps here with native tools: copy the Qt plugins in, bundle
     # every library under the Qt prefix that the executable or a plugin
-    # needs (recursively, via ldd; base-system libraries are not copied
-    # and are expected on the target machine), point Qt at the bundled
-    # plugins with a qt.conf, and rewrite RUNPATHs to $ORIGIN-relative
-    # paths with patchelf when it is available.
+    # needs (recursively, via ldd; base-system libraries are left to the
+    # target machine on Linux, while on the BSDs they are bundled under
+    # the name the loader asked for - see the loop below), point Qt at
+    # the bundled plugins with a qt.conf, and rewrite RUNPATHs to
+    # $ORIGIN-relative paths with patchelf when it is available.
     if [ ! -x "$PREFIX_DIR/bin/$APP_NAME" ]; then
         echo "Expected $PREFIX_DIR/bin/$APP_NAME, found:" >&2
         ls -R "$PREFIX_DIR" >&2
@@ -305,31 +306,56 @@ macos)
                     *" => "*)
                         DEP=${ENTRY#* => }
                         DEP=${DEP%% *}
-                        case "$DEP" in
-                            "$QT_LIBS_DIR"/*|"$QT_PREFIX_DIR"/lib/*)
-                                case $(basename "$DEP") in
-                                    # Base-system libraries that live in
-                                    # the same directory as a system Qt
-                                    # (/usr/lib/<triplet> on multiarch
-                                    # Linux) but must never be bundled:
-                                    # the tarball is only portable while
-                                    # it still uses the target's loader
-                                    # and C/C++ runtime. FreeBSD's Qt in
-                                    # /usr/local/lib has none of these,
-                                    # so this list is a no-op there.
-                                    libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
-                                    librt.so.*|libresolv.so.*|libanl.so.*|\
-                                    libnss_*|libutil.so.*|libgcc_s.so.*|\
-                                    libstdc++.so.*|ld-linux*|ld-*.so.*)
-                                        ;;
-                                    *)
+                        case $(basename "$DEP") in
+                            # Base-system libraries that must never be
+                            # bundled: the tarball is only portable while
+                            # it still uses the target's loader and C/C++
+                            # runtime. This covers the ones that live in
+                            # the same directory as a system Qt
+                            # (/usr/lib/<triplet> on multiarch Linux) and,
+                            # on the BSDs, the loader and C++ runtime in
+                            # /lib (libc++.so.*, libthr.so.*).
+                            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
+                            libthr.so.*|librt.so.*|libresolv.so.*|libanl.so.*|\
+                            libnss_*|libutil.so.*|libgcc_s.so.*|\
+                            libstdc++.so.*|libc++.so.*|ld-linux*|ld-*.so.*)
+                                ;;
+                            *)
+                                DEST=""
+                                case "$DEP" in
+                                    "$QT_LIBS_DIR"/*|"$QT_PREFIX_DIR"/lib/*)
                                         DEST="$TOP/lib/$(basename "$DEP")"
-                                        if [ ! -e "$DEST" ]; then
-                                            cp -p "$DEP" "$DEST"
-                                            printf '%s\n' "$DEP" >> "$QUEUE"
-                                        fi
                                         ;;
                                 esac
+                                if [ -z "$DEST" ] && [ -n "${IS_BSD:-}" ]; then
+                                    # BSDs: bundle base-system libraries
+                                    # a bundled library needs too, filed
+                                    # under the name the loader asked for
+                                    # (the DT_NEEDED in the ldd line), not
+                                    # the basename of wherever it resolved.
+                                    # QtNetwork and Qt's TLS backend link
+                                    # FreeBSD base OpenSSL
+                                    # (libcrypto.so.30/libssl.so.30 in
+                                    # /lib, reached through the unversioned
+                                    # /usr/lib/libcrypto.so symlink), not
+                                    # the ports one (libcrypto.so.3 in
+                                    # /usr/local/lib) - expecting the
+                                    # target to provide the same base
+                                    # soname breaks the tarball across
+                                    # FreeBSD releases whose base OpenSSL
+                                    # soname moved. Filing by DT_NEEDED
+                                    # name needs no hardcoded path or
+                                    # version and keeps the .30 pair
+                                    # together in lib/. Linux keeps the
+                                    # old behaviour above: system
+                                    # libraries stay the target's.
+                                    NEEDED=$(printf '%s' "$ENTRY" | sed 's/[[:space:]]*=>.*//')
+                                    DEST="$TOP/lib/$NEEDED"
+                                fi
+                                if [ -n "$DEST" ] && [ ! -e "$DEST" ]; then
+                                    cp -p "$DEP" "$DEST"
+                                    printf '%s\n' "$DEP" >> "$QUEUE"
+                                fi
                                 ;;
                         esac
                         ;;
