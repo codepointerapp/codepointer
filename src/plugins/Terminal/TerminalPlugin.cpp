@@ -18,6 +18,7 @@
 #include <fontwidget.hpp>
 #include <qmdidialogevents.hpp>
 
+#include "fontutils.h"
 #include "plugins/Terminal/TerminalPlugin.hpp"
 
 static QString systemCurrentShell() {
@@ -162,8 +163,8 @@ TerminalPlugin::TerminalPlugin() {
                     promptPreviewLabel->setAutoFillBackground(true);
                     promptPreviewLabel->setFrameStyle(QFrame::Panel);
                     {
-                        QFont f;
-                        f.fromString(getConfig().getTerminalFont());
+                        QFont f =
+                            fontFromString(getConfig().getTerminalFont(), systemMonospacedFont());
                         f.setStyleStrategy(getConfig().getAntiAlias() ? QFont::PreferAntialias
                                                                       : QFont::NoAntialias);
                         promptPreviewLabel->setFont(f);
@@ -247,7 +248,8 @@ void TerminalPlugin::configurationHasBeenModified() {
     }
 
     this->consoleConfig.setDefaults();
-    this->consoleConfig.font.fromString(getConfig().getTerminalFont());
+    this->consoleConfig.font =
+        fontFromString(getConfig().getTerminalFont(), this->consoleConfig.font);
     this->consoleConfig.tripleClickSelectsLine = getConfig().getTrippleClickClick();
     this->consoleConfig.copyOnSelect = getConfig().getCopyOnSelect();
     this->consoleConfig.pasteOnMiddleClick = getConfig().getPasteOnMiddleClick();

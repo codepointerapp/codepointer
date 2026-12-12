@@ -21,6 +21,7 @@
 
 #include "AnsiToHTML.hpp"
 #include "GlobalCommands.hpp"
+#include "fontutils.h"
 #include "texteditor_plg.h"
 #include "widgets/HistoryLineEdit.h"
 #include "widgets/codeeditorfactory.h"
@@ -383,6 +384,19 @@ void TextEditorPlugin::showAbout() {
 void TextEditorPlugin::loadConfig(QSettings &settings) {
     IPlugin::loadConfig(settings);
 
+    // A font description written by a different Qt version may not
+    // parse under this one (see fontutils.h). Rewrite it in the current
+    // format - salvaging family/size, or falling back to the system
+    // monospace font - so the editor, the settings dialog and the
+    // next save all see a valid font instead of a default Sans Serif.
+    const auto storedFont = getConfig().getFont();
+    const auto repairedFont = fontFromString(storedFont, systemMonospacedFont());
+    if (repairedFont.toString() != storedFont) {
+        qDebug() << "TextEditorPlugin: repairing font description" << storedFont << "->"
+                 << repairedFont.toString();
+        getConfig().setFont(repairedFont.toString());
+    }
+
     auto themeFileName = getConfig().getTheme();
     if (!themeFileName.isEmpty() && !QFile::exists(themeFileName)) {
         qDebug() << "Failed loading theme " << themeFileName;
@@ -611,8 +625,7 @@ void TextEditorPlugin::applySettings(qmdiEditor *editor) {
         editor->setLineWrapMode(CodeEditor::WrapMode::NoWrap);
     }
 
-    auto newFont = QFont();
-    newFont.fromString(getConfig().getFont());
+    auto newFont = fontFromString(getConfig().getFont(), systemMonospacedFont());
 
     editor->setLocalToolbarVisible(getConfig().getShowToolbar());
     editor->setDrawAnyWhitespace(getConfig().getShowWhite());

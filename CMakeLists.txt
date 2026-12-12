@@ -309,6 +309,7 @@ set(codepointer_sources
     src/plugins/LSP/LspReferencesWidget.hpp
 
     src/main.cpp
+    src/fontutils.h
     ${CMAKE_BINARY_DIR}/codepointer.qrc
     indenters.json
     codepointer.rc

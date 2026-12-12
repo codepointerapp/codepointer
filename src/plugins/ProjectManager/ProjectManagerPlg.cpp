@@ -60,6 +60,7 @@
 #include "ProjectIssuesWidget.h"
 #include "ProjectManagerPlg.h"
 #include "ProjectSearch.h"
+#include "fontutils.h"
 #include "kitdefinitionmodel.h"
 #include "kitdetector.h"
 #include "pluginmanager.h"
@@ -820,8 +821,7 @@ void ProjectManagerPlugin::configurationHasBeenModified() {
     outputPanel->commandOuput->setPalette(p);
     outputPanel->commandOuput->viewport()->setPalette(p);
 
-    auto newFont = QFont();
-    newFont.fromString(getConfig().getConsoleFont());
+    auto newFont = fontFromString(getConfig().getConsoleFont(), systemMonospacedFont());
     outputPanel->commandOuput->setFont(newFont);
 }
 
