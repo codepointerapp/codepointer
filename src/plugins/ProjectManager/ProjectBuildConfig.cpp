@@ -291,6 +291,7 @@ auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
         t.tooltip =
             "cmake -S \"${source_directory}\" -B \"${build_directory}\" -DCMAKE_BUILD_TYPE=Debug";
         t.commands.insert(PLATFORM_LINUX, cmakeConfigureDebug);
+        t.commands.insert(PLATFORM_FREEBSD, cmakeConfigureDebug);
         t.commands.insert(PLATFORM_WINDOWS, cmakeConfigureDebug);
         t.runDirectory = "${source_directory}";
         t.isBuild = true;
