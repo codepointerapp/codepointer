@@ -75,8 +75,12 @@ copy_docs() {
 }
 
 # Where the staged tree lives. Removed on exit, successful or not.
+# The chmod is for copies of read-only base-system libraries (mode
+# 444 in /lib on FreeBSD, preserved by cp -p below): without owner
+# write permission patchelf cannot open its copy and rm cannot
+# remove it ("Operation not permitted" on FreeBSD).
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/codepointer-package.XXXXXX")
-trap 'rm -rf "$WORK"' 0
+trap 'chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"' 0
 trap 'exit 1' INT TERM HUP
 
 STAGE_ROOT="$WORK/stage"
@@ -235,6 +239,9 @@ macos)
         mkdir -p "$TOP/lib" "$QT_PLUGINS"
         if [ -d "$QT_PLUGINS_SRC" ]; then
             cp -a "$QT_PLUGINS_SRC/." "$QT_PLUGINS/"
+            # patchelf rewrites these in place below; cp -a preserves
+            # read-only modes from the Qt tree (444 base libs on BSDs).
+            chmod -R u+w "$QT_PLUGINS"
         fi
 
         # Breadth-first over the executable, every plugin and every
@@ -349,11 +356,19 @@ macos)
                                     # together in lib/. Linux keeps the
                                     # old behaviour above: system
                                     # libraries stay the target's.
-                                    NEEDED=$(printf '%s' "$ENTRY" | sed 's/[[:space:]]*=>.*//')
+                                    NEEDED=$(printf '%s' "$ENTRY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=>.*//')
                                     DEST="$TOP/lib/$NEEDED"
                                 fi
                                 if [ -n "$DEST" ] && [ ! -e "$DEST" ]; then
                                     cp -p "$DEP" "$DEST"
+                                    # cp -p preserves the source mode:
+                                    # base-system libraries in /lib on
+                                    # FreeBSD are read-only (444), and
+                                    # patchelf below cannot open its copy
+                                    # for writing ("Operation not
+                                    # permitted"). Owner-write only; the
+                                    # preserved timestamps are untouched.
+                                    chmod u+w "$DEST"
                                     printf '%s\n' "$DEP" >> "$QUEUE"
                                 fi
                                 ;;
