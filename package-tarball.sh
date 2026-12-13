@@ -325,11 +325,18 @@ macos)
                             # the same directory as a system Qt
                             # (/usr/lib/<triplet> on multiarch Linux) and,
                             # on the BSDs, the loader and C++ runtime in
-                            # /lib (libc++.so.*, libthr.so.*).
+                            # /lib (libc++.so.*, libc++abi.so.*,
+                            # libthr.so.*). The C++ runtime staying the
+                            # target's is safe now that CI builds on
+                            # FreeBSD 15: objects are built with the
+                            # headers matching the target runtime, unlike
+                            # the 14-built tarball that died on 15 over
+                            # libc++'s removed __hash_memory symbol.
                             libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
                             libthr.so.*|librt.so.*|libresolv.so.*|libanl.so.*|\
                             libnss_*|libutil.so.*|libgcc_s.so.*|\
-                            libstdc++.so.*|libc++.so.*|ld-linux*|ld-*.so.*)
+                            libstdc++.so.*|libc++.so.*|libc++abi.so.*|\
+                            libunwind.so.*|ld-linux*|ld-*.so.*)
                                 ;;
                             *)
                                 DEST=""
@@ -345,18 +352,15 @@ macos)
                                     # (the DT_NEEDED in the ldd line), not
                                     # the basename of wherever it resolved.
                                     # QtNetwork and Qt's TLS backend link
-                                    # FreeBSD base OpenSSL
-                                    # (libcrypto.so.30/libssl.so.30 in
-                                    # /lib, reached through the unversioned
-                                    # /usr/lib/libcrypto.so symlink), not
-                                    # the ports one (libcrypto.so.3 in
-                                    # /usr/local/lib) - expecting the
-                                    # target to provide the same base
-                                    # soname breaks the tarball across
-                                    # FreeBSD releases whose base OpenSSL
-                                    # soname moved. Filing by DT_NEEDED
+                                    # FreeBSD base OpenSSL, whose soname
+                                    # moved between releases
+                                    # (libcrypto.so.30/libssl.so.30 on 14,
+                                    # libcrypto.so.3/libssl.so.3 on 15+) -
+                                    # expecting the target to provide the
+                                    # same base soname breaks the tarball
+                                    # across releases. Filing by DT_NEEDED
                                     # name needs no hardcoded path or
-                                    # version and keeps the .30 pair
+                                    # version and keeps the ssl/crypto pair
                                     # together in lib/. Linux keeps the
                                     # old behaviour above: system
                                     # libraries stay the target's.

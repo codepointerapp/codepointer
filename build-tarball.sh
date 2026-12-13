@@ -88,15 +88,18 @@ if [ -z "${VERSION}" ]; then
 fi
 
 # The OS name as the tarball suffix uses it, and the build directory.
-# The build directory is fixed per OS (like build-bundle.sh's
-# macos/) rather than configurable: the script deletes it before
-# configuring, and a caller-supplied path would make that rm -fr a
-# footgun. uname says amd64/arm64 on BSDs; the archive suffixes use the
-# same names as the other release assets (x86_64/aarch64).
+# The FreeBSD suffix is freebsd15, matching the CI tarball built on
+# FreeBSD 15 (the script's internal OS value stays "freebsd" for the
+# build-logic branches below). The build directory is fixed per OS
+# (like build-bundle.sh's macos/) rather than configurable: the script
+# deletes it before configuring, and a caller-supplied path would make
+# that rm -fr a footgun. uname says amd64/arm64 on BSDs; the archive
+# suffixes use the same names as the other release assets
+# (x86_64/aarch64).
 case $(uname -s) in
-    FreeBSD) OS=freebsd; BUILD_DIR_NAME=freebsd ;;
-    Linux)   OS=linux;   BUILD_DIR_NAME=linux ;;
-    Darwin)  OS=macos;   BUILD_DIR_NAME=macos ;;
+    FreeBSD) OS=freebsd; ARCHIVE_OS=freebsd15; BUILD_DIR_NAME=freebsd ;;
+    Linux)   OS=linux;   ARCHIVE_OS=linux;     BUILD_DIR_NAME=linux ;;
+    Darwin)  OS=macos;   ARCHIVE_OS=macos;     BUILD_DIR_NAME=macos ;;
     *)
         echo "build-tarball.sh supports FreeBSD, Linux and macOS only (uname: $(uname -s))." >&2
         echo "For Windows use build.bat (the Inno Setup installer in build.yml)." >&2
@@ -109,7 +112,7 @@ case $(uname -m) in
     *)     ARCH=$(uname -m) ;;
 esac
 BUILD_DIR="build/${BUILD_DIR_NAME}"
-ARCHIVE="dist/${APP_NAME}-${VERSION}-${OS}-${ARCH}.tar.gz"
+ARCHIVE="dist/${APP_NAME}-${VERSION}-${ARCHIVE_OS}-${ARCH}.tar.gz"
 
 # A non-interactive ssh session gets the system default PATH, which can
 # leave out Homebrew (macOS) or /usr/local/bin (FreeBSD), so cmake and
