@@ -45,13 +45,12 @@ elif command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; the
     export CXX="$(command -v clang++)"
 else
     echo "No usable clang found!" >&2
-    return 1
 fi
 
 rm -fr "build/${matrix_config_build_dir}"
 rm -fr "dist"
 
-cmake -B "build/${matrix_config_build_dir}" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION=${BUILD_TYPE} -DCODEPOINTER_WORK_OFFLINE=ON
+cmake -B "build/${matrix_config_build_dir}" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION=${BUILD_TYPE} -DCODEPOINTER_WORK_OFFLINE=ON -G Ninja
 cmake --build   "build/${matrix_config_build_dir}" --parallel --config Release
 cmake --install "build/${matrix_config_build_dir}" --prefix dist/${matrix_config_build_dir}/usr
 

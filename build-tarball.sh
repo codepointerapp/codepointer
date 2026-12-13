@@ -4,8 +4,8 @@
 # counterpart of the FreeBSD job in .github/workflows/freebsd.yml for
 # anyone building by hand on FreeBSD, Linux or macOS.
 #
-# The build steps (compiler, -lutil on FreeBSD, the temporary patches to
-# the CPM-pinned dependencies) match freebsd.yml, and the packing itself
+# The build steps match freebsd.yml (the -lutil default lives in the
+# top-level CMakeLists.txt now, shared by both), and the packing itself
 # is package-tarball.sh, shared with that workflow - so a local tarball
 # and a CI tarball cannot quietly diverge. On macOS the packing is the
 # .app bundle with macdeployqt, as in build-bundle.sh; on Linux/FreeBSD
@@ -14,9 +14,11 @@
 # Windows is deliberately not handled here: its packaging is the Inno
 # Setup installer in build.yml / build.bat, not a tarball.
 #
-# Usage: ./build-tarball.sh [--ce|--dev] [--version <version>]
+# Always builds the OFFICIAL flavour (hardcoded below - for the
+# bundle flavours use build-bundle.sh / build.bat).
 #
-#   --ce / --dev   flavour, like build-bundle.sh (default: official).
+# Usage: ./build-tarball.sh [--version <version>]
+#
 #   --version V    version for the tarball/directory names; also the
 #                  version CMake reports. Default: VERSION from the
 #                  environment, else as in src/main.cpp (see below).
@@ -24,24 +26,12 @@
 set -x
 set -e
 
+# Always OFFICIAL - no flavour selection in this script.
 BUILD_TYPE="OFFICIAL"
-NAME_SUFFIX=""
 VERSION_ARG=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --ce)
-            BUILD_TYPE="CE"
-            NAME_SUFFIX="-ce"
-            ;;
-        --dev)
-            BUILD_TYPE="DEV"
-            NAME_SUFFIX="-dev"
-            ;;
-        --official)
-            BUILD_TYPE="OFFICIAL"
-            NAME_SUFFIX=""
-            ;;
         --version)
             shift
             if [ $# -eq 0 ]; then
@@ -54,7 +44,7 @@ while [ $# -gt 0 ]; do
             VERSION_ARG=${1#--version=}
             ;;
         -h|--help)
-            echo "Usage: $0 [--ce|--dev] [--version <version>]"
+            echo "Usage: $0 [--version <version>]"
             exit 0
             ;;
         *)
@@ -73,7 +63,7 @@ case $0 in
 esac
 cd "$(dirname "$_self")"
 
-APP_NAME="codepointer${NAME_SUFFIX}"
+APP_NAME="codepointer"
 
 # Same source of truth cmake reads, rather than a second hardcoded copy:
 # read at run time so bumping the version does not mean touching this
@@ -114,23 +104,11 @@ esac
 BUILD_DIR="build/${BUILD_DIR_NAME}"
 ARCHIVE="dist/${APP_NAME}-${VERSION}-${ARCHIVE_OS}-${ARCH}.tar.gz"
 
-# A non-interactive ssh session gets the system default PATH, which can
-# leave out Homebrew (macOS) or /usr/local/bin (FreeBSD), so cmake and
-# qmake would both be missing on a machine that has them. Added here
-# rather than left to the caller for the same reason as in
-# build-bundle.sh: interactive shells do not have this problem.
-for extra in /opt/homebrew/bin /usr/local/bin; do
-    if [ -d "$extra" ]; then
-        PATH="$PATH:$extra"
-    fi
-done
-export PATH
-
 # Qt is not in one fixed place: the online installer puts it under ~/Qt
 # (or ~/qt), Homebrew somewhere else again, the OS packages in the system
-# paths. FreeBSD's qt6 packages need no help at all, so - like the
-# workflow - QTDIR discovery is only attempted where it can be needed,
-# and a QTDIR already in the environment always wins.
+# paths. A QTDIR already in the environment always wins; discovery below
+# is attempted on every OS (brew exists on Linux too, and the home
+# search is a harmless no-match where the OS packages provide Qt).
 find_qt_from_home() {
     # $1..: globs for a Qt tree (its bin/qmake must exist to count).
     for _cand in "$@"; do
@@ -142,8 +120,7 @@ find_qt_from_home() {
     return 1
 }
 
-case "$OS" in
-macos)
+if [ "$OS" = "macos" ]; then
     # Pick an SDK the linker can actually parse, rather than trusting
     # the toolchain's own default - see the longer version of this
     # comment in build-bundle.sh. An explicit SDKROOT still wins.
@@ -172,35 +149,57 @@ macos)
         echo "SDK: ${SDKROOT}" >&2
     fi
 
-    if [ -z "${QTDIR:-}" ]; then
-        if command -v brew >/dev/null 2>&1; then
-            QTDIR=$(brew --prefix qt 2>/dev/null || true)
-        fi
-        if [ -z "${QTDIR:-}" ] || [ ! -d "${QTDIR:-}/bin" ]; then
-            find_qt_from_home "${HOME}"/Qt/*/macos "${HOME}"/qt/*/macos || true
-        fi
+    if ! command -v rsvg-convert >/dev/null 2>&1; then
+        echo "NOTE: rsvg-convert not found; the icon will come from the SVG via qlmanage." >&2
     fi
+fi
+
+# A non-interactive ssh session gets the system default PATH, which can
+# leave out Homebrew (/opt/homebrew/bin) or /usr/local/bin (FreeBSD), so
+# cmake, brew and qmake would all be missing on a machine that has
+# them. Added here, just before the Qt discovery that needs brew,
+# rather than left to the caller for the same reason as in
+# build-bundle.sh: interactive shells do not have this problem.
+# Unconditional: PATH entries for directories that do not exist are
+# silently skipped by shell command lookup, so no existence check
+# is needed.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+
+# Some distros use ccache on differnt locations, arch vs debian/ubuntu
+if [ -x /usr/lib/ccache/clang-22 ] && [ -x /usr/lib/ccache/clang++-22 ]; then
+    export CC="/usr/lib/ccache/clang-22"
+    export CXX="/usr/lib/ccache/clang++-22"
+elif [ -x /usr/lib/ccache/bin/clang ] && [ -x /usr/lib/ccache/bin/clang++ ]; then
+    export CC="/usr/lib/ccache/bin/clang"
+    export CXX="/usr/lib/ccache/bin/clang++"
+elif command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1; then
+    export CC="$(command -v clang)"
+    export CXX="$(command -v clang++)"
+else
+    echo "WARNING: No usable clang found!" >&2
+fi
+
+if [ -z "${QTDIR:-}" ]; then
+    if command -v brew >/dev/null 2>&1; then
+        QTDIR=$(brew --prefix qt 2>/dev/null || true)
+    fi
+    if [ -z "${QTDIR:-}" ] || [ ! -d "${QTDIR:-}/bin" ]; then
+        find_qt_from_home "${HOME}"/Qt/*/macos "${HOME}"/qt/*/macos \
+            "${HOME}"/Qt/*/gcc_64 "${HOME}"/qt/*/gcc_64 || true
+    fi
+fi
+
+if [ "$OS" = "macos" ]; then
     if [ -z "${QTDIR:-}" ] || [ ! -x "${QTDIR:-}/bin/macdeployqt" ]; then
         echo "Could not find Qt (with macdeployqt) on macOS." >&2
         echo "Set QTDIR to your Qt installation, e.g. QTDIR=\$HOME/Qt/6.10.3/macos $0" >&2
         exit 1
     fi
-    if ! command -v rsvg-convert >/dev/null 2>&1; then
-        echo "NOTE: rsvg-convert not found; the icon will come from the SVG via qlmanage." >&2
-    fi
-    ;;
-linux)
-    if [ -z "${QTDIR:-}" ]; then
-        find_qt_from_home "${HOME}"/Qt/*/gcc_64 "${HOME}"/qt/*/gcc_64 || true
-    fi
-    # With no QTDIR the system Qt is used (qmake6/qmake on PATH, as on
-    # Ubuntu) - find_qt_from_home not matching is not an error here.
-    ;;
-freebsd)
-    # Qt comes from FreeBSD's packages (see freebsd.yml); nothing to find.
-    ;;
-esac
+fi
 
+# With no QTDIR on Linux/FreeBSD the system Qt is used (qmake6/qmake
+# on PATH, as on Ubuntu; FreeBSD's qt6 packages) - discovery finding
+# nothing is not an error there.
 if [ -n "${QTDIR:-}" ] && [ -d "${QTDIR:-}/bin" ]; then
     export QTDIR
     PATH="${QTDIR}/bin:${PATH}"
@@ -216,92 +215,19 @@ fi
 rm -fr "$BUILD_DIR"
 mkdir -p dist
 
-set -- -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION=${BUILD_TYPE} \
-    -DCODEPOINTER_VERSION="$VERSION"
-if command -v ninja >/dev/null 2>&1; then
-    set -- "$@" -G Ninja
-fi
+# Optional extras for the cmake invocation below, collected in "$@"
+# so paths with spaces survive quoting. No compiler flags here: CMake
+# picks CC/CXX from the environment itself on a fresh configure (this
+# script always rm -fr's the build dir first) and otherwise finds the
+# system compiler (cc/c++ on FreeBSD) unaided; only -lutil is FreeBSD
+# specific, and CMakeLists.txt adds it (see there).
 if [ -n "${QTDIR:-}" ]; then
     set -- "$@" -DCMAKE_PREFIX_PATH="$QTDIR"
 fi
 
-case "$OS" in
-freebsd)
-    # cc/c++ is the base-system Clang - the compiler FreeBSD ports
-    # build with. -lutil is for forkpty() in KodoTerm: it moves into
-    # KodoTerm's own CMakeLists with its <libutil.h> fix (see the patches
-    # below), at which point this flag becomes a harmless no-op kept
-    # here until the pinned KodoTerm in the top-level CMakeLists.txt
-    # moves past that fix.
-    set -- "$@" -DCMAKE_C_COMPILER="${CC:-cc}" -DCMAKE_CXX_COMPILER="${CXX:-c++}" \
-        -DCMAKE_EXE_LINKER_FLAGS=-lutil \
-        -DCMAKE_SHARED_LINKER_FLAGS=-lutil \
-        -DCMAKE_MODULE_LINKER_FLAGS=-lutil
-    ;;
-linux|macos)
-    # Respect CC/CXX from the environment; CMake's defaults are right
-    # on both (the CI compiler matrix lives in build.yml).
-    if [ -n "${CC:-}" ]; then
-        set -- "$@" -DCMAKE_C_COMPILER="$CC"
-    fi
-    if [ -n "${CXX:-}" ]; then
-        set -- "$@" -DCMAKE_CXX_COMPILER="$CXX"
-    fi
-    ;;
-esac
-
-cmake "$@"
-
-if [ "$OS" = "freebsd" ]; then
-    # Temporary FreeBSD patches for the pinned dependencies, applied
-    # between configure and build exactly as in freebsd.yml: CPM
-    # downloads them during the configure above, so they can only be
-    # patched now. Delete each patch once the pin in CMakeLists.txt
-    # moves past the upstream fix:
-    #
-    #   * KodoTerm includes <util.h> on FreeBSD, where forkpty() is
-    #     declared in <libutil.h> (macOS has <util.h>, FreeBSD does not).
-    #   * lsp-framework only enables its (portable, plain POSIX) process/
-    #     socket code for __APPLE__/__linux__/__HAIKU__, which would
-    #     leave lsp::Process undefined here.
-    #
-    # Both are guarded on the broken pattern still being present, so a
-    # pin that already carries the fix is left alone - the patches are
-    # idempotent, and this script keeps working before and after the
-    # pins move. sed goes through a temp file because `sed -i` means
-    # different things on FreeBSD ("-i ''") and GNU/Linux/macOS.
-    # The pinned dependencies live in the build tree (CPM, above).
-    KODOTERM_DIR="$BUILD_DIR/_deps/kodoterm-src"
-    LSP_DIR="$BUILD_DIR/_deps/lsp-framework-src"
-
-    patch_file() {
-        # $1 = file, $2 = sed script. Goes through a temp file; see above.
-        _tmp=$(mktemp "${TMPDIR:-/tmp}/codepointer-sed.XXXXXX")
-        sed "$2" "$1" > "$_tmp"
-        cat "$_tmp" > "$1"
-        rm -f "$_tmp"
-    }
-
-    if [ -f "$KODOTERM_DIR/src/PtyProcess_unix.cpp" ] && \
-        grep -q 'defined(__APPLE__) || defined(__FreeBSD__)' "$KODOTERM_DIR/src/PtyProcess_unix.cpp"; then
-        echo "FreeBSD patch: KodoTerm <util.h> -> <libutil.h> ($KODOTERM_DIR)" >&2
-        patch_file "$KODOTERM_DIR/src/PtyProcess_unix.cpp" \
-            's|#include <util.h>|#include <libutil.h>|'
-    fi
-    for _hdr in "$LSP_DIR/lsp/process.h" "$LSP_DIR/lsp/io/socket.h"; do
-        if [ -f "$_hdr" ] && grep -q 'defined(__HAIKU__)' "$_hdr" && \
-            ! grep -q 'defined(__FreeBSD__)' "$_hdr"; then
-            echo "FreeBSD patch: lsp-framework POSIX guard ($_hdr)" >&2
-            patch_file "$_hdr" \
-                's/defined(__HAIKU__)/defined(__HAIKU__) || defined(__FreeBSD__)/'
-        fi
-    done
-fi
-
-cmake --build "$BUILD_DIR" --parallel
-
-INSTALL_PREFIX="$BUILD_DIR/install"
-cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
+cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" -DCODEPOINTER_VERSION="$VERSION" "$@"
+cmake --build "$BUILD_DIR" --parallel --config Release
+cmake --install "$BUILD_DIR" --prefix "$BUILD_DIR/install"
 
 APP_NAME="$APP_NAME" ./package-tarball.sh "$INSTALL_PREFIX" "$VERSION" "$ARCHIVE"
 

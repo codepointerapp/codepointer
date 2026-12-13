@@ -21,6 +21,7 @@
 #                 bundled below are the ones that Qt reports, so a qmake
 #                 from a different Qt would bundle the wrong libraries.
 #   QMAKE         explicit qmake path (overrides QTDIR).
+#   QTDEPLOYQT    explicit qtdeployqt path (overrides lookup, ELF only).
 #   MACDEPLOYQT   explicit macdeployqt path (overrides QTDIR, macOS only).
 #
 # What ends up in the tarball, on ELF:
@@ -72,6 +73,268 @@ copy_docs() {
             cp "$SCRIPT_DIR/$_doc" "$1/"
         fi
     done
+}
+
+# --- ELF deploy helpers -------------------------------------------------
+# qtdeploy: bundle the Qt libraries/plugins the executable needs
+# into $TOP/lib. This is the ELF counterpart of macdeployqt (macOS
+# branch above): there is no qtdeployqt for ELF/FreeBSD - see the
+# ELF section comment for why the steps are hand-rolled here.
+qtdeploy_fallback() {
+    QT_LIBS_DIR=$("$QMAKE_BIN" -query QT_INSTALL_LIBS)
+    QT_PLUGINS_SRC=$("$QMAKE_BIN" -query QT_INSTALL_PLUGINS)
+    QT_PREFIX_DIR=$("$QMAKE_BIN" -query QT_INSTALL_PREFIX)
+    echo "Bundling Qt libraries from ${QT_LIBS_DIR}"
+
+    QT_PLUGINS="$TOP/lib/qt6/plugins"
+    mkdir -p "$TOP/lib" "$QT_PLUGINS"
+    if [ -d "$QT_PLUGINS_SRC" ]; then
+        cp -R -P "$QT_PLUGINS_SRC/." "$QT_PLUGINS/"
+        # Plain -R -P, not -a: on BSDs -a/-p also preserves file
+        # flags, ACLs and ownership, and base libraries carry the
+        # schg flag (e.g. /lib/libcrypt.so.5) - an schg copy cannot
+        # be opened for writing, chmodded or removed, even by its
+        # owner. patchelf rewrites these copies in place below, so
+        # they also need owner-write permission (cp keeps the
+        # source mode masked by umask, e.g. 444 -> 444).
+        chmod -R u+w "$QT_PLUGINS"
+    fi
+
+    # Breadth-first over the executable, every plugin and every
+    # library copied so far: a copied library brings its own
+    # dependencies, which are not visible from the executable alone.
+    # POSIX sh has no arrays, so the queue is a file and LINE is the
+    # read index into it; a library is queued when it is copied.
+    #
+    # ldd runs with the not-yet-bundled Qt lib directory (and the
+    # already-bundled lib/) on LD_LIBRARY_PATH. Without it, a plugin
+    # copied out of the Qt tree resolves its libraries through the
+    # RUNPATH it was installed with ($ORIGIN/../../lib pointing into
+    # the Qt tree it just left), so on a loader without the Qt prefix
+    # in its default search path - Linux with an aqtinstall Qt -
+    # every library only a plugin needs would report "not found"
+    # and never be copied. FreeBSD did not notice: its ld.so finds
+    # /usr/local/lib by default.
+    #
+    # A dependency that is still unresolved after that is fatal for
+    # the executable, for a bundled library and for a platform
+    # plugin - the app cannot start without them. For any other
+    # plugin it is not: a full Qt installation ships plugins whose
+    # client libraries exist nowhere on the packing machine (the
+    # Oracle/MySQL SQL drivers), and the app never loads those. Such
+    # a plugin cannot load anywhere either, so it is dropped from
+    # the tarball with a warning instead of failing the whole pack.
+    DEPLOY_WORK="$WORK/qtdeploy"
+    mkdir -p "$DEPLOY_WORK"
+    QUEUE="$DEPLOY_WORK/queue"
+    DONE="$DEPLOY_WORK/done"
+    MISSING="$DEPLOY_WORK/missing"
+    DROPPED="$DEPLOY_WORK/dropped"
+    printf '%s\n' "$TOP/bin/$APP_NAME" > "$QUEUE"
+    find "$QT_PLUGINS" -name '*.so' >> "$QUEUE"
+    : > "$DONE"
+    : > "$MISSING"
+    : > "$DROPPED"
+    DEPLOY_LD_LIBRARY_PATH="$TOP/lib:$QT_LIBS_DIR"
+    if [ -n "${QT_PREFIX_DIR:-}" ]; then
+        DEPLOY_LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH:$QT_PREFIX_DIR/lib"
+    fi
+    if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+        DEPLOY_LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH:$LD_LIBRARY_PATH"
+    fi
+    LINE=0
+    while [ "$LINE" -lt "$(wc -l < "$QUEUE" | tr -d ' ')" ]; do
+        LINE=$((LINE + 1))
+        CURRENT=$(sed -n "${LINE}p" "$QUEUE")
+        [ -n "$CURRENT" ] || continue
+        grep -qxF "$CURRENT" "$DONE" && continue
+        printf '%s\n' "$CURRENT" >> "$DONE"
+        case "$CURRENT" in
+            "$TOP"/lib/qt6/plugins/platforms/*) REQUIRED=yes ;;
+            "$TOP"/lib/qt6/plugins/*)           REQUIRED=no ;;
+            *)                                   REQUIRED=yes ;;
+        esac
+        LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH" \
+            ldd "$CURRENT" > "$DEPLOY_WORK/ldd.out" 2>/dev/null || true
+        while IFS= read -r ENTRY; do
+            case "$ENTRY" in
+                *" => not found"*)
+                    if [ "$REQUIRED" = "yes" ]; then
+                        printf '%s\n' "unresolved dependency: $ENTRY (needed by $CURRENT)" >> "$MISSING"
+                    else
+                        printf '%s\n' "$CURRENT" >> "$DROPPED"
+                        printf '%s\n' "NOTE: dropping plugin with unresolved dependency: $ENTRY (needed by $CURRENT)" >&2
+                    fi
+                    ;;
+                *" => "*)
+                    DEP=${ENTRY#* => }
+                    DEP=${DEP%% *}
+                    case $(basename "$DEP") in
+                        # Base-system libraries that must never be
+                        # bundled: the tarball is only portable while
+                        # it still uses the target's loader and C/C++
+                        # runtime. This covers the ones that live in
+                        # the same directory as a system Qt
+                        # (/usr/lib/<triplet> on multiarch Linux) and,
+                        # on the BSDs, the loader and C++ runtime in
+                        # /lib (libc++.so.*, libc++abi.so.*,
+                        # libthr.so.*). The C++ runtime staying the
+                        # target's is safe now that CI builds on
+                        # FreeBSD 15: objects are built with the
+                        # headers matching the target runtime, unlike
+                        # the 14-built tarball that died on 15 over
+                        # libc++'s removed __hash_memory symbol.
+                        libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
+                        libthr.so.*|librt.so.*|libresolv.so.*|libanl.so.*|\
+                        libnss_*|libutil.so.*|libgcc_s.so.*|\
+                        libstdc++.so.*|libc++.so.*|libc++abi.so.*|\
+                        libunwind.so.*|ld-linux*|ld-*.so.*)
+                            ;;
+                        *)
+                            DEST=""
+                            case "$DEP" in
+                                "$QT_LIBS_DIR"/*|"$QT_PREFIX_DIR"/lib/*)
+                                    DEST="$TOP/lib/$(basename "$DEP")"
+                                    ;;
+                            esac
+                            if [ -z "$DEST" ] && [ -n "${IS_BSD:-}" ]; then
+                                # BSDs: bundle base-system libraries
+                                # a bundled library needs too, filed
+                                # under the name the loader asked for
+                                # (the DT_NEEDED in the ldd line), not
+                                # the basename of wherever it resolved.
+                                # QtNetwork and Qt's TLS backend link
+                                # FreeBSD base OpenSSL, whose soname
+                                # moved between releases
+                                # (libcrypto.so.30/libssl.so.30 on 14,
+                                # libcrypto.so.3/libssl.so.3 on 15+) -
+                                # expecting the target to provide the
+                                # same base soname breaks the tarball
+                                # across releases. Filing by DT_NEEDED
+                                # name needs no hardcoded path or
+                                # version and keeps the ssl/crypto pair
+                                # together in lib/. Linux keeps the
+                                # old behaviour above: system
+                                # libraries stay the target's.
+                                NEEDED=$(printf '%s' "$ENTRY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=>.*//')
+                                DEST="$TOP/lib/$NEEDED"
+                            fi
+                            if [ -n "$DEST" ] && [ ! -e "$DEST" ]; then
+                                # Plain cp, not cp -p: on BSDs -p also
+                                # preserves file flags, and base
+                                # libraries in /lib carry schg (e.g.
+                                # libcrypt.so.5) - patchelf below
+                                # cannot open an schg copy for writing
+                                # ("Operation not permitted"), and
+                                # neither can chmod or rm clear it.
+                                # Plain cp inherits no flags, ownership
+                                # or ACLs; the mode it keeps (source
+                                # masked by umask) can still be
+                                # read-only (444 in /lib), hence the
+                                # chmod for patchelf's in-place rewrite.
+                                cp "$DEP" "$DEST"
+                                chmod u+w "$DEST"
+                                printf '%s\n' "$DEP" >> "$QUEUE"
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        done < "$DEPLOY_WORK/ldd.out"
+    done
+    if [ -s "$MISSING" ]; then
+        cat "$MISSING" >&2
+        exit 1
+    fi
+    # Drop the optional plugins collected above (deduplicated; a
+    # plugin can report several missing libraries). See the comment
+    # on REQUIRED in the loop.
+    if [ -s "$DROPPED" ]; then
+        sort -u "$DROPPED" > "$DROPPED.uniq"
+        while IFS= read -r PLUGIN; do
+            echo "Dropping $PLUGIN (unresolved optional dependencies, see above)" >&2
+            rm -f "$PLUGIN"
+        done < "$DROPPED.uniq"
+    fi
+    find "$TOP/lib" -maxdepth 1 -name 'libQt6Core.so*' | grep -q . || {
+        echo "libQt6Core was not bundled into $TOP/lib" >&2
+        echo "  qmake used: $QMAKE_BIN (QT_INSTALL_LIBS=$QT_LIBS_DIR)." >&2
+        echo "  Point QTDIR/QMAKE at the Qt the binary was built against." >&2
+        exit 1
+    }
+
+    printf '%s\n' '[Paths]' 'Prefix = ..' 'Libraries = lib' \
+        'Plugins = lib/qt6/plugins' > "$TOP/bin/qt.conf"
+}
+
+# qtdeploy: deploy Qt libraries/plugins into $TOP/lib, preferring
+# Qt's own qtdeployqt when the Qt in use ships one (looked up in
+# $QTDIR/bin, next to qmake, then on PATH; $QTDEPLOYQT overrides).
+# No current Qt (6.9-6.12, FreeBSD qt6-tools) ships an ELF
+# qtdeployqt - only android/wasm/harmony variants - so the hand-rolled
+# fallback below is what runs today; if qtdeployqt appears, it takes
+# over, and this falls back again if it fails.
+qtdeploy() {
+    _qtdeployqt=${QTDEPLOYQT:-}
+    if [ -z "$_qtdeployqt" ] && [ -n "${QTDIR:-}" ] && [ -x "${QTDIR:-}/bin/qtdeployqt" ]; then
+        _qtdeployqt="${QTDIR:-}/bin/qtdeployqt"
+    fi
+    if [ -z "$_qtdeployqt" ] && [ -n "${QMAKE_BIN:-}" ] && [ -x "$(dirname "$QMAKE_BIN")/qtdeployqt" ]; then
+        _qtdeployqt="$(dirname "$QMAKE_BIN")/qtdeployqt"
+    fi
+    if [ -z "$_qtdeployqt" ] && command -v qtdeployqt >/dev/null 2>&1; then
+        _qtdeployqt=$(command -v qtdeployqt)
+    fi
+    if [ -n "$_qtdeployqt" ] && [ -x "$_qtdeployqt" ]; then
+        echo "Deploying Qt libraries with $_qtdeployqt"
+        if "$_qtdeployqt" "$TOP/bin/$APP_NAME" -verbose=1; then
+            return 0
+        fi
+        echo "NOTE: $_qtdeployqt failed; falling back to the built-in deployer" >&2
+    fi
+    qtdeploy_fallback
+}
+
+# $ORIGIN is expanded by the loader to the directory of the object
+# being loaded, so these work from any unpack location. Best effort:
+# without patchelf the loader still finds the bundled libraries via
+# the LD_LIBRARY_PATH in codepointer.sh, which is the fallback that
+# makes a tarball packed without patchelf usable at all.
+# fix_runpaths: rewrite RUNPATHs to $ORIGIN-relative paths (see below).
+fix_runpaths() {
+    if command -v patchelf >/dev/null 2>&1; then
+        mkdir -p "$TOP/lib" "$TOP/lib/qt6/plugins"
+        patchelf --set-rpath '$ORIGIN/../lib' "$TOP/bin/$APP_NAME"
+        find "$TOP/lib" -maxdepth 1 -type f -name '*.so*' \
+            -exec patchelf --set-rpath '$ORIGIN' {} +
+        # A plugin's RUNPATH has to climb from its own directory back to
+        # lib/: one level per path component below lib/ (platforms/ is
+        # three below, a plugin sitting in plugins/ itself is two).
+        # Counting, rather than the fixed ../../.. this used to use,
+        # keeps plugins outside a category directory from pointing one
+        # level too far up.
+        find "$TOP/lib/qt6/plugins" -type f -name '*.so' > "$WORK/plugin-list"
+        while IFS= read -r PLUGIN; do
+            PLUGIN_DIR=$(dirname "$PLUGIN")
+            REL_DIR=${PLUGIN_DIR#"$TOP/lib"}
+            REL_DIR=${REL_DIR#/}
+            _rpath='$ORIGIN'
+            _rest=$REL_DIR
+            while [ -n "$_rest" ]; do
+                _rpath="$_rpath/.."
+                case "$_rest" in
+                    */*) _rest=${_rest#*/} ;;
+                    *) break ;;
+                esac
+            done
+            patchelf --set-rpath "$_rpath" "$PLUGIN"
+        done < "$WORK/plugin-list"
+    else
+        echo "NOTE: patchelf not found; bundled libraries are found via the" >&2
+        echo "      LD_LIBRARY_PATH in codepointer.sh instead of RUNPATHs." >&2
+        echo "      Install patchelf (e.g. pkg install patchelf) to also make" >&2
+        echo "      a direct bin/$APP_NAME invocation work." >&2
+    fi
 }
 
 # Where the staged tree lives. Removed on exit, successful or not.
@@ -214,251 +477,32 @@ macos)
     chmod +x "$TOP/codepointer.sh"
 
     # --- qtdeploy ------------------------------------------------------
+    # qmake lookup, in order: $QMAKE, $QTDIR/bin/qmake, then qmake6 or
+    # qmake on PATH (qmake6 first: plain qmake is Qt5 on some distros,
+    # and the paths queried below must be Qt6's).
     QMAKE_BIN=${QMAKE:-}
     if [ -z "$QMAKE_BIN" ] && [ -n "${QTDIR:-}" ] && [ -x "${QTDIR:-}/bin/qmake" ]; then
         QMAKE_BIN="${QTDIR:-}/bin/qmake"
     fi
-    if [ -z "$QMAKE_BIN" ] && command -v qmake6 >/dev/null 2>&1; then
-        QMAKE_BIN=$(command -v qmake6)
-    fi
-    if [ -z "$QMAKE_BIN" ] && command -v qmake >/dev/null 2>&1; then
-        QMAKE_BIN=$(command -v qmake)
+    if [ -z "$QMAKE_BIN" ]; then
+        QMAKE_BIN=$(command -v qmake6 || command -v qmake || true)
     fi
 
     if [ -z "$QMAKE_BIN" ]; then
         echo "NOTE: no qmake found; Qt libraries/plugins were not bundled," >&2
         echo "      so the tarball needs a system Qt on the target machine." >&2
-    else
-        QT_LIBS_DIR=$("$QMAKE_BIN" -query QT_INSTALL_LIBS)
-        QT_PLUGINS_SRC=$("$QMAKE_BIN" -query QT_INSTALL_PLUGINS)
-        QT_PREFIX_DIR=$("$QMAKE_BIN" -query QT_INSTALL_PREFIX)
-        echo "Bundling Qt libraries from ${QT_LIBS_DIR}"
-
-        QT_PLUGINS="$TOP/lib/qt6/plugins"
-        mkdir -p "$TOP/lib" "$QT_PLUGINS"
-        if [ -d "$QT_PLUGINS_SRC" ]; then
-            cp -R -P "$QT_PLUGINS_SRC/." "$QT_PLUGINS/"
-            # Plain -R -P, not -a: on BSDs -a/-p also preserves file
-            # flags, ACLs and ownership, and base libraries carry the
-            # schg flag (e.g. /lib/libcrypt.so.5) - an schg copy cannot
-            # be opened for writing, chmodded or removed, even by its
-            # owner. patchelf rewrites these copies in place below, so
-            # they also need owner-write permission (cp keeps the
-            # source mode masked by umask, e.g. 444 -> 444).
-            chmod -R u+w "$QT_PLUGINS"
-        fi
-
-        # Breadth-first over the executable, every plugin and every
-        # library copied so far: a copied library brings its own
-        # dependencies, which are not visible from the executable alone.
-        # POSIX sh has no arrays, so the queue is a file and LINE is the
-        # read index into it; a library is queued when it is copied.
-        #
-        # ldd runs with the not-yet-bundled Qt lib directory (and the
-        # already-bundled lib/) on LD_LIBRARY_PATH. Without it, a plugin
-        # copied out of the Qt tree resolves its libraries through the
-        # RUNPATH it was installed with ($ORIGIN/../../lib pointing into
-        # the Qt tree it just left), so on a loader without the Qt prefix
-        # in its default search path - Linux with an aqtinstall Qt -
-        # every library only a plugin needs would report "not found"
-        # and never be copied. FreeBSD did not notice: its ld.so finds
-        # /usr/local/lib by default.
-        #
-        # A dependency that is still unresolved after that is fatal for
-        # the executable, for a bundled library and for a platform
-        # plugin - the app cannot start without them. For any other
-        # plugin it is not: a full Qt installation ships plugins whose
-        # client libraries exist nowhere on the packing machine (the
-        # Oracle/MySQL SQL drivers), and the app never loads those. Such
-        # a plugin cannot load anywhere either, so it is dropped from
-        # the tarball with a warning instead of failing the whole pack.
-        DEPLOY_WORK="$WORK/qtdeploy"
-        mkdir -p "$DEPLOY_WORK"
-        QUEUE="$DEPLOY_WORK/queue"
-        DONE="$DEPLOY_WORK/done"
-        MISSING="$DEPLOY_WORK/missing"
-        DROPPED="$DEPLOY_WORK/dropped"
-        printf '%s\n' "$TOP/bin/$APP_NAME" > "$QUEUE"
-        find "$QT_PLUGINS" -name '*.so' >> "$QUEUE"
-        : > "$DONE"
-        : > "$MISSING"
-        : > "$DROPPED"
-        DEPLOY_LD_LIBRARY_PATH="$TOP/lib:$QT_LIBS_DIR"
-        if [ -n "${QT_PREFIX_DIR:-}" ]; then
-            DEPLOY_LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH:$QT_PREFIX_DIR/lib"
-        fi
-        if [ -n "${LD_LIBRARY_PATH:-}" ]; then
-            DEPLOY_LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH:$LD_LIBRARY_PATH"
-        fi
-        LINE=0
-        while [ "$LINE" -lt "$(wc -l < "$QUEUE" | tr -d ' ')" ]; do
-            LINE=$((LINE + 1))
-            CURRENT=$(sed -n "${LINE}p" "$QUEUE")
-            [ -n "$CURRENT" ] || continue
-            grep -qxF "$CURRENT" "$DONE" && continue
-            printf '%s\n' "$CURRENT" >> "$DONE"
-            case "$CURRENT" in
-                "$TOP"/lib/qt6/plugins/platforms/*) REQUIRED=yes ;;
-                "$TOP"/lib/qt6/plugins/*)           REQUIRED=no ;;
-                *)                                   REQUIRED=yes ;;
-            esac
-            LD_LIBRARY_PATH="$DEPLOY_LD_LIBRARY_PATH" \
-                ldd "$CURRENT" > "$DEPLOY_WORK/ldd.out" 2>/dev/null || true
-            while IFS= read -r ENTRY; do
-                case "$ENTRY" in
-                    *" => not found"*)
-                        if [ "$REQUIRED" = "yes" ]; then
-                            printf '%s\n' "unresolved dependency: $ENTRY (needed by $CURRENT)" >> "$MISSING"
-                        else
-                            printf '%s\n' "$CURRENT" >> "$DROPPED"
-                            printf '%s\n' "NOTE: dropping plugin with unresolved dependency: $ENTRY (needed by $CURRENT)" >&2
-                        fi
-                        ;;
-                    *" => "*)
-                        DEP=${ENTRY#* => }
-                        DEP=${DEP%% *}
-                        case $(basename "$DEP") in
-                            # Base-system libraries that must never be
-                            # bundled: the tarball is only portable while
-                            # it still uses the target's loader and C/C++
-                            # runtime. This covers the ones that live in
-                            # the same directory as a system Qt
-                            # (/usr/lib/<triplet> on multiarch Linux) and,
-                            # on the BSDs, the loader and C++ runtime in
-                            # /lib (libc++.so.*, libc++abi.so.*,
-                            # libthr.so.*). The C++ runtime staying the
-                            # target's is safe now that CI builds on
-                            # FreeBSD 15: objects are built with the
-                            # headers matching the target runtime, unlike
-                            # the 14-built tarball that died on 15 over
-                            # libc++'s removed __hash_memory symbol.
-                            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
-                            libthr.so.*|librt.so.*|libresolv.so.*|libanl.so.*|\
-                            libnss_*|libutil.so.*|libgcc_s.so.*|\
-                            libstdc++.so.*|libc++.so.*|libc++abi.so.*|\
-                            libunwind.so.*|ld-linux*|ld-*.so.*)
-                                ;;
-                            *)
-                                DEST=""
-                                case "$DEP" in
-                                    "$QT_LIBS_DIR"/*|"$QT_PREFIX_DIR"/lib/*)
-                                        DEST="$TOP/lib/$(basename "$DEP")"
-                                        ;;
-                                esac
-                                if [ -z "$DEST" ] && [ -n "${IS_BSD:-}" ]; then
-                                    # BSDs: bundle base-system libraries
-                                    # a bundled library needs too, filed
-                                    # under the name the loader asked for
-                                    # (the DT_NEEDED in the ldd line), not
-                                    # the basename of wherever it resolved.
-                                    # QtNetwork and Qt's TLS backend link
-                                    # FreeBSD base OpenSSL, whose soname
-                                    # moved between releases
-                                    # (libcrypto.so.30/libssl.so.30 on 14,
-                                    # libcrypto.so.3/libssl.so.3 on 15+) -
-                                    # expecting the target to provide the
-                                    # same base soname breaks the tarball
-                                    # across releases. Filing by DT_NEEDED
-                                    # name needs no hardcoded path or
-                                    # version and keeps the ssl/crypto pair
-                                    # together in lib/. Linux keeps the
-                                    # old behaviour above: system
-                                    # libraries stay the target's.
-                                    NEEDED=$(printf '%s' "$ENTRY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=>.*//')
-                                    DEST="$TOP/lib/$NEEDED"
-                                fi
-                                if [ -n "$DEST" ] && [ ! -e "$DEST" ]; then
-                                    # Plain cp, not cp -p: on BSDs -p also
-                                    # preserves file flags, and base
-                                    # libraries in /lib carry schg (e.g.
-                                    # libcrypt.so.5) - patchelf below
-                                    # cannot open an schg copy for writing
-                                    # ("Operation not permitted"), and
-                                    # neither can chmod or rm clear it.
-                                    # Plain cp inherits no flags, ownership
-                                    # or ACLs; the mode it keeps (source
-                                    # masked by umask) can still be
-                                    # read-only (444 in /lib), hence the
-                                    # chmod for patchelf's in-place rewrite.
-                                    cp "$DEP" "$DEST"
-                                    chmod u+w "$DEST"
-                                    printf '%s\n' "$DEP" >> "$QUEUE"
-                                fi
-                                ;;
-                        esac
-                        ;;
-                esac
-            done < "$DEPLOY_WORK/ldd.out"
-        done
-        if [ -s "$MISSING" ]; then
-            cat "$MISSING" >&2
-            exit 1
-        fi
-        # Drop the optional plugins collected above (deduplicated; a
-        # plugin can report several missing libraries). See the comment
-        # on REQUIRED in the loop.
-        if [ -s "$DROPPED" ]; then
-            sort -u "$DROPPED" > "$DROPPED.uniq"
-            while IFS= read -r PLUGIN; do
-                echo "Dropping $PLUGIN (unresolved optional dependencies, see above)" >&2
-                rm -f "$PLUGIN"
-            done < "$DROPPED.uniq"
-        fi
-        find "$TOP/lib" -maxdepth 1 -name 'libQt6Core.so*' | grep -q . || {
-            echo "libQt6Core was not bundled into $TOP/lib" >&2
-            echo "  qmake used: $QMAKE_BIN (QT_INSTALL_LIBS=$QT_LIBS_DIR)." >&2
-            echo "  Point QTDIR/QMAKE at the Qt the binary was built against." >&2
-            exit 1
-        }
-
-        printf '%s\n' '[Paths]' 'Prefix = ..' 'Libraries = lib' \
-            'Plugins = lib/qt6/plugins' > "$TOP/bin/qt.conf"
+        exit 1
     fi
 
-    # $ORIGIN is expanded by the loader to the directory of the object
-    # being loaded, so these work from any unpack location. Best effort:
-    # without patchelf the loader still finds the bundled libraries via
-    # the LD_LIBRARY_PATH in codepointer.sh, which is the fallback that
-    # makes a tarball packed without patchelf usable at all.
-    if command -v patchelf >/dev/null 2>&1; then
-        # Created unconditionally so the finds below have directories to
-        # walk even when no qmake was found to populate them.
-        mkdir -p "$TOP/lib" "$TOP/lib/qt6/plugins"
-        patchelf --set-rpath '$ORIGIN/../lib' "$TOP/bin/$APP_NAME"
-        find "$TOP/lib" -maxdepth 1 -type f -name '*.so*' \
-            -exec patchelf --set-rpath '$ORIGIN' {} +
-        # A plugin's RUNPATH has to climb from its own directory back to
-        # lib/: one level per path component below lib/ (platforms/ is
-        # three below, a plugin sitting in plugins/ itself is two).
-        # Counting, rather than the fixed ../../.. this used to use,
-        # keeps plugins outside a category directory from pointing one
-        # level too far up.
-        find "$TOP/lib/qt6/plugins" -type f -name '*.so' > "$WORK/plugin-list"
-        while IFS= read -r PLUGIN; do
-            PLUGIN_DIR=$(dirname "$PLUGIN")
-            REL_DIR=${PLUGIN_DIR#"$TOP/lib"}
-            REL_DIR=${REL_DIR#/}
-            _rpath='$ORIGIN'
-            _rest=$REL_DIR
-            while [ -n "$_rest" ]; do
-                _rpath="$_rpath/.."
-                case "$_rest" in
-                    */*) _rest=${_rest#*/} ;;
-                    *) break ;;
-                esac
-            done
-            patchelf --set-rpath "$_rpath" "$PLUGIN"
-        done < "$WORK/plugin-list"
-    else
-        echo "NOTE: patchelf not found; bundled libraries are found via the" >&2
-        echo "      LD_LIBRARY_PATH in codepointer.sh instead of RUNPATHs." >&2
-        echo "      Install patchelf (e.g. pkg install patchelf) to also make" >&2
-        echo "      a direct bin/$APP_NAME invocation work." >&2
-    fi
+    qtdeploy
 
-    # Checked with the bundled lib/ on the search path, so this tests
-    # what the launcher sets up even when patchelf was not available to
-    # rewrite the RUNPATHs above.
+    fix_runpaths
+
+    # Final sanity check: with the bundled lib/ on the search path
+    # (what codepointer.sh sets up at launch), the staged binary must
+    # resolve every library. Fail the pack here rather than shipping
+    # a tarball that dies on the user's machine - this catches deps
+    # the BFS missed (dlopen'd libraries, patchelf-less RUNPATHs).
     if LD_LIBRARY_PATH="$TOP/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         ldd "$TOP/bin/$APP_NAME" 2>/dev/null | grep -q 'not found'; then
         echo "bundled binary still has unresolved dependencies:" >&2
@@ -469,14 +513,16 @@ macos)
     ;;
 esac
 
-# Tar up the staged tree (top-level dir is codepointer-<version>). The
-# archive path is made absolute first: `tar -C` changes directory for the
-# files it reads, and a relative -f would then land in the staging dir.
-case "$ARCHIVE" in
-    /*) ;;
-    *) ARCHIVE="$(pwd)/$ARCHIVE" ;;
-esac
+# Create the archive from the staging root, so the tarball's top-level
+# directory is codepointer-<version>/. The archive path is made absolute
+# first: `tar -C` changes directory for the files it reads, and a
+# relative -f would then land in the staging dir instead of $ARCHIVE.
+# realpath on the directory (created first - BSD realpath requires
+# existing components and the tarball does not exist yet) plus the
+# basename; plain `realpath "$ARCHIVE"` fails on BSD for the
+# not-yet-created archive, and GNU's -m flag does not exist there.
 mkdir -p "$(dirname "$ARCHIVE")"
+ARCHIVE="$(realpath "$(dirname "$ARCHIVE")")/$(basename "$ARCHIVE")"
 tar -czf "$ARCHIVE" -C "$STAGE_ROOT" "$TOP_NAME"
 
 echo "Created $ARCHIVE"
