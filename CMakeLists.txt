@@ -1,6 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
 project (codepointer)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    # forkpty() in KodoTerm (PtyProcess_unix.cpp) is in libutil on
+    # FreeBSD. Append -lutil to each link type unless already present
+    # (build-tarball.sh and freebsd.yml used to pass it via
+    # -DCMAKE_*_LINKER_FLAGS; it lives here now).
+    foreach(_link_flag_var CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+        if(NOT "${${_link_flag_var}}" MATCHES "(^| )-lutil( |$)")
+            set(${_link_flag_var} "${${_link_flag_var}} -lutil")
+        endif()
+    endforeach()
+    unset(_link_flag_var)
+endif()
+
 option(CODEPOINTER_BUNDLE_ICON_THEME "Should build use the icon theme, usually on" ON)
 set(BUILD_VERSION "DEV" CACHE STRING "Build version (DEV, CE, OFFICIAL)")
 set_property(CACHE BUILD_VERSION PROPERTY STRINGS DEV CE OFFICIAL)
@@ -154,7 +167,7 @@ else()
     CPMAddPackage("gh:dridk/QJsonModel#ee005a26089fe5ab32a73abb9bca89ff758af302")
     CPMAddPackage("gh:alex-spataru/QSimpleUpdater#c5c136c0f79ca6423b0914a2676ae3d0e3811c5b")
     CPMAddPackage("gh:Dax89/QHexView#8893881350ea1d0bb0deafb7ae4a700e8de6683f")
-    CPMAddPackage("gh:diegoiast/lsp-framework#35a0d8080cfbc85a18021f932146500198e061c4")
+    CPMAddPackage("gh:leon-bckl/lsp-framework#a4389dda08c8151446826b3c23e38f7e7d1407cc")
     CPMAddPackage("gh:JulienMaille/WinUI3Style#1b4d4bb310d33a32edef77683d1329cc101dc8e5")
     if (CODEPOINTER_BUNDLE_ICON_THEME)
         download_breeze_icons(6.4.0)
