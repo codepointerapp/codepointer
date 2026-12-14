@@ -291,6 +291,7 @@ auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
         t.tooltip =
             "cmake -S \"${source_directory}\" -B \"${build_directory}\" -DCMAKE_BUILD_TYPE=Debug";
         t.commands.insert(PLATFORM_LINUX, cmakeConfigureDebug);
+        t.commands.insert(PLATFORM_FREEBSD, cmakeConfigureDebug);
         t.commands.insert(PLATFORM_WINDOWS, cmakeConfigureDebug);
         t.runDirectory = "${source_directory}";
         t.isBuild = true;
@@ -304,6 +305,7 @@ auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
         t.tooltip =
             "cmake -S \"${source_directory}\" -B \"${build_directory}\" -DCMAKE_BUILD_TYPE=Release";
         t.commands.insert(PLATFORM_LINUX, cmakeConfigureRelease);
+        t.commands.insert(PLATFORM_FREEBSD, cmakeConfigureRelease);
         t.commands.insert(PLATFORM_WINDOWS, cmakeConfigureRelease);
         t.runDirectory = "${source_directory}";
         t.isBuild = true;
@@ -318,6 +320,7 @@ auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
         auto t = TaskInfo();
         t.name = "CMake Build (parallel)";
         t.commands.insert(PLATFORM_LINUX, {cmakeBuildParallel});
+        t.commands.insert(PLATFORM_FREEBSD, {cmakeBuildParallel});
         t.commands.insert(PLATFORM_WINDOWS, {cmakeBuildParallel});
         t.runDirectory = "${source_directory}";
         t.isBuild = true;
@@ -327,6 +330,7 @@ auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
         auto t = TaskInfo();
         t.name = "CMake Build (single thread)";
         t.commands.insert(PLATFORM_LINUX, {cmakeBuildSingle});
+        t.commands.insert(PLATFORM_FREEBSD, {cmakeBuildSingle});
         t.commands.insert(PLATFORM_WINDOWS, {cmakeBuildSingle});
         t.runDirectory = "${source_directory}";
         t.isBuild = true;
@@ -367,6 +371,7 @@ auto ProjectBuildConfig::tryGuessFromCargo(const QString &fileName)
         t.name = "cargo build";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {cargoBuild, cargoListPackages});
+        t.commands.insert(PLATFORM_FREEBSD, {cargoBuild, cargoListPackages});
         t.commands.insert(PLATFORM_WINDOWS, {cargoBuild, cargoListPackages});
         t.isBuild = true;
         value->tasksInfo.push_back(t);
@@ -376,6 +381,7 @@ auto ProjectBuildConfig::tryGuessFromCargo(const QString &fileName)
         t.name = "cargo build (release)";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {cargoBuildRelease, cargoListPackages});
+        t.commands.insert(PLATFORM_FREEBSD, {cargoBuildRelease, cargoListPackages});
         t.commands.insert(PLATFORM_WINDOWS, {cargoBuildRelease, cargoListPackages});
         t.isBuild = true;
         value->tasksInfo.push_back(t);
@@ -385,6 +391,7 @@ auto ProjectBuildConfig::tryGuessFromCargo(const QString &fileName)
         t.name = cargoClean;
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {cargoClean});
+        t.commands.insert(PLATFORM_FREEBSD, {cargoClean});
         t.commands.insert(PLATFORM_WINDOWS, {cargoClean});
         value->tasksInfo.push_back(t);
     }
@@ -393,6 +400,7 @@ auto ProjectBuildConfig::tryGuessFromCargo(const QString &fileName)
         t.name = "cargo update";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {cargoUpdate});
+        t.commands.insert(PLATFORM_FREEBSD, {cargoUpdate});
         t.commands.insert(PLATFORM_WINDOWS, {cargoUpdate});
         value->tasksInfo.push_back(t);
     }
@@ -427,6 +435,7 @@ auto ProjectBuildConfig::tryGuessFromGo(const QString &fileName)
         t.name = "go build";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {goBuild});
+        t.commands.insert(PLATFORM_FREEBSD, {goBuild});
         t.commands.insert(PLATFORM_WINDOWS, {goBuild});
         value->tasksInfo.push_back(t);
     }
@@ -435,6 +444,7 @@ auto ProjectBuildConfig::tryGuessFromGo(const QString &fileName)
         t.name = "go fix";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {goFix});
+        t.commands.insert(PLATFORM_FREEBSD, {goFix});
         t.commands.insert(PLATFORM_WINDOWS, {goFix});
         value->tasksInfo.push_back(t);
     }
@@ -469,6 +479,7 @@ ProjectBuildConfig::tryGuessFromMeson(const QString &mesonBuildFile) {
         t.name = "meson setup";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {mesonSetup});
+        t.commands.insert(PLATFORM_FREEBSD, {mesonSetup});
         t.commands.insert(PLATFORM_WINDOWS, {mesonSetup});
         t.isBuild = true;
         value->tasksInfo.push_back(t);
@@ -478,6 +489,7 @@ ProjectBuildConfig::tryGuessFromMeson(const QString &mesonBuildFile) {
         t.name = "meson build";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {mesonBuild});
+        t.commands.insert(PLATFORM_FREEBSD, {mesonBuild});
         t.commands.insert(PLATFORM_WINDOWS, {mesonBuild});
         t.isBuild = true;
         value->tasksInfo.push_back(t);
@@ -487,6 +499,7 @@ ProjectBuildConfig::tryGuessFromMeson(const QString &mesonBuildFile) {
         t.name = "meson tests";
         t.runDirectory = "${source_directory}";
         t.commands.insert(PLATFORM_LINUX, {mesonTest});
+        t.commands.insert(PLATFORM_FREEBSD, {mesonTest});
         t.commands.insert(PLATFORM_WINDOWS, {mesonTest});
         value->tasksInfo.push_back(t);
     }
