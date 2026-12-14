@@ -1,0 +1,180 @@
+name: Build FreeBSD packages
+
+# FreeBSD build, kept in its own workflow rather than in build.yml's matrix
+# because almost nothing is shared with the native builds there:
+#
+#   * GitHub has no FreeBSD runner, so this runs inside a QEMU FreeBSD VM
+#     (vmactions/freebsd-vm) on a regular Ubuntu host runner. The
+#     install-qt-action / get-cmake steps of build.yml do not work in a VM.
+#   * Inside the VM, Qt comes from FreeBSD's own packages (qt6-base/qt6-svg)
+#     - aqtinstall has no FreeBSD binaries. The Qt version is therefore
+#     whatever FreeBSD ships, not the pinned version build.yml uses. The
+#     needed Qt libraries and plugins are then copied into the tarball by
+#     package-tarball.sh (shared with build-tarball.sh, which also packs
+#     Linux/macOS builds), so it runs on a FreeBSD 15+ machine that has
+#     no Qt installed. The C loader/runtime libraries still come from
+#     the host, but OpenSSL and libc++ are bundled: their sonames and
+#     libc++'s internal symbols move between releases (libcrypto.so.30
+#     on 14 vs .so.3 on 15; std::__1::__hash_memory removed in libc++
+#     19, present again in 21) - the kind of breakage that ended the
+#     14 builds and that a build/run point-release mismatch on 15
+#     would otherwise still trip over.
+#   * Scripts inside the VM run under FreeBSD's sh, not bash.
+#
+# On a tag push the last step attaches the tarball to the same draft release
+# build.yml creates. The two workflows run in parallel, so either may create
+# that draft first - both tolerate the release already existing.
+#
+# The version job below duplicates build.yml's on purpose (workflows cannot
+# share a job without a reusable-workflow refactor). Keep the two in sync.
+
+on:
+  push:
+    branches:
+      - main
+      - github-actions
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  APP_NAME: codepointer
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Compute version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.set-version.outputs.version }}
+      mac_version: ${{ steps.set-version.outputs.mac_version }}
+    steps:
+      - name: Set version tag or commit SHA
+        id: set-version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF##refs/tags/}"
+          else
+            tag="${GITHUB_SHA::7}"
+          fi
+          echo "version=${tag}" >> $GITHUB_OUTPUT
+          # See build.yml: empty unless this is a tag, so that branch builds
+          # fall back to the version in src/main.cpp.
+          mac_version=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            mac_version="${tag#v}"
+          fi
+          echo "mac_version=${mac_version}" >> $GITHUB_OUTPUT
+
+  build-freebsd:
+    name: Build FreeBSD (${{ matrix.asset_arch }})
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            asset_arch: x86_64
+          # aarch64 is commented out for now: vmactions runs that VM
+          # QEMU-emulated on the x86_64 host runner, which makes this C++
+          # build very slow. Uncomment these two lines to re-enable it:
+          # - arch: aarch64
+          #   asset_arch: aarch64
+    env:
+      APP_NAME: codepointer
+      VERSION: ${{ needs.version.outputs.version }}
+      MAC_VERSION: ${{ needs.version.outputs.mac_version }}
+      ASSET_ARCH: ${{ matrix.asset_arch }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          arch: ${{ matrix.arch }}
+          # Newest 15.x (15.1 at the time of writing; "15" floats to
+          # newer point releases). Built on 15 rather than 14: 14.4
+          # reaches EoL end of 2026 and 14.5 in mid-2027, and a
+          # 14-built tarball already broke on 15 over libc++'s removed
+          # __hash_memory internal symbol - so the tarball now targets
+          # FreeBSD 15+ only.
+          release: "15"
+          mem: 8192
+          sync: rsync
+          envs: 'APP_NAME VERSION MAC_VERSION ASSET_ARCH'
+          # Snapshot the VM after prepare below and restore that
+          # image on later runs, skipping the pkg install entirely -
+          # the Qt6 packages are most of the VM setup time. The cache
+          # key covers the prepare text, so changing the package list
+          # rebuilds the image automatically.
+          cache-after-prepare: true
+
+          # patchelf rewrites RUNPATHs to $ORIGIN/... in package-tarball.sh.
+          # qt6-wayland provides the Wayland platform plugin and
+          # qt6-imageformats the jpeg/png/webp/... imageformat plugins,
+          # which live in separate packages on FreeBSD. qt6-tools is the
+          # same story for UiTools (QUiLoader, used by the .ui preview in
+          # textpreview.cpp): find_package(Qt6 ... UiTools) fails without
+          # its Qt6UiToolsConfig.cmake, even though qt6-base is installed.
+          prepare: |
+            pkg update
+            pkg install -y cmake ninja git pkgconf patchelf qt6-base qt6-svg qt6-wayland qt6-imageformats qt6-tools
+          run: |
+            set -eu
+            echo "FreeBSD $(freebsd-version) $(uname -m)"
+            case "$(uname -m)" in
+              amd64) VM_ARCH=x86_64 ;;
+              arm64) VM_ARCH=aarch64 ;;
+              *) VM_ARCH=$(uname -m) ;;
+            esac
+            if [ "$VM_ARCH" != "$ASSET_ARCH" ]; then
+              echo "VM arch $VM_ARCH does not match matrix arch $ASSET_ARCH" >&2
+              exit 1
+            fi
+
+            cmake -B build/freebsd -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_VERSION=OFFICIAL \
+              -DCODEPOINTER_VERSION="$MAC_VERSION"
+
+            cmake --build build/freebsd --parallel --verbose
+            PREFIX_DIR="build/freebsd-install"
+            cmake --install build/freebsd --prefix "$PREFIX_DIR"
+            ARCHIVE="${APP_NAME}-${VERSION}-freebsd15-${ASSET_ARCH}.tar.gz"
+            sh ./package-tarball.sh "$PREFIX_DIR" "$VERSION" "$ARCHIVE"
+            ls -lh "$ARCHIVE"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd15-${{ matrix.asset_arch }}.tar.gz
+          path: ${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd15-${{ matrix.asset_arch }}.tar.gz
+          if-no-files-found: error
+
+      - name: Upload tarball to release (tags)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          FILE="${{ env.APP_NAME }}-${{ needs.version.outputs.version }}-freebsd15-${{ matrix.asset_arch }}.tar.gz"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --generate-notes --draft || true
+          # Retried because the release may still be propagating when the
+          # other workflow created it; --clobber makes a re-run a replace
+          # rather than a duplicate-asset failure.
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$TAG" "$FILE" --clobber; then
+              exit 0
+            fi
+            echo "release upload attempt $attempt failed, retrying..." >&2
+            sleep 10
+          done
+          exit 1
