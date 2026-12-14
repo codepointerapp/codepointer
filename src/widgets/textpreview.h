@@ -50,6 +50,8 @@ class TextPreview : public QStackedWidget {
     QNetworkAccessManager *m_nam;
 
     QLiteHtmlWidget *markdownPreview = nullptr;
+    QHash<QUrl, QByteArray> m_resourceCache;
+    QSet<QUrl> m_pendingRequests;
     pal::ImageViewer *imagePreview = nullptr;
     QTreeView *treeView = nullptr;
 

@@ -74,23 +74,29 @@ p {
 TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     m_nam = new QNetworkAccessManager(this);
     markdownPreview = new QLiteHtmlWidget(this);
-    markdownPreview->setResourceHandler([this](const QUrl &url) {
-        // create blocking request
-        // TODO implement asynchronous requests in container_qpainter
-        QEventLoop loop;
-        QByteArray data;
-        qDebug() << "Resource requested:" << url;
-        QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
-        connect(reply, &QNetworkReply::finished, this, [&data, &loop, reply] {
-            qDebug() << "Resource finished:" << reply->url() << reply->error();
-            if (reply->error() == QNetworkReply::NoError) {
-                data = reply->readAll();
-            }
-            reply->deleteLater();
-            loop.exit();
-        });
-        loop.exec(QEventLoop::ExcludeUserInputEvents);
-        return data;
+    markdownPreview->setResourceHandler([this](const QUrl &url) -> QByteArray {
+        if (m_resourceCache.contains(url)) {
+            return m_resourceCache.value(url);
+        }
+
+        // 2. Avoid firing duplicate requests for the same URL during a render pass
+        if (!m_pendingRequests.contains(url)) {
+            m_pendingRequests.insert(url);
+            QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
+            connect(reply, &QNetworkReply::finished, this, [this, url, reply]() {
+                m_pendingRequests.remove(url);
+                if (reply->error() == QNetworkReply::NoError) {
+                    m_resourceCache.insert(url, reply->readAll());
+                    // FIXME: find a better way to re-render
+                    markdownPreview->setHtml(markdownPreview->html());
+                } else {
+                    qDebug() << "Resource failed:" << url << reply->errorString();
+                }
+
+                reply->deleteLater();
+            });
+        }
+        return QByteArray();
     });
     // markdownPreview->setOpenExternalLinks(true);
 
