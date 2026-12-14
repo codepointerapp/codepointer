@@ -172,29 +172,37 @@ qtdeploy_fallback() {
                     case $(basename "$DEP") in
                         # Base-system libraries that must never be
                         # bundled: the tarball is only portable while
-                        # it still uses the target's loader and C/C++
+                        # it still uses the target's loader and C
                         # runtime. This covers the ones that live in
                         # the same directory as a system Qt
                         # (/usr/lib/<triplet> on multiarch Linux) and,
-                        # on the BSDs, the loader and C++ runtime in
-                        # /lib (libc++.so.*, libc++abi.so.*,
-                        # libthr.so.*). The C++ runtime staying the
-                        # target's is safe now that CI builds on
-                        # FreeBSD 15: objects are built with the
-                        # headers matching the target runtime, unlike
-                        # the 14-built tarball that died on 15 over
-                        # libc++'s removed __hash_memory symbol.
+                        # on the BSDs, the loader in /lib (libthr.so.*).
+                        # The C++ runtime trio (libc++/libc++abi/
+                        # libunwind) is handled in the * branch below:
+                        # bundled on BSDs, left to the target on Linux.
                         libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|\
                         libthr.so.*|librt.so.*|libresolv.so.*|libanl.so.*|\
                         libnss_*|libutil.so.*|libgcc_s.so.*|\
-                        libstdc++.so.*|libc++.so.*|libc++abi.so.*|\
-                        libunwind.so.*|ld-linux*|ld-*.so.*)
+                        libstdc++.so.*|ld-linux*|ld-*.so.*)
                             ;;
                         *)
                             DEST=""
                             case "$DEP" in
                                 "$QT_LIBS_DIR"/*|"$QT_PREFIX_DIR"/lib/*)
-                                    DEST="$TOP/lib/$(basename "$DEP")"
+                                    case $(basename "$DEP") in
+                                        # C++ runtime: on Linux it stays
+                                        # the target's (as before); on
+                                        # BSDs it is bundled like any
+                                        # other needed library (below).
+                                        libc++.so.*|libc++abi.so.*|libunwind.so.*)
+                                            if [ -n "${IS_BSD:-}" ]; then
+                                                DEST="$TOP/lib/$(basename "$DEP")"
+                                            fi
+                                            ;;
+                                        *)
+                                            DEST="$TOP/lib/$(basename "$DEP")"
+                                            ;;
+                                    esac
                                     ;;
                             esac
                             if [ -z "$DEST" ] && [ -n "${IS_BSD:-}" ]; then
@@ -213,9 +221,21 @@ qtdeploy_fallback() {
                                 # across releases. Filing by DT_NEEDED
                                 # name needs no hardcoded path or
                                 # version and keeps the ssl/crypto pair
-                                # together in lib/. Linux keeps the
-                                # old behaviour above: system
-                                # libraries stay the target's.
+                                # together in lib/. The same applies to
+                                # the C++ runtime: libc++.so.1 (with
+                                # libc++abi/libunwind following through
+                                # the BFS chain) is bundled so the
+                                # bundled Qt libraries and this binary
+                                # see the libc++ they were built against.
+                                # libc++'s internal symbols churn between
+                                # point releases - std::__1::__hash_memory
+                                # is exported by <=18, removed in 19 and
+                                # exported again in 21 - so a build/run
+                                # point-release mismatch (CI VM vs user
+                                # machine) breaks otherwise-identical
+                                # 15.x systems. Linux keeps the old
+                                # behaviour above: system libraries stay
+                                # the target's.
                                 NEEDED=$(printf '%s' "$ENTRY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=>.*//')
                                 DEST="$TOP/lib/$NEEDED"
                             fi
