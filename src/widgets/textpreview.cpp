@@ -8,11 +8,13 @@
 
 #include <QAbstractItemModel>
 #include <QBuffer>
+#include <QEventLoop>
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QJsonModel.hpp>
 #include <QLabel>
+#include <QNetworkReply>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
@@ -22,9 +24,15 @@
 #include <QUiLoader>
 #include <QVBoxLayout>
 #include <QVector>
+
 #include <cmark.h>
 #include <pal/image-viewer.h>
 #include <qlitehtmlwidget.h>
+
+#include "GlobalCommands.hpp"
+#include "pluginmanager.h"
+#include "textpreview.h"
+#include "xmltreemodel.h"
 
 auto css_style = R"CSS(
 /* Primary heading */
@@ -63,18 +71,27 @@ p {
 }
 )CSS";
 
-// This is a C++11 function definition, with trailing return value.
-// lets open this in qtcreator and debug. Not cool.
-auto static NullHandler(QUrl) -> QByteArray { return {}; }
-
-#include "GlobalCommands.hpp"
-#include "pluginmanager.h"
-#include "textpreview.h"
-#include "xmltreemodel.h"
-
 TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
+    m_nam = new QNetworkAccessManager(this);
     markdownPreview = new QLiteHtmlWidget(this);
-    markdownPreview->setResourceHandler(NullHandler);
+    markdownPreview->setResourceHandler([this](const QUrl &url) {
+        // create blocking request
+        // TODO implement asynchronous requests in container_qpainter
+        QEventLoop loop;
+        QByteArray data;
+        qDebug() << "Resource requested:" << url;
+        QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
+        connect(reply, &QNetworkReply::finished, this, [&data, &loop, reply] {
+            qDebug() << "Resource finished:" << reply->url() << reply->error();
+            if (reply->error() == QNetworkReply::NoError) {
+                data = reply->readAll();
+            }
+            reply->deleteLater();
+            loop.exit();
+        });
+        loop.exec(QEventLoop::ExcludeUserInputEvents);
+        return data;
+    });
     // markdownPreview->setOpenExternalLinks(true);
 
     imagePreview = new pal::ImageViewer(this);
@@ -140,7 +157,7 @@ auto TextPreview::previewText(const QString &filename, const QString &str, Previ
         setCurrentIndex(0);
 
         // FIXME: we need to set the source of the document, to find images
-        // markdownPreview->setSource(filename, QTextDocument::MarkdownResource);
+        markdownPreview->setUrl(QUrl::fromLocalFile(filename));
 
         auto s = str.toStdString();
         auto markHtml =
