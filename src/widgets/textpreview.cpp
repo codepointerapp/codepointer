@@ -30,46 +30,10 @@
 #include <qlitehtmlwidget.h>
 
 #include "GlobalCommands.hpp"
+#include "github_markdown_css.hpp"
 #include "pluginmanager.h"
 #include "textpreview.h"
 #include "xmltreemodel.h"
-
-auto css_style = R"CSS(
-/* Primary heading */
-h1 {
-  font-size: 2.5em;
-  font-weight: 700;
-  color: #2c3e50;
-  margin-top: 0;
-  margin-bottom: 0.5em;
-  padding-bottom: 0.3em;
-  border-bottom: 2px solid #eaecef;
-}
-
-/* Secondary heading */
-h2 {
-  font-size: 2em;
-  font-weight: 600;
-  color: #34495e;
-  margin-top: 1.5em;
-  margin-bottom: 0.5em;
-  padding-bottom: 0.3em;
-  border-bottom: 1px solid #eaecef;
-}
-
-/* Tertiary heading */
-h3 {
-  font-size: 1.5em;
-  font-weight: 600;
-  color: #34495e;
-  margin-top: 1.5em;
-  margin-bottom: 0.5em;
-}
-p {
-  line-height: 1.6;
-  color: #34495e;
-}
-)CSS";
 
 TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     m_nam = new QNetworkAccessManager(this);
@@ -142,7 +106,6 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     previewLayout->addWidget(uiPreview);
     uiPreviewContainer->setLayout(previewLayout);
 
-    // markdownPreview->setOpenExternalLinks(true);
     imagePreview->zoomOriginal();
     treeView->setEditTriggers(QAbstractItemView::EditTrigger::NoEditTriggers);
 
@@ -151,6 +114,8 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     addWidget(treeView);
     addWidget(uiPreviewContainer);
 }
+
+#include <QFile>
 
 auto TextPreview::previewText(const QString &filename, const QString &str, PreviewType type)
     -> void {
@@ -161,15 +126,13 @@ auto TextPreview::previewText(const QString &filename, const QString &str, Previ
         auto scrollBar = markdownPreview->verticalScrollBar();
         auto scrollPosition = scrollBar->value();
         setCurrentIndex(0);
-
-        // FIXME: we need to set the source of the document, to find images
         markdownPreview->setUrl(QUrl::fromLocalFile(filename));
 
         auto s = str.toStdString();
         auto markHtml =
             cmark_markdown_to_html(s.data(), s.length(), CMARK_OPT_DEFAULT | CMARK_OPT_UNSAFE);
-        auto document = QString("<html><head><style>%1</style></head><body>%2</body></html>")
-                            .arg(css_style, markHtml);
+        auto document = QString("<body><style>%1</style><div class='markdown-body'>%2</div></body>")
+                            .arg(GITHUB_MARKDOWN_CSS_LIGHT, markHtml);
         markdownPreview->setHtml(document);
         free(markHtml);
 
