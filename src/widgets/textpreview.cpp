@@ -25,7 +25,8 @@
 #include <QVBoxLayout>
 #include <QVector>
 
-#include <cmark.h>
+#include <md4c-html.h>
+#include <md4c.h>
 #include <pal/image-viewer.h>
 #include <qlitehtmlwidget.h>
 
@@ -43,7 +44,6 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
             return m_resourceCache.value(url);
         }
 
-        // 2. Avoid firing duplicate requests for the same URL during a render pass
         if (!m_pendingRequests.contains(url)) {
             m_pendingRequests.insert(url);
             QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
@@ -62,7 +62,6 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
         }
         return QByteArray();
     });
-    // markdownPreview->setOpenExternalLinks(true);
 
     imagePreview = new pal::ImageViewer(this);
     treeView = new QTreeView(this);
@@ -115,11 +114,13 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     addWidget(uiPreviewContainer);
 }
 
-#include <QFile>
+auto static htmlCallback(const MD_CHAR *text, MD_SIZE size, void *userdata) -> void {
+    auto html = static_cast<QString *>(userdata);
+    html->append(QString::fromUtf8(text, size));
+}
 
 auto TextPreview::previewText(const QString &filename, const QString &str, PreviewType type)
     -> void {
-
     this->fileName = filename;
     switch (type) {
     case Markdown: {
@@ -129,12 +130,13 @@ auto TextPreview::previewText(const QString &filename, const QString &str, Previ
         markdownPreview->setUrl(QUrl::fromLocalFile(filename));
 
         auto s = str.toStdString();
-        auto markHtml =
-            cmark_markdown_to_html(s.data(), s.length(), CMARK_OPT_DEFAULT | CMARK_OPT_UNSAFE);
+        auto markHtml = QString();
+        auto markdown = str.toUtf8();
+        md_html(markdown.constData(), markdown.size(), htmlCallback, &markHtml, MD_DIALECT_GITHUB,
+                0);
         auto document = QString("<body><style>%1</style><div class='markdown-body'>%2</div></body>")
                             .arg(GITHUB_MARKDOWN_CSS_LIGHT, markHtml);
         markdownPreview->setHtml(document);
-        free(markHtml);
 
         scrollBar->setValue(scrollPosition);
         break;

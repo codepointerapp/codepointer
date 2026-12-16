@@ -165,7 +165,7 @@ if (CODEPOINTER_WORK_OFFLINE)
     add_subdirectory("lib/lsp-framework/")
     add_subdirectory("lib/WinUI3Style/")
     add_subdirectory("lib/qlitehtml/")
-    add_subdirectory("lib/cmark/")
+    add_subdirectory("lib/md4c/")
 else()
     include(cmake/CPM.cmake)
     include(cmake/icons-breeze.cmake)
@@ -180,7 +180,7 @@ else()
     CPMAddPackage("gh:leon-bckl/lsp-framework#a4389dda08c8151446826b3c23e38f7e7d1407cc")
     CPMAddPackage("gh:JulienMaille/WinUI3Style#1b4d4bb310d33a32edef77683d1329cc101dc8e5")
     CPMAddPackage("gh:subsurface/qlitehtml#ed4bb77c8a993a4d664bf470dd6ad1649cd273f1")
-    CPMAddPackage("gh:commonmark/cmark#d56b4bdced7563c7bd596f8f80dd0521eb8ca34a")
+    CPMAddPackage("gh:mity/md4c#f9e5eb232b95b737373ae706648cb75bd259ed1a")
     if (CODEPOINTER_BUNDLE_ICON_THEME)
         download_breeze_icons(6.4.0)
     endif()
@@ -400,7 +400,8 @@ target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent 
     lsp
     winui3style
     qlitehtml
-    cmark
+    md4c
+    md4c-html
 )
 set_target_properties(codepointer PROPERTIES OUTPUT_NAME ${CODEPOINTER_BINARY})
 
