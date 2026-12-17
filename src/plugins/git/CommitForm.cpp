@@ -346,6 +346,11 @@ CommitForm::CommitForm(const QString &dir, GitPlugin *plugin, QWidget *parent)
                                 auto idx = model->index(row, 2);
                                 auto name = QFileInfo(model->data(idx, Qt::DisplayRole).toString())
                                                 .fileName();
+
+                                // Special test for ".gitignore", ".env" or gimilar
+                                if (name.startsWith('.')) {
+                                    name.remove(0, 1);
+                                }
                                 if (name.startsWith(prefix, Qt::CaseInsensitive)) {
                                     items.insert(
                                         CodeEditor::CompletionItem(name, tr("Changed file")));
