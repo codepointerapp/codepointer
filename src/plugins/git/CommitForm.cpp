@@ -565,6 +565,8 @@ void CommitForm::updateGitStatus() {
             model->setEntries(status);
             if (model->rowCount() > 0) {
                 ui->tableView->selectRow(0);
+            } else {
+                diffPreviewEditor->setText("");
             }
         });
 }
@@ -706,6 +708,7 @@ void CommitForm::revertCurrentImpl() {
         git->runGit(args).then(this, [this](const std::tuple<QString, int> &res) {
             auto [output, exitCode] = res;
             ui->gitOutput->setText(output.trimmed());
+            updateGitStatus();
         });
     } else {
         auto fullPath = QDir(repoRoot).filePath(fileName);
@@ -715,8 +718,8 @@ void CommitForm::revertCurrentImpl() {
         } else {
             ui->gitOutput->setText(tr("Failed deleting %1").arg(fileName));
         }
+        updateGitStatus();
     }
-    updateGitStatus();
 }
 
 void CommitForm::revertSelectionImpl() {
@@ -746,9 +749,7 @@ void CommitForm::revertSelectionImpl() {
     git->runGit(args).then(this, [this](const std::tuple<QString, int> &res) {
         auto [output, exitCode] = res;
         ui->gitOutput->setText(output.trimmed());
-        if (exitCode == 0) {
-            updateGitStatus();
-        }
+        updateGitStatus();
     });
 }
 
