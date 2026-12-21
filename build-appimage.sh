@@ -74,7 +74,9 @@ export EXTRA_PLATFORM_PLUGINS="libqwayland.so"
 export EXTRA_QT_MODULES="waylandclient"
 
 # libwayland-client.so.0 is on linuxdeploy's default exclude list, force it in.
-WAYLAND_CLIENT_LIB="$(find /usr/lib -name 'libwayland-client.so.0' 2>/dev/null | head -n1 || true)"
+# Only the x86_64 copy: a plain search of /usr/lib also finds the i386 build
+# (/usr/lib/i386-linux-gnu), which would get bundled into lib32/.
+WAYLAND_CLIENT_LIB="$(find /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib -path '*/i386-linux-gnu/*' -prune -o -name 'libwayland-client.so.0' -print 2>/dev/null | head -n1 || true)"
 
 wget -nc --no-verbose "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
 wget -nc --no-verbose "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
