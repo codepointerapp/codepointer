@@ -963,6 +963,29 @@ void LspPlugin::stopAllServers() {
     }
 }
 
+void LspPlugin::restartServer(const QString &root, const QString &id) {
+    // Forget what this server was sent, so the new one gets didOpen for the open
+    // files again instead of didChange against a server that has never seen them.
+    if (auto manager = getManager()) {
+        for (auto i = 0; i < static_cast<int>(manager->visibleTabs()); ++i) {
+            auto editor = dynamic_cast<qmdiEditor *>(manager->getMdiClient(i));
+            if (editor && editor->mdiClientFileName().startsWith(root + "/")) {
+                syncedContent.forget(editor->mdiClientFileName());
+            }
+        }
+    }
+    {
+        // Destroyed under the lock, like stopAllServers(), for the same reason.
+        auto locker = QMutexLocker(&serversMutex);
+        auto rootServers = servers.find(root);
+        if (rootServers != servers.end()) {
+            rootServers->remove(id);
+        }
+    }
+    // Starts the server again for the open files; the other servers are untouched.
+    syncOpenDocuments();
+}
+
 void LspPlugin::configurationHasBeenModified() { stopAllServers(); }
 
 LspClientImpl *LspPlugin::serverForFile(const QString &fileName) const {
@@ -1039,6 +1062,42 @@ QString LspPlugin::resolveServerBinary(const QString &binary) const {
     auto paths = getConstConfig().getExtraPaths();
     paths.append(QString::fromLocal8Bit(qgetenv("PATH")).split(QDir::listSeparator()));
     return QStandardPaths::findExecutable(binary, paths);
+}
+
+// What to say when a server exits before the handshake. Each line goes to the
+// log and to the debug widget, so the reason is visible without reading code.
+static QStringList describeStartupFailure(const QString &id, const QString &binary,
+                                          const QString &executable, const QString &stderrText) {
+    auto lines = QStringList{};
+    lines << QStringLiteral("%1 exited without completing the handshake").arg(id);
+    lines << QStringLiteral("  binary: %1").arg(executable);
+
+    auto info = QFileInfo(executable);
+    if (!info.exists()) {
+        lines << QStringLiteral("  the file does not exist");
+    } else if (!info.isExecutable()) {
+        lines << QStringLiteral("  the file is not executable");
+    }
+
+    auto const text = stderrText.trimmed();
+    // rustup's shim for a component that is not installed says exactly this.
+    if (text.contains(QStringLiteral("unknown binary"), Qt::CaseInsensitive)) {
+        lines << QStringLiteral("  rustup is a shim for %1, and the component is not installed")
+                     .arg(binary);
+        lines << QStringLiteral("  fix: rustup component add %1").arg(binary);
+    }
+
+    if (text.isEmpty()) {
+        lines << QStringLiteral("  the server wrote nothing to stderr before exiting");
+    } else {
+        lines << QStringLiteral("  last server output:");
+        auto outputLines = text.split(u'\n', Qt::SkipEmptyParts);
+        auto first = outputLines.size() > 5 ? outputLines.size() - 5 : 0;
+        for (auto i = first; i < outputLines.size(); ++i) {
+            lines << QStringLiteral("    %1").arg(outputLines.at(i));
+        }
+    }
+    return lines;
 }
 
 void LspPlugin::ensureServerForFile(const QString &fileName) {
@@ -1147,17 +1206,18 @@ void LspPlugin::startOneServer(const LspServerDefinition &definition, const QStr
         auto watched = std::weak_ptr<LspClientImpl>(servers[root].value(definition.name));
         auto id = definition.name;
         auto binary = definition.binary;
-        QTimer::singleShot(5000, this, [this, watched, id, binary, root]() {
+        QTimer::singleShot(5000, this, [this, watched, id, binary, executable, root]() {
             auto client = watched.lock();
             if (!client || client->isReady()) {
                 return;
             }
             if (!client->isRunning()) {
-                qWarning() << "LspPlugin:" << id << "exited without completing the handshake -"
-                           << binary << "is present but not working (an uninstalled rustup"
-                           << "component leaves a shim behind, for example)";
-                emit traceMessage(
-                    tr("%1 exited during startup - %2 is present but not usable").arg(id, binary));
+                auto const lines = describeStartupFailure(
+                    id, binary, executable, QString::fromStdString(client->recentStderr()));
+                for (auto const &line : lines) {
+                    qWarning().noquote() << "LspPlugin:" << line;
+                    emit traceMessage(line);
+                }
             } else {
                 qDebug() << "LspPlugin:" << id << "still starting after 5s";
             }

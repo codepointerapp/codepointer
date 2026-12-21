@@ -122,6 +122,10 @@ class LspClientImpl {
     const std::string &documentRoot() const { return m_documentRoot; }
     std::string serverName() const;
 
+    /// The last few KB of the server's stderr. Kept after the process exits, so a
+    /// startup failure can say why the server quit.
+    std::string recentStderr() const;
+
     /// What the server advertised in its initialize reply, flattened to
     /// (name, value) pairs for display. Derived by serialising ServerCapabilities
     /// rather than reading known fields, so capabilities we have never heard of
@@ -195,6 +199,8 @@ class LspClientImpl {
     // then blocks in WriteFile on the UI thread and the whole IDE deadlocks. This
     // thread is the drain that keeps that from happening.
     std::thread m_stderrThread;
+    mutable std::mutex m_stderrMutex;
+    std::string m_stderrTail;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_ready{false};
 

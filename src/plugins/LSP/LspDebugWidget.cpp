@@ -6,6 +6,7 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -124,6 +125,28 @@ LspDebugWidget::LspDebugWidget(LspPlugin *plugin, QWidget *parent)
     connect(hoverButton, &QPushButton::clicked, this, &LspDebugWidget::runHover);
     connect(serversTable, &QTableWidget::itemSelectionChanged, this,
             &LspDebugWidget::refreshDetails);
+    connect(serversTable, &QTableWidget::doubleClicked, this, [this](const QModelIndex &index) {
+        auto rootItem = serversTable->item(index.row(), 0);
+        auto serverItem = serversTable->item(index.row(), 1);
+        if (!rootItem || !serverItem) {
+            return;
+        }
+        // Copied out before the dialog: QMessageBox::question runs a nested event
+        // loop, and the refresh timer can rebuild the table during it, which deletes
+        // rootItem and serverItem. Nothing below may touch the items again.
+        auto root = rootItem->data(Qt::UserRole).toString();
+        auto serverId = serverItem->data(Qt::UserRole).toString();
+        auto serverName = serverItem->text();
+        auto rootName = rootItem->text();
+        auto answer =
+            QMessageBox::question(this, tr("Restart LSP server"),
+                                  tr("Restart LSP server %1 for %2?").arg(serverName, rootName),
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer == QMessageBox::Yes) {
+            log(tr("Restarting %1 for %2").arg(serverName, rootName));
+            this->plugin->restartServer(root, serverId);
+        }
+    });
 
     refreshTimer = new QTimer(this);
     refreshTimer->setInterval(1000);

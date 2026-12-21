@@ -125,6 +125,10 @@ class LspPlugin : public IPlugin {
 
     // --- used by the debug panel -------------------------------------------
     QList<LspServerInfo> serverInfos() const;
+
+    /// Stops one server (the one for `id` under project `root`) and starts it again
+    /// for the files that are open. Other servers are left running.
+    void restartServer(const QString &root, const QString &id);
     QList<QPair<QString, int>> documentsFor(const QString &root) const;
     /// Capabilities advertised by one server, as (name, value) pairs.
     QList<QPair<QString, QString>> capabilitiesFor(const QString &root,

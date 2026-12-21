@@ -273,14 +273,31 @@ void LspClientImpl::startServer(const std::string &executable,
     // which the next didChange blocks in WriteFile on the UI thread and the IDE
     // deadlocks. Verified with a hung-process dump: UI thread in Process::Impl::write
     // and clangd simultaneously in its own WriteFile, neither able to proceed.
+    // Runs until the process has exited, not until m_running clears: the reader
+    // thread clears m_running as soon as the server's stdout closes, which can be
+    // before the last stderr lines (usually the reason the server gave for quitting)
+    // have been read.
     m_stderrThread = std::thread([this]() {
-        while (m_running.load()) {
+        constexpr std::size_t kStderrTailBytes = 4096;
+        for (;;) {
             try {
-                if (m_process) {
-                    auto const out = m_process->readAvailableStdErr();
-                    if (!out.empty()) {
-                        trace("[stderr] " + out);
+                if (!m_process) {
+                    break;
+                }
+                // Checked before reading: anything the server wrote before it exited
+                // is then in the pipe for this read, so the final read cannot miss it.
+                auto const exited = !m_process->isRunning();
+                auto const out = m_process->readAvailableStdErr();
+                if (!out.empty()) {
+                    trace("[stderr] " + out);
+                    std::lock_guard<std::mutex> lock(m_stderrMutex);
+                    m_stderrTail += out;
+                    if (m_stderrTail.size() > kStderrTailBytes) {
+                        m_stderrTail.erase(0, m_stderrTail.size() - kStderrTailBytes);
                     }
+                }
+                if (exited) {
+                    break;
                 }
             } catch (const std::exception &) {
                 break; // pipe is gone, the server is on its way out
@@ -288,6 +305,11 @@ void LspClientImpl::startServer(const std::string &executable,
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     });
+}
+
+std::string LspClientImpl::recentStderr() const {
+    std::lock_guard<std::mutex> lock(m_stderrMutex);
+    return m_stderrTail;
 }
 
 void LspClientImpl::stopServer() {
