@@ -15,11 +15,13 @@
 #include <QIcon>
 #include <QStackedWidget>
 
-class QTextBrowser;
 class QLabel;
 class QTreeView;
 class QVBoxLayout;
 class QPushButton;
+class QNetworkAccessManager;
+
+class QLiteHtmlWidget;
 class PluginManager;
 
 namespace pal {
@@ -45,8 +47,11 @@ class TextPreview : public QStackedWidget {
 
   private:
     QString fileName;
+    QNetworkAccessManager *m_nam;
 
-    QTextBrowser *markdownPreview = nullptr;
+    QLiteHtmlWidget *markdownPreview = nullptr;
+    QHash<QUrl, QByteArray> m_resourceCache;
+    QSet<QUrl> m_pendingRequests;
     pal::ImageViewer *imagePreview = nullptr;
     QTreeView *treeView = nullptr;
 

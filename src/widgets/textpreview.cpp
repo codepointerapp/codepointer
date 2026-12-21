@@ -8,11 +8,13 @@
 
 #include <QAbstractItemModel>
 #include <QBuffer>
+#include <QEventLoop>
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHeaderView>
 #include <QJsonModel.hpp>
 #include <QLabel>
+#include <QNetworkReply>
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
@@ -22,15 +24,45 @@
 #include <QUiLoader>
 #include <QVBoxLayout>
 #include <QVector>
+
+#include <md4c-html.h>
+#include <md4c.h>
 #include <pal/image-viewer.h>
+#include <qlitehtmlwidget.h>
 
 #include "GlobalCommands.hpp"
+#include "github_markdown_css.hpp"
 #include "pluginmanager.h"
 #include "textpreview.h"
 #include "xmltreemodel.h"
 
 TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
-    markdownPreview = new QTextBrowser(this);
+    m_nam = new QNetworkAccessManager(this);
+    markdownPreview = new QLiteHtmlWidget(this);
+    markdownPreview->setResourceHandler([this](const QUrl &url) -> QByteArray {
+        if (m_resourceCache.contains(url)) {
+            return m_resourceCache.value(url);
+        }
+
+        if (!m_pendingRequests.contains(url)) {
+            m_pendingRequests.insert(url);
+            QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
+            connect(reply, &QNetworkReply::finished, this, [this, url, reply]() {
+                m_pendingRequests.remove(url);
+                if (reply->error() == QNetworkReply::NoError) {
+                    m_resourceCache.insert(url, reply->readAll());
+                    // FIXME: find a better way to re-render
+                    markdownPreview->setHtml(markdownPreview->html());
+                } else {
+                    qDebug() << "Resource failed:" << url << reply->errorString();
+                }
+
+                reply->deleteLater();
+            });
+        }
+        return QByteArray();
+    });
+
     imagePreview = new pal::ImageViewer(this);
     treeView = new QTreeView(this);
 
@@ -73,7 +105,6 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     previewLayout->addWidget(uiPreview);
     uiPreviewContainer->setLayout(previewLayout);
 
-    markdownPreview->setOpenExternalLinks(true);
     imagePreview->zoomOriginal();
     treeView->setEditTriggers(QAbstractItemView::EditTrigger::NoEditTriggers);
 
@@ -83,17 +114,30 @@ TextPreview::TextPreview(QWidget *p) : QStackedWidget(p) {
     addWidget(uiPreviewContainer);
 }
 
+auto static htmlCallback(const MD_CHAR *text, MD_SIZE size, void *userdata) -> void {
+    auto html = static_cast<QString *>(userdata);
+    html->append(QString::fromUtf8(text, size));
+}
+
 auto TextPreview::previewText(const QString &filename, const QString &str, PreviewType type)
     -> void {
-
     this->fileName = filename;
     switch (type) {
     case Markdown: {
         auto scrollBar = markdownPreview->verticalScrollBar();
         auto scrollPosition = scrollBar->value();
         setCurrentIndex(0);
-        markdownPreview->setSource(filename, QTextDocument::MarkdownResource);
-        markdownPreview->setMarkdown(str);
+        markdownPreview->setUrl(QUrl::fromLocalFile(filename));
+
+        auto s = str.toStdString();
+        auto markHtml = QString();
+        auto markdown = str.toUtf8();
+        md_html(markdown.constData(), markdown.size(), htmlCallback, &markHtml, MD_DIALECT_GITHUB,
+                0);
+        auto document = QString("<body><style>%1</style><div class='markdown-body'>%2</div></body>")
+                            .arg(GITHUB_MARKDOWN_CSS_LIGHT, markHtml);
+        markdownPreview->setHtml(document);
+
         scrollBar->setValue(scrollPosition);
         break;
     }
