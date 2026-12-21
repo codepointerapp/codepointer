@@ -88,8 +88,25 @@ qtdeploy_fallback() {
 
     QT_PLUGINS="$TOP/lib/qt6/plugins"
     mkdir -p "$TOP/lib" "$QT_PLUGINS"
+    # Only the plugins the app can load, not the whole Qt plugin tree: no
+    # SQL drivers, designer, QML tooling, printing, or the non-xcb/wayland
+    # platforms (eglfs, linuxfb, vnc, offscreen, ...). Keep this list in
+    # step with what the app uses (Svg icons, OpenSSL for HTTPS, xcb or
+    # wayland as the window system).
+    QT_PLUGIN_KEEP="platforms/libqxcb.so platforms/libqwayland.so
+        platforminputcontexts platformthemes iconengines imageformats
+        tls/libqopensslbackend.so xcbglintegrations
+        wayland-decoration-client wayland-graphics-integration-client
+        wayland-shell-integration"
     if [ -d "$QT_PLUGINS_SRC" ]; then
-        cp -R -P "$QT_PLUGINS_SRC/." "$QT_PLUGINS/"
+        for _entry in $QT_PLUGIN_KEEP; do
+            # A plugin Qt does not ship on this system is skipped, not an error.
+            if [ -e "$QT_PLUGINS_SRC/$_entry" ]; then
+                _parent=$(dirname "$_entry")
+                mkdir -p "$QT_PLUGINS/$_parent"
+                cp -R -P "$QT_PLUGINS_SRC/$_entry" "$QT_PLUGINS/$_parent/"
+            fi
+        done
         # Plain -R -P, not -a: on BSDs -a/-p also preserves file
         # flags, ACLs and ownership, and base libraries carry the
         # schg flag (e.g. /lib/libcrypt.so.5) - an schg copy cannot

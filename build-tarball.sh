@@ -225,9 +225,10 @@ if [ -n "${QTDIR:-}" ]; then
     set -- "$@" -DCMAKE_PREFIX_PATH="$QTDIR"
 fi
 
+INSTALL_PREFIX="$BUILD_DIR/install"
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" -DCODEPOINTER_VERSION="$VERSION" "$@"
-cmake --build "$BUILD_DIR" --parallel --config Release
-cmake --install "$BUILD_DIR" --prefix "$BUILD_DIR/install"
+cmake --build "$BUILD_DIR" --config Release
+cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
 
 APP_NAME="$APP_NAME" ./package-tarball.sh "$INSTALL_PREFIX" "$VERSION" "$ARCHIVE"
 
