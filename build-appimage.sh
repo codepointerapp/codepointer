@@ -12,7 +12,7 @@ if [ "$1" = "--ce" ]; then
 fi
 
 APP_NAME="codepointer"
-APP_VERSION="0.1.10"
+APP_VERSION="0.2.0-alpha1"
 QT_VERSION="6.12.1"
 
 HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
