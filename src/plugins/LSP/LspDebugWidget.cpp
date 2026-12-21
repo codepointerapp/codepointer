@@ -10,6 +10,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSizePolicy>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTime>
@@ -46,6 +47,8 @@ LspDebugWidget::LspDebugWidget(LspPlugin *plugin, QWidget *parent)
     layout->addWidget(serversBox);
 
     progressLabel = new QLabel(tr("Idle"), serversBox);
+    progressLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    progressLabel->setMinimumWidth(50);
     progressBar = new QProgressBar(serversBox);
     progressBar->setRange(0, 100);
     progressBar->setTextVisible(true);
@@ -163,11 +166,14 @@ void LspDebugWidget::showProgress(const QString &root, const QString &text, int 
                                   bool active) {
     if (!active) {
         progressLabel->setText(tr("Idle"));
+        progressLabel->setToolTip(QString());
         progressBar->hide();
         log(tr("[%1] background work finished").arg(QFileInfo(root).fileName()));
         return;
     }
-    progressLabel->setText(QStringLiteral("%1: %2").arg(QFileInfo(root).fileName(), text));
+    auto message = QStringLiteral("%1: %2").arg(QFileInfo(root).fileName(), text);
+    progressLabel->setText(message);
+    progressLabel->setToolTip(message);
     if (percentage >= 0) {
         progressBar->setRange(0, 100);
         progressBar->setValue(percentage);
