@@ -586,6 +586,16 @@ static const char flatpackSVG[] = R"svg(
 </svg>
 )svg";
 
+// Shown in the About dialog when running from an AppImage (detected through
+// the APPIMAGE variable the AppImage runtime sets). Placeholder artwork.
+static const char appImageSVG[] = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+    <path fill="#2b9bd6" d="M12 1 22 6.5v11L12 23 2 17.5v-11Z"/>
+    <path fill="#7cc4ec" d="M12 1 22 6.5 12 12 2 6.5Z"/>
+    <path fill="#ffffff" d="M12 12v11l-10-5.5v-11Z" opacity=".25"/>
+</svg>
+)svg";
+
 static const char *default_wayland_icon_xpm[] = {
     "32 32 69 2", "   c None", ".. c #ffff40", ".: c #fff820", ".- c #ffe030", ".= c #ffe038",
     ".+ c #ffff38", ".* c #ffff50", ".# c #ffff68", ".% c #ffd038", ".@ c #ffc808", ".o c #ffd018",
@@ -739,21 +749,26 @@ void HelpPlugin::actionAbout_triggered() {
     auto textLayout = new QHBoxLayout;
     textLayout->addWidget(textLabel);
 
-    // Flatpak is still SVG, so handle it separately.
-    if (qEnvironmentVariableIsSet("FLATPAK_ID")) {
-        auto flatpakIcon = new QLabel;
-        auto renderer =
-            new QSvgRenderer(QByteArray(flatpackSVG, sizeof(flatpackSVG) - 1), flatpakIcon);
+    // Flatpak and AppImage icons are SVG, so they are handled separately.
+    auto addSvgIcon = [&](const char *svg, const QString &tooltip) {
+        auto svgIcon = new QLabel;
+        auto renderer = new QSvgRenderer(QByteArray(svg), svgIcon);
         auto pixmap = QPixmap(32, 32);
         auto painter = QPainter(&pixmap);
 
-        flatpakIcon->setFixedSize(32, 32);
-        flatpakIcon->setToolTip(tr("Running as a Flatpak"));
-        flatpakIcon->setAlignment(Qt::AlignCenter);
+        svgIcon->setFixedSize(32, 32);
+        svgIcon->setToolTip(tooltip);
+        svgIcon->setAlignment(Qt::AlignCenter);
         pixmap.fill(Qt::transparent);
         renderer->render(&painter);
-        flatpakIcon->setPixmap(pixmap);
-        textLayout->addWidget(flatpakIcon, 0, Qt::AlignTop);
+        svgIcon->setPixmap(pixmap);
+        textLayout->addWidget(svgIcon, 0, Qt::AlignTop);
+    };
+    if (qEnvironmentVariableIsSet("FLATPAK_ID")) {
+        addSvgIcon(flatpackSVG, tr("Running as a Flatpak"));
+    }
+    if (qEnvironmentVariableIsSet("APPIMAGE")) {
+        addSvgIcon(appImageSVG, tr("Running as an AppImage"));
     }
 
     auto addPlatformIcon = [&](const char *xpm[], const QString &tooltip) {
