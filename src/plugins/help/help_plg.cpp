@@ -15,6 +15,7 @@
 #include <QDesktopServices>
 #include <QDockWidget>
 #include <QFile>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -164,13 +165,32 @@ auto static createDesktopMenuItem(const std::string &programName, const std::str
 #endif
 }
 
+// True only when this binary is running from an AppImage. The runtime sets APPIMAGE
+// and APPDIR, and those are inherited by anything started from the AppImage (a dev
+// build run from inside the IDE, say), so their presence does not say which binary
+// is running. Where the binary is does: an AppImage runs from inside its mount point.
+auto static isRunningFromAppImage() -> bool {
+#if defined(__linux__)
+    auto const appDir = QFileInfo(qEnvironmentVariable("APPDIR")).canonicalFilePath();
+    if (appDir.isEmpty()) {
+        return false;
+    }
+    auto const exe = QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
+    return exe.startsWith(appDir + QLatin1Char('/'));
+#else
+    return false;
+#endif
+}
+
 auto static getExecutablePath() -> std::string {
     std::string path;
 
 #if defined(__linux__)
-    const char *appImagePath = std::getenv("APPIMAGE");
-    if (appImagePath) {
-        return std::string(appImagePath);
+    if (isRunningFromAppImage()) {
+        const char *appImagePath = std::getenv("APPIMAGE");
+        if (appImagePath) {
+            return std::string(appImagePath);
+        }
     }
 
     char result[PATH_MAX];
@@ -767,7 +787,7 @@ void HelpPlugin::actionAbout_triggered() {
     if (qEnvironmentVariableIsSet("FLATPAK_ID")) {
         addSvgIcon(flatpackSVG, tr("Running as a Flatpak"));
     }
-    if (qEnvironmentVariableIsSet("APPIMAGE")) {
+    if (isRunningFromAppImage()) {
         addSvgIcon(appImageSVG, tr("Running as an AppImage"));
     }
 
