@@ -28,10 +28,11 @@
 #include "plugins/hexviewer/hexviewer_plg.h"
 #include "plugins/imageviewer/imageviewer_plg.h"
 #include "plugins/texteditor/texteditor_plg.h"
+#include "version.h"
 
 int main(int argc, char *argv[]) {
     QCoreApplication::setApplicationName(CODEPOINTER_APP_NAME);
-    QCoreApplication::setApplicationVersion("0.2.0-alpha1");
+    QCoreApplication::setApplicationVersion(CODEPOINTER_APP_VERSION);
     QApplication app(argc, argv);
 
     // File dialogs come up blank on some macOS setups - a virtualised machine, where

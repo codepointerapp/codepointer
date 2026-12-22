@@ -41,12 +41,11 @@ done
 APP_NAME="codepointer"
 BUNDLE_NAME="${APP_NAME}${NAME_SUFFIX}"
 
-# Same source of truth cmake reads, rather than the second hardcoded copy
-# build-appimage.sh keeps. Read at run time so bumping the version does not mean
-# touching this file, and so bump-version.py needs no change here.
-APP_VERSION=$(sed -n 's/.*setApplicationVersion("\([^"]*\)").*/\1/p' src/main.cpp)
-if [ -z "${APP_VERSION}" ]; then
-    echo "Could not read the version from setApplicationVersion() in src/main.cpp" >&2
+# Base version from src/version.in.h. This script builds a developer build, so
+# it gets "-dev" (see CMakeLists.txt).
+APP_VERSION="$(sed -n 's/^#define[[:space:]]*CODEPOINTER_VERSION_BASE[[:space:]]*"\([^"]*\)".*/\1/p' src/version.in.h)-dev"
+if [ "${APP_VERSION}" = "-dev" ]; then
+    echo "Could not read CODEPOINTER_VERSION_BASE from src/version.in.h" >&2
     exit 1
 fi
 

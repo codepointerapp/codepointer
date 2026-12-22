@@ -12,7 +12,13 @@ if [ "$1" = "--ce" ]; then
 fi
 
 APP_NAME="codepointer"
-APP_VERSION="0.2.0-alpha1"
+# Base version from src/version.in.h. This script builds a developer build, so
+# it gets "-dev" (see CMakeLists.txt).
+APP_VERSION="$(sed -n 's/^#define[[:space:]]*CODEPOINTER_VERSION_BASE[[:space:]]*"\([^"]*\)".*/\1/p' src/version.in.h)-dev"
+if [ "$APP_VERSION" = "-dev" ]; then
+  echo "Could not read CODEPOINTER_VERSION_BASE from src/version.in.h" >&2
+  exit 1
+fi
 QT_VERSION="6.12.1"
 
 HOME="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"

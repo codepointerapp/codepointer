@@ -1,4 +1,9 @@
-#define VersionString "0.2.0-alpha1"
+; The base version comes from src/version.in.h. CI sets VersionString on the iscc
+; command line for a tag (iscc /DVersionString=0.2.0-alpha1 setup_script.iss).
+#include "src\version.in.h"
+#ifndef VersionString
+  #define VersionString CODEPOINTER_VERSION_BASE
+#endif
 #define AppId "1f7e9ebf-ed92-4d88-8eac-89e3fe53282c"
 #define VC_Redist_URL "https://aka.ms/vs/17/release/vc_redist.x64.exe"
 #define AppName "codepointer"

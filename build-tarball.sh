@@ -65,14 +65,13 @@ cd "$(dirname "$_self")"
 
 APP_NAME="codepointer"
 
-# Same source of truth cmake reads, rather than a second hardcoded copy:
-# read at run time so bumping the version does not mean touching this
-# file. An explicit --version (or $VERSION) outranks it, as a release
-# tag outranks it in CI.
-APP_VERSION=$(sed -n 's/.*setApplicationVersion("\([^"]*\)").*/\1/p' src/main.cpp)
-VERSION=${VERSION_ARG:-${VERSION:-$APP_VERSION}}
-if [ -z "${VERSION}" ]; then
-    echo "Could not read the version from setApplicationVersion() in src/main.cpp" >&2
+# The base version is read from src/version.in.h, the same file cmake reads.
+# A local build is a developer build, so it gets "-dev". An explicit --version
+# (or $VERSION) is passed to cmake as a release, the way CI passes a tag.
+BASE_VERSION=$(sed -n 's/^#define[[:space:]]*CODEPOINTER_VERSION_BASE[[:space:]]*"\([^"]*\)".*/\1/p' src/version.in.h)
+VERSION=${VERSION_ARG:-${VERSION:-${BASE_VERSION}-dev}}
+if [ -z "${BASE_VERSION}" ]; then
+    echo "Could not read CODEPOINTER_VERSION_BASE from src/version.in.h" >&2
     echo "Pass one explicitly: $0 --version <version>" >&2
     exit 1
 fi
@@ -226,7 +225,12 @@ if [ -n "${QTDIR:-}" ]; then
 fi
 
 INSTALL_PREFIX="$BUILD_DIR/install"
-cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" -DCODEPOINTER_VERSION="$VERSION" "$@"
+# Only an explicit version is a release. Without one, cmake builds the developer version.
+RELEASE_VERSION_ARG=""
+if [ -n "${VERSION_ARG:-${VERSION:-}}" ]; then
+    RELEASE_VERSION_ARG="-DCODEPOINTER_VERSION=$VERSION"
+fi
+cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" $RELEASE_VERSION_ARG "$@"
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
 

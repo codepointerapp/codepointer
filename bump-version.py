@@ -3,9 +3,11 @@
 # This script is used to update versions of the main app
 # and Qt dependencies. We have the same app version in several places:
 #
-# 1) setup_script.iss - which creates the EXE installer on windows
-# 2) build.sh - script which creates a local appimage
-# 3) main.cpp - runtime version
+# 1) src/version.in.h - the base version, read by CMake (which generates version.h
+#    for the app and the macOS bundle), setup_script.iss and the build scripts.
+#    Written here.
+# 2) build-appimage.sh - Qt version only; its app version is read from version.in.h
+# 3) main.cpp - no longer holds the version; see src/version.in.h
 # 4) the updates.json file
 #
 # Qt versions is also spread:
@@ -51,7 +53,7 @@ def update_iss_version(file_path, new_version):
 def get_cpp_version(file_path):
     with open(file_path, 'rb') as f:
         content = f.read().decode('utf-8')
-    match = re.search(r'QCoreApplication::setApplicationVersion\("([^"]+)"\)', content)
+    match = re.search(r'#define\s+CODEPOINTER_VERSION_BASE\s+"([^"]+)"', content)
     return match.group(1) if match else None
 
 def update_cpp_version(file_path, new_version):
@@ -59,7 +61,7 @@ def update_cpp_version(file_path, new_version):
         content = f.read().decode('utf-8')
         line_ending = detect_line_ending(content)
         content_new = re.sub(
-            r'(QCoreApplication::setApplicationVersion\(")([^"]+)("\))',
+            r'(#define\s+CODEPOINTER_VERSION_BASE\s+")([^"]+)(")',
             fr'\g<1>{new_version}\g<3>',
             content
         )
@@ -177,10 +179,8 @@ def get_qt_version_from_build_bat(path):
 
 def print_versions(title, iss_file, cpp_file, json_file, workflow_file=None, build_sh=None, build_bat=None):
     print(f"\n{title.center(40, '-')}")
-    iss_version = get_iss_version(iss_file)
     cpp_version = get_cpp_version(cpp_file)
     json_versions = get_json_versions(json_file)
-    print(f"{iss_file}: {iss_version}")
     print(f"{cpp_file}: {cpp_version}")
     print(f"{json_file}:")
     for env, ver in json_versions.items():
@@ -292,7 +292,7 @@ def main():
     parser.add_argument('--qt-version', help='Set Qt version in updates.json URLs (e.g. 6.8.3)')
     parser.add_argument('--reformat-json', action='store_true', help='Only reformat (pretty print) the JSON file and do nothing else')
     parser.add_argument('--iss', default='setup_script.iss', help='Path to .iss file')
-    parser.add_argument('--cpp', default='src/main.cpp', help='Path to main.cpp file')
+    parser.add_argument('--cpp', default='src/version.in.h', help='Path to the version template (version.in.h)')
     parser.add_argument('--json', default='updates.json', help='Path to updates.json file')
     parser.add_argument('--build-sh', default='build-appimage.sh', help='Path to build-appimage.sh file')
     parser.add_argument('--build-bat', default='build.bat', help='Path to build.bat file')
@@ -311,11 +311,12 @@ def main():
     if not args.new_version:
         return
 
-    update_iss_version(iss_file, args.new_version)
+    # The base version lives in version.in.h. CMake, the installer and the scripts
+    # read it from there, so only that file is written for the app version.
     update_cpp_version(cpp_file, args.new_version)
     update_json_versions(json_file, args.new_version, update_all=args.all, qt_version=args.qt_version)
 
-    update_build_sh(args.build_sh, app_version=args.new_version, qt_version=args.qt_version)
+    update_build_sh(args.build_sh, app_version=None, qt_version=args.qt_version)
     update_build_bat(args.build_bat, qt_version=args.qt_version)
     update_github_workflow_qt_version(workflow_file, qt_version=args.qt_version)
 

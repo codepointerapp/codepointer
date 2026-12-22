@@ -42,6 +42,7 @@
 #include "GlobalCommands.hpp"
 #include "help_plg.h"
 #include "iplugin.h"
+#include "version.h"
 #include "widgets/bannerwidget.h"
 #include "widgets/qmdieditor.h"
 
@@ -726,6 +727,7 @@ void HelpPlugin::actionAbout_triggered() {
     auto version = QCoreApplication::applicationVersion();
     auto aboutText = tr(R"(
 <h2>%1 %2</h2>
+<p><i>%5</i></p>
 <p>A versatile text editor</p>
 <p>Home page: <a href="%3">%3</a></p>
 <p>Mirror: <a href="%4">%4</a></p>
@@ -761,7 +763,8 @@ void HelpPlugin::actionAbout_triggered() {
     auto contentLayout = new QVBoxLayout(contentWidget);
     auto textLabel =
         new QLabel(aboutText.arg(appName, version, "https://github.com/codepointerapp/codepointer",
-                                 "https://gitlab.com/codepointer/codepointer"));
+                                 "https://gitlab.com/codepointer/codepointer",
+                                 QStringLiteral(CODEPOINTER_VERSION_NAME)));
     textLabel->setWordWrap(true);
     textLabel->setOpenExternalLinks(true);
     textLabel->setTextFormat(Qt::RichText);

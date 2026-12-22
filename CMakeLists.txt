@@ -32,21 +32,42 @@ else()
     set(BUILD_APP_NAME "codepointer")
 endif()
 
-# Version the macOS bundle reports. Left empty by default on purpose: it is then
-# read out of src/main.cpp, which is the one file bump-version.py already keeps in
-# step with every other version in the project. A fifth copy to maintain would be a
-# fifth thing to forget. CI passes the release tag, which outranks all of them.
-set(CODEPOINTER_VERSION "" CACHE STRING "Version reported by the macOS bundle (default: from src/main.cpp)")
+# The version has three cases, decided by what CI passes:
+#
+#   CODEPOINTER_VERSION   set by CI on a tag build: the tag without its "v". A release.
+#   CODEPOINTER_BUILD_ID  set by CI on any other build: the commit SHA. Shown as the version.
+#   neither               a developer build: the base version from version.in.h, plus "-dev".
+#
+# Nothing is read from git here, so a developer build never shows a SHA.
+set(CODEPOINTER_VERSION "" CACHE STRING "Release version set by CI on tag builds (the tag without v)")
+set(CODEPOINTER_BUILD_ID "" CACHE STRING "Commit SHA set by CI on non-tag builds")
 
-if(NOT CODEPOINTER_VERSION)
-    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp" CODEPOINTER_MAIN_CPP)
-    string(REGEX MATCH "setApplicationVersion\\(\"([^\"]+)\"\\)" CODEPOINTER_VERSION_MATCH
-           "${CODEPOINTER_MAIN_CPP}")
-    set(CODEPOINTER_VERSION "${CMAKE_MATCH_1}")
-    if(NOT CODEPOINTER_VERSION)
-        message(WARNING "Could not find setApplicationVersion() in src/main.cpp")
-    endif()
+# The base version and name are literals in version.in.h. file(READ) records no
+# dependency, so the configure-dependency property makes an edit rerun CMake.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/version.in.h")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/version.in.h" CODEPOINTER_VERSION_IN_H)
+string(REGEX MATCH "#define[ \t]+CODEPOINTER_VERSION_BASE[ \t]+\"([^\"]+)\"" CODEPOINTER_VERSION_BASE_MATCH
+       "${CODEPOINTER_VERSION_IN_H}")
+set(CODEPOINTER_VERSION_BASE "${CMAKE_MATCH_1}")
+if(NOT CODEPOINTER_VERSION_BASE)
+    message(FATAL_ERROR "CODEPOINTER_VERSION_BASE is not defined in src/version.in.h")
 endif()
+
+if(CODEPOINTER_VERSION)
+    string(REGEX REPLACE "^v" "" CODEPOINTER_APP_VERSION "${CODEPOINTER_VERSION}")
+    set(CODEPOINTER_BUILD_ID "")
+    set(_bundle_source "${CODEPOINTER_APP_VERSION}")
+elseif(CODEPOINTER_BUILD_ID)
+    string(SUBSTRING "${CODEPOINTER_BUILD_ID}" 0 7 CODEPOINTER_BUILD_ID)
+    set(CODEPOINTER_APP_VERSION "${CODEPOINTER_BUILD_ID}")
+    set(_bundle_source "${CODEPOINTER_VERSION_BASE}")
+else()
+    set(CODEPOINTER_APP_VERSION "${CODEPOINTER_VERSION_BASE}-dev")
+    set(CODEPOINTER_BUILD_ID "")
+    set(_bundle_source "${CODEPOINTER_VERSION_BASE}")
+endif()
+
+configure_file(src/version.in.h ${CMAKE_BINARY_DIR}/generated/version.h @ONLY)
 
 # Reduced to two values, because the bundle reports a version and a build number and
 # they are not the same string.
@@ -60,7 +81,7 @@ endif()
 # That keeps the build numbers increasing across prereleases (0.9.2.0 < 0.9.2.3 <
 # 0.9.3.0), which is what an updater compares, while the version stays a plain
 # three-integer string as CFBundleShortVersionString requires.
-string(REGEX REPLACE "^v" "" _raw_version "${CODEPOINTER_VERSION}")
+string(REGEX REPLACE "^v" "" _raw_version "${_bundle_source}")
 
 string(FIND "${_raw_version}" "-" _dash_at)
 if(_dash_at EQUAL -1)
@@ -78,7 +99,7 @@ endif()
 string(REGEX REPLACE "[^0-9.].*$" "" _core "${_core}")
 
 if(NOT _core MATCHES "^[0-9]+(\\.[0-9]+)*$")
-    message(WARNING "'${CODEPOINTER_VERSION}' has no numeric version part to use; "
+    message(WARNING "'${_bundle_source}' has no numeric version part to use; "
                     "the macOS bundle will report 0.0.0")
     set(_core "0.0.0")
     set(_suffix "")
@@ -356,6 +377,7 @@ else()
 endif()
 
 target_compile_definitions(codepointer PRIVATE -DCODEPOINTER_APP_NAME="${CODEPOINTER_APP_NAME}")
+target_include_directories(codepointer PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_compile_definitions(codepointer PRIVATE -DCODEPOINTER_ICON=":${CODEPOINTER_ICON}.ico")
 if (CODEPOINTER_DISABLE_UPDATES)
     target_compile_definitions(codepointer PRIVATE -DDISABLE_UPDATES)
