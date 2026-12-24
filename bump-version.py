@@ -73,7 +73,7 @@ def get_json_versions(file_path):
     versions = {env: v['latest-version'] for env, v in data['updates'].items()}
     return versions
 
-def update_download_url(url, new_version, qt_version=None):
+def update_download_url(url, new_version, qt_version=None, platform_tag=None):
     url = re.sub(
         r'/download/v[\d\w\.\-]+/',
         f'/download/v{new_version}/',
@@ -81,6 +81,17 @@ def update_download_url(url, new_version, qt_version=None):
     )
 
     prefix, filename = url.rsplit('/', 1)
+
+    if platform_tag:
+        m = re.match(
+            r'^(?P<name>.+?)-v(?P<appver>[\d\w\.\-]+)-' + re.escape(platform_tag) + r'-(?P<arch>[^.]+)(?P<ext>\..+)$',
+            filename
+        )
+        if not m:
+            return url
+        new_filename = f"{m.group('name')}-v{new_version}-{platform_tag}-{m.group('arch')}{m.group('ext')}"
+        return f"{prefix}/{new_filename}"
+
     m = re.match(
         r'^(?P<prefix>.+?)'
         r'(?P<qt>-qt(?P<qtver>[\d\.]+))?'
@@ -129,10 +140,12 @@ def update_json_versions(file_path, new_version, update_all=False, qt_version=No
                 env_data['open-url']
             )
         if 'download-url' in env_data:
+            platform_tag = 'freebsd15' if 'freebsd' in env else None
             env_data['download-url'] = update_download_url(
                 env_data['download-url'],
                 new_version,
-                qt_version=qt_version
+                qt_version=qt_version,
+                platform_tag=platform_tag
             )
 
     # Dump to JSON string, then apply original line endings
