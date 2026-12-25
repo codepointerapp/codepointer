@@ -170,7 +170,7 @@ else()
     CPMAddPackage("gh:leon-bckl/lsp-framework#a4389dda08c8151446826b3c23e38f7e7d1407cc")
     CPMAddPackage("gh:JulienMaille/WinUI3Style#788e2c7c607005ccae51881e2499daee7fe340c7")
     if (CODEPOINTER_BUNDLE_ICON_THEME)
-        download_breeze_icons(6.33.0)
+        download_breeze_icons(6.4.0)
     endif()
 endif()
 
