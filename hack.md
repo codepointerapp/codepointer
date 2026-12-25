@@ -7,7 +7,7 @@ project:
 
 1. C++ is a bad language.
    1. Initializing variables in a pain, see http://mikelui.io/2019/01/03/seriously-bonkers.html
-   1. No package manager. We use CPM, which has no transient dependencies: https://github.com/cpm-cmake/CPM.cmake
+   1. No standard package manager. We use [vcpkg](https://vcpkg.io), see "Dependencies" below.
    1. The ABI issue is a huge pain, which currently we avoid by not having
       external plugins. Yet.
    1. Apparently its unsafe: https://www.cisa.gov/resources-tools/resources/product-security-bad-practices
@@ -51,6 +51,44 @@ hard. This is a fight we are doing up-hill.
 
 But you already know this, this is the reason you are here.
 
+## Dependencies
+
+The 3rd party libraries are built by [vcpkg](https://vcpkg.io), which CMake calls
+while configuring. Qt is the exception: you install it yourself (see below), as
+building it takes hours.
+
+1. `vcpkg.json` lists the libraries.
+1. `vcpkg-ports/` tells vcpkg how to build each one, and which commit to use.
+   None of them is available in the official vcpkg repository.
+1. `vcpkg-triplets/` has the build settings for each platform. The libraries are
+   static, and are built against your Qt.
+1. `cmake/vcpkg.cmake` finds vcpkg and Qt.
+
+You need the environment variable `VCPKG_ROOT` to point to vcpkg. On Windows,
+Visual Studio 2022 has its own copy (the "vcpkg package manager" component), and
+sets this variable in its command prompts. Otherwise, install it:
+
+```bash
+git clone https://github.com/microsoft/vcpkg.git ~/vcpkg
+~/vcpkg/bootstrap-vcpkg.sh
+export VCPKG_ROOT=~/vcpkg
+```
+
+(On Windows use `bootstrap-vcpkg.bat`, and `setx VCPKG_ROOT c:\path\to\vcpkg`).
+Do not use a shallow clone, vcpkg needs its git history.
+
+Notes:
+
+1. Qt is found using `CMAKE_PREFIX_PATH`, `QTDIR` or `qmake` in the `PATH`.
+1. The first configuration is slow, since it builds the libraries. vcpkg caches
+   the results, so it is fast also when creating a new build directory.
+1. To limit how many cores vcpkg uses, set `VCPKG_MAX_CONCURRENCY`.
+1. If a library fails to build, the error message has the path of its log.
+1. Build directories created before the move to vcpkg need to be deleted.
+
+To update a library, modify `REF` in its `portfile.cmake`, and set `SHA512` to `0`.
+vcpkg will fail and print the correct value. `get-code.sh` uses the same `REF`.
+
 ## Building on Windows
 
 To build on Windows, you will need to install:
@@ -82,6 +120,7 @@ Steps:
 
 1. Using Github desktop - clone the repo.
 1. Open QtCreator, and choose the `CMakeLists.txt` of this project.
+    1. Set `VCPKG_ROOT` before starting QtCreator, see "Dependencies" above.
     1. Press `Control+R`, and wait 5-10 minutes (initial configuration will
        download lots of source, and it will build it locally).
     1. If things do not compile, it generally means a Kits problem.
@@ -119,7 +158,7 @@ is not covered by this document.
 Install the following packages:
 
 ```
-sudo apt install python3-pip python3-pipx build-essential xorg-dev libcups2-dev libxcb-cursor-dev libtiff5-dev clang clang-tools ninja-build cmake ccache mold libicu-dev
+sudo apt install python3-pip python3-pipx build-essential xorg-dev libcups2-dev libxcb-cursor-dev libtiff5-dev clang clang-tools ninja-build cmake ccache mold libicu-dev git curl zip unzip tar pkg-config
 ```
 
 ### Fedora
@@ -127,7 +166,7 @@ sudo apt install python3-pip python3-pipx build-essential xorg-dev libcups2-dev 
 Install the following packages:
 
 ```
-sudo dnf install python3-devel python3-pip wayland-devel mesa-libGL-devel cups-devel clang clang-tools-extra ninja cmake ccache mold libicu-devel
+sudo dnf install python3-devel python3-pip wayland-devel mesa-libGL-devel cups-devel clang clang-tools-extra ninja cmake ccache mold libicu-devel git curl zip unzip tar pkgconf
 ```
 
 ### Arch
@@ -135,7 +174,7 @@ sudo dnf install python3-devel python3-pip wayland-devel mesa-libGL-devel cups-d
 Install the following packages:
 
 ```
-sudo pacman -S python-pip python-pipx base-devel libcups clang clang-tools-extra ninja cmake ccache mold
+sudo pacman -S python-pip python-pipx base-devel libcups clang clang-tools-extra ninja cmake ccache mold git curl zip unzip tar pkgconf
 ```
 
 ### Shared install
@@ -173,6 +212,7 @@ Download the source code, and start building (first exports can be added into
 your `~/.bashrc`
 ```
 export PATH=~/qt/6.10.1/gcc_64/bin/:$PATH
+export VCPKG_ROOT=~/vcpkg
 export NINJA_STATUS="[%f/%t %p %P][%w + %W] "
 export CC=/usr/lib64/ccache/gcc
 export CXX=/usr/lib64/ccache/g++
@@ -257,9 +297,9 @@ flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flath
 flatpak install --user -y flathub org.kde.Platform//6.10 org.kde.Sdk//6.10
 ```
 
-Build. This needs network access during the build step, since CMake fetches
-dependencies itself via CPM (and KodoTerm fetches `libvterm` via its own
-`FetchContent`) - there is no vendored/offline mode for the Flatpak build:
+Build. vcpkg is not used here: `cmake/flatpak.cmake` clones the dependencies into
+`lib`, and builds them from there. This needs network access during the build step (also since KodoTerm
+fetches `libvterm` via its own `FetchContent`):
 
 ```bash
 flatpak-builder --force-clean --repo=repo builddir org.codepointerapp.codepointer.yml
@@ -378,25 +418,20 @@ a suitable machine, I cannot test how the application looks, feels nor runs.
 
 ## Modifying 3rd parties
 
-If you find a bug in one of the 3rd parties (one of th projects added via CPM),
-you have access to the code, and you can fix locally. However, not that you
-just made a local fork. You shold make that fork available on the net, and
-ideally make a PR to the original project.
+If you find a bug in one of the 3rd parties (one of the projects in `vcpkg-ports/`),
+you can fix it locally. However, note that you just made a local fork. You should
+make that fork available on the net, and ideally make a PR to the original project.
 
-1. Right click on file name in QtCreator. You will see a menu, select "Copy
-   full path".
-1. On your terminal, `cd` to that path, I usually paste the full file path on
-   my shell, and remove the filename. I am now inside the git clone made for
-   this build of this library.
-1. `git remote add github git@github.com:epicdud/qmdilib.git` for example.
-1. Now you can modify the local copy, and push to your own repo. You can now
-   `git push github` to publish your modifications.
-1. You shuld also modify the main `CMakeLists.txt` for the app, to use your repo
-   until upstream takes your patch.
-
-Alternativelly, there is a script called `get-code.sh` which will pull all cmake
-dependencies into `lib`. You then need to run cmake with CODEPOINTER_WORK_OFFLINE
-defined. Now, you will see the 3rd party sources in lib, as normal git repos.
+1. Run `get-code.sh`. It clones the dependencies into `lib`, as normal git repos,
+   using the versions listed in `vcpkg-ports/`.
+1. Run cmake with `-DCODEPOINTER_WORK_OFFLINE=ON`, in its own build directory. This
+   does not use vcpkg, and builds the 3rd parties from `lib`. Do not switch this
+   option in a directory which was already built.
+1. Modify the code in `lib`, build and test.
+1. `cd lib/qmdilib`, and then `git remote add mine git@github.com:epicdud/qmdilib.git`
+   for example. You can now `git push mine` to publish your modifications.
+1. You should also modify `REPO`, `REF` and `SHA512` in the port of that library (in
+   `vcpkg-ports/`), to use your repo until upstream takes your patch.
 
 ## Coding standards
 
@@ -443,11 +478,11 @@ for (auto d: docks) {
    implementation detail that migt change in the future.
 1. NEVER create static fork projects. Meaning, do not just copy the source of a
    project into the source tree of this project. Instead - use upstream (to
-   consume it we use CPM at the moment). This means that sometimes, We need to
+   consume it we use vcpkg at the moment). This means that sometimes, We need to
    fork upstream, add to the code a CMakeLists.txt at the top - and consume this
    fork. The idea is that we can them make a PR to that project and remove that
-   temporary. CPM has also tricks to deal with projects that have no CMake
-   support. ChatGPT can help with this as well.
+   temporary. vcpkg ports can also add CMake support to projects that have none.
+   ChatGPT can help with this as well.
 
 ## Internals
 

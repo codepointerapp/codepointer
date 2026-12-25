@@ -1,20 +1,21 @@
-cmake_minimum_required(VERSION 3.20)
-project (codepointer)
+cmake_minimum_required(VERSION 3.24)
 
-if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-    # forkpty() in KodoTerm (PtyProcess_unix.cpp) is in libutil on
-    # FreeBSD. Append -lutil to each link type unless already present
-    # (build-tarball.sh and freebsd.yml used to pass it via
-    # -DCMAKE_*_LINKER_FLAGS; it lives here now).
-    foreach(_link_flag_var CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
-        if(NOT "${${_link_flag_var}}" MATCHES "(^| )-lutil( |$)")
-            set(${_link_flag_var} "${${_link_flag_var}} -lutil")
-        endif()
-    endforeach()
-    unset(_link_flag_var)
+option(CODEPOINTER_WORK_OFFLINE "Build the dependencies from lib/ (see get-code.sh) instead of using vcpkg" OFF)
+option(CODEPOINTER_USE_QUTEPART "Build the Qutepart text editor backend (can be disabled to remove the Qutepart dependency)" ON)
+option(CODEPOINTER_BUNDLE_ICON_THEME "Download and install the Breeze icon theme (needed when no system icon theme is present, e.g. bare Linux installs or Windows)" ON)
+
+
+include(cmake/flatpak.cmake)
+if(NOT CODEPOINTER_WORK_OFFLINE)
+    include(cmake/vcpkg.cmake)
+else()
+    # When switching an existing build directory to lib/, vcpkg is still loaded.
+    set(VCPKG_MANIFEST_INSTALL OFF)
 endif()
 
-option(CODEPOINTER_BUNDLE_ICON_THEME "Should build use the icon theme, usually on" ON)
+project (codepointer)
+
+
 set(BUILD_VERSION "DEV" CACHE STRING "Build version (DEV, CE, OFFICIAL)")
 set_property(CACHE BUILD_VERSION PROPERTY STRINGS DEV CE OFFICIAL)
 
@@ -125,6 +126,7 @@ set(BUILD_EXAMPLES OFF)
 # QHexView
 set(QHEXVIEW_BUILD_EXAMPLE OFF)
 
+# WinUI3 - not build everything
 set(WINUI3STYLE_BUILD_BENCHMARKS OFF)
 set(WINUI3STYLE_BUILD_DEMO OFF)
 set(WINUI3STYLE_BUILD_PLUGIN OFF)
@@ -133,20 +135,28 @@ set(WINUI3STYLE_BUILD_NATIVE_TESTS OFF)
 set(WINUI3STYLE_CLANG_TIDY OFF)
 set(WINUI3STYLE_STATIC ON)
 
-option(CODEPOINTER_WORK_OFFLINE OFF)
-option(CODEPOINTER_BUNDLE_ICON_THEME "Download and install the Breeze icon theme (needed when no system icon theme is present, e.g. bare Linux installs or Windows)" ON)
 option(CODEPOINTER_DISABLE_UPDATES "Disable the in-app update checker (e.g. for Flatpak/store builds, where the store manages updates)" OFF)
-option(CODEPOINTER_USE_QUTEPART "Build the Qutepart text editor backend (can be disabled to remove the Qutepart dependency)" ON)
 
-# Disable testing for tree-sitter to avoid "ts-test" target collision between grammars
+# TreeSitter - Disable testing for tree-sitter to avoid "ts-test" target collision between grammars
 set(OLD_BUILD_TESTING ${BUILD_TESTING})
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING ${OLD_BUILD_TESTING} CACHE BOOL "" FORCE)
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg Xml Concurrent UiTools)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+# fix for warnings in lsp-framework
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(lsp PRIVATE -Wno-unknown-attributes -Wno-c++98-compat-local-type-template-args)
+endif()
 
 if (CODEPOINTER_WORK_OFFLINE)
     # For this to work, you need to make these libraries available yourself.
     # On Linux/macOS, you can run the script `get-code.sh`. Tested also on
     # git/bash form Git on Windows.
+    # get-code.sh reads the versions to clone from the lines below. When updating
     add_subdirectory("lib/qmdilib")
     add_subdirectory("lib/command-palette-widget")
     add_subdirectory("lib/KodoTerm")
@@ -157,27 +167,21 @@ if (CODEPOINTER_WORK_OFFLINE)
     add_subdirectory("lib/lsp-framework/")
     add_subdirectory("lib/WinUI3Style/")
 else()
-    include(cmake/CPM.cmake)
-    include(cmake/icons-breeze.cmake)
-
-    CPMAddPackage("gh:diegoiast/qmdilib#c110d0d24820808dbd16c20c79d6512e3a6aef66")
-    CPMAddPackage("gh:diegoiast/command-palette-widget#1f235e66774642885f98047bcc6b83b3e24d0327")
-    CPMAddPackage("gh:diegoiast/KodoTerm#b36e30a25063ca4d86ab8b2608cc4d97c8832c44")
-    CPMAddPackage("gh:palacaze/image-viewer#125ea784f93327b471cd9b6b156285e40e70280a")
-    CPMAddPackage("gh:dridk/QJsonModel#ee005a26089fe5ab32a73abb9bca89ff758af302")
-    CPMAddPackage("gh:alex-spataru/QSimpleUpdater#e474328219af4a432fd105f0bf449f4fe421c1e5")
-    CPMAddPackage("gh:Dax89/QHexView#34b69cd0965c4e7abfeadc867b23702eacba0082")
-    CPMAddPackage("gh:leon-bckl/lsp-framework#a4389dda08c8151446826b3c23e38f7e7d1407cc")
-    CPMAddPackage("gh:JulienMaille/WinUI3Style#788e2c7c607005ccae51881e2499daee7fe340c7")
-    if (CODEPOINTER_BUNDLE_ICON_THEME)
-        download_breeze_icons(6.4.0)
-    endif()
+    find_package(qmdilib CONFIG REQUIRED)
+    find_package(CommandPaletteWidget CONFIG REQUIRED)
+    find_package(KodoTerm CONFIG REQUIRED)
+    find_package(PalImageViewer CONFIG REQUIRED)
+    find_package(QJsonModel CONFIG REQUIRED)
+    find_package(QSimpleUpdater CONFIG REQUIRED)
+    find_package(QHexView CONFIG REQUIRED)
+    find_package(lsp CONFIG REQUIRED)
+    find_package(WinUI3Style CONFIG REQUIRED)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Svg Xml Concurrent UiTools)
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-set(CMAKE_AUTOUIC ON)
+if (NOT CODEPOINTER_WORK_OFFLINE AND CODEPOINTER_BUNDLE_ICON_THEME)
+    include(cmake/icons-breeze.cmake)
+    download_breeze_icons(6.4.0)
+endif()
 
 # FIXME: the plugin-demo framework (iplugin, pluginmanager, filesystembrowser)
 # should be a proper exported target inside qmdilib, not demo source files
@@ -545,7 +549,6 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     target_compile_options(codepointer PRIVATE -Wno-unknown-attributes -Wno-c++98-compat-local-type-template-args)
-    target_compile_options(lsp PRIVATE -Wno-unknown-attributes -Wno-c++98-compat-local-type-template-args)
 endif()
 
 

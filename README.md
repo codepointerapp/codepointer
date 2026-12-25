@@ -21,7 +21,7 @@ Download mirror is available here: <https://dappcdn.com/download/devtools/codepo
 
 Want to contribue? Look at [hack.md](hack.md) for guideance (TLDR:
 clone this repo, and `cmake -B build; cmake --build build`, you will need a C++ compiler
-, CMake and Qt installed). Keep commits readable, and rebase against main before
+, CMake, Qt and [vcpkg](https://vcpkg.io) installed). Keep commits readable, and rebase against main before
 you open a pull-request
 
 Code is released on the 1st of each month (usually a day, or two before), with an

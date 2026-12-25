@@ -225,10 +225,34 @@ if [ -n "${QTDIR:-}" ]; then
     set -- "$@" -DCMAKE_PREFIX_PATH="$QTDIR"
 fi
 
+# The dependencies come from vcpkg when it is available. Otherwise (FreeBSD, for
+# which vcpkg has no binaries) they are built from lib/.
+if [ -z "${VCPKG_ROOT:-}" ]; then
+    # Do not modify the checkouts of someone working on these libraries
+    if [ ! -d lib/qmdilib ] || [ ! -d lib/qutepart-cpp ]; then
+        sh ./get-code.sh
+    fi
+    set -- "$@" -DCODEPOINTER_WORK_OFFLINE=ON
+fi
+
 INSTALL_PREFIX="$BUILD_DIR/install"
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" -DCODEPOINTER_VERSION="$VERSION" "$@"
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
+
+# An offline build does not download nor install the icons
+if [ -z "${VCPKG_ROOT:-}" ]; then
+    icons_script="$PWD/cmake/download-icons.cmake"
+    (cd "$BUILD_DIR" && cmake -P "$icons_script")
+    icons_dest="$INSTALL_PREFIX/share"
+    for app in "$INSTALL_PREFIX"/*.app; do
+        if [ -d "$app" ]; then
+            icons_dest="$app/Contents/share"
+        fi
+    done
+    mkdir -p "$icons_dest"
+    cp -R "$BUILD_DIR/share/icons" "$icons_dest/"
+fi
 
 APP_NAME="$APP_NAME" ./package-tarball.sh "$INSTALL_PREFIX" "$VERSION" "$ARCHIVE"
 
