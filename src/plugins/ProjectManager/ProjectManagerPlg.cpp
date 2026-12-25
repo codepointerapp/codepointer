@@ -594,7 +594,7 @@ void ProjectManagerPlugin::on_client_merged(qmdiHost *host) {
                     updateExecutablesUI(project);
                 }
 
-                getManager()->handleCommandAsync(
+                getManager()->broadcastCommand(
                     GlobalCommands::BuildFinished,
                     {
                         {GlobalArguments::BuildDirectory, buildDirectory},
@@ -1106,7 +1106,7 @@ void ProjectManagerPlugin::removeProject_clicked() {
     getManager()->saveSettings();
 
     // clang-format off
-    getManager()->handleCommandAsync(GlobalCommands::ProjectRemoved, {
+    getManager()->broadcastCommand(GlobalCommands::ProjectRemoved, {
         {GlobalArguments::ProjectName, projectConfig->name },
         {GlobalArguments::SourceDirectory, projectConfig->sourceDir },
         {GlobalArguments::BuildDirectory, projectConfig->buildDir },
@@ -1551,11 +1551,11 @@ void ProjectManagerPlugin::projectFile_modified(const QString &path) {
     // along so restarted servers are not handed a stale build directory.
     auto changedSourceDir = inMemoryConfig->expand(inMemoryConfig->sourceDir);
     auto changedBuildDir = inMemoryConfig->expand(inMemoryConfig->buildDir);
-    getManager()->handleCommandAsync(GlobalCommands::ProjectConfigChanged,
-                                     {
-                                         {GlobalArguments::SourceDirectory, changedSourceDir},
-                                         {GlobalArguments::BuildDirectory, changedBuildDir},
-                                     });
+    getManager()->broadcastCommand(GlobalCommands::ProjectConfigChanged,
+                                   {
+                                       {GlobalArguments::SourceDirectory, changedSourceDir},
+                                       {GlobalArguments::BuildDirectory, changedBuildDir},
+                                   });
 
     qDebug("Config file modified - %s", path.toStdString().data());
 }
@@ -1577,7 +1577,7 @@ auto ProjectManagerPlugin::addProjectFromDir(const QString &dirName) -> bool {
     auto sourceDirectory = buildConfig->expand(buildConfig->sourceDir);
 
     // clang-format off
-    getManager()->handleCommandAsync(GlobalCommands::ProjectLoaded, {
+    getManager()->broadcastCommand(GlobalCommands::ProjectLoaded, {
         {GlobalArguments::ProjectName, buildConfig->name },
         {GlobalArguments::SourceDirectory, sourceDirectory },
         {GlobalArguments::BuildDirectory, buildDirectory },
@@ -1880,12 +1880,12 @@ auto ProjectManagerPlugin::tryOpenProject(const QString &filename, const QString
 
     auto buildDirectory = project->expand(project->buildDir);
     auto sourceDirectory = project->expand(project->sourceDir);
-    getManager()->handleCommandAsync(GlobalCommands::ProjectLoaded,
-                                     {
-                                         {GlobalArguments::ProjectName, project->name},
-                                         {GlobalArguments::SourceDirectory, sourceDirectory},
-                                         {GlobalArguments::BuildDirectory, buildDirectory},
-                                     });
+    getManager()->broadcastCommand(GlobalCommands::ProjectLoaded,
+                                   {
+                                       {GlobalArguments::ProjectName, project->name},
+                                       {GlobalArguments::SourceDirectory, sourceDirectory},
+                                       {GlobalArguments::BuildDirectory, buildDirectory},
+                                   });
     return true;
 }
 

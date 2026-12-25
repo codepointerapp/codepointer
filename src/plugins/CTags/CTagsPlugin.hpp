@@ -9,8 +9,9 @@
 #pragma once
 
 #include "iplugin.h"
+#include <QMutex>
+#include <memory>
 
-class CTagsLoader;
 class qmdiConfigDialog;
 
 class CTagsPlugin : public IPlugin {
@@ -26,7 +27,11 @@ class CTagsPlugin : public IPlugin {
     }
 
     Q_OBJECT
-    QHash<QString, CTagsLoader *> projects;
+    struct Project;
+
+    // Commands are handled in several threads
+    QMutex projectsMutex;
+    QHash<QString, std::shared_ptr<Project>> projects;
 
     QString ctagsBinary = "ctags";
 

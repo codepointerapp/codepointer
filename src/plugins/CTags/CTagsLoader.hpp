@@ -79,6 +79,7 @@ class CTagsLoader {
     bool scanFiles(const std::vector<std::string> &files);
     bool scanFiles(const std::string &ctagsFileName, const std::vector<std::string> &files);
     bool scanDirs(const std::string &dir);
+    // Only creates the file, use loadFile() to load it
     bool scanDirs(const std::string &ctagsFileName, const std::string &dir);
 
     using TagListRef = std::vector<std::reference_wrapper<const CTag>>;

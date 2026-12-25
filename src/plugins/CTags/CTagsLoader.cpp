@@ -10,7 +10,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <io.h>
@@ -67,31 +66,28 @@ bool CTagsLoader::scanDirs(const std::string &ctagsFileName, const std::string &
     std::string command = ctagsBinary + " -R -f \"" + ctagsFileName + "\" \"" + dir + "\"";
 
     // std::cerr << command;
-    std::thread([=, this]() {
 #if defined(_WIN32) || defined(_WIN64)
-        std::string fullCommand = "cmd /C \"" + command + " > \"" + logFile + "\" 2>&1\"";
-        STARTUPINFOA si = {sizeof(si), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        PROCESS_INFORMATION pi;
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
+    std::string fullCommand = "cmd /C \"" + command + " > \"" + logFile + "\" 2>&1\"";
+    STARTUPINFOA si = {sizeof(si), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
 
-        if (CreateProcessA(NULL, const_cast<LPSTR>(fullCommand.c_str()), NULL, NULL, FALSE,
-                           CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        } else {
-            std::cerr << "Error: Failed to run the command." << std::endl;
-        }
+    if (CreateProcessA(NULL, const_cast<LPSTR>(fullCommand.c_str()), NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    } else {
+        std::cerr << "Error: Failed to run the command." << std::endl;
+    }
 
 #else
-        std::string fullCommand = command + " > " + logFile + " 2>&1";
-        if (system(fullCommand.c_str()) != 0) {
-            std::cerr << "CTagsLoader::scanDirs: Failed to generate ctags file." << std::endl;
-        }
+    std::string fullCommand = command + " > " + logFile + " 2>&1";
+    if (system(fullCommand.c_str()) != 0) {
+        std::cerr << "CTagsLoader::scanDirs: Failed to generate ctags file." << std::endl;
+    }
 #endif
-        loadFile(ctagsFileName);
-    }).detach();
 
     return true;
 }

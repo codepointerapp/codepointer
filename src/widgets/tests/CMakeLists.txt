@@ -140,3 +140,34 @@ target_sources(LspCapabilitiesTest PRIVATE
 )
 
 add_test(NAME LspCapabilitiesTest COMMAND LspCapabilitiesTest)
+
+add_executable(CTagsPluginTest test_ctags_plugin.cpp)
+
+set_target_properties(CTagsPluginTest PROPERTIES AUTOUIC ON AUTORCC ON)
+
+target_include_directories(CTagsPluginTest PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo
+)
+
+target_link_libraries(CTagsPluginTest
+    Qt6::Core
+    Qt6::Widgets
+    Qt6::Network
+    Qt6::Test
+    qmdilib
+)
+
+target_sources(CTagsPluginTest PRIVATE
+    ${qmdilib_SOURCE_DIR}/demos/common/common.qrc
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo/iplugin.cpp
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo/pluginmanager.cpp
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo/pluginmanager.h
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo/pluginmodel.cpp
+    ${qmdilib_SOURCE_DIR}/demos/plugin-demo/pluginmodel.h
+    ${CMAKE_SOURCE_DIR}/src/plugins/CTags/CTagsLoader.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/CTags/CTagsPlugin.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/CTags/CTagsPlugin.hpp
+)
+
+add_test(NAME CTagsPluginTest COMMAND CTagsPluginTest)
