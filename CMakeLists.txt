@@ -316,6 +316,8 @@ set(codepointer_sources
     src/plugins/Debugger/DapSession.hpp
     src/plugins/Debugger/DebugAdapters.cpp
     src/plugins/Debugger/DebugAdapters.hpp
+    src/plugins/Debugger/DebugPanel.cpp
+    src/plugins/Debugger/DebugPanel.hpp
     src/plugins/Debugger/DebuggerPlugin.cpp
     src/plugins/Debugger/DebuggerPlugin.hpp
     src/plugins/Debugger/HoverExpression.cpp

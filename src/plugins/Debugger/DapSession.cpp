@@ -87,13 +87,17 @@ void DapSession::connectClient() {
         }
         setState(State::Stopped);
         if (event.threadId) {
-            findStopLocation(*event.threadId);
-            return;
+            selectThread(*event.threadId);
         }
-        client.send(dap::ThreadsRequest{}, [this](const auto &result) {
-            if (result && !result->threads.empty()) {
-                findStopLocation(result->threads.front().id);
+        client.send(dap::ThreadsRequest{}, [this, threadId = event.threadId](const auto &result) {
+            if (!result || currentState != State::Stopped) {
+                return;
             }
+            knownThreads = result->threads;
+            if (!threadId && !knownThreads.empty()) {
+                selectThread(knownThreads.front().id);
+            }
+            emit threadsChanged();
         });
     });
     client.on<dap::ContinuedEvent>([this](const auto &) {
@@ -215,14 +219,14 @@ void DapSession::setBreakpoints(const QString &fileName, const QList<int> &lines
 }
 
 void DapSession::evaluate(const QString &expression, std::function<void(const QString &)> handler) {
-    if (currentState != State::Stopped || !stoppedFrame ||
+    if (currentState != State::Stopped || frameIndex < 0 ||
         !capabilities.supportsEvaluateForHovers.value_or(false)) {
         handler({});
         return;
     }
     auto request = dap::EvaluateRequest();
     request.expression = expression.toStdString();
-    request.frameId = stoppedFrame;
+    request.frameId = stackFrames[frameIndex].id;
     request.context = "hover";
     client.send(request, [handler = std::move(handler)](const auto &result) {
         // Structures without a description are "{...}"
@@ -300,27 +304,70 @@ void DapSession::reportInactiveBreakpoints() {
     emit output(text);
 }
 
-void DapSession::findStopLocation(dap::Integer threadId) {
+/// The file of a frame, if it exists on this computer.
+static QString sourceOf(const dap::StackFrame &frame) {
+    if (!frame.source || !frame.source->path) {
+        return {};
+    }
+    auto fileName = QDir::fromNativeSeparators(QString::fromStdString(*frame.source->path));
+    return QFileInfo(fileName).isFile() ? fileName : QString();
+}
+
+void DapSession::selectThread(dap::Integer threadId) {
+    if (currentState != State::Stopped) {
+        return;
+    }
     stoppedThread = threadId;
-    stoppedFrame.reset();
-    auto request = dap::StackTraceRequest{.threadId = threadId, .startFrame = 0, .levels = 50};
+    stackFrames.clear();
+    frameIndex = -1;
+    auto request = dap::StackTraceRequest{.threadId = threadId, .startFrame = 0, .levels = 100};
     client.send(request, [this, threadId](const auto &result) {
         if (!result || currentState != State::Stopped || stoppedThread != threadId) {
             return;
         }
+        stackFrames = result->stackFrames;
+        emit framesChanged();
         // A crash is usually inside a system library. Show who called it.
-        for (auto const &frame : result->stackFrames) {
-            if (!frame.source || !frame.source->path) {
-                continue;
-            }
-            auto fileName = QDir::fromNativeSeparators(QString::fromStdString(*frame.source->path));
-            if (QFileInfo(fileName).isFile()) {
-                stoppedFrame = frame.id;
-                emit stoppedAt(fileName, static_cast<int>(frame.line) - 1);
-                return;
-            }
-        }
-        emit stoppedAt({}, -1);
+        auto hasSource = [](const auto &frame) { return !sourceOf(frame).isEmpty(); };
+        auto found = std::find_if(stackFrames.begin(), stackFrames.end(), hasSource);
+        selectFrame(found == stackFrames.end() ? 0 : int(found - stackFrames.begin()));
+    });
+}
+
+void DapSession::selectFrame(int index) {
+    if (currentState != State::Stopped || index < 0 || index >= int(stackFrames.size())) {
+        return;
+    }
+    frameIndex = index;
+    auto const &frame = stackFrames[index];
+    emit frameSelected();
+    emit stoppedAt(sourceOf(frame), static_cast<int>(frame.line) - 1);
+}
+
+void DapSession::requestScopes(std::function<void(const std::vector<dap::Scope> &)> handler) {
+    if (currentState != State::Stopped || frameIndex < 0) {
+        handler({});
+        return;
+    }
+    client.send(dap::ScopesRequest{.frameId = stackFrames[frameIndex].id},
+                [handler = std::move(handler)](const auto &result) {
+                    handler(result ? result->scopes : std::vector<dap::Scope>());
+                });
+}
+
+void DapSession::requestVariables(dap::Integer reference, int count,
+                                  std::function<void(const std::vector<dap::Variable> &)> handler) {
+    if (currentState != State::Stopped) {
+        handler({});
+        return;
+    }
+    auto request = dap::VariablesRequest{.variablesReference = reference};
+    if (count > 0) {
+        request.start = 0;
+        request.count = count;
+    }
+    client.send(request, [handler = std::move(handler)](const auto &result) {
+        handler(result ? result->variables : std::vector<dap::Variable>());
     });
 }
 

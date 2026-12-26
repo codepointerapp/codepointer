@@ -65,7 +65,9 @@ static int runAdapter(const std::string &mode) {
                   {"message", "refused"},
                   {"body", body}});
         };
-        if (command != "stackTrace") {
+        auto isQuery = command == "stackTrace" || command == "threads" || command == "scopes" ||
+                       command == "variables";
+        if (!isQuery) {
             event("output", {{"output", "<" + command + ">"}});
         }
 
@@ -104,6 +106,23 @@ static int runAdapter(const std::string &mode) {
                               {"column", 1},
                               {"source", {{"path", source}}}});
             respond({{"stackFrames", frames}});
+        } else if (command == "threads") {
+            respond(
+                {{"threads", {{{"id", 7}, {"name", "main"}}, {{"id", 8}, {"name", "worker"}}}}});
+        } else if (command == "scopes") {
+            respond({{"scopes",
+                      {{{"name", "Frame " + arguments["frameId"].dump()},
+                        {"variablesReference", 5},
+                        {"expensive", false}}}}});
+        } else if (command == "variables") {
+            auto count = arguments.value("count", 3);
+            auto list = dap::json::array();
+            for (auto i = 0; i < count; ++i) {
+                list.push_back({{"name", "v" + std::to_string(i)},
+                                {"value", arguments["variablesReference"].dump()},
+                                {"variablesReference", 0}});
+            }
+            respond({{"variables", list}});
         } else if (command == "next") {
             respond({});
             ++line;
@@ -298,6 +317,50 @@ class TestDapSession : public QObject {
         session->evaluate("sum", add);
         QCOMPARE(values.size(), 4);
         QCOMPARE(values.last(), QString());
+    }
+
+    void threadsFramesAndVariables() {
+        auto session = create("normal");
+        auto stopped = QSignalSpy(session.get(), &DapSession::stoppedAt);
+        auto threads = QSignalSpy(session.get(), &DapSession::threadsChanged);
+        session->start();
+        QVERIFY(stopped.wait());
+        QTRY_COMPARE(threads.size(), 1);
+        QCOMPARE(session->threads().size(), 2);
+        QCOMPARE(session->currentThread(), 7);
+        QCOMPARE(session->frames().size(), 2);
+        // The top frame has no source
+        QCOMPARE(session->currentFrame(), 1);
+
+        auto scopes = std::vector<dap::Scope>();
+        auto saveScopes = [&](const auto &list) { scopes = list; };
+        session->requestScopes(saveScopes);
+        QTRY_COMPARE(scopes.size(), 1);
+        QCOMPARE(scopes[0].name, "Frame 2");
+
+        session->selectFrame(0);
+        QCOMPARE(stopped.last()[0].toString(), QString());
+        session->requestScopes(saveScopes);
+        QTRY_COMPARE(scopes[0].name, "Frame 1");
+        session->selectFrame(99);
+        QCOMPARE(session->currentFrame(), 0);
+
+        auto variables = std::vector<dap::Variable>();
+        auto saveVariables = [&](const auto &list) { variables = list; };
+        session->requestVariables(5, 0, saveVariables);
+        QTRY_COMPARE(variables.size(), 3);
+        QCOMPARE(variables[2].name, "v2");
+        session->requestVariables(5, 2, saveVariables);
+        QTRY_COMPARE(variables.size(), 2);
+
+        session->selectThread(8);
+        QVERIFY(stopped.wait());
+        QCOMPARE(session->currentThread(), 8);
+
+        // Nothing to display while it runs
+        session->stepOver();
+        session->requestVariables(5, 0, saveVariables);
+        QVERIFY(variables.empty());
     }
 
     void evaluateIsNotSupported() {

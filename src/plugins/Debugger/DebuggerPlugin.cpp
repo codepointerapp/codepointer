@@ -11,15 +11,12 @@
 #include <QDir>
 #include <QDockWidget>
 #include <QFileInfo>
-#include <QFontDatabase>
-#include <QScrollBar>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QTextEdit>
 #include <QtConcurrent>
 
-#include "AnsiToHTML.hpp"
 #include "DapSession.hpp"
+#include "DebugPanel.hpp"
 #include "DebuggerPlugin.hpp"
 #include "GlobalCommands.hpp"
 #include "HoverExpression.hpp"
@@ -90,13 +87,9 @@ void DebuggerPlugin::on_client_merged(qmdiHost *host) {
     IPlugin::on_client_merged(host);
     connect(getManager(), &PluginManager::newClientAdded, this, &DebuggerPlugin::connectClient);
 
-    outputWidget = new QTextEdit;
-    outputWidget->setReadOnly(true);
-    outputWidget->setLineWrapMode(QTextEdit::NoWrap);
-    outputWidget->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    outputDock =
-        getManager()->createNewPanel(Panels::South, "debuggeroutput", tr("Debugger"), outputWidget);
-    outputDock->hide();
+    panel = new DebugPanel;
+    dock = getManager()->createNewPanel(Panels::South, "debuggeroutput", tr("Debugger"), panel);
+    dock->hide();
 }
 
 void DebuggerPlugin::loadConfig(QSettings &settings) {
@@ -229,10 +222,10 @@ void DebuggerPlugin::startOrContinue() {
         return;
     }
 
-    outputWidget->clear();
+    panel->clearOutput();
     getManager()->showPanels(Qt::BottomDockWidgetArea);
-    outputDock->show();
-    outputDock->raise();
+    dock->show();
+    dock->raise();
 
     auto future = getManager()->handleCommandAsync(GlobalCommands::GetDebugTarget, {});
     if (!future.isValid() || future.resultCount() == 0) {
@@ -305,11 +298,13 @@ void DebuggerPlugin::startNextAdapter() {
         startNextAdapter();
     });
     connect(session, &DapSession::ended, this, &DebuggerPlugin::sessionEnded);
+    panel->setSession(session);
     updateActions();
     session->start();
 }
 
 void DebuggerPlugin::sessionEnded() {
+    panel->setSession(nullptr);
     if (session) {
         session->deleteLater();
         session = nullptr;
@@ -333,7 +328,6 @@ void DebuggerPlugin::updateActions() {
 void DebuggerPlugin::showStoppedLine(const QString &fileName, int line) {
     clearStoppedLine();
     if (fileName.isEmpty()) {
-        appendOutput(tr("Stopped in code which has no source") + "\n");
         return;
     }
     stoppedFile = fileName;
@@ -363,9 +357,7 @@ void DebuggerPlugin::clearStoppedLine() {
 }
 
 void DebuggerPlugin::appendOutput(const QString &text) {
-    appendAnsiText(outputWidget, text, target.sourceDirectory);
-    auto scrollBar = outputWidget->verticalScrollBar();
-    scrollBar->setValue(scrollBar->maximum());
+    panel->appendOutput(text, target.sourceDirectory);
 }
 
 QList<qmdiEditor *> DebuggerPlugin::editors() const {

@@ -13,9 +13,9 @@
 #include "iplugin.h"
 
 class DapSession;
+class DebugPanel;
 class QAction;
 class QDockWidget;
-class QTextEdit;
 class qmdiEditor;
 
 class DebuggerPlugin : public IPlugin {
@@ -69,6 +69,6 @@ class DebuggerPlugin : public IPlugin {
     QAction *stepOverAction = nullptr;
     QAction *stepIntoAction = nullptr;
     QAction *stepOutAction = nullptr;
-    QTextEdit *outputWidget = nullptr;
-    QDockWidget *outputDock = nullptr;
+    DebugPanel *panel = nullptr;
+    QDockWidget *dock = nullptr;
 };

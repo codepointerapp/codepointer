@@ -30,6 +30,12 @@ class DapSession : public QObject {
 
     State state() const { return currentState; }
 
+    // These are valid when the program is stopped
+    const std::vector<dap::Thread> &threads() const { return knownThreads; }
+    dap::Integer currentThread() const { return stoppedThread; }
+    const std::vector<dap::StackFrame> &frames() const { return stackFrames; }
+    int currentFrame() const { return frameIndex; }
+
     void start();
     void stop();
     void resume();
@@ -41,9 +47,21 @@ class DapSession : public QObject {
     /// nothing to display.
     void evaluate(const QString &expression, std::function<void(const QString &)> handler);
 
+    /// Steps are done in this thread.
+    void selectThread(dap::Integer threadId);
+    void selectFrame(int index);
+    /// Variables of the selected frame. The handlers get an empty list if there is an error.
+    void requestScopes(std::function<void(const std::vector<dap::Scope> &)> handler);
+    /// @param count of children to get, 0 gets all of them
+    void requestVariables(dap::Integer reference, int count,
+                          std::function<void(const std::vector<dap::Variable> &)> handler);
+
   signals:
     void stateChanged();
-    /// The file is empty if there is no source for the place where the program stopped.
+    void threadsChanged();
+    void framesChanged();
+    void frameSelected();
+    /// The place of the selected frame. The file is empty if it has no source.
     void stoppedAt(const QString &fileName, int line);
     void output(const QString &text);
     /// The adapter does not work on this computer, another one may work. Then the session ended.
@@ -62,7 +80,6 @@ class DapSession : public QObject {
     void sendBreakpoints(const QString &fileName);
     void updateBreakpoint(const dap::Breakpoint &breakpoint);
     void reportInactiveBreakpoints();
-    void findStopLocation(dap::Integer threadId);
     void disconnectAdapter();
     void adapterExited();
     void setState(State newState);
@@ -90,8 +107,9 @@ class DapSession : public QObject {
     dap::Capabilities capabilities;
     State currentState = State::Starting;
     dap::Integer stoppedThread = 0;
-    /// The function which is displayed. Not the top one, if that one has no source.
-    std::optional<dap::Integer> stoppedFrame;
+    std::vector<dap::Thread> knownThreads;
+    std::vector<dap::StackFrame> stackFrames;
+    int frameIndex = -1;
     bool initialized = false;
     bool configured = false;
     bool disconnecting = false;
