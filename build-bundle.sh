@@ -139,6 +139,11 @@ if ! command -v rsvg-convert >/dev/null 2>&1; then
     echo "      'brew install librsvg' renders each size natively instead." >&2
 fi
 
+if ! command -v conan >/dev/null 2>&1; then
+    echo "Could not find conan in PATH. Install it with 'pipx install conan'. See hack.md" >&2
+    exit 1
+fi
+
 # Mirrors the macOS matrix entry, so the build directory matches what CI uses.
 BUILD_DIR="macos"
 ARCH=$(uname -m)
@@ -147,6 +152,7 @@ DMG="dist/${BUNDLE_NAME}-${APP_VERSION}-${ARCH}.dmg"
 rm -fr "build/${BUILD_DIR}"
 rm -fr dist
 
+./conan-create-all.sh -s build_type=Release
 cmake -B "build/${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION=${BUILD_TYPE}
 cmake --build "build/${BUILD_DIR}" --parallel --config Release
 cmake --install "build/${BUILD_DIR}" --prefix "dist/${BUILD_DIR}/usr"

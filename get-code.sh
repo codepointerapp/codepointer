@@ -33,15 +33,10 @@ clone_or_update_repo() {
     echo "."
 }
 
-grep 'CPMAddPackage' CMakeLists.txt | while IFS= read -r line; do
-    parsed=$(echo "$line" | sed -n \
-        's/.*CPMAddPackage("gh:\([^/]*\)\/\([^#]*\)#\([^"]*\)".*/\1 \2 \3/p')
+# The versions are the ones in the Conan recipes
+for recipe in recipes/*/conanfile.py; do
+    repo_path=$(sed -n 's|.*url="https://github.com/\(.*\)\.git".*|\1|p' "$recipe")
+    release=$(sed -n 's|.*commit="\([^"]*\)".*|\1|p' "$recipe")
 
-    if [ -n "$parsed" ]; then
-        owner=$(echo "$parsed" | awk '{print $1}')
-        repo=$(echo "$parsed"  | awk '{print $2}')
-        release=$(echo "$parsed" | awk '{print $3}')
-
-        clone_or_update_repo "$owner" "$repo" "$release"
-    fi
+    clone_or_update_repo "${repo_path%%/*}" "${repo_path##*/}" "$release"
 done

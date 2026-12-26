@@ -1,13 +1,17 @@
 @echo on
 
 SET matrix_config_build_dir=windows-msvc
-SET PATH=c:\Qt\6.12.1\msvc2022_64\bin\;c:\Program Files (x86)\Inno Setup 6\;%PATH%
+SET QTDIR=c:\Qt\6.12.1\msvc2022_64
+SET PATH=%QTDIR%\bin\;c:\Program Files (x86)\Inno Setup 6\;%PATH%;%LOCALAPPDATA%\Python\pythoncore-3.15-64\Scripts
 SET BUILD_TYPE=OFFICIAL
 
 RMDIR /s /q "build/%matrix_config_build_dir%"
 RMDIR /s /q dist
 
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
+
+call .\conan-create-all.bat -s build_type=Release
+if %errorlevel% neq 0 exit /b %errorlevel%
 
 cmake . -B  "build/%matrix_config_build_dir%" -DCMAKE_BUILD_TYPE=Release -A x64 -DBUILD_VERSION=%BUILD_TYPE%
 if %errorlevel% neq 0 exit /b %errorlevel%

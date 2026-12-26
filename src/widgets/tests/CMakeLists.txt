@@ -55,7 +55,6 @@ if(CODEPOINTER_BUILD_LSP_TESTS)
     target_include_directories(LspRenameClangdTest PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${CMAKE_SOURCE_DIR}/src/plugins/LSP
-        ${CMAKE_SOURCE_DIR}/lib/lsp-framework
     )
 
     target_link_libraries(LspRenameClangdTest
@@ -92,7 +91,6 @@ add_executable(LspDiagnosticTest test_lsp_diagnostic.cpp)
 
 target_include_directories(LspDiagnosticTest PRIVATE
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/lib/lsp-framework
 )
 
 target_link_libraries(LspDiagnosticTest
@@ -122,7 +120,6 @@ add_executable(LspCapabilitiesTest test_lsp_capabilities.cpp)
 
 target_include_directories(LspCapabilitiesTest PRIVATE
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/lib/lsp-framework
 )
 
 target_link_libraries(LspCapabilitiesTest
