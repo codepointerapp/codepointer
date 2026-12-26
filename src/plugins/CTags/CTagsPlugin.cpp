@@ -10,6 +10,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
+#include <thread>
 
 #include "CTagsLoader.hpp"
 #include "CTagsPlugin.hpp"
@@ -189,6 +190,12 @@ CTagsPlugin::CTagsPlugin() {
             });
 }
 
+// Tags are loaded, cleared and searched in different threads
+struct CTagsPlugin::Project {
+    QMutex mutex;
+    CTagsLoader ctags;
+};
+
 CTagsPlugin::~CTagsPlugin() { projects.clear(); }
 
 void CTagsPlugin::downloadCTags(qmdiConfigDialog *dialog) {
@@ -364,7 +371,7 @@ QFuture<CommandArgs> CTagsPlugin::handleCommandAsync(const QString &command,
 void CTagsPlugin::setCTagsBinary(const QString &newBinary) {
     this->ctagsBinary = newBinary;
     for (const auto &k : projects.keys()) {
-        projects[k]->setCTagsBinary(newBinary.toStdString());
+        projects[k]->ctags.setCTagsBinary(newBinary.toStdString());
     }
 }
 
@@ -375,21 +382,25 @@ void CTagsPlugin::newProjectAdded(const QString &projectName, const QString &sou
     }
 
     auto nativeSourceDir = QDir::toNativeSeparators(sourceDir);
+    auto locker = QMutexLocker(&projectsMutex);
     if (!projects.contains(nativeSourceDir)) {
-        projects[nativeSourceDir] = new CTagsLoader(ctagsBinary.toStdString());
+        projects[nativeSourceDir] = std::make_shared<Project>();
     }
 
     auto fileName = normalizedFileName(projectName);
     auto ctagsFile = buildDirectory + QDir::separator() + fileName + ".tags";
-    auto ctags = projects[nativeSourceDir];
+    auto project = projects.value(nativeSourceDir);
     auto bin = getConfig().getCTagsBinary();
-    ctags->setCTagsBinary(getConfig().getCTagsBinary().toStdString());
+    project->ctags.setCTagsBinary(getConfig().getCTagsBinary().toStdString());
 
     auto thread = new QThread;
     auto worker = new QObject;
     worker->moveToThread(thread);
     connect(thread, &QThread::started, worker, [=, this]() {
-        ctags->loadFile(ctagsFile.toStdString());
+        {
+            auto locker = QMutexLocker(&project->mutex);
+            project->ctags.loadFile(ctagsFile.toStdString());
+        }
         QMetaObject::invokeMethod(
             this, [projectName, this]() { emit tagsLoaded(projectName); }, Qt::QueuedConnection);
         thread->quit();
@@ -402,30 +413,35 @@ void CTagsPlugin::newProjectAdded(const QString &projectName, const QString &sou
 void CTagsPlugin::projectRemoved(const QString &projectName, const QString &sourceDir,
                                  const QString &buildDirectory) {
     auto nativeSourceDir = QDir::toNativeSeparators(sourceDir);
+    auto locker = QMutexLocker(&projectsMutex);
     if (!projects.contains(nativeSourceDir)) {
         qDebug() << "CTagsPlugin: Tried unloading project, but not found" << nativeSourceDir
                  << projectName << buildDirectory;
         return;
     }
-    auto ctags = projects[nativeSourceDir];
-    ctags->clear();
-    projects.remove(nativeSourceDir);
-    delete ctags;
+    auto project = projects.take(nativeSourceDir);
+    locker.unlock();
+    auto projectLocker = QMutexLocker(&project->mutex);
+    project->ctags.clear();
 }
 
 void CTagsPlugin::newProjectBuilt(const QString &projectName, const QString &sourceDir,
                                   const QString &buildDirectory) {
     auto nativeSourceDir = QDir::toNativeSeparators(sourceDir);
+    auto locker = QMutexLocker(&projectsMutex);
     if (!projects.contains(nativeSourceDir)) {
         qDebug() << "CTagsPlugin: Project build, but not added first! ctags will not support it"
                  << nativeSourceDir;
         return;
     }
-    auto ctags = projects.value(nativeSourceDir);
+    auto project = projects.value(nativeSourceDir);
     auto fileName = normalizedFileName(projectName);
     auto ctagsFile = buildDirectory + QDir::separator() + fileName + ".tags";
-    ctags->scanDirs(ctagsFile.toStdString(),
-                    QDir::toNativeSeparators(nativeSourceDir).toStdString());
+    std::thread([=]() {
+        project->ctags.scanDirs(ctagsFile.toStdString(), nativeSourceDir.toStdString());
+        auto locker = QMutexLocker(&project->mutex);
+        project->ctags.loadFile(ctagsFile.toStdString());
+    }).detach();
 }
 
 CommandArgs CTagsPlugin::symbolInfoRequested(const QString &fileName, const QString &symbol,
@@ -434,11 +450,14 @@ CommandArgs CTagsPlugin::symbolInfoRequested(const QString &fileName, const QStr
         return {};
     }
 
-    CTagsLoader *project = nullptr;
-    for (auto const &k : projects.keys()) {
-        if (fileName.startsWith(k)) {
-            project = projects[k];
-            break;
+    auto project = std::shared_ptr<Project>();
+    {
+        auto locker = QMutexLocker(&projectsMutex);
+        for (auto const &k : projects.keys()) {
+            if (fileName.startsWith(k)) {
+                project = projects[k];
+                break;
+            }
         }
     }
 
@@ -449,7 +468,8 @@ CommandArgs CTagsPlugin::symbolInfoRequested(const QString &fileName, const QStr
     }
 
     QVariantList tagList;
-    auto tags = project->findTags(symbol.toStdString(), exactMatch);
+    auto locker = QMutexLocker(&project->mutex);
+    auto tags = project->ctags.findTags(symbol.toStdString(), exactMatch);
     for (auto &tagRef : tags) {
         auto &tag = tagRef.get();
         auto isLineNumber = false;

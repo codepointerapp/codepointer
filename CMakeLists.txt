@@ -160,7 +160,7 @@ else()
     include(cmake/CPM.cmake)
     include(cmake/icons-breeze.cmake)
 
-    CPMAddPackage("gh:diegoiast/qmdilib#c110d0d24820808dbd16c20c79d6512e3a6aef66")
+    CPMAddPackage("gh:diegoiast/qmdilib#5678f19fc09474bbf4c76c301e80c7e543bbc63b")
     CPMAddPackage("gh:diegoiast/command-palette-widget#1f235e66774642885f98047bcc6b83b3e24d0327")
     CPMAddPackage("gh:diegoiast/KodoTerm#b36e30a25063ca4d86ab8b2608cc4d97c8832c44")
     CPMAddPackage("gh:palacaze/image-viewer#125ea784f93327b471cd9b6b156285e40e70280a")

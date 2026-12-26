@@ -1223,7 +1223,7 @@ void qmdiEditor::on_client_unmerged(qmdiHost *host) {
     textPreview->manager = nullptr;
 
     // clang-format off
-    auto result = pluginManager->handleCommandAsync(GlobalCommands::ClosedFile, {
+    pluginManager->broadcastCommand(GlobalCommands::ClosedFile, {
         {GlobalArguments::FileName, mdiClientFileName()},
         {GlobalArguments::Client, QVariant::fromValue(this)},
     });
@@ -2547,7 +2547,7 @@ bool qmdiEditor::saveFile(const QString &newFileName, bool makeExecutable, bool 
     fileSystemWatcher->addPath(newFileName);
 
     auto pluginManager = dynamic_cast<PluginManager *>(mdiServer->mdiHost);
-    pluginManager->handleCommandAsync(
+    pluginManager->broadcastCommand(
         GlobalCommands::SavedFile,
         {
             {GlobalArguments::FileName, mdiClientFileName()},
@@ -2771,7 +2771,7 @@ void qmdiEditor::loadContent(bool useBackup) {
 
     auto pluginManager = dynamic_cast<PluginManager *>(mdiServer->mdiHost);
     pluginManager->openFile("loaded:" + fileName);
-    auto result = pluginManager->handleCommandAsync(
+    pluginManager->broadcastCommand(
         GlobalCommands::LoadedFile,
         {
             {GlobalArguments::FileName, mdiClientFileName()},
