@@ -31,7 +31,7 @@
 
 int main(int argc, char *argv[]) {
     QCoreApplication::setApplicationName(CODEPOINTER_APP_NAME);
-    QCoreApplication::setApplicationVersion("0.2.0-beta2");
+    QCoreApplication::setApplicationVersion("0.2.0-beta3");
     QApplication app(argc, argv);
 
     // File dialogs come up blank on some macOS setups - a virtualised machine, where
