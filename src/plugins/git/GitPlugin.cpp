@@ -6,6 +6,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QDebug>
 #include <QDockWidget>
@@ -20,6 +21,7 @@
 #include <QProcess>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStringListModel>
 #include <QTimer>
@@ -322,6 +324,11 @@ void GitPlugin::refreshBranchesHandler() {
                     activeIndex = form->branchListCombo->count() - 1;
                 }
             }
+
+            // The combo is narrow, let the open list show the full names
+            auto view = form->branchListCombo->view();
+            view->setMinimumWidth(view->sizeHintForColumn(0) +
+                                  view->verticalScrollBar()->sizeHint().width());
 
             if (activeIndex != -1) {
                 form->branchListCombo->setCurrentIndex(activeIndex);
