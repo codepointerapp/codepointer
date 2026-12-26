@@ -104,6 +104,8 @@ class QutepartCodeEditor : public CodeEditorInterface {
     void setLineError(int line, bool value) override;
     void setLineInfo(int line, bool value) override;
     void setLineBreakpoint(int line, bool value) override;
+    std::optional<QList<int>> breakpoints() const override;
+    void setMarkAreaCallback(CodeEditor::MarkAreaCallback callback) override;
     void setLineExecuting(int line, bool value) override;
 
     QString highlighterId() const override;

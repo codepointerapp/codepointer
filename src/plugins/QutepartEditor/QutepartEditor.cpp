@@ -175,6 +175,8 @@ void QutepartCodeEditor::replaceText(const QString &text, bool undoable) {
         return;
     }
 
+    // Replacing the text drops the marks of its lines
+    auto const breakpointLines = breakpoints().value_or(QList<int>());
     auto undoWasEnabled = document->isUndoRedoEnabled();
     if (!undoable) {
         document->setUndoRedoEnabled(false);
@@ -188,6 +190,12 @@ void QutepartCodeEditor::replaceText(const QString &text, bool undoable) {
 
     if (!undoable) {
         document->setUndoRedoEnabled(undoWasEnabled);
+    }
+
+    for (auto line : breakpointLines) {
+        if (line < document->blockCount()) {
+            setLineBreakpoint(line, true);
+        }
     }
 }
 
@@ -478,6 +486,20 @@ void QutepartCodeEditor::setLineInfo(int line, bool value) { qutepart->setLineIn
 
 void QutepartCodeEditor::setLineBreakpoint(int line, bool value) {
     qutepart->setLineBreakpoint(line, value);
+}
+
+std::optional<QList<int>> QutepartCodeEditor::breakpoints() const {
+    auto lines = QList<int>();
+    for (auto line = 0; line < qutepart->blockCount(); ++line) {
+        if (qutepart->getLineBreakpoint(line)) {
+            lines.append(line);
+        }
+    }
+    return lines;
+}
+
+void QutepartCodeEditor::setMarkAreaCallback(CodeEditor::MarkAreaCallback callback) {
+    qutepart->setMarkAreaCallback(std::move(callback));
 }
 
 void QutepartCodeEditor::setLineExecuting(int line, bool value) {

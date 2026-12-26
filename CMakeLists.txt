@@ -303,6 +303,10 @@ set(codepointer_sources
     src/plugins/git/CommitForm.cpp
     src/plugins/git/CommitForm.hpp
     src/plugins/git/CommitForm.ui
+    src/plugins/Debugger/BreakpointStore.cpp
+    src/plugins/Debugger/BreakpointStore.hpp
+    src/plugins/Debugger/DebuggerPlugin.cpp
+    src/plugins/Debugger/DebuggerPlugin.hpp
     src/plugins/Terminal/TerminalPlugin.cpp
     src/plugins/Terminal/TerminalPlugin.hpp
     src/AnsiToHTML.cpp

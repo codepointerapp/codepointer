@@ -14,6 +14,7 @@
 #include "pluginmanager.h"
 #include "plugins/CTags/CTagsPlugin.hpp"
 #include "plugins/CodeFormat/CodeFormat.hpp"
+#include "plugins/Debugger/DebuggerPlugin.hpp"
 #include "plugins/LSP/LspPlugin.hpp"
 #include "plugins/PlainText/PlainTextEditorPlugin.h"
 #include "plugins/ProjectManager/ProjectManagerPlg.h"
@@ -103,6 +104,7 @@ int main(int argc, char *argv[]) {
     pluginManager.addPlugin(new LspPlugin);
     pluginManager.addPlugin(new FileSystemBrowserPlugin);
     pluginManager.addPlugin(new ProjectManagerPlugin);
+    pluginManager.addPlugin(new DebuggerPlugin);
     pluginManager.addPlugin(new TerminalPlugin);
     pluginManager.addPlugin(new ImageViewrPlugin);
     pluginManager.addPlugin(new HexViewrPlugin);

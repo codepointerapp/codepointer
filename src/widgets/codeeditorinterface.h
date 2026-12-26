@@ -9,6 +9,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include <QFont>
 #include <QFuture>
@@ -103,6 +104,7 @@ using CompletionCallback = std::function<QFuture<QSet<CompletionItem>>(
     const QString &prefix, const QString &previousWord, const QString &separator)>;
 
 using CodeActionCallback = std::function<void(int line)>;
+using MarkAreaCallback = std::function<void(int line)>;
 
 } // namespace CodeEditor
 
@@ -206,6 +208,10 @@ class CodeEditorInterface {
     virtual void setLineError(int, bool) {}
     virtual void setLineInfo(int, bool) {}
     virtual void setLineBreakpoint(int, bool) {}
+    /// Lines with a breakpoint. Empty optional if this editor cannot show them.
+    virtual std::optional<QList<int>> breakpoints() const { return {}; }
+    /// Called when the user clicks on the mark area.
+    virtual void setMarkAreaCallback(CodeEditor::MarkAreaCallback) {}
     virtual void setLineExecuting(int, bool) {}
 
     // Language, theme and visual options

@@ -147,6 +147,11 @@ class qmdiEditor : public QWidget, public qmdiClient {
     /// The buffer changed. Emitted on every keystroke, so consumers that do
     /// expensive work (LSP document sync) must debounce.
     void contentChanged();
+    /// The file was read from the disk, also when reloading it.
+    void contentLoaded();
+    /// Emitted after every successful save.
+    void contentSaved();
+    void markAreaClicked(int line);
     /// Emitted after a successful save that changed the file name.
     void fileNameChanged(const QString &newName);
     /// The user clicked the reopen link in a backend-advice banner.
@@ -247,6 +252,8 @@ class qmdiEditor : public QWidget, public qmdiClient {
     inline void setLineBreakpoint(int lineNumber, bool value) {
         textEditor->setLineBreakpoint(lineNumber, value);
     }
+    /// Empty optional if the editor cannot show breakpoints, or the file is not loaded yet.
+    std::optional<QList<int>> breakpoints() const;
     inline void setLineExecuting(int lineNumber, bool value) {
         textEditor->setLineExecuting(lineNumber, value);
     }

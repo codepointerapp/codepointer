@@ -433,6 +433,7 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
     // line is ignored - the caret is already where the mark is, and a right-click
     // style move would fight qutepart's own click handling.
     textEditor->setCodeActionCallback([this](int) { requestCodeActions(); });
+    textEditor->setMarkAreaCallback([this](int line) { emit markAreaClicked(line); });
     textEditor->setTextChangedCallback([this]() {
         maybeScheduleSignatureHelp(true);
         setCodeActionMark(-1, false);
@@ -1591,6 +1592,13 @@ QString qmdiEditor::getContent() const { return textEditor->text(); }
 
 qmdiEditor::Range qmdiEditor::selectionRange() const { return textEditor->selectionRange(); }
 
+std::optional<QList<int>> qmdiEditor::breakpoints() const {
+    if (!documentHasBeenLoaded) {
+        return {};
+    }
+    return textEditor->breakpoints();
+}
+
 bool qmdiEditor::applyTextEdits(const QList<TextEdit> &edits, const QString &expectedOldName) {
     if (edits.isEmpty()) {
         return false;
@@ -2559,6 +2567,7 @@ bool qmdiEditor::saveFile(const QString &newFileName, bool makeExecutable, bool 
     if (filenameChanged) {
         emit fileNameChanged(newFileName);
     }
+    emit contentSaved();
     QApplication::restoreOverrideCursor();
     return true;
 }
@@ -2781,6 +2790,7 @@ void qmdiEditor::loadContent(bool useBackup) {
     updateClientName();
     setState(savedState);
     updateInternalMappings(savedState[StateConstants::BASE_DIR].toString());
+    emit contentLoaded();
 }
 
 QFuture<void> qmdiEditor::reformatContent() {

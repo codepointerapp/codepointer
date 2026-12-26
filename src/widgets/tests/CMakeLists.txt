@@ -140,3 +140,18 @@ target_sources(LspCapabilitiesTest PRIVATE
 )
 
 add_test(NAME LspCapabilitiesTest COMMAND LspCapabilitiesTest)
+
+add_executable(BreakpointStoreTest test_breakpoint_store.cpp)
+
+target_include_directories(BreakpointStoreTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+target_link_libraries(BreakpointStoreTest
+    Qt6::Core
+    Qt6::Test
+)
+
+target_sources(BreakpointStoreTest PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/BreakpointStore.cpp
+)
+
+add_test(NAME BreakpointStoreTest COMMAND BreakpointStoreTest)
