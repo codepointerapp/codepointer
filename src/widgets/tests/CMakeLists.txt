@@ -155,3 +155,26 @@ target_sources(BreakpointStoreTest PRIVATE
 )
 
 add_test(NAME BreakpointStoreTest COMMAND BreakpointStoreTest)
+
+add_executable(DapSessionTest test_dap_session.cpp)
+
+target_include_directories(DapSessionTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+target_compile_definitions(DapSessionTest PRIVATE
+    DEBUG_ADAPTERS_JSON="${CMAKE_SOURCE_DIR}/src/plugins/Debugger/debug-adapters.json"
+)
+
+target_link_libraries(DapSessionTest
+    Qt6::Core
+    Qt6::Test
+    dap::dap
+)
+
+target_sources(DapSessionTest PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/BreakpointStore.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DapSession.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DapSession.hpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DebugAdapters.cpp
+)
+
+add_test(NAME DapSessionTest COMMAND DapSessionTest)

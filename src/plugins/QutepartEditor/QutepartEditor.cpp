@@ -506,6 +506,14 @@ void QutepartCodeEditor::setLineExecuting(int line, bool value) {
     qutepart->setLineExecuting(line, value);
 }
 
+void QutepartCodeEditor::clearLineExecuting() {
+    for (auto line = 0; line < qutepart->blockCount(); ++line) {
+        if (qutepart->getLineExecuting(line)) {
+            qutepart->setLineExecuting(line, false);
+        }
+    }
+}
+
 QString QutepartCodeEditor::highlighterId() const { return highlighterIdValue; }
 
 void QutepartCodeEditor::setHighlighter(const QString &id) {

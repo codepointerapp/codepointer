@@ -90,6 +90,10 @@ inline constexpr const char *GetProjectForFile = "GetProjectForFile";
 // Used to get symbols for completion
 inline constexpr const char *ListSymbols = "ListSymbols";
 
+// The debugger asks which program to run, and where. The result is empty if no
+// executable is selected.
+inline constexpr const char *GetDebugTarget = "GetDebugTarget";
+
 } // namespace GlobalCommands
 
 namespace GlobalArguments {
@@ -98,6 +102,7 @@ inline constexpr const char *ProjectName = "ProjectName";
 inline constexpr const char *RequestedSymbol = "RequestedSymbol";
 inline constexpr const char *SourceDirectory = "SourceDirectory";
 inline constexpr const char *BuildDirectory = "BuildDirectory";
+inline constexpr const char *RunDirectory = "RunDirectory";
 inline constexpr const char *FileName = "FileName";
 inline constexpr const char *Client = "Client";
 inline constexpr const char *Name = "Name";

@@ -257,6 +257,7 @@ class qmdiEditor : public QWidget, public qmdiClient {
     inline void setLineExecuting(int lineNumber, bool value) {
         textEditor->setLineExecuting(lineNumber, value);
     }
+    inline void clearLineExecuting() { textEditor->clearLineExecuting(); }
     inline bool isEmpty() const { return textEditor->isEmpty(); }
     inline void foldTopLevel() const { textEditor->foldTopLevel(); }
     inline void setMarkAreaVisible(bool value) const { textEditor->setMarkAreaVisible(value); }

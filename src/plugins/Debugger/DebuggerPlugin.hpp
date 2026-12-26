@@ -9,8 +9,13 @@
 #pragma once
 
 #include "BreakpointStore.hpp"
+#include "DebugAdapters.hpp"
 #include "iplugin.h"
 
+class DapSession;
+class QAction;
+class QDockWidget;
+class QTextEdit;
 class qmdiEditor;
 
 class DebuggerPlugin : public IPlugin {
@@ -18,6 +23,7 @@ class DebuggerPlugin : public IPlugin {
 
   public:
     DebuggerPlugin();
+    ~DebuggerPlugin();
 
     // IPlugin interface
     virtual void on_client_merged(qmdiHost *host) override;
@@ -31,5 +37,32 @@ class DebuggerPlugin : public IPlugin {
     /// Lines move while editing, so the editor knows better than the store.
     void storeBreakpoints(qmdiEditor *editor);
 
+    void startOrContinue();
+    /// Tries the adapters one by one, until one of them works.
+    void startNextAdapter();
+    void sessionEnded();
+    void updateActions();
+    void showStoppedLine(const QString &fileName, int line);
+    void clearStoppedLine();
+    void appendOutput(const QString &text);
+    QList<qmdiEditor *> editors() const;
+
     BreakpointStore breakpoints;
+
+    DapSession *session = nullptr;
+    DebugTarget target;
+    QList<DebugAdapter> untriedAdapters;
+    /// True from pressing "start", until the session ends.
+    bool debugging = false;
+    /// Where the program stopped. Empty when it runs.
+    QString stoppedFile;
+    int stoppedLine = -1;
+
+    QAction *startAction = nullptr;
+    QAction *stopAction = nullptr;
+    QAction *stepOverAction = nullptr;
+    QAction *stepIntoAction = nullptr;
+    QAction *stepOutAction = nullptr;
+    QTextEdit *outputWidget = nullptr;
+    QDockWidget *outputDock = nullptr;
 };

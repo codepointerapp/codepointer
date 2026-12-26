@@ -213,6 +213,8 @@ class CodeEditorInterface {
     /// Called when the user clicks on the mark area.
     virtual void setMarkAreaCallback(CodeEditor::MarkAreaCallback) {}
     virtual void setLineExecuting(int, bool) {}
+    /// The marked line may have moved, so there is no need to know where it is.
+    virtual void clearLineExecuting() {}
 
     // Language, theme and visual options
     virtual QString highlighterId() const = 0;

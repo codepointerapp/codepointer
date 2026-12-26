@@ -91,6 +91,15 @@ static auto findExecForPlatform(QHash<QString, QString> files) -> QString {
     return files[PLATFORM_CURRENT];
 }
 
+/// The program, and the directory in which it runs.
+static auto findExecutable(ProjectBuildConfig &project, const ExecutableInfo &info)
+    -> std::tuple<QString, QString> {
+    auto executablePath = QDir::toNativeSeparators(findExecForPlatform(info.executables));
+    auto workingDirectory = info.runDirectory.isEmpty() ? project.buildDir : info.runDirectory;
+    return {project.expand(executablePath),
+            QDir::toNativeSeparators(project.expand(workingDirectory))};
+}
+
 static auto regenerateKits(const std::filesystem::path &directoryPath) -> void {
     KitDetector::deleteOldKitFiles(directoryPath);
 
@@ -886,6 +895,9 @@ int ProjectManagerPlugin::canHandleAsyncCommand(const QString &command, const Co
     if (command == GlobalCommands::RunQtDesigner) {
         return true;
     }
+    if (command == GlobalCommands::GetDebugTarget) {
+        return true;
+    }
     return false;
 }
 
@@ -1029,6 +1041,22 @@ QFuture<CommandArgs> ProjectManagerPlugin::handleCommandAsync(const QString &com
         auto capture = true;
         runCommand(sourceDirectory, executablePath, arguments, env, capture);
         return {};
+    }
+
+    if (command == GlobalCommands::GetDebugTarget) {
+        auto project = getCurrentConfig();
+        if (!project || !selectedTarget) {
+            return {};
+        }
+        auto [executablePath, workingDirectory] = findExecutable(*project, *selectedTarget);
+        auto kit = getCurrentKit();
+        return QtFuture::makeReadyValueFuture(CommandArgs{
+            {GlobalArguments::FileName, executablePath},
+            {GlobalArguments::RunDirectory, workingDirectory},
+            {GlobalArguments::BuildDirectory, project->expand(project->buildDir)},
+            {GlobalArguments::SourceDirectory, project->expand(project->sourceDir)},
+            {GlobalArguments::CurrentKit, kit ? QString::fromStdString(kit->filePath) : QString()},
+        });
     }
 
     return {};
@@ -1357,11 +1385,7 @@ void ProjectManagerPlugin::do_runExecutable(const ExecutableInfo *info) {
     }
     getManager()->saveSettings();
     auto project = getCurrentConfig();
-    auto executablePath = QDir::toNativeSeparators(findExecForPlatform(info->executables));
-    auto workingDirectory = info->runDirectory.isEmpty() ? project->buildDir : info->runDirectory;
-    executablePath = project->expand(executablePath);
-
-    workingDirectory = QDir::toNativeSeparators(project->expand(workingDirectory));
+    auto [executablePath, workingDirectory] = findExecutable(*project, *info);
     outputPanel->commandOuput->clear();
     appendAnsiText(outputPanel->commandOuput, "cd " + workingDirectory, {});
     appendAnsiText(outputPanel->commandOuput, QString("\n%1\n").arg(executablePath), {});

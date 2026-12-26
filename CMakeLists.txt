@@ -156,6 +156,12 @@ if (CODEPOINTER_WORK_OFFLINE)
     add_subdirectory("lib/QHexView")
     add_subdirectory("lib/lsp-framework/")
     add_subdirectory("lib/WinUI3Style/")
+    add_subdirectory("lib/dap-framework")
+    if (MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/lib/dbg-dap")
+        # The IDE looks for it in its own directory
+        add_subdirectory("lib/dbg-dap")
+        set_target_properties(dbg-dap PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}$<0:>)
+    endif()
 else()
     include(cmake/CPM.cmake)
     include(cmake/icons-breeze.cmake)
@@ -169,6 +175,7 @@ else()
     CPMAddPackage("gh:Dax89/QHexView#34b69cd0965c4e7abfeadc867b23702eacba0082")
     CPMAddPackage("gh:leon-bckl/lsp-framework#a4389dda08c8151446826b3c23e38f7e7d1407cc")
     CPMAddPackage("gh:JulienMaille/WinUI3Style#788e2c7c607005ccae51881e2499daee7fe340c7")
+    CPMAddPackage("gh:diegoiast/dap-framework#d22f5b1f0b1a72dc08430657b251969b1799ffbb")
     if (CODEPOINTER_BUNDLE_ICON_THEME)
         download_breeze_icons(6.4.0)
     endif()
@@ -305,6 +312,10 @@ set(codepointer_sources
     src/plugins/git/CommitForm.ui
     src/plugins/Debugger/BreakpointStore.cpp
     src/plugins/Debugger/BreakpointStore.hpp
+    src/plugins/Debugger/DapSession.cpp
+    src/plugins/Debugger/DapSession.hpp
+    src/plugins/Debugger/DebugAdapters.cpp
+    src/plugins/Debugger/DebugAdapters.hpp
     src/plugins/Debugger/DebuggerPlugin.cpp
     src/plugins/Debugger/DebuggerPlugin.hpp
     src/plugins/Terminal/TerminalPlugin.cpp
@@ -337,6 +348,7 @@ file(COPY "${CMAKE_SOURCE_DIR}/${ICON_NAME}.svg" DESTINATION "${CMAKE_BINARY_DIR
 file(COPY "${CMAKE_SOURCE_DIR}/${ICON_NAME}.ico" DESTINATION "${CMAKE_BINARY_DIR}")
 file(COPY "${CMAKE_SOURCE_DIR}/indenters.json" DESTINATION "${CMAKE_BINARY_DIR}/share/${CODEPOINTER_APP_NAME}/")
 file(COPY "${CMAKE_SOURCE_DIR}/src/plugins/LSP/lsp-servers.json" DESTINATION "${CMAKE_BINARY_DIR}/share/${CODEPOINTER_APP_NAME}/")
+file(COPY "${CMAKE_SOURCE_DIR}/src/plugins/Debugger/debug-adapters.json" DESTINATION "${CMAKE_BINARY_DIR}/share/${CODEPOINTER_APP_NAME}/")
 
 configure_file(codepointer.qrc.in ${CMAKE_BINARY_DIR}/codepointer.qrc)
 configure_file(codepointer.desktop.in ${CMAKE_BINARY_DIR}/${CODEPOINTER_APP_NAME}.desktop)
@@ -391,6 +403,7 @@ target_link_libraries(codepointer PUBLIC Qt6::Core Qt6::Widgets Qt6::Concurrent 
     QSimpleUpdater
     QJsonModelStatic
     lsp
+    dap::dap
     winui3style
 )
 set_target_properties(codepointer PROPERTIES OUTPUT_NAME ${CODEPOINTER_BINARY})
