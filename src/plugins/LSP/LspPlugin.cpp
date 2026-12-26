@@ -35,6 +35,7 @@
 #include "LspDebugWidget.hpp"
 #include "LspPlugin.hpp"
 #include "LspReferencesWidget.hpp"
+#include "fontutils.h"
 #include "lsp_diagnostic.hpp"
 #include "lsp_text_edit.hpp"
 #include "pluginmanager.h"
@@ -1346,6 +1347,10 @@ void LspPlugin::handleProjectRemoved(const CommandArgs &args) {
 void LspPlugin::handleShowReferences(const CommandArgs &args) {
     // Always on the GUI thread here: the editor dispatches this from a menu
     // action, and the widget owns widgets.
+    if (auto editorPlugin = getManager()->findPlugin("TextEditorPlugin")) {
+        auto const font = editorPlugin->config.getVariable<QString>("Font");
+        referencesWidget->setLineFont(fontFromString(font, systemMonospacedFont()));
+    }
     referencesWidget->setResults(args[GlobalArguments::Symbol].toString(),
                                  args[GlobalArguments::Tags].toList());
 }

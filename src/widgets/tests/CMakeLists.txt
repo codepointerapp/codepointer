@@ -140,3 +140,21 @@ target_sources(LspCapabilitiesTest PRIVATE
 )
 
 add_test(NAME LspCapabilitiesTest COMMAND LspCapabilitiesTest)
+
+find_package(Qt6 COMPONENTS Concurrent Widgets REQUIRED)
+
+add_executable(LspReferencesTest
+    test_lsp_references.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/LSP/LspReferencesWidget.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/LSP/LspReferencesWidget.hpp
+)
+
+target_include_directories(LspReferencesTest PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+target_link_libraries(LspReferencesTest
+    Qt6::Concurrent
+    Qt6::Test
+    Qt6::Widgets
+)
+
+add_test(NAME LspReferencesTest COMMAND LspReferencesTest)
