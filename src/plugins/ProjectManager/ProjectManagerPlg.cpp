@@ -1048,7 +1048,13 @@ QFuture<CommandArgs> ProjectManagerPlugin::handleCommandAsync(const QString &com
         if (!project || !selectedTarget) {
             return {};
         }
-        auto [executablePath, workingDirectory] = findExecutable(*project, *selectedTarget);
+        auto target = selectedTarget;
+        // The first one is "cargo run". If there is only one program, this is what it runs.
+        if (project->projectType == ProjectType::cargo && project->executables.size() == 2 &&
+            target == &project->executables[0]) {
+            target = &project->executables[1];
+        }
+        auto [executablePath, workingDirectory] = findExecutable(*project, *target);
         auto kit = getCurrentKit();
         return QtFuture::makeReadyValueFuture(CommandArgs{
             {GlobalArguments::FileName, executablePath},

@@ -247,6 +247,12 @@ void DebuggerPlugin::startOrContinue() {
         QList<DebugAdapter> adapters;
     };
     QtConcurrent::run([target = target, files = adapterFiles()]() -> Found {
+        if (!QFileInfo(target.program).isAbsolute()) {
+            return {tr("\"%1\" is a command, and only programs can be debugged. Build the project, "
+                       "and then select a program to run")
+                        .arg(target.program),
+                    {}};
+        }
         if (!QFileInfo(target.program).isFile()) {
             return {tr("%1 does not exist. Build the project first").arg(target.program), {}};
         }

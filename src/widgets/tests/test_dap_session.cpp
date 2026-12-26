@@ -424,6 +424,12 @@ class TestDapSession : public QObject {
         QVERIFY(pdb.open(QIODevice::WriteOnly));
         QCOMPARE(names(), QStringList({"dbg-dap", "lldb-dap"}));
 
+        program = dir.filePath("my-app.exe");
+        QCOMPARE(names(), QStringList({"gdb", "lldb-dap"}));
+        auto rustPdb = QFile(dir.filePath("my_app.pdb"));
+        QVERIFY(rustPdb.open(QIODevice::WriteOnly));
+        QCOMPARE(names(), QStringList({"dbg-dap", "lldb-dap"}));
+
         auto arguments = all.adapters[0].launchArguments({"C:\\a b\\c.exe", "D:\\run", {}, {}, {}});
         QCOMPARE(arguments, dap::json({{"program", "C:\\a b\\c.exe"}, {"cwd", "D:\\run"}}));
 

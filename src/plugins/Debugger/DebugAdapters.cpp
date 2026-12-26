@@ -80,7 +80,10 @@ DebugAdapters DebugAdapters::fromFiles(const QStringList &fileNames) {
 QList<DebugAdapter> DebugAdapters::forProgram(const QString &program) const {
     // Visual Studio saves the debug information next to the program. All the others keep it inside.
     auto info = QFileInfo(program);
-    auto hasPdb = QFile::exists(info.path() + "/" + info.completeBaseName() + ".pdb");
+    auto pdb = info.completeBaseName() + ".pdb";
+    // For my-app.exe, Rust creates my_app.pdb
+    auto rustPdb = QString(pdb).replace('-', '_');
+    auto hasPdb = info.dir().exists(pdb) || info.dir().exists(rustPdb);
     auto format = hasPdb ? QStringLiteral("pdb") : QStringLiteral("dwarf");
 
     auto result = QList<DebugAdapter>();
