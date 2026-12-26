@@ -22,6 +22,7 @@
 #include "DapSession.hpp"
 #include "DebuggerPlugin.hpp"
 #include "GlobalCommands.hpp"
+#include "HoverExpression.hpp"
 #include "widgets/qmdieditor.h"
 
 /// The file of the user, and then the one which is installed with the IDE.
@@ -114,6 +115,58 @@ void DebuggerPlugin::saveConfig(QSettings &settings) {
     settings.beginGroup(config.pluginName);
     breakpoints.save(settings);
     settings.endGroup();
+}
+
+int DebuggerPlugin::canHandleAsyncCommand(const QString &command, const CommandArgs &args) const {
+    // In other files, a variable with the same name is probably not the same variable
+    if (command == GlobalCommands::KeywordTooltip && !passingOn && !stoppedFile.isEmpty() &&
+        QFileInfo(args[GlobalArguments::FileName].toString()) == QFileInfo(stoppedFile)) {
+        // Before LSP, which has the highest priority
+        return CommandPriority::HighestPriority + 1;
+    }
+    return CommandPriority::CannotHandle;
+}
+
+/// Tooltips: the value of the variable. If there is none, the next plugin answers.
+QFuture<CommandArgs> DebuggerPlugin::handleCommandAsync(const QString &command,
+                                                        const CommandArgs &args) {
+    auto passOn = [this, command, args]() {
+        passingOn = true;
+        auto future = getManager()->handleCommandAsync(command, args);
+        passingOn = false;
+        return future;
+    };
+
+    auto lineNumber = args[GlobalArguments::LineNumber].toInt();
+    auto line = args[GlobalArguments::Content].toString().section('\n', lineNumber, lineNumber);
+    auto expression = hoverExpression(line, args[GlobalArguments::ColumnNumber].toInt());
+    if (!session || expression.isEmpty()) {
+        return passOn();
+    }
+
+    auto promise = std::make_shared<QPromise<CommandArgs>>();
+    promise->start();
+    session->evaluate(expression, [this, promise, passOn, expression](const QString &value) {
+        if (!value.isEmpty()) {
+            // Values can have "<", which should not become HTML
+            auto text = QString("%1 = %2").arg(expression, value.left(1000)).toHtmlEscaped();
+            promise->addResult(
+                CommandArgs{{GlobalArguments::Tooltip, "<code>" + text + "</code>"}});
+            promise->finish();
+            return;
+        }
+        auto next = passOn();
+        if (!next.isValid()) {
+            promise->addResult(CommandArgs());
+            promise->finish();
+            return;
+        }
+        next.then(this, [promise](const CommandArgs &result) {
+            promise->addResult(result);
+            promise->finish();
+        });
+    });
+    return promise->future();
 }
 
 void DebuggerPlugin::connectClient(qmdiClient *client) {

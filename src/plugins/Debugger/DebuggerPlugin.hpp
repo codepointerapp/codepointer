@@ -29,6 +29,10 @@ class DebuggerPlugin : public IPlugin {
     virtual void on_client_merged(qmdiHost *host) override;
     virtual void loadConfig(QSettings &settings) override;
     virtual void saveConfig(QSettings &settings) override;
+    virtual int canHandleAsyncCommand(const QString &command,
+                                      const CommandArgs &args) const override;
+    virtual QFuture<CommandArgs> handleCommandAsync(const QString &command,
+                                                    const CommandArgs &args) override;
 
   private:
     void connectClient(qmdiClient *client);
@@ -57,6 +61,8 @@ class DebuggerPlugin : public IPlugin {
     /// Where the program stopped. Empty when it runs.
     QString stoppedFile;
     int stoppedLine = -1;
+    /// True while another plugin is chosen to answer instead of us.
+    bool passingOn = false;
 
     QAction *startAction = nullptr;
     QAction *stopAction = nullptr;

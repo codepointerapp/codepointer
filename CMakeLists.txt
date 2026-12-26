@@ -318,6 +318,8 @@ set(codepointer_sources
     src/plugins/Debugger/DebugAdapters.hpp
     src/plugins/Debugger/DebuggerPlugin.cpp
     src/plugins/Debugger/DebuggerPlugin.hpp
+    src/plugins/Debugger/HoverExpression.cpp
+    src/plugins/Debugger/HoverExpression.hpp
     src/plugins/Terminal/TerminalPlugin.cpp
     src/plugins/Terminal/TerminalPlugin.hpp
     src/AnsiToHTML.cpp

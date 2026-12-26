@@ -214,6 +214,30 @@ void DapSession::setBreakpoints(const QString &fileName, const QList<int> &lines
     }
 }
 
+void DapSession::evaluate(const QString &expression, std::function<void(const QString &)> handler) {
+    if (currentState != State::Stopped || !stoppedFrame ||
+        !capabilities.supportsEvaluateForHovers.value_or(false)) {
+        handler({});
+        return;
+    }
+    auto request = dap::EvaluateRequest();
+    request.expression = expression.toStdString();
+    request.frameId = stoppedFrame;
+    request.context = "hover";
+    client.send(request, [handler = std::move(handler)](const auto &result) {
+        // Structures without a description are "{...}"
+        if (!result || result->result.empty() || result->result == "{...}") {
+            handler({});
+            return;
+        }
+        auto value = QString::fromStdString(result->result);
+        if (result->type && !result->type->empty()) {
+            value += " (" + QString::fromStdString(*result->type) + ")";
+        }
+        handler(value);
+    });
+}
+
 void DapSession::sendBreakpoints(const QString &fileName) {
     auto const lines = breakpoints.lines(fileName);
     auto request = dap::SetBreakpointsRequest();
@@ -278,6 +302,7 @@ void DapSession::reportInactiveBreakpoints() {
 
 void DapSession::findStopLocation(dap::Integer threadId) {
     stoppedThread = threadId;
+    stoppedFrame.reset();
     auto request = dap::StackTraceRequest{.threadId = threadId, .startFrame = 0, .levels = 50};
     client.send(request, [this, threadId](const auto &result) {
         if (!result || currentState != State::Stopped || stoppedThread != threadId) {
@@ -290,6 +315,7 @@ void DapSession::findStopLocation(dap::Integer threadId) {
             }
             auto fileName = QDir::fromNativeSeparators(QString::fromStdString(*frame.source->path));
             if (QFileInfo(fileName).isFile()) {
+                stoppedFrame = frame.id;
                 emit stoppedAt(fileName, static_cast<int>(frame.line) - 1);
                 return;
             }

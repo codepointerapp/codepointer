@@ -37,6 +37,9 @@ class DapSession : public QObject {
     void stepInto();
     void stepOut();
     void setBreakpoints(const QString &fileName, const QList<int> &lines);
+    /// Gets the value where the program stopped, for example "3 (int)". It is empty if there is
+    /// nothing to display.
+    void evaluate(const QString &expression, std::function<void(const QString &)> handler);
 
   signals:
     void stateChanged();
@@ -87,6 +90,8 @@ class DapSession : public QObject {
     dap::Capabilities capabilities;
     State currentState = State::Starting;
     dap::Integer stoppedThread = 0;
+    /// The function which is displayed. Not the top one, if that one has no source.
+    std::optional<dap::Integer> stoppedFrame;
     bool initialized = false;
     bool configured = false;
     bool disconnecting = false;

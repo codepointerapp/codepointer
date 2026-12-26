@@ -21,6 +21,7 @@
 #include <QTest>
 
 #include "plugins/Debugger/DapSession.hpp"
+#include "plugins/Debugger/HoverExpression.hpp"
 
 using State = DapSession::State;
 
@@ -69,7 +70,8 @@ static int runAdapter(const std::string &mode) {
         }
 
         if (command == "initialize") {
-            respond({{"supportsConfigurationDoneRequest", true}});
+            respond({{"supportsConfigurationDoneRequest", true},
+                     {"supportsEvaluateForHovers", mode != "noHover"}});
         } else if (command == "launch") {
             if (mode == "refuse") {
                 respond({}, false);
@@ -106,6 +108,17 @@ static int runAdapter(const std::string &mode) {
             respond({});
             ++line;
             event("stopped", {{"reason", "step"}, {"threadId", 7}});
+        } else if (command == "evaluate") {
+            auto expression = arguments["expression"].get<std::string>();
+            if (expression == "sum") {
+                respond({{"result", "3 in frame " + arguments["frameId"].dump()},
+                         {"type", "int"},
+                         {"variablesReference", 0}});
+            } else if (expression == "text") {
+                respond({{"result", "{...}"}, {"type", "QString"}, {"variablesReference", 1}});
+            } else {
+                respond({}, false);
+            }
         } else if (command == "stepOut") {
             respond({}, false);
         } else if (command == "continue") {
@@ -260,6 +273,74 @@ class TestDapSession : public QObject {
         session->resume();
         QVERIFY(ended.wait());
         QVERIFY(text.contains("fake stopped working"));
+    }
+
+    void evaluate() {
+        auto session = create("normal");
+        auto stopped = QSignalSpy(session.get(), &DapSession::stoppedAt);
+        auto values = QStringList();
+        auto add = [&](const QString &value) { values.append(value); };
+        session->evaluate("sum", add);
+        QCOMPARE(values, QStringList({""}));
+        session->start();
+        QVERIFY(stopped.wait());
+
+        values.clear();
+        session->evaluate("sum", add);
+        session->evaluate("text", add);
+        session->evaluate("unknown", add);
+        QTRY_COMPARE(values.size(), 3);
+        // The top frame has no source, so the second one is displayed
+        QCOMPARE(values, QStringList({"3 in frame 2 (int)", "", ""}));
+
+        // Answered also when the program ends
+        session->resume();
+        session->evaluate("sum", add);
+        QCOMPARE(values.size(), 4);
+        QCOMPARE(values.last(), QString());
+    }
+
+    void evaluateIsNotSupported() {
+        auto session = create("noHover");
+        auto stopped = QSignalSpy(session.get(), &DapSession::stoppedAt);
+        session->start();
+        QVERIFY(stopped.wait());
+        auto value = QString("nothing");
+        session->evaluate("sum", [&](const QString &text) { value = text; });
+        QCOMPARE(value, QString());
+    }
+
+    void hoverExpressions_data() {
+        QTest::addColumn<QString>("line"); // the mouse is after the |
+        QTest::addColumn<QString>("expression");
+        QTest::newRow("variable") << "x = |sum + 1;" << "sum";
+        QTest::newRow("middle of a word") << "x = su|m + 1;" << "sum";
+        QTest::newRow("whole line") << "|sum" << "sum";
+        QTest::newRow("member") << "  a->b.|c = 3;" << "a->b.c";
+        QTest::newRow("owner") << "  a->|b.c = 3;" << "a->b";
+        QTest::newRow("spaces") << "x = a -> |b;" << "a -> b";
+        QTest::newRow("static") << "x = Name::Class::|value;" << "Name::Class::value";
+        QTest::newRow("global") << "x = ::|value;" << "::value";
+        QTest::newRow("pointer") << "x = *|p;" << "p";
+        QTest::newRow("argument") << "f(|x);" << "x";
+        QTest::newRow("index variable") << "list[|i].x" << "i";
+        QTest::newRow("call") << "|f(x);" << "";
+        QTest::newRow("call with a space") << "a.|f (x);" << "";
+        QTest::newRow("member of a call") << "f(x).|c" << "";
+        QTest::newRow("member of an item") << "list[1].|c" << "";
+        QTest::newRow("template") << "A<int>::|value" << "";
+        QTest::newRow("number") << "x = |12;" << "";
+        QTest::newRow("fraction") << "x = 1.|f;" << "";
+        QTest::newRow("space") << "x =| 1;" << "";
+        QTest::newRow("end") << "x;|" << "";
+        QTest::newRow("empty") << "|" << "";
+    }
+
+    void hoverExpressions() {
+        QFETCH(QString, line);
+        QFETCH(QString, expression);
+        auto column = line.indexOf('|');
+        QCOMPARE(hoverExpression(line.remove('|'), int(column)), expression);
     }
 
     void adaptersFromJson() {

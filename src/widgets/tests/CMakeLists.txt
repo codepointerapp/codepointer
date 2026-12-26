@@ -175,6 +175,7 @@ target_sources(DapSessionTest PRIVATE
     ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DapSession.cpp
     ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DapSession.hpp
     ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/DebugAdapters.cpp
+    ${CMAKE_SOURCE_DIR}/src/plugins/Debugger/HoverExpression.cpp
 )
 
 add_test(NAME DapSessionTest COMMAND DapSessionTest)
