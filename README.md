@@ -2,11 +2,11 @@
 
 ![CodePointer](codepointer.png)
 
-![Build Status](https://github.com/codepointerapp/CodePointer/actions/workflows/build.yml/badge.svg)
-![Clang Format](https://github.com/codepointerapp/CodePointer/actions/workflows/clang-format.yml/badge.svg)
-![Code spell](https://github.com/codepointerapp/CodePointer/actions/workflows/codespell.yml/badge.svg)
-![Activity](https://img.shields.io/github/commit-activity/m/codepointerapp/CodePointer)
-![Open Issues](https://img.shields.io/github/issues-raw/codepointerapp/CodePointer)
+[![Build Status](https://github.com/codepointerapp/CodePointer/actions/workflows/build.yml/badge.svg)](https://github.com/codepointerapp/CodePointer/actions/workflows/build.yml)
+[![Open Issues](https://img.shields.io/github/issues-raw/codepointerapp/CodePointer)](https://github.com/codepointerapp/CodePointer/issues)
+[![Clang Format](https://github.com/codepointerapp/CodePointer/actions/workflows/clang-format.yml/badge.svg)](https://github.com/codepointerapp/CodePointer/actions/workflows/clang-format.yml)
+[![Code Spell](https://github.com/codepointerapp/CodePointer/actions/workflows/codespell.yml/badge.svg)](https://github.com/codepointerapp/CodePointer/actions/workflows/codespell.yml)
+[![Activity](https://img.shields.io/github/commit-activity/m/codepointerapp/CodePointer)](https://github.com/codepointerapp/CodePointer/commits/main)
 
 CodePointer is an IDE for Rust, Go, C++ Python and more. Its focus is local development,
 not web development. Its currently on early development. There are releases for Windows
