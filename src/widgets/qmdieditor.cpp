@@ -383,6 +383,12 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
     textEditor->setFrameVisible(false);
     splitter->addWidget(textEditor->widget());
     splitter->addWidget(textPreview);
+    // Dragging the splitter can open a collapsed preview; render it then if it is stale.
+    connect(splitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        if (previewDirty) {
+            updatePreview();
+        }
+    });
 
     // These are set to *F2 on the library, which we want to use for rename
     textEditor->action(CodeEditor::Action::PreviousBookmark)->setShortcut({});
@@ -506,7 +512,6 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
     codeActionsSubmenu->addAction(actionRenameSymbol);
     codeActionsSubmenu->addSeparator();
     codeActionsSubmenu->addAction(actionCodeActions);
-    textOperationsMenu->addAction(textEditor->action(CodeEditor::Action::DeleteLine));
     textOperationsMenu->addAction(textEditor->action(CodeEditor::Action::CutLine));
     textOperationsMenu->addAction(textEditor->action(CodeEditor::Action::CopyLine));
     textOperationsMenu->addAction(textEditor->action(CodeEditor::Action::PasteLine));
@@ -1709,6 +1714,9 @@ bool qmdiEditor::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void qmdiEditor::handleTabSelected() {
+    if (previewDirty) {
+        updatePreview();
+    }
     if (loadingTimer) {
         return;
     }
@@ -3059,9 +3067,16 @@ void qmdiEditor::updateHighlighterMenu() {
 }
 
 void qmdiEditor::updatePreview() {
-    if (!this->previewButton->isChecked()) {
+    // Rendering a preview nobody can see wastes work on every keystroke. A preview is
+    // invisible when its button is off, when the editor is not shown, or when the splitter
+    // has collapsed it to zero width. Remember that it is stale and render it when it appears.
+    auto const previewShown =
+        previewButton->isChecked() && textPreview->isVisible() && textPreview->width() > 0;
+    if (!previewShown) {
+        previewDirty = true;
         return;
     }
+    previewDirty = false;
 
     if (isMarkDownDocument()) {
         textPreview->previewText(mdiClientFileName(), textEditor->text(), TextPreview::Markdown);

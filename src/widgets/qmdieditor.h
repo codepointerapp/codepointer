@@ -214,6 +214,9 @@ class qmdiEditor : public QWidget, public qmdiClient {
 
     bool trimSpacesOnSave = false;
     bool autoPreview = true;
+    // Set when the preview was not rendered because it was hidden or collapsed. The preview
+    // is rendered again when it is shown or the splitter opens it.
+    bool previewDirty = false;
 
     // No longer inheriting Qutepart, instead use "static inheritance"
     void goTo(int line, int column);
