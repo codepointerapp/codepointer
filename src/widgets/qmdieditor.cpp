@@ -615,7 +615,7 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
         // changes the choice belongs to the user, and how we ask depends on
         // whether this editor is in front of them.
         if (QFileInfo::exists(fileName)) {
-            promptReload(tr("File has been modified outside the editor"));
+            promptReload(tr("File has been modified outside the editor.\nDo you want to reload it?"));
         } else {
             // There is nothing to reload here, so the banner is informational
             // and only offers a way to dismiss it.
@@ -2459,6 +2459,21 @@ bool qmdiEditor::saveFile(const QString &newFileName, bool makeExecutable, bool 
 
     auto modificationsEnabledState = getModificationsLookupEnabled();
     setModificationsLookupEnabled(false);
+
+    // Puts modification tracking and the file watch back however this function returns.
+    // Without it, a save that fails (for example, permission denied) leaves the file
+    // unwatched and edits unflagged until the next successful load or save.
+    struct RestoreModificationLookup {
+        QPointer<qmdiEditor> editor;
+        bool enabled;
+        ~RestoreModificationLookup() {
+            if (editor) {
+                editor->setModificationsLookupEnabled(enabled);
+            }
+        }
+    };
+    RestoreModificationLookup restoreLookup{this, modificationsEnabledState};
+
     hideBannerMessage();
 
     auto needToReformat = false;
