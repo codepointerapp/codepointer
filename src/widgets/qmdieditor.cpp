@@ -606,14 +606,14 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
         }
 
         auto isModified = textEditor->isModified();
-        if (!isModified) {
+        if (!isModified && autoReload) {
             reload();
             return;
         }
 
-        // An unmodified buffer can simply be read again. When it has unsaved
-        // changes the choice belongs to the user, and how we ask depends on
-        // whether this editor is in front of them.
+        // An unmodified buffer with auto reload off, or any buffer with unsaved
+        // changes, is the user's choice. How we ask depends on whether this
+        // editor is in front of them.
         if (QFileInfo::exists(fileName)) {
             promptReload(tr("File has been modified outside the editor.\nDo you want to reload it?"));
         } else {

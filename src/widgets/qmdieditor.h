@@ -214,6 +214,9 @@ class qmdiEditor : public QWidget, public qmdiClient {
 
     bool trimSpacesOnSave = false;
     bool autoPreview = true;
+    // When on, an unmodified buffer reloads silently after the file changes on disk. When off,
+    // the user is asked first, as for a modified buffer.
+    bool autoReload = true;
     // Set when the preview was not rendered because it was hidden or collapsed. The preview
     // is rendered again when it is shown or the splitter opens it.
     bool previewDirty = false;

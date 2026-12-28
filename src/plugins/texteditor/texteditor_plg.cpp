@@ -640,6 +640,7 @@ void TextEditorPlugin::applySettings(qmdiEditor *editor) {
     editor->endLineStyle = getConfig().getLineEndingSave();
     editor->trimSpacesOnSave = getConfig().getTrimSpaces();
     editor->autoPreview = getConfig().getAutoPreview();
+    editor->autoReload = getConfig().getAutoReload();
     editor->formatOnSave = getConfig().getFormatBehaviour();
     editor->setEditorFont(newFont);
     editor->repaint();
