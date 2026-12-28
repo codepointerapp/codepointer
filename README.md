@@ -20,8 +20,8 @@ Code mirror is available at <https://gitlab.com/codepointer/codepointer>
 Download mirror is available here: <https://dappcdn.com/download/devtools/codepointer>
 
 Want to contribue? Look at [hack.md](hack.md) for guideance (TLDR:
-clone this repo, and `cmake -B build; cmake --build build`, you will need a C++ compiler
-, CMake and Qt installed). Keep commits readable, and rebase against main before
+clone this repo, and `./conan-create-all.sh; cmake -B build; cmake --build build`, you will need a C++ compiler
+, CMake, Qt and [Conan](https://conan.io) installed). Keep commits readable, and rebase against main before
 you open a pull-request
 
 Code is released on the 1st of each month (usually a day, or two before), with an

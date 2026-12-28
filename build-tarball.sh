@@ -225,10 +225,41 @@ if [ -n "${QTDIR:-}" ]; then
     set -- "$@" -DCMAKE_PREFIX_PATH="$QTDIR"
 fi
 
+# The dependencies come from Conan when it is installed. Otherwise they are built
+# from lib/.
+USE_CONAN="no"
+if command -v conan >/dev/null 2>&1; then
+    USE_CONAN="yes"
+fi
+
+if [ "$USE_CONAN" = "yes" ]; then
+    ./conan-create-all.sh -s build_type=Release
+else
+    # Do not modify the checkouts of someone working on these libraries
+    if [ ! -d lib/qmdilib ] || [ ! -d lib/qutepart-cpp ]; then
+        sh ./get-code.sh
+    fi
+    set -- "$@" -DCODEPOINTER_WORK_OFFLINE=ON
+fi
+
 INSTALL_PREFIX="$BUILD_DIR/install"
 cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_VERSION="${BUILD_TYPE}" -DCODEPOINTER_VERSION="$VERSION" "$@"
 cmake --build "$BUILD_DIR" --config Release
 cmake --install "$BUILD_DIR" --prefix "$INSTALL_PREFIX"
+
+# An offline build does not download nor install the icons
+if [ "$USE_CONAN" = "no" ]; then
+    icons_script="$PWD/cmake/download-icons.cmake"
+    (cd "$BUILD_DIR" && cmake -P "$icons_script")
+    icons_dest="$INSTALL_PREFIX/share"
+    for app in "$INSTALL_PREFIX"/*.app; do
+        if [ -d "$app" ]; then
+            icons_dest="$app/Contents/share"
+        fi
+    done
+    mkdir -p "$icons_dest"
+    cp -R "$BUILD_DIR/share/icons" "$icons_dest/"
+fi
 
 APP_NAME="$APP_NAME" ./package-tarball.sh "$INSTALL_PREFIX" "$VERSION" "$ARCHIVE"
 

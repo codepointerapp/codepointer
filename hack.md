@@ -7,7 +7,7 @@ project:
 
 1. C++ is a bad language.
    1. Initializing variables in a pain, see http://mikelui.io/2019/01/03/seriously-bonkers.html
-   1. No package manager. We use CPM, which has no transient dependencies: https://github.com/cpm-cmake/CPM.cmake
+   1. No standard package manager. We use [Conan](https://conan.io), see "Dependencies" below.
    1. The ABI issue is a huge pain, which currently we avoid by not having
       external plugins. Yet.
    1. Apparently its unsafe: https://www.cisa.gov/resources-tools/resources/product-security-bad-practices
@@ -51,6 +51,49 @@ hard. This is a fight we are doing up-hill.
 
 But you already know this, this is the reason you are here.
 
+## Dependencies
+
+The 3rd party libraries are [Conan](https://conan.io) packages. Qt is the exception:
+you install it yourself (see below), as building it takes hours. You need to build
+the packages once, before running CMake:
+
+```bash
+pipx install conan
+export QTDIR=~/qt/6.12.1/gcc_64
+./conan-create-all.sh
+cmake -B build
+```
+
+On Windows, run this in the "x64 Native Tools Command Prompt" of Visual Studio:
+
+```bat
+pip install conan
+set QTDIR=c:\Qt\6.12.1\msvc2022_64
+conan-create-all.bat
+cmake -B build
+```
+
+1. `recipes/` tells Conan how to build each library, and which commit to use. None
+   of them is taken from the official Conan repository.
+1. `conanfile.py` lists the libraries.
+1. `cmake/conan-profile` has the build settings: C++20, and your Qt.
+1. `conan-create-all.sh` builds what is missing, and writes the result to `conan-deps`.
+   `CMakeLists.txt` picks it up from there.
+
+Notes:
+
+1. Run it again after modifying a recipe or changing Qt. Only what changed is built.
+1. The default is a release build. For debug builds, run
+   `conan-create-all.sh -s build_type=Debug`. MSVC cannot mix the two. Visual Studio
+   projects can use both, if you run it once for each.
+1. It uses your default Conan profile. For another compiler (MinGW for example), write
+   a profile for it, and set `CONAN_DEFAULT_PROFILE` to its name. `conan-deps` holds one
+   compiler at a time.
+1. Build directories created before the move to Conan need to be deleted.
+
+To update a library, modify `commit` in its `recipes/<name>/conanfile.py`, and run the
+script again. `get-code.sh` uses the same commits.
+
 ## Building on Windows
 
 To build on Windows, you will need to install:
@@ -81,6 +124,7 @@ To build on Windows, you will need to install:
 Steps:
 
 1. Using Github desktop - clone the repo.
+1. Build the dependencies, see "Dependencies" above.
 1. Open QtCreator, and choose the `CMakeLists.txt` of this project.
     1. Press `Control+R`, and wait 5-10 minutes (initial configuration will
        download lots of source, and it will build it locally).
@@ -257,9 +301,9 @@ flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flath
 flatpak install --user -y flathub org.kde.Platform//6.10 org.kde.Sdk//6.10
 ```
 
-Build. This needs network access during the build step, since CMake fetches
-dependencies itself via CPM (and KodoTerm fetches `libvterm` via its own
-`FetchContent`) - there is no vendored/offline mode for the Flatpak build:
+Build. Conan is not used here: `cmake/flatpak.cmake` clones the dependencies into
+`lib`, and builds them from there. This needs network access during the build step
+(also since KodoTerm fetches `libvterm` via its own `FetchContent`):
 
 ```bash
 flatpak-builder --force-clean --repo=repo builddir org.codepointerapp.codepointer.yml
@@ -378,25 +422,20 @@ a suitable machine, I cannot test how the application looks, feels nor runs.
 
 ## Modifying 3rd parties
 
-If you find a bug in one of the 3rd parties (one of th projects added via CPM),
-you have access to the code, and you can fix locally. However, not that you
-just made a local fork. You shold make that fork available on the net, and
-ideally make a PR to the original project.
+If you find a bug in one of the 3rd parties (one of the projects in `recipes/`),
+you can fix it locally. However, note that you just made a local fork. You should
+make that fork available on the net, and ideally make a PR to the original project.
 
-1. Right click on file name in QtCreator. You will see a menu, select "Copy
-   full path".
-1. On your terminal, `cd` to that path, I usually paste the full file path on
-   my shell, and remove the filename. I am now inside the git clone made for
-   this build of this library.
-1. `git remote add github git@github.com:epicdud/qmdilib.git` for example.
-1. Now you can modify the local copy, and push to your own repo. You can now
-   `git push github` to publish your modifications.
-1. You shuld also modify the main `CMakeLists.txt` for the app, to use your repo
-   until upstream takes your patch.
-
-Alternativelly, there is a script called `get-code.sh` which will pull all cmake
-dependencies into `lib`. You then need to run cmake with CODEPOINTER_WORK_OFFLINE
-defined. Now, you will see the 3rd party sources in lib, as normal git repos.
+1. Run `get-code.sh`. It clones the dependencies into `lib`, as normal git repos,
+   using the versions listed in `recipes/`.
+1. Run cmake with `-DCODEPOINTER_WORK_OFFLINE=ON`, in its own build directory. This
+   does not use Conan, and builds the 3rd parties from `lib`. Do not switch this
+   option in a directory which was already built.
+1. Modify the code in `lib`, build and test.
+1. `cd lib/qmdilib`, and then `git remote add mine git@github.com:epicdud/qmdilib.git`
+   for example. You can now `git push mine` to publish your modifications.
+1. You should also modify `url` and `commit` in the recipe of that library (in
+   `recipes/`), to use your repo until upstream takes your patch.
 
 ## Coding standards
 
@@ -443,10 +482,10 @@ for (auto d: docks) {
    implementation detail that migt change in the future.
 1. NEVER create static fork projects. Meaning, do not just copy the source of a
    project into the source tree of this project. Instead - use upstream (to
-   consume it we use CPM at the moment). This means that sometimes, We need to
+   consume it we use Conan at the moment). This means that sometimes, We need to
    fork upstream, add to the code a CMakeLists.txt at the top - and consume this
    fork. The idea is that we can them make a PR to that project and remove that
-   temporary. CPM has also tricks to deal with projects that have no CMake
+   temporary. Conan recipes can also deal with projects that have no CMake
    support. ChatGPT can help with this as well.
 
 ## Internals
