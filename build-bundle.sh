@@ -139,6 +139,11 @@ if ! command -v rsvg-convert >/dev/null 2>&1; then
     echo "      'brew install librsvg' renders each size natively instead." >&2
 fi
 
+if [ -z "${VCPKG_ROOT}" ]; then
+    echo "VCPKG_ROOT is not set. Install vcpkg, and set it to its path. See hack.md" >&2
+    exit 1
+fi
+
 # Mirrors the macOS matrix entry, so the build directory matches what CI uses.
 BUILD_DIR="macos"
 ARCH=$(uname -m)

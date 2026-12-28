@@ -1,5 +1,3 @@
-include(ExternalProject)
-
 function(download_breeze_icons VERSION)
     set(URL "https://github.com/KDE/breeze-icons/archive/refs/tags/v${VERSION}.zip")
     set(ZIP_FILE "${CMAKE_BINARY_DIR}/breeze-icons-${VERSION}.zip")
