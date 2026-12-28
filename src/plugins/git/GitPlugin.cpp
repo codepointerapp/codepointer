@@ -68,12 +68,19 @@ GitPlugin::GitPlugin() {
     autoEnabled = true;
     alwaysEnabled = false;
 
-// TODO: find git in a more proper way
+    gitBinary = "git";
 #if defined(Q_OS_WINDOWS)
     auto label = tr("git exe");
-    gitBinary = R"(C:\Program Files\Git\bin\git.exe)";
+
+    PWSTR programFilesPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, nullptr,
+                                       &programFilesPath))) {
+        gitBinary = QString::fromWCharArray(programFilesPath) + "/Git/bin/git.exe";
+        gitBinary = QDir::toNativeSeparators(gitBinary);
+        CoTaskMemFree(programFilesPath);
+    }
+    // FIXME: support also local installs
 #else
-    gitBinary = "git";
     auto label = tr("git binary");
 #endif
 
