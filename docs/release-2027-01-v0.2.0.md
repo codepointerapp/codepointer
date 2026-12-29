@@ -45,3 +45,4 @@ Major changes:
 * KodoTerm- Windows: fix quoting - https://github.com/diegoiast/KodoTerm/commit/33fb5170cf894e79e52d5a466eb940d0736567a3
 * KodoTerm- KodoTerm: fix scrolling: https://github.com/diegoiast/KodoTerm/commit/b36e30a25063ca4d86ab8b2608cc4d97c8832c44
 * LSP: when showing references - show the actual line: https://github.com/codepointerapp/codepointer/commit/98d8face92c93306ab9b377054a6dab454f73c0b
+* qmdiEditor: don't update markdown https://github.com/codepointerapp/codepointer/commit/3f0c189ae3b9ae4dcd00759a29f19fe6f36c0ba3
