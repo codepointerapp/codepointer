@@ -263,6 +263,33 @@ auto static findRustSetup(std::vector<KitDetector::ExtraPath> &detected, bool un
     }
 }
 
+auto static findBloodSetup(std::vector<KitDetector::ExtraPath> &detected, bool unix_target)
+    -> void {
+    // Assumption - blood language is installed into `~/.blood`
+    // If user installed into a normal path (or already modified it) it will get
+    // cought already, and he can use the system kit, which does not modify the
+    // environment.
+    // No BLOOD_DIR yet it seems.
+
+    auto bloodLangHome = getHomeDir() / ".blood";
+    auto bloodCompilerPath = bloodLangHome / "bin" / (unix_target ? "blood" : "blood.exe");
+    if (std::filesystem::exists(bloodCompilerPath)) {
+        auto extraPath = KitDetector::ExtraPath();
+        extraPath.name = "Blood lang";
+        extraPath.compiler_path = bloodLangHome.string();
+        extraPath.toolchain = Toolchain::BloodLang;
+        extraPath.comment =
+            unix_target ? "# found BloodLang installation at '" + bloodLangHome.string() + "'"
+                        : "rem found BloodLang installation at '" + bloodLangHome.string() + "'";
+        if (unix_target) {
+            extraPath.command = "export PATH=\"" + extraPath.compiler_path + "/bin:${PATH}\"";
+        } else {
+            extraPath.command = "set \"PATH=" + extraPath.compiler_path + "\\bin;%PATH%\"";
+        }
+        detected.push_back(extraPath);
+    }
+}
+
 #if defined(_WIN32)
 static auto wstringToString(const std::wstring &wstr) -> std::string {
     int size_needed = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), (int)wstr.length(), nullptr, 0,
@@ -471,6 +498,7 @@ auto findCompilers(bool unix_target) -> std::vector<ExtraPath> {
 #endif
 
     findRustSetup(detected, unix_target);
+    findBloodSetup(detected, unix_target);
     return detected;
 }
 
@@ -747,6 +775,10 @@ void generateKitFiles(const std::filesystem::path &directoryPath,
     auto cppCompilers = std::vector<ExtraPath>();
     for (const auto &cc : compilers) {
         if (cc.toolchain == Toolchain::Rust) {
+            writeKitScript(cc.name + " *", cc, ExtraPath(), false);
+            continue;
+        }
+        if (cc.toolchain == Toolchain::BloodLang) {
             writeKitScript(cc.name + " *", cc, ExtraPath(), false);
             continue;
         }
