@@ -1,5 +1,6 @@
 /// Projects (section 6.2 of the design document): the filters of their files, and how they are
-/// built and run, from `codepointer.json` or from the files of CMake, Meson, Cargo and Go.
+/// built and run, from `codepointer.json` or from the files of CMake, Meson, Cargo, Go and
+/// Blood.
 namespace codepointer.project
 
 /// The hide list of a project that has none.
@@ -136,7 +137,7 @@ pub fn list_files(root: str, move filters: Filters) -> Vec<str> needs { std.sys.
 // How a project is built and run
 
 @derive(Copy, Eq, Show)
-pub enum Kind { File, CMake, Meson, Cargo, Go, Bare }
+pub enum Kind { File, CMake, Meson, Cargo, Go, Blood, Bare }
 
 pub const PLATFORMS: [str; 4] = ["linux", "windows", "macos", "freebsd"]
 
@@ -191,6 +192,8 @@ pub struct CommandLine {
     pub dir: str
     /// What follows the program on Windows as it is, for `cmd.exe`, which has its own quotes.
     pub raw: Option<str> = .None
+    /// What the environment has besides, for a kit.
+    pub env: Vec<(str, str)> = []
 }
 
 fn everywhere(commands: Vec<str>) -> Vec<PlatformCommands> {
@@ -214,7 +217,7 @@ pub fn project_file(root: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 fn detect(root: str) -> (Kind, str) needs { std.sys.Fs } {
-    for d in [("CMakeLists.txt", Kind.CMake), ("meson.build", Kind.Meson), ("Cargo.toml", Kind.Cargo), ("go.mod", Kind.Go)] {
+    for d in [("CMakeLists.txt", Kind.CMake), ("meson.build", Kind.Meson), ("Cargo.toml", Kind.Cargo), ("go.mod", Kind.Go), ("workspace.blood", Kind.Blood), ("package.blood", Kind.Blood)] {
         let path = codepointer.files.join(root, d.0)
         if codepointer.files.is_file(path) { return (d.1, move path) }
     }
@@ -225,7 +228,10 @@ fn detect(root: str) -> (Kind, str) needs { std.sys.Fs } {
 pub fn stamp(root: str) -> str needs { std.sys.Fs } {
     let file = project_file(root) ?? ""
     let other = detect(root)
-    "$file ${codepointer.files.changed_at(file)} ${other.1} ${codepointer.files.changed_at(other.1)}"
+    let out = "$file ${codepointer.files.changed_at(file)} ${other.1} ${codepointer.files.changed_at(other.1)}"
+    // Every package of a workspace has its own file.
+    if other.0 == .Blood { for b in blood_packages(root) { out.push(" ${b.name} ${b.entry} ${b.dir}") } }
+    out
 }
 
 /// The project of a folder, and what is wrong with its project file, if anything is.
@@ -303,7 +309,121 @@ fn cmake_configure(mode: str) -> Task {
     ])
 }
 
-fn detected(root: str, kind: Kind) -> Project {
+// Blood
+
+/// A package of a Blood project.
+struct BloodPackage {
+    /// From the root of the project; "." is the root itself.
+    dir: str
+    name: str
+    /// The function a program starts with. A library has none.
+    entry: str
+}
+
+/// The value of a field of a `package.blood` or `workspace.blood`: a text, or a list of them. Fields
+/// of what is inside, such as the name of a dependency, are not taken.
+pub fn blood_field(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    // The depth of the list that is being read.
+    let list: Option<u64> = .None
+    // The field was found, and its value comes next.
+    let next = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' {
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            let start = i + 1
+            i = start
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            let end = std.num.min(i, text.len())
+            if next || list == .Some(depth) { out.push(text[start..end].clone()) }
+            if next { return out }
+            i = end + 1
+            continue
+        }
+        if c == '{' || c == '[' || c == '(' {
+            depth += 1
+            if next && c == '[' { list = .Some(depth) }
+            next = false
+        } else if c == '}' || c == ']' || c == ')' {
+            if list == .Some(depth) { return out }
+            if depth > 0 { depth -= 1 }
+        } else if codepointer.text.is_word(c) {
+            let start = i
+            while i < text.len() && codepointer.text.is_word(text.byte(i)) { i += 1 }
+            let name = text[start..i]
+            while i < text.len() && text.byte(i) == ' ' { i += 1 }
+            next = depth == 1 && name == key && i < text.len() && text.byte(i) == ':'
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn blood_packages(root: str) -> Vec<BloodPackage> needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["."]
+    if codepointer.files.read(codepointer.files.join(root, "workspace.blood")) is .Some(text) {
+        for m in blood_field(text, "members") {
+            if !m.contains("*") {
+                dirs.push(m.clone())
+                continue
+            }
+            // Only the last part of a member is a pattern.
+            let above = if m.contains("/") { codepointer.files.folder_of(m) } else { "" }
+            let entries = std.sys.Fs.list(if above.is_empty() { root.clone() } else { codepointer.files.join(root, above) }) catch { _ => continue }
+            let found: Vec<str> = []
+            for e in entries {
+                let rel = if above.is_empty() { e.name.clone() } else { "$above/${e.name}" }
+                if glob(m, rel) { found.push(move rel) }
+            }
+            found.sort()
+            for f in found { dirs.push(f.clone()) }
+        }
+    }
+    let out: Vec<BloodPackage> = []
+    for dir in dirs {
+        let folder = if dir == "." { root.clone() } else { codepointer.files.join(root, dir) }
+        let .Some(text) = codepointer.files.read(codepointer.files.join(folder, "package.blood")) else { continue }
+        let name = blood_field(text, "name").get_cloned(0) ?? codepointer.files.name_of(folder)
+        out.push(BloodPackage { dir: dir.clone(), name, entry: blood_field(text, "entry").get_cloned(0) ?? "" })
+    }
+    out
+}
+
+/// A command with a program that has another name on Windows, where `@` stands for its ending.
+fn with_program(command: str) -> Vec<PlatformCommands> {
+    let out: Vec<PlatformCommands> = []
+    for p in PLATFORMS { out.push(PlatformCommands { platform: p.clone(), commands: [command.replace("@", if p == "windows" { ".exe" } else { "" })] }) }
+    out
+}
+
+fn Project.add_blood(mut p: Project) needs { std.sys.Fs } {
+    let all = blood_packages(p.source_dir)
+    let programs: Vec<BloodPackage> = []
+    for b in all { if !b.entry.is_empty() { programs.push(b.clone()) } }
+    let many = all.len() > 1
+    let source = r"${source_directory}"
+    for b in programs {
+        let which = if many { " ${b.name}" } else { "" }
+        for mode in ["dev", "release"] {
+            let command = "blood build ${b.entry} --$mode -o \"${r"${build_directory}"}/${b.name}@\""
+            p.tasks.push(Task { name: "blood build$which${if mode == "dev" { "" } else { " (release)" }}", commands: with_program(command), run_dir: source.clone(), is_build: true })
+        }
+        if many { p.tasks.push(task("blood test$which", true, ["blood test \"${b.dir}\""])) }
+        p.executables.push(Executable { name: "blood run$which", commands: everywhere(["blood run ${b.entry}"]), run_dir: source.clone() })
+        p.executables.push(Executable { name: b.name.clone(), commands: with_program("${r"${build_directory}"}/${b.name}@"), run_dir: source.clone() })
+    }
+    // These find mistakes too, so they are read like a build.
+    for verb in ["check", "test", "lint"] { p.tasks.push(task("blood $verb", true, ["blood $verb"])) }
+}
+
+fn detected(root: str, kind: Kind) -> Project needs { std.sys.Fs } {
     let name = codepointer.files.name_of(root)
     let p = Project { kind, source_dir: root.clone() }
     match kind {
@@ -343,6 +463,13 @@ fn detected(root: str, kind: Kind) -> Project {
             p.name = "$name (Go)"
             p.hide = .Some(".git;.vscode")
             p.tasks = [task("go build", true, ["go build"]), task("go fix", false, ["go fix"])]
+        }
+        .Blood => {
+            p.name = "$name (Blood)"
+            p.build_dir_text = r"${source_directory}/build"
+            p.hide = .Some(".git;.vscode;.blood;build")
+            p.add_blood()
+            return p
         }
         _ => p.name = move name
     }

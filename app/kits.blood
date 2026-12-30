@@ -1,0 +1,156 @@
+/// Kits (section M9.1 of the design document): scripts that set up a toolchain and then run a task.
+/// Their format is that of the main IDE.
+namespace codepointer.kits
+
+const PREFIX: str = "qtedit-kit-"
+const AUTHOR: str = "auto generated - by CodePointer"
+
+pub struct Kit {
+    pub path: str
+    pub name: str
+}
+
+pub fn folder() -> str needs { std.sys.Env } { codepointer.files.join(codepointer.files.data_dir(), "kits") }
+
+fn mark(path: str) -> str { if path.ends_with(".bat") { "rem @@ " } else { "# @@ " } }
+
+/// The value of a header line, or nothing.
+fn header(text: str, mark: str, key: str) -> Option<str> {
+    for line in text.split("\n") {
+        let rest = line.trim().strip_prefix(mark) catch { _ => continue }
+        let at = rest.find("=") catch { _ => continue }
+        if rest[..at].trim() == key { return .Some(rest[at + 1..].trim()) }
+    }
+    .None
+}
+
+fn is_script(name: str) -> bool { if std.os.windows() { name.ends_with(".bat") || name.ends_with(".ps1") } else { name.ends_with(".sh") } }
+
+/// Every script of the folder with a name in its header, whoever wrote it.
+pub fn find(dir: str) -> Vec<Kit> needs { std.sys.Fs } {
+    let out: Vec<Kit> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    for e in entries {
+        if !is_script(e.name) { continue }
+        let path = codepointer.files.join(dir, e.name)
+        let .Some(text) = codepointer.files.read(path) else { continue }
+        if header(text, mark(path), "name") is .Some(name) { out.push(Kit { path, name }) }
+    }
+    out.sort_by { a, b => if a.name == b.name { a.path.cmp(b.path) } else { a.name.cmp(b.name) } }
+    out
+}
+
+// Looking for toolchains
+
+/// PATH, with other folders before it.
+pub fn search_path(extra: str) -> str needs { std.sys.Env } {
+    let path = std.os.env("PATH") ?? ""
+    if extra.is_empty() { path } else if path.is_empty() { extra.clone() } else { "$extra${if std.os.windows() { ";" } else { ":" }}$path" }
+}
+
+/// The folder of a program that can be called by its name.
+pub fn in_path(program: str, extra: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let file = if std.os.windows() { "$program.exe" } else { program.clone() }
+    for dir in search_path(extra).split(if std.os.windows() { ";" } else { ":" }) {
+        if !dir.is_empty() && codepointer.files.is_file(codepointer.files.join(dir, file)) { return .Some(codepointer.files.slashes(dir)) }
+    }
+    .None
+}
+
+/// The folder of Blood: in PATH, or where its installer puts it.
+pub fn blood(extra: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if in_path("blood", extra) is .Some(dir) { return .Some(dir) }
+    let dir = codepointer.files.blood_dir()
+    if codepointer.files.is_file(codepointer.files.join(dir, if std.os.windows() { "blood.exe" } else { "blood" })) { .Some(dir) } else { .None }
+}
+
+// Writing kits
+
+/// A text that a shell takes as it is.
+fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The lines of a kit that set up Blood.
+fn blood_lines(dir: str, compiler: str, windows: bool) -> str {
+    if windows {
+        let out = "@rem Blood\nset \"PATH=${dir.replace("/", "\\")};%PATH%\"\n"
+        if !compiler.is_empty() { out.push("set \"BLOOD_CC=$compiler\"\n") }
+        return out
+    }
+    let out = "# Blood\nexport PATH=${quoted(dir)}:\"$${PATH}\"\n"
+    if !compiler.is_empty() { out.push("# The C compiler it links with, as it was set when this kit was made.\nexport BLOOD_CC=${quoted(compiler)}\n") }
+    out
+}
+
+/// The whole script. `lines` set up the toolchain.
+pub fn script(name: str, lines: str, windows: bool) -> str {
+    let text = if windows {
+        "@echo off\n\nrem This is a kit definition for CodePointer. All your tasks\nrem will run through this file.\n\nrem available environment variables:\nrem %source_directory% - where the source being executed is saved\nrem %build_directory%  - where code should be compiled into\nrem %run_directory%    - where this task should be run\nrem %task%             - the actual code to be run\n\nrem The following meta variables are for CodePointer. Note the prefix:\nrem @@ name = $name\nrem @@ author = $AUTHOR\n\n@echo on\n\n$lines\n@rem execute task\ncd /d \"%run_directory%\"\n%task%\n@if errorlevel 1 exit /b 1\n"
+    } else {
+        "#! /bin/sh\n\n# This is a kit definition for CodePointer. All your tasks\n# will run through this file.\n\n# available environment variables:\n# $${source_directory} - where the source being executed is saved\n# $${build_directory}  - where code should be compiled into\n# $${run_directory}    - where this task should be run\n# $${task}             - the actual code to be run\n\n# The following meta variables are for CodePointer. Note the prefix:\n# @@ name = $name\n# @@ author = $AUTHOR\n\n# from this point on - echo is on. Every command will be displayed\n# in the build output.\nset -x\nset -e\n\n$lines\n# execute task\ncd \"$${run_directory}\"\neval \"$${task}\"\n"
+    }
+    let m = if windows { "rem @@ " } else { "# @@ " }
+    let after = "${m}author = $AUTHOR\n"
+    text.replace(after, "$after${m}generated = ${codepointer.files.hex(codepointer.files.hash(text))}\n")
+}
+
+/// Whether the generator wrote this file and nobody changed it since (I-30).
+pub fn is_generated(text: str, mark: str) -> bool {
+    let .Some(hash) = header(text, mark, "generated") else { return false }
+    codepointer.files.hex(codepointer.files.hash(text.replace("${mark}generated = $hash\n", ""))) == hash
+}
+
+/// Deletes the kits it wrote before, and writes one for the system and one for each toolchain.
+pub fn recreate(dir: str, extra: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    for k in find(dir) {
+        if !codepointer.files.name_of(k.path).starts_with(PREFIX) { continue }
+        if is_generated(codepointer.files.read(k.path) ?? "", mark(k.path)) { codepointer.files.remove(k.path) }
+    }
+    let windows = std.os.windows()
+    // A star marks a kit that was made, as in the main IDE.
+    let all: Vec<(str, str)> = [("System *", "")]
+    if blood(extra) is .Some(found) { all.push(("Blood *", blood_lines(found, std.os.env("BLOOD_CC") ?? "", windows))) }
+    let n: u64 = 1
+    for kit in all {
+        // The number of a kit that the user changed is taken.
+        while codepointer.files.is_file(path_of(dir, n)) { n += 1 }
+        codepointer.files.write(path_of(dir, n), script(kit.0, kit.1, windows))?
+        n += 1
+    }
+}
+
+fn path_of(dir: str, n: u64) -> str { codepointer.files.join(dir, "$PREFIX$n${if std.os.windows() { ".bat" } else { ".sh" }}") }
+
+// Running through a kit
+
+/// The command that starts the kit, which then runs `line`.
+pub fn wrap(k: Kit, p: codepointer.project.Project, line: codepointer.project.CommandLine) -> codepointer.project.CommandLine needs { std.sys.Fs } {
+    let windows = std.os.windows()
+    // A program that is started without a shell is a path, which may have spaces in it.
+    let bare = line.program == line.text
+    let task = if !bare { line.text.clone() } else if windows { "\"${line.text}\"" } else { quoted(line.text) }
+    let out = codepointer.project.CommandLine { text: line.text.clone(), program: "/bin/sh", args: [k.path.clone()], dir: line.dir.clone() }
+    out.env = [("source_directory", p.source_dir.clone()), ("build_directory", p.build_dir()), ("run_directory", line.dir.clone()), ("task", task)]
+    if windows {
+        if k.path.ends_with(".ps1") {
+            out.program = "powershell.exe"
+            out.args = ["-ExecutionPolicy", "Bypass", "-File", k.path.clone()]
+        } else {
+            out.program = "cmd.exe"
+            out.args = []
+            out.raw = .Some("/d /s /c \"\"${k.path.replace("/", "\\")}\"\"")
+        }
+        return out
+    }
+    // A kit of the user may be for another shell, and need not have the right to be executed.
+    let first = (codepointer.files.read(k.path) ?? "").split("\n").get_cloned(0) ?? ""
+    if (try first.strip_prefix("#!")).ok() is .Some(rest) {
+        let words: Vec<str> = []
+        for w in rest.trim().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if !words.is_empty() {
+            out.program = words[0].clone()
+            out.args = words[1..].to_vec()
+            out.args.push(k.path.clone())
+        }
+    }
+    out
+}
