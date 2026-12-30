@@ -41,6 +41,10 @@ pub struct Editor {
     /// The widest line in columns, and the text it was measured for.
     priv widest: u64 = 0
     priv widest_rev: u64 = 0
+    /// The code editor (code.blood) shows this text. `buf` follows it, and keys and clicks wait in
+    /// `code` until the host has passed them on.
+    pub coded: bool = false
+    pub code: codepointer.code.Code = codepointer.code.Code {}
 }
 
 pub fn Editor.new(text: str) -> Editor { Editor { buf: codepointer.text.Buffer.new(text) } }
@@ -58,6 +62,16 @@ pub fn Editor.view(text: str) -> Editor {
     let e = Editor.new(text)
     e.read_only = true
     e
+}
+
+/// Changes to the other editor. The text, the selection and the scroll position stay.
+pub fn Editor.set_coded(mut e: Editor, on: bool) {
+    e.coded = on
+    e.code = codepointer.code.Code {}
+    e.drag = .None
+    e.goal = .None
+    e.buf.forget()
+    e.show_caret()
 }
 
 /// Puts another text in place of the whole one, as one step to undo.
@@ -156,14 +170,15 @@ fn Editor.text_h(e: Editor) -> f32 { std.num.max(e.h - e.edge(), 1.0) }
 
 fn Editor.text_w(e: Editor) -> f32 { std.num.max(e.w - e.edge() - MARGIN, 1.0) }
 
-fn Editor.columns(e: Editor) -> f32 { e.text_w() / e.cell.w }
+fn Editor.columns(e: Editor) -> f32 { std.num.max(e.text_w() - (if e.coded { e.code.gutter } else { 0.0 }), 1.0) / e.cell.w }
 
 fn Editor.max_top(e: Editor) -> f32 {
     if e.single { return 0.0 }
+    if e.coded { return std.num.max(e.code.rows.to_f32() - e.rows().to_f32(), 0.0) }
     std.num.max(e.buf.line_count().to_f32() - e.text_h() / e.cell.h + 1.0, 0.0)
 }
 
-fn Editor.max_left(e: Editor) -> f32 { std.num.max(e.widest.to_f32() + 2.0 - e.columns(), 0.0) }
+fn Editor.max_left(e: Editor) -> f32 { if e.coded && e.code.wrap { 0.0 } else { std.num.max(e.widest.to_f32() + 2.0 - e.columns(), 0.0) } }
 
 /// Measures the widest line again when the text has changed. A tab counts as its full width.
 pub fn Editor.measure(mut e: Editor) {
@@ -184,6 +199,7 @@ pub fn Editor.scroll_to(mut e: Editor, top: f32, left: f32) {
 
 /// Scrolls as little as needed to show the caret. A caret far away comes to the middle.
 pub fn Editor.show_caret(mut e: Editor) {
+    if e.coded { return e.code.asks.push(.Reveal) }
     e.measure()
     let line = e.buf.caret.line.to_f32()
     let shown = e.text_h() / e.cell.h
@@ -221,7 +237,7 @@ pub fn Editor.selected(e: Editor) -> str { e.buf.slice(e.buf.selection()) }
 
 pub fn Editor.insert(mut e: Editor, text: str) {
     if e.read_only { return }
-    if e.single { e.buf.insert(text.replace("\r", "").replace("\n", " ").replace("\t", " ")) } else { e.buf.insert(text) }
+    if e.single { e.buf.insert(text.replace("\r", "").replace("\n", " ").replace("\t", " ")) } else { e.buf.insert(if e.coded { text.replace("\r", "") } else { text.clone() }) }
     e.goal = .None
     e.show_caret()
 }
@@ -234,12 +250,14 @@ pub fn Editor.cut(mut e: Editor) -> str {
 
 pub fn Editor.undo(mut e: Editor) {
     if e.read_only { return }
+    if e.coded { return e.code.asks.push(.Undo) }
     e.buf.undo()
     e.show_caret()
 }
 
 pub fn Editor.redo(mut e: Editor) {
     if e.read_only { return }
+    if e.coded { return e.code.asks.push(.Redo) }
     e.buf.redo()
     e.show_caret()
 }
@@ -307,6 +325,7 @@ pub fn wants(key: ui.KeyIn, mods: ui.Mods) -> bool {
 }
 
 pub fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) {
+    if e.coded { return e.code.key(key, mods) }
     let at = e.buf.caret
     let shift = mods.shift
     match key {
@@ -352,6 +371,7 @@ pub fn Editor.key(mut e: Editor, key: ui.KeyIn, mods: ui.Mods) {
 
 pub fn Editor.typed(mut e: Editor, text: str) {
     if e.read_only { return }
+    if e.coded { return e.code.asks.push(.Text { text: text.clone() }) }
     e.buf.type_text(text)
     e.goal = .None
     e.show_caret()
@@ -384,6 +404,7 @@ pub fn Editor.input(mut e: Editor, ev: ui.InputEvent, cell: Cell) {
             if !(button is .Left) { return }
             if !e.single && ev.x >= e.w - SCROLL_BAR { e.drag = .Vertical } else if !e.single && ev.y >= e.h - SCROLL_BAR { e.drag = .Horizontal } else {
                 e.drag = .Select
+                if e.coded { return e.code.mouse(scintilla.DOWN, ev, clicks.to_i32()) }
                 let p = e.pos_at(ev.x, ev.y)
                 if clicks == 2 { e.select(e.buf.word_at(p)) } else if clicks >= 3 {
                     e.buf.select(codepointer.text.Pos { line: p.line, col: 0 }, codepointer.text.Pos { line: p.line + 1, col: 0 })
@@ -391,8 +412,11 @@ pub fn Editor.input(mut e: Editor, ev: ui.InputEvent, cell: Cell) {
             }
             e.drag_to(ev.x, ev.y, clicks > 1)
         }
-        .Move => e.drag_to(ev.x, ev.y, false)
-        .Up { .. } | .Cancel => e.drag = .None
+        .Move => if e.coded && e.drag is .Select { e.code.mouse(scintilla.MOVE, ev, 0) } else { e.drag_to(ev.x, ev.y, false) }
+        .Up { .. } | .Cancel => {
+            if e.coded && e.drag is .Select { e.code.mouse(scintilla.UP, ev, 0) }
+            e.drag = .None
+        }
         _ => ()
     }
 }
@@ -419,6 +443,12 @@ pub fn cell_of<Msg>(mut v: ui.View<Msg>, size: f32) -> Cell {
 
 /// Paints into the open group, whose size is `w` by `h`.
 pub fn paint<Msg>(mut v: ui.View<Msg>, e: Editor, w: f32, h: f32, cell: Cell, p: codepointer.theme.Palette, focused: bool) {
+    if e.coded {
+        codepointer.code.paint(mut v, e.code, cell)
+        bar(mut v, true, w, h, e.top, e.rows().to_f32(), e.code.rows.to_f32(), p)
+        if !e.code.wrap { bar(mut v, false, w, h, e.left, e.columns(), e.widest.to_f32() + 2.0, p) }
+        return
+    }
     let font = ui.Font.sized(cell.size, ui.FACE_MONO)
     let count = e.buf.line_count()
     let first = e.top.to_u64()

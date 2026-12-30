@@ -1,5 +1,5 @@
 ; The installer. Run it with: iscc /DVersion=0.0.1 /DOutput=name packaging\windows\setup.iss
-; It needs build\codepointer-blood.exe, and writes to dist.
+; It needs build\codepointer-blood.exe and the three libraries of Visual C++ beside it, and writes to dist.
 #ifndef Version
   #define Version "0.0.0"
 #endif
@@ -35,6 +35,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "build\{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "scintilla\lib\License.txt"; DestDir: "{app}"; DestName: "Scintilla-License.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#Name}"; Filename: "{app}\{#Exe}"

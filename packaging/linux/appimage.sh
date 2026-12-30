@@ -17,6 +17,7 @@ echo "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  $work/li
 chmod +x "$work/linuxdeploy"
 
 install -Dm755 "$program" "$work/AppDir/usr/bin/codepointer-blood"
+install -Dm644 "$here/../../scintilla/lib/License.txt" "$work/AppDir/usr/share/doc/codepointer-blood/Scintilla-License.txt"
 mkdir -p "$(dirname "$output")"
 cd "$work"
 # Runs without FUSE, which build machines and containers do not have.

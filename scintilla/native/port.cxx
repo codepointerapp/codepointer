@@ -1,0 +1,1061 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 Diego Iastrubni <diegoiast@gmail.com>
+
+// Scintilla without a window. The app gives it keys and clicks, and takes back what changed in the
+// text and a list of what to draw. Letters stand on a grid of equal cells, as they do in the rest of
+// the app, so nothing here has to measure a font.
+
+#include <cassert>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include <algorithm>
+#include <array>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ScintillaTypes.h"
+#include "ScintillaMessages.h"
+#include "ScintillaStructures.h"
+#include "ILoader.h"
+#include "ILexer.h"
+#include "Scintilla.h"
+
+#include "Debugging.h"
+#include "Geometry.h"
+#include "Platform.h"
+#include "CharacterCategoryMap.h"
+#include "Position.h"
+#include "UniqueString.h"
+#include "SplitVector.h"
+#include "Partitioning.h"
+#include "RunStyles.h"
+#include "ContractionState.h"
+#include "CellBuffer.h"
+#include "CallTip.h"
+#include "KeyMap.h"
+#include "Indicator.h"
+#include "LineMarker.h"
+#include "Style.h"
+#include "ViewStyle.h"
+#include "CharClassify.h"
+#include "Decoration.h"
+#include "CaseFolder.h"
+#include "Document.h"
+#include "CaseConvert.h"
+#include "UniConversion.h"
+#include "Selection.h"
+#include "PositionCache.h"
+#include "EditModel.h"
+#include "MarginView.h"
+#include "EditView.h"
+#include "Editor.h"
+#include "AutoComplete.h"
+#include "ScintillaBase.h"
+
+#include "WordList.h"
+#include "LexAccessor.h"
+#include "Accessor.h"
+#include "LexerModule.h"
+
+using namespace Scintilla;
+using namespace Scintilla::Internal;
+
+namespace {
+
+// What the app draws
+
+struct Op {
+    // 0 is a rectangle, 1 is a text.
+    uint32_t kind;
+    float x, y, w, h;
+    uint32_t color;
+    uint32_t from, len;
+};
+
+struct Cell {
+    double w = 8;
+    double h = 16;
+};
+
+int decode(std::string_view s, size_t at, int &len) {
+    const auto b = [&](size_t i) { return static_cast<unsigned char>(at + i < s.size() ? s[at + i] : 0); };
+    const unsigned c = b(0);
+    if (c < 0x80) {
+        len = 1;
+        return static_cast<int>(c);
+    }
+    if (c >= 0xF0) {
+        len = 4;
+        return static_cast<int>((c & 7) << 18 | (b(1) & 63) << 12 | (b(2) & 63) << 6 | (b(3) & 63));
+    }
+    if (c >= 0xE0) {
+        len = 3;
+        return static_cast<int>((c & 15) << 12 | (b(1) & 63) << 6 | (b(2) & 63));
+    }
+    len = c >= 0xC0 ? 2 : 1;
+    return static_cast<int>((c & 31) << 6 | (b(1) & 63));
+}
+
+// How many cells a letter takes.
+int cells(int c) {
+    if (c < 0x300) {
+        return 1;
+    }
+    const auto category = CategoriseCharacter(c);
+    if (category == ccMn || category == ccMe || category == ccCf) {
+        return 0;
+    }
+    const bool wide = (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0x303E) || (c >= 0x3041 && c <= 0xA4CF) ||
+                      (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE6F) ||
+                      (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x1F300 && c <= 0x1F64F) ||
+                      (c >= 0x1F680 && c <= 0x1F6FF) || (c >= 0x1F900 && c <= 0x1F9FF) || (c >= 0x20000 && c <= 0x3FFFD);
+    return wide ? 2 : 1;
+}
+
+class GridFont : public Font {};
+
+// The window and every surface point at this.
+struct Canvas {
+    Cell cell;
+    PRectangle client;
+    std::vector<Op> ops;
+    std::string text;
+    bool dirty = true;
+};
+
+class GridSurface : public Surface {
+    Canvas *canvas;
+    // A small picture that is only a pattern keeps its first colour.
+    bool drawing = false;
+    std::optional<ColourRGBA> pattern;
+    std::vector<PRectangle> clips;
+
+    PRectangle Clip() const { return clips.empty() ? canvas->client : clips.back(); }
+
+    void Rect(PRectangle rc, ColourRGBA colour) {
+        if (!drawing) {
+            if (!pattern) {
+                pattern = colour;
+            }
+            return;
+        }
+        const PRectangle c = Clip();
+        const double x = std::max(rc.left, c.left);
+        const double y = std::max(rc.top, c.top);
+        const double w = std::min(rc.right, c.right) - x;
+        const double h = std::min(rc.bottom, c.bottom) - y;
+        if (w <= 0 || h <= 0 || colour.GetAlpha() == 0) {
+            return;
+        }
+        canvas->ops.push_back({0, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w),
+                               static_cast<float>(h), static_cast<uint32_t>(colour.AsInteger()), 0, 0});
+    }
+
+    void Frame(PRectangle rc, ColourRGBA colour) {
+        Rect(PRectangle(rc.left, rc.top, rc.right, rc.top + 1), colour);
+        Rect(PRectangle(rc.left, rc.bottom - 1, rc.right, rc.bottom), colour);
+        Rect(PRectangle(rc.left, rc.top + 1, rc.left + 1, rc.bottom - 1), colour);
+        Rect(PRectangle(rc.right - 1, rc.top + 1, rc.right, rc.bottom - 1), colour);
+    }
+
+    void Piece(double x, double y, double w, std::string_view piece, uint32_t colour) {
+        // Goes on where the last one ended, so a line is few pieces and not many.
+        if (!canvas->ops.empty()) {
+            Op &last = canvas->ops.back();
+            const auto ascii = [](std::string_view s) {
+                return std::all_of(s.begin(), s.end(), [](char c) { return static_cast<unsigned char>(c) < 128; });
+            };
+            if (last.kind == 1 && last.color == colour && last.y == static_cast<float>(y) &&
+                std::fabs(last.x + last.w - x) < 0.01 && ascii(piece) &&
+                ascii(std::string_view(canvas->text).substr(last.from))) {
+                canvas->text += piece;
+                last.w += static_cast<float>(w);
+                last.len += static_cast<uint32_t>(piece.size());
+                return;
+            }
+        }
+        canvas->ops.push_back({1, static_cast<float>(x), static_cast<float>(y), static_cast<float>(w),
+                               static_cast<float>(canvas->cell.h), colour, static_cast<uint32_t>(canvas->text.size()),
+                               static_cast<uint32_t>(piece.size())});
+        canvas->text += piece;
+    }
+
+    void Write(PRectangle rc, XYPOSITION ybase, std::string_view text, ColourRGBA fore) {
+        if (!drawing) {
+            return;
+        }
+        const PRectangle clip = Clip();
+        const double unit = canvas->cell.w;
+        const double y = ybase - Ascent(nullptr);
+        const auto colour = static_cast<uint32_t>(fore.AsInteger());
+        double x = rc.left;
+        size_t i = 0;
+        while (i < text.size() && x < clip.right) {
+            // Letters outside ASCII are drawn together, so the font can join and turn them, and
+            // apart from the others, so a wrong width moves nothing else.
+            const bool plain = static_cast<unsigned char>(text[i]) < 128;
+            size_t start = i;
+            double from = x;
+            while (i < text.size() && (static_cast<unsigned char>(text[i]) < 128) == plain) {
+                int len = 1;
+                const double w = plain ? unit : unit * cells(decode(text, i, len));
+                // A letter that is mostly outside is left out.
+                if (x + w / 2 < clip.left) {
+                    start = i + len;
+                    from = x + w;
+                }
+                x += w;
+                i += len;
+                if (x >= clip.right) {
+                    break;
+                }
+            }
+            i = std::min(i, text.size());
+            if (start < i) {
+                const std::string_view piece = text.substr(start, i - start);
+                if (piece.find_first_not_of(' ') != std::string_view::npos) {
+                    Piece(from, y, x - from, piece, colour);
+                }
+            }
+        }
+    }
+
+public:
+    explicit GridSurface(Canvas *canvas_ = nullptr) : canvas(canvas_) {}
+
+    void Init(WindowID wid) override { canvas = static_cast<Canvas *>(wid); }
+    void Init(SurfaceID, WindowID wid) override {
+        canvas = static_cast<Canvas *>(wid);
+        drawing = true;
+    }
+    std::unique_ptr<Surface> AllocatePixMap(int, int) override { return std::make_unique<GridSurface>(canvas); }
+    void SetMode(SurfaceMode) override {}
+    void Release() noexcept override {}
+    int SupportsFeature(Supports) noexcept override { return 0; }
+    bool Initialised() override { return canvas != nullptr; }
+    int LogPixelsY() override { return 72; }
+    int PixelDivisions() override { return 1; }
+    int DeviceHeightFont(int points) override { return points; }
+
+    void LineDraw(Point a, Point b, Stroke stroke) override {
+        // Slanted lines are only used by marks that the app does not ask for.
+        if (a.x == b.x || a.y == b.y) {
+            Rect(PRectangle(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1),
+                 stroke.colour);
+        }
+    }
+    void PolyLine(const Point *pts, size_t npts, Stroke stroke) override {
+        for (size_t i = 1; i < npts; i++) {
+            LineDraw(pts[i - 1], pts[i], stroke);
+        }
+    }
+    void Polygon(const Point *, size_t, FillStroke) override {}
+    void RectangleDraw(PRectangle rc, FillStroke fs) override {
+        Rect(rc, fs.fill.colour);
+        Frame(rc, fs.stroke.colour);
+    }
+    void RectangleFrame(PRectangle rc, Stroke stroke) override { Frame(rc, stroke.colour); }
+    void FillRectangle(PRectangle rc, Fill fill) override { Rect(rc, fill.colour); }
+    void FillRectangleAligned(PRectangle rc, Fill fill) override { Rect(rc, fill.colour); }
+    void FillRectangle(PRectangle rc, Surface &other) override {
+        const auto &p = static_cast<GridSurface &>(other);
+        if (p.pattern) {
+            Rect(rc, *p.pattern);
+        }
+    }
+    void RoundedRectangle(PRectangle rc, FillStroke fs) override { RectangleDraw(rc, fs); }
+    void AlphaRectangle(PRectangle rc, XYPOSITION, FillStroke fs) override { RectangleDraw(rc, fs); }
+    void GradientRectangle(PRectangle rc, const std::vector<ColourStop> &stops, GradientOptions) override {
+        if (!stops.empty()) {
+            Rect(rc, stops.front().colour);
+        }
+    }
+    void DrawRGBAImage(PRectangle, int, int, const unsigned char *) override {}
+    void Ellipse(PRectangle rc, FillStroke fs) override { RectangleDraw(rc, fs); }
+    void Stadium(PRectangle rc, FillStroke fs, Ends) override { RectangleDraw(rc, fs); }
+    void Copy(PRectangle rc, Point, Surface &other) override { FillRectangle(rc, other); }
+
+    // Only for text from right to left as a whole, which is not turned on.
+    std::unique_ptr<IScreenLineLayout> Layout(const IScreenLine *) override { return {}; }
+
+    void DrawTextNoClip(PRectangle rc, const Font *, XYPOSITION ybase, std::string_view text, ColourRGBA fore,
+                        ColourRGBA back) override {
+        Rect(rc, back);
+        Write(rc, ybase, text, fore);
+    }
+    void DrawTextClipped(PRectangle rc, const Font *font, XYPOSITION ybase, std::string_view text, ColourRGBA fore,
+                         ColourRGBA back) override {
+        DrawTextNoClip(rc, font, ybase, text, fore, back);
+    }
+    void DrawTextTransparent(PRectangle rc, const Font *, XYPOSITION ybase, std::string_view text,
+                             ColourRGBA fore) override {
+        Write(rc, ybase, text, fore);
+    }
+    void MeasureWidths(const Font *, std::string_view text, XYPOSITION *positions) override {
+        double x = 0;
+        for (size_t i = 0; i < text.size();) {
+            int len = 1;
+            x += canvas->cell.w * cells(decode(text, i, len));
+            for (int k = 0; k < len && i < text.size(); k++) {
+                positions[i++] = x;
+            }
+        }
+    }
+    XYPOSITION WidthText(const Font *, std::string_view text) override {
+        double x = 0;
+        for (size_t i = 0; i < text.size();) {
+            int len = 1;
+            x += canvas->cell.w * cells(decode(text, i, len));
+            i += len;
+        }
+        return x;
+    }
+    void DrawTextNoClipUTF8(PRectangle rc, const Font *f, XYPOSITION y, std::string_view t, ColourRGBA fore,
+                            ColourRGBA back) override {
+        DrawTextNoClip(rc, f, y, t, fore, back);
+    }
+    void DrawTextClippedUTF8(PRectangle rc, const Font *f, XYPOSITION y, std::string_view t, ColourRGBA fore,
+                             ColourRGBA back) override {
+        DrawTextNoClip(rc, f, y, t, fore, back);
+    }
+    void DrawTextTransparentUTF8(PRectangle rc, const Font *f, XYPOSITION y, std::string_view t,
+                                 ColourRGBA fore) override {
+        DrawTextTransparent(rc, f, y, t, fore);
+    }
+    void MeasureWidthsUTF8(const Font *f, std::string_view t, XYPOSITION *p) override { MeasureWidths(f, t, p); }
+    XYPOSITION WidthTextUTF8(const Font *f, std::string_view t) override { return WidthText(f, t); }
+
+    XYPOSITION Ascent(const Font *) override { return std::round(canvas->cell.h * 0.8); }
+    XYPOSITION Descent(const Font *f) override { return canvas->cell.h - Ascent(f); }
+    XYPOSITION InternalLeading(const Font *) override { return 0; }
+    XYPOSITION Height(const Font *) override { return canvas->cell.h; }
+    XYPOSITION AverageCharWidth(const Font *) override { return canvas->cell.w; }
+
+    void SetClip(PRectangle rc) override {
+        const PRectangle c = Clip();
+        clips.push_back(PRectangle(std::max(rc.left, c.left), std::max(rc.top, c.top), std::min(rc.right, c.right),
+                                   std::min(rc.bottom, c.bottom)));
+    }
+    void PopClip() override {
+        if (!clips.empty()) {
+            clips.pop_back();
+        }
+    }
+    void FlushCachedState() override {}
+    void FlushDrawing() override {}
+};
+
+// The app draws its own lists, so this one only has to be there.
+class NoList : public ListBox {
+public:
+    void SetFont(const Font *) override {}
+    void Create(Window &, int, Point, int, bool, Technology) override {}
+    void SetAverageCharWidth(int) override {}
+    void SetVisibleRows(int) override {}
+    int GetVisibleRows() const override { return 0; }
+    PRectangle GetDesiredRect() override { return PRectangle(); }
+    int CaretFromEdge() override { return 0; }
+    void Clear() noexcept override {}
+    void Append(char *, int) override {}
+    int Length() override { return 0; }
+    void Select(int) override {}
+    int GetSelection() override { return -1; }
+    int Find(const char *) override { return -1; }
+    std::string GetValue(int) override { return {}; }
+    void RegisterImage(int, const char *) override {}
+    void RegisterRGBAImage(int, int, int, const unsigned char *) override {}
+    void ClearRegisteredImages() override {}
+    void SetDelegate(IListBoxDelegate *) override {}
+    void SetList(const char *, char, char) override {}
+    void SetOptions(ListOptions) override {}
+};
+
+}
+
+// What Scintilla asks its platform for. A window is a Canvas.
+namespace Scintilla::Internal {
+
+std::shared_ptr<Font> Font::Allocate(const FontParameters &) { return std::make_shared<GridFont>(); }
+std::unique_ptr<Surface> Surface::Allocate(Technology) { return std::make_unique<GridSurface>(); }
+
+Window::~Window() noexcept = default;
+void Window::Destroy() noexcept { wid = nullptr; }
+PRectangle Window::GetPosition() const { return wid ? static_cast<Canvas *>(wid)->client : PRectangle(); }
+void Window::SetPosition(PRectangle) {}
+void Window::SetPositionRelative(PRectangle, const Window *) {}
+PRectangle Window::GetClientPosition() const { return GetPosition(); }
+void Window::Show(bool) {}
+void Window::InvalidateAll() {
+    if (wid) {
+        static_cast<Canvas *>(wid)->dirty = true;
+    }
+}
+void Window::InvalidateRectangle(PRectangle) { InvalidateAll(); }
+void Window::SetCursor(Cursor) {}
+PRectangle Window::GetMonitorRect(Point) { return GetPosition(); }
+
+ListBox::ListBox() noexcept = default;
+ListBox::~ListBox() noexcept = default;
+std::unique_ptr<ListBox> ListBox::Allocate() { return std::make_unique<NoList>(); }
+
+Menu::Menu() noexcept : mid(nullptr) {}
+void Menu::CreatePopUp() {}
+void Menu::Destroy() noexcept {}
+void Menu::Show(Point, const Window &) {}
+
+namespace Platform {
+ColourRGBA Chrome() { return ColourRGBA(0x80, 0x80, 0x80); }
+ColourRGBA ChromeHighlight() { return ColourRGBA(0xC0, 0xC0, 0xC0); }
+const char *DefaultFont() { return "mono"; }
+int DefaultFontSize() { return 10; }
+unsigned int DoubleClickTime() { return 500; }
+void DebugDisplay(const char *) noexcept {}
+void DebugPrintf(const char *, ...) noexcept {}
+bool ShowAssertionPopUps(bool) noexcept { return false; }
+void Assert(const char *, const char *, int) noexcept {}
+}
+
+}
+
+// Lexilla's own list has every language, and would pull them all in.
+extern const Lexilla::LexerModule lmAsm, lmBash, lmBatch, lmCPP, lmCss, lmCmake, lmDart, lmDiff, lmHTML, lmXML, lmJSON,
+    lmLua, lmMake, lmMarkdown, lmPascal, lmPerl, lmPowerShell, lmProps, lmPython, lmRuby, lmRust, lmSQL, lmTOML, lmYAML,
+    lmZig;
+// Our own, in blood.cxx.
+extern const Lexilla::LexerModule lmBlood;
+
+namespace {
+
+struct Language {
+    const char *name;
+    const Lexilla::LexerModule *module;
+    // One letter for each style, for a lexer that does not describe its styles well.
+    const char *styles = nullptr;
+};
+
+// The letters: c comment, k keyword, s string, n number, p preprocessor, t type or name, o operator,
+// e error, h heading, a added, r removed, d dim, and a dot for the rest.
+const Language languages[] = {
+    {"asm", &lmAsm},
+    {"bash", &lmBash},
+    {"batch", &lmBatch},
+    {"blood", &lmBlood, ".ccnspsktpo."},
+    {"cpp", &lmCPP},
+    {"css", &lmCss, ".ktppop..ctkkssppppppp" "kn"},
+    {"cmake", &lmCmake, ".csssk.ptkkkkpn"},
+    {"dart", &lmDart},
+    {"diff", &lmDiff, ".cchpratarar"},
+    {"html", &lmHTML},
+    {"xml", &lmXML},
+    {"json", &lmJSON, ".nsetsccosskke"},
+    {"lua", &lmLua},
+    {"make", &lmMake, ".cp.ot...e"},
+    {"markdown", &lmMarkdown, "..kkpphhhhhh.ppcddtsssddt"},
+    {"pascal", &lmPascal},
+    {"perl", &lmPerl},
+    {"powershell", &lmPowerShell, ".cssnpo.kttttcssc"},
+    {"props", &lmProps, ".ckost"},
+    {"python", &lmPython},
+    {"ruby", &lmRuby},
+    {"rust", &lmRust},
+    {"sql", &lmSQL, ".cccnkssppo..c.ctcettttso"},
+    {"toml", &lmTOML, ".c.knkteosssspne"},
+    {"yaml", &lmYAML, ".ckknto.eo"},
+    {"zig", &lmZig},
+};
+
+char letter_of(const Language &l, ILexer5 *lexer, int style) {
+    if (l.styles) {
+        return style < static_cast<int>(std::strlen(l.styles)) ? l.styles[style] : '.';
+    }
+    if (style >= lexer->NamedStyles()) {
+        return '.';
+    }
+    const std::string_view tags = lexer->TagsOfStyle(style);
+    const std::string_view name = lexer->NameOfStyle(style);
+    const auto has = [](std::string_view s, std::string_view part) { return s.find(part) != std::string_view::npos; };
+    if (has(tags, "error")) {
+        return 'e';
+    }
+    if (has(tags, "comment")) {
+        return 'c';
+    }
+    if (has(tags, "keyword") || has(tags, "tag")) {
+        return 'k';
+    }
+    if (has(tags, "numeric") || has(tags, "number")) {
+        return 'n';
+    }
+    if (has(tags, "literal")) {
+        return 's';
+    }
+    if (has(tags, "preprocessor") || has(tags, "attribute") || has(tags, "annotation")) {
+        return 'p';
+    }
+    if (has(tags, "operator")) {
+        return 'o';
+    }
+    // Further lists of words, and names where they are defined.
+    for (const char *part : {"WORD", "KW_", "CLASS", "DEFNAME", "FUNCTION", "MODULE", "LABEL", "SCALAR"}) {
+        if (has(name, part)) {
+            return 't';
+        }
+    }
+    return '.';
+}
+
+enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, COLOURS };
+
+struct Change {
+    uint64_t from_line, from_col, to_line, to_col, len;
+};
+
+struct State {
+    uint64_t anchor_line, anchor_col, caret_line, caret_col;
+    // In rows on the screen: folded lines have none, and wrapped lines have more than one.
+    uint64_t first, rows;
+    double left, gutter;
+};
+
+// More than this in one go, and the app takes the whole text instead.
+constexpr size_t MOST_CHANGES = 64;
+
+constexpr int LINES_MARGIN = 0;
+constexpr int FOLD_MARGIN = 2;
+
+class Port : public ScintillaBase {
+    Canvas canvas;
+    bool captured = false;
+    // The app's own edits are not told back to it.
+    bool quiet = false;
+    bool indenting = false;
+    unsigned int clock = 100000;
+    const Language *language = nullptr;
+    ILexer5 *lexer = nullptr;
+    std::array<ColourRGBA, COLOURS> colours{};
+    std::vector<std::pair<Change, std::string>> changes;
+    bool too_many = false;
+
+public:
+    Port() {
+        wMain = &canvas;
+        Send(Message::SetCodePage, CpUtf8);
+        Send(Message::SetBufferedDraw, 0);
+        Send(Message::SetEOLMode, SC_EOL_LF);
+        Send(Message::SetPasteConvertEndings, 1);
+        Send(Message::SetCaretPeriod, 0);
+        Send(Message::SetHScrollBar, 0);
+        Send(Message::SetVScrollBar, 0);
+        Send(Message::SetEndAtLastLine, 1);
+        Send(Message::SetUseTabs, 0);
+        Send(Message::SetTabIndents, 1);
+        Send(Message::SetMarginLeft, 0, 6);
+        Send(Message::SetMarginTypeN, FOLD_MARGIN, SC_MARGIN_SYMBOL);
+        Send(Message::SetMarginMaskN, FOLD_MARGIN, SC_MASK_FOLDERS);
+        Send(Message::SetMarginSensitiveN, FOLD_MARGIN, 1);
+        Send(Message::SetMarginWidthN, 1, 0);
+        Send(Message::SetAutomaticFold, SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE);
+        const std::pair<int, int> marks[] = {
+            {SC_MARKNUM_FOLDER, SC_MARK_BOXPLUS},        {SC_MARKNUM_FOLDEROPEN, SC_MARK_BOXMINUS},
+            {SC_MARKNUM_FOLDEREND, SC_MARK_BOXPLUS},     {SC_MARKNUM_FOLDEROPENMID, SC_MARK_BOXMINUS},
+            {SC_MARKNUM_FOLDERSUB, SC_MARK_EMPTY},       {SC_MARKNUM_FOLDERTAIL, SC_MARK_EMPTY},
+            {SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_EMPTY},
+        };
+        for (const auto &m : marks) {
+            Send(Message::MarkerDefine, m.first, m.second);
+        }
+        // The app draws nothing behind a drag of text.
+        dragDropEnabled = false;
+    }
+    ~Port() override { Finalise(); }
+
+    sptr_t Send(Message m, uptr_t w = 0, sptr_t l = 0) { return WndProc(m, w, l); }
+    sptr_t SendText(Message m, uptr_t w, const std::string &s) { return WndProc(m, w, reinterpret_cast<sptr_t>(s.c_str())); }
+
+    // The parts of a window
+
+    void Initialise() override {}
+    PRectangle GetClientRectangle() const override { return canvas.client; }
+    void SetHorizontalScrollPos() override {}
+    bool ModifyScrollBars(Sci::Line, Sci::Line) override { return false; }
+    // The clipboard belongs to the app.
+    void Copy() override {}
+    void Paste() override {}
+    void ClaimSelection() override {}
+    void NotifyChange() override {}
+    void CopyToClipboard(const SelectionText &) override {}
+    void SetMouseCapture(bool on) override { captured = on; }
+    bool HaveMouseCapture() override { return captured; }
+    std::string UTF8FromEncoded(std::string_view s) const override { return std::string(s); }
+    std::string EncodedFromUTF8(std::string_view s) const override { return std::string(s); }
+    sptr_t DefWndProc(Message, uptr_t, sptr_t) override { return 0; }
+    void CreateCallTipWindow(PRectangle) override {}
+    void AddToPopUp(const char *, int, bool) override {}
+    void ScrollText(Sci::Line) override { canvas.dirty = true; }
+    std::string CaseMapString(const std::string &s, CaseMapping mapping) override {
+        if (mapping == CaseMapping::same) {
+            return s;
+        }
+        return CaseConvertString(s, mapping == CaseMapping::upper ? CaseConversion::upper : CaseConversion::lower);
+    }
+
+    // What the app is told
+
+    std::pair<uint64_t, uint64_t> Place(Sci::Position at) {
+        const auto line = pdoc->SciLineFromPosition(at);
+        return {static_cast<uint64_t>(line), static_cast<uint64_t>(at - pdoc->LineStart(line))};
+    }
+
+    Sci::Position Offset(uint64_t line, uint64_t col) {
+        const auto l = std::min<Sci::Line>(static_cast<Sci::Line>(line), pdoc->LinesTotal() - 1);
+        return std::min<Sci::Position>(pdoc->LineStart(l) + static_cast<Sci::Position>(col), pdoc->LineEnd(l));
+    }
+
+    void Note(Sci::Position from, Sci::Position to, std::string text) {
+        if (quiet || too_many) {
+            return;
+        }
+        if (changes.size() == MOST_CHANGES) {
+            too_many = true;
+            changes.clear();
+            return;
+        }
+        const auto a = Place(from);
+        const auto b = Place(to);
+        changes.push_back({{a.first, a.second, b.first, b.second, text.size()}, std::move(text)});
+    }
+
+    void NotifyParent(NotificationData scn) override {
+        switch (scn.nmhdr.code) {
+        case Notification::Modified:
+            // Before the text goes, while its places can still be found.
+            if (FlagSet(scn.modificationType, ModificationFlags::BeforeDelete)) {
+                Note(scn.position, scn.position + scn.length, {});
+            }
+            if (FlagSet(scn.modificationType, ModificationFlags::InsertText)) {
+                Note(scn.position, scn.position, std::string(scn.text, static_cast<size_t>(scn.length)));
+            }
+            break;
+        case Notification::CharAdded:
+            Added(scn.ch);
+            break;
+        case Notification::UpdateUI:
+            MatchBraces();
+            break;
+        default:
+            break;
+        }
+    }
+
+    void MatchBraces() {
+        const auto isBrace = [&](Sci::Position p) {
+            return p >= 0 && p < pdoc->Length() && std::strchr("()[]{}", pdoc->CharAt(p)) && pdoc->CharAt(p) != 0;
+        };
+        Sci::Position at = CurrentPosition();
+        if (isBrace(at - 1)) {
+            at -= 1;
+        }
+        if (!isBrace(at)) {
+            Send(Message::BraceHighlight, static_cast<uptr_t>(-1), -1);
+            return;
+        }
+        const sptr_t other = Send(Message::BraceMatch, at, 0);
+        if (other >= 0) {
+            Send(Message::BraceHighlight, at, other);
+        } else {
+            Send(Message::BraceBadLight, at);
+        }
+    }
+
+    bool Braces() const { return (Is("cpp") || Is("blood") || Is("rust") || Is("dart") || Is("zig") || Is("css") || Is("json")); }
+    bool Is(const char *name) const { return language && std::strcmp(language->name, name) == 0; }
+
+    char LastLetter(Sci::Line line) {
+        for (Sci::Position p = pdoc->LineEnd(line) - 1; p >= pdoc->LineStart(line); p--) {
+            const char c = pdoc->CharAt(p);
+            if (c != ' ' && c != '\t') {
+                return c;
+            }
+        }
+        return 0;
+    }
+
+    // A new line starts below the one before it, and deeper after what opens a block.
+    void Added(int ch) {
+        if (indenting || sel.Count() != 1) {
+            return;
+        }
+        indenting = true;
+        const Sci::Line line = pdoc->SciLineFromPosition(CurrentPosition());
+        const int step = static_cast<int>(Send(Message::GetTabWidth));
+        if (ch == '\n' && line > 0) {
+            int depth = pdoc->GetLineIndentation(line - 1);
+            const char last = LastLetter(line - 1);
+            if ((Braces() && (last == '{' || last == '[' || last == '(')) || (Is("python") && last == ':')) {
+                depth += step;
+            }
+            if (depth > 0) {
+                const Sci::Position to = pdoc->SetLineIndentation(line, depth);
+                SetEmptySelection(to);
+            }
+        }
+        if (ch == '}' && Braces() && pdoc->GetLineIndentPosition(line) == CurrentPosition() - 1) {
+            const sptr_t open = Send(Message::BraceMatch, CurrentPosition() - 1, 0);
+            if (open >= 0) {
+                pdoc->SetLineIndentation(line, pdoc->GetLineIndentation(pdoc->SciLineFromPosition(open)));
+                SetEmptySelection(pdoc->GetLineIndentPosition(line) + 1);
+            }
+        }
+        indenting = false;
+    }
+
+    // What the app asks for
+
+    void Size(double w, double h, double cell_w, double cell_h) {
+        if (cell_w != canvas.cell.w || cell_h != canvas.cell.h) {
+            canvas.cell = {cell_w, cell_h};
+            InvalidateStyleRedraw();
+        }
+        canvas.client = PRectangle(0, 0, w, h);
+        ChangeSize();
+        canvas.dirty = true;
+    }
+
+    // The text as the app has it. Only what differs is replaced, as one step to undo.
+    void Take(std::string_view text) {
+        const Sci::Position old = pdoc->Length();
+        const auto size = static_cast<Sci::Position>(text.size());
+        Sci::Position from = 0;
+        while (from < old && from < size && pdoc->CharAt(from) == text[from]) {
+            from++;
+        }
+        const auto inside = [](char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; };
+        while (from > 0 && ((from < old && inside(pdoc->CharAt(from))) || (from < size && inside(text[from])))) {
+            from--;
+        }
+        Sci::Position tail = 0;
+        while (tail < old - from && tail < size - from && pdoc->CharAt(old - 1 - tail) == text[size - 1 - tail]) {
+            tail++;
+        }
+        while (tail > 0 && inside(pdoc->CharAt(old - tail))) {
+            tail--;
+        }
+        if (from == old && from == size) {
+            return;
+        }
+        quiet = true;
+        {
+            const bool wasReadOnly = pdoc->IsReadOnly();
+            pdoc->SetReadOnly(false);
+            const UndoGroup group(pdoc);
+            pdoc->DeleteChars(from, old - tail - from);
+            pdoc->InsertString(from, text.substr(from, size - tail - from));
+            pdoc->SetReadOnly(wasReadOnly);
+        }
+        quiet = false;
+    }
+
+    static std::string Clean(std::string_view text) {
+        std::string out;
+        for (size_t i = 0; i < text.size(); i++) {
+            if (text[i] != '\r') {
+                out += text[i];
+            } else if (i + 1 == text.size() || text[i + 1] != '\n') {
+                out += '\n';
+            }
+        }
+        return out;
+    }
+
+    void Type(std::string_view text) {
+        const std::string clean = Clean(text);
+        InsertCharacter(clean, CharacterSource::DirectInput);
+    }
+
+    bool Key(int key, int mods) {
+        bool consumed = false;
+        KeyDownWithModifiers(static_cast<Keys>(key), static_cast<KeyMod>(mods), &consumed);
+        return consumed;
+    }
+
+    void Mouse(int kind, double x, double y, int clicks, int mods) {
+        const Point at(x, y);
+        // The app has counted the clicks already: this makes Scintilla count the same.
+        clock += kind == 0 && clicks <= 1 ? 10000 : 1;
+        const auto m = static_cast<KeyMod>(mods);
+        if (kind == 0) {
+            ButtonDownWithModifiers(at, clock, m);
+        } else if (kind == 1) {
+            ButtonMoveWithModifiers(at, clock, m);
+        } else {
+            ButtonUpWithModifiers(at, clock, m);
+        }
+    }
+
+    bool SetLanguage(std::string_view name) {
+        language = nullptr;
+        lexer = nullptr;
+        for (const Language &l : languages) {
+            if (name == l.name) {
+                language = &l;
+                lexer = l.module->Create();
+            }
+        }
+        // Scintilla owns the lexer from here on.
+        Send(Message::SetILexer, 0, reinterpret_cast<sptr_t>(lexer));
+        if (lexer) {
+            for (const char *p : {"fold", "fold.comment", "fold.preprocessor", "fold.html", "fold.cpp.comment.explicit",
+                                  // The whole line of a heading, and not only its "#".
+                                  "lexer.markdown.header.eolfill"}) {
+                Send(Message::SetProperty, reinterpret_cast<uptr_t>(p), reinterpret_cast<sptr_t>("1"));
+            }
+            Send(Message::SetProperty, reinterpret_cast<uptr_t>("fold.compact"), reinterpret_cast<sptr_t>("0"));
+            // Otherwise what an #if turns off is not coloured, from macros nobody has defined here.
+            Send(Message::SetProperty, reinterpret_cast<uptr_t>("lexer.cpp.track.preprocessor"), reinterpret_cast<sptr_t>("0"));
+        }
+        Paints();
+        return language != nullptr;
+    }
+
+    void SetColours(const uint32_t *values, size_t count) {
+        for (size_t i = 0; i < colours.size() && i < count; i++) {
+            colours[i] = ColourRGBA(static_cast<int>(values[i]));
+        }
+        Paints();
+    }
+
+    char Letter(int style) { return language ? letter_of(*language, lexer, style) : '.'; }
+
+    void Paints() {
+        const auto fore = [&](int style, ColourRGBA c) { Send(Message::StyleSetFore, style, c.OpaqueRGB()); };
+        fore(STYLE_DEFAULT, colours[Text]);
+        Send(Message::StyleSetBack, STYLE_DEFAULT, colours[Base].OpaqueRGB());
+        Send(Message::StyleClearAll);
+        for (int s = 0; language && s < STYLE_MAX; s++) {
+            if (s >= STYLE_DEFAULT && s <= STYLE_LASTPREDEFINED) {
+                continue;
+            }
+            Colour c = Text;
+            switch (Letter(s)) {
+            case 'c': c = Comment; break;
+            case 'k': c = Keyword; break;
+            case 's': c = String; break;
+            case 'n': c = Number; break;
+            case 'p': c = Pre; break;
+            case 't': c = Colour::Type; break;
+            case 'e': c = Error; break;
+            case 'h': c = Heading; break;
+            case 'a': c = Colour::Added; break;
+            case 'r': c = Colour::Removed; break;
+            case 'd': c = Dim; break;
+            default: continue;
+            }
+            fore(s, colours[c]);
+        }
+        fore(STYLE_LINENUMBER, colours[Dim]);
+        Send(Message::StyleSetBack, STYLE_LINENUMBER, colours[Base].OpaqueRGB());
+        fore(STYLE_BRACELIGHT, colours[Accent]);
+        fore(STYLE_BRACEBAD, colours[Error]);
+        const auto element = [&](int e, ColourRGBA c) { Send(Message::SetElementColour, e, c.AsInteger()); };
+        element(SC_ELEMENT_SELECTION_BACK, colours[Select]);
+        element(SC_ELEMENT_SELECTION_ADDITIONAL_BACK, colours[Select]);
+        element(SC_ELEMENT_SELECTION_INACTIVE_BACK, colours[Select]);
+        element(SC_ELEMENT_SELECTION_INACTIVE_ADDITIONAL_BACK, colours[Select]);
+        element(SC_ELEMENT_CARET, colours[Accent]);
+        element(SC_ELEMENT_CARET_ADDITIONAL, colours[Accent]);
+        element(SC_ELEMENT_WHITE_SPACE, colours[Border]);
+        Send(Message::SetSelectionLayer, SC_LAYER_UNDER_TEXT);
+        Send(Message::SetCaretLineLayer, SC_LAYER_UNDER_TEXT);
+        Send(Message::SetFoldMarginColour, 1, colours[Base].OpaqueRGB());
+        Send(Message::SetFoldMarginHiColour, 1, colours[Base].OpaqueRGB());
+        for (int m = SC_MARKNUM_FOLDEREND; m <= SC_MARKNUM_FOLDEROPEN; m++) {
+            Send(Message::MarkerSetFore, m, colours[Base].OpaqueRGB());
+            Send(Message::MarkerSetBack, m, colours[Dim].OpaqueRGB());
+        }
+        canvas.dirty = true;
+    }
+
+    // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only.
+    void Options(uint32_t bits, uint32_t tab) {
+        Send(Message::SetTabWidth, tab);
+        Send(Message::SetMarginWidthN, FOLD_MARGIN, bits & 2 ? 16 : 0);
+        if (!(bits & 2)) {
+            Send(Message::FoldAll, SC_FOLDACTION_EXPAND);
+        }
+        Send(Message::SetWrapMode, bits & 4 ? SC_WRAP_WORD : SC_WRAP_NONE);
+        Send(Message::SetViewWS, bits & 8 ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+        if (bits & 16) {
+            Send(Message::SetElementColour, SC_ELEMENT_CARET_LINE_BACK, colours[Line].AsInteger());
+        } else {
+            Send(Message::ResetElementColour, SC_ELEMENT_CARET_LINE_BACK);
+        }
+        numbers = bits & 1;
+        Send(Message::SetReadOnly, bits & 64 ? 1 : 0);
+        SetFocusState(bits & 32);
+        canvas.dirty = true;
+    }
+    bool numbers = false;
+
+    void Now(State &s) {
+        // Wide enough for the last number, and it does not jump while a small file grows.
+        int digits = 3;
+        for (auto n = pdoc->LinesTotal(); n >= 1000; n /= 10) {
+            digits++;
+        }
+        const int width = numbers ? static_cast<int>(std::ceil((digits + 1) * canvas.cell.w)) : 0;
+        if (Send(Message::GetMarginWidthN, LINES_MARGIN) != width) {
+            Send(Message::SetMarginWidthN, LINES_MARGIN, width);
+        }
+        RefreshStyleData();
+        // There is no idle time to wrap the rest in, and the scroll bar needs to know every row.
+        if (Wrapping()) {
+            WrapLines(WrapScope::wsAll);
+        }
+        const auto a = Place(sel.MainAnchor());
+        const auto c = Place(sel.MainCaret());
+        s = {a.first, a.second, c.first, c.second, static_cast<uint64_t>(std::max<Sci::Line>(topLine, 0)),
+             static_cast<uint64_t>(pcs->LinesDisplayed()), xOffset / canvas.cell.w,
+             static_cast<double>(vs.fixedColumnWidth)};
+    }
+
+    void Scroll(uint64_t first, double left) {
+        ScrollTo(static_cast<Sci::Line>(first));
+        HorizontalScrollTo(static_cast<int>(std::lround(left * canvas.cell.w)));
+    }
+
+    void SelectPlaces(const State &s) {
+        SetSelection(Offset(s.caret_line, s.caret_col), Offset(s.anchor_line, s.anchor_col));
+        SetLastXChosen();
+        canvas.dirty = true;
+    }
+
+    void Reveal() {
+        EnsureLineVisible(pdoc->SciLineFromPosition(CurrentPosition()), false);
+        // A place far away comes to the middle, one near by moves the text as little as it can.
+        const auto row = pcs->DisplayFromDoc(pdoc->SciLineFromPosition(CurrentPosition()));
+        const auto shown = LinesOnScreen();
+        if (row < topLine - shown || row > topLine + 2 * shown) {
+            VerticalCentreCaret();
+        }
+        EnsureCaretVisible();
+    }
+
+    // Whether there is something new to draw.
+    bool Draw() {
+        // The list of what to draw changes nothing by itself, but colouring can ask for another turn.
+        NotifyUpdateUI();
+        if (!canvas.dirty) {
+            return false;
+        }
+        for (int i = 0; i < 3 && canvas.dirty; i++) {
+            canvas.dirty = false;
+            canvas.ops.clear();
+            canvas.text.clear();
+            GridSurface surface;
+            surface.Init(&canvas, &canvas);
+            paintState = PaintState::painting;
+            rcPaint = canvas.client;
+            paintingAllText = true;
+            Paint(&surface, rcPaint);
+            if (paintState == PaintState::abandoned) {
+                canvas.dirty = true;
+            }
+            paintState = PaintState::notPainting;
+        }
+        return true;
+    }
+
+    const std::vector<Op> &Ops() const { return canvas.ops; }
+    const std::string &Written() const { return canvas.text; }
+    bool TooMany() const { return too_many; }
+    const std::vector<std::pair<Change, std::string>> &Changes() const { return changes; }
+    void Told() {
+        changes.clear();
+        too_many = false;
+    }
+    std::string All() const {
+        std::string out(static_cast<size_t>(pdoc->Length()), '\0');
+        pdoc->GetCharRange(out.data(), 0, pdoc->Length());
+        return out;
+    }
+};
+
+Port *port(uint64_t h) { return reinterpret_cast<Port *>(static_cast<uintptr_t>(h)); }
+
+size_t give(const std::string &s, uint8_t *to, size_t room) {
+    const size_t n = std::min(s.size(), room);
+    if (n > 0) {
+        std::memcpy(to, s.data(), n);
+    }
+    return n;
+}
+
+std::string_view view(const uint8_t *p, size_t n) { return {reinterpret_cast<const char *>(p), n}; }
+
+}
+
+// No exception may leave this file. The only ones are for memory that ran out, or a lexer's fault,
+// and the editor goes on without what it was asked for.
+#define SAFE(body) try { body } catch (...) {}
+
+extern "C" {
+
+uint64_t cp_sci_new() {
+    SAFE(return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new Port()));)
+    return 0;
+}
+void cp_sci_free(uint64_t h) { SAFE(delete port(h);) }
+int64_t cp_sci_send(uint64_t h, uint32_t message, uint64_t w, int64_t l) {
+    SAFE(return port(h)->Send(static_cast<Message>(message), static_cast<uptr_t>(w), static_cast<sptr_t>(l));)
+    return 0;
+}
+void cp_sci_size(uint64_t h, float w, float height, float cell_w, float cell_h) { SAFE(port(h)->Size(w, height, cell_w, cell_h);) }
+void cp_sci_take(uint64_t h, const uint8_t *text, size_t n) { SAFE(port(h)->Take(view(text, n));) }
+void cp_sci_type(uint64_t h, const uint8_t *text, size_t n) { SAFE(port(h)->Type(view(text, n));) }
+uint32_t cp_sci_key(uint64_t h, int32_t key, int32_t mods) {
+    SAFE(return port(h)->Key(key, mods);)
+    return 0;
+}
+void cp_sci_mouse(uint64_t h, int32_t kind, float x, float y, int32_t clicks, int32_t mods) { SAFE(port(h)->Mouse(kind, x, y, clicks, mods);) }
+uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n) {
+    SAFE(return port(h)->SetLanguage(view(name, n));)
+    return 0;
+}
+void cp_sci_words(uint64_t h, uint32_t list, const uint8_t *words, size_t n) { SAFE(port(h)->SendText(Message::SetKeyWords, list, std::string(view(words, n)));) }
+void cp_sci_colours(uint64_t h, const uint32_t *colours, size_t n) { SAFE(port(h)->SetColours(colours, n);) }
+void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab) { SAFE(port(h)->Options(bits, tab);) }
+void cp_sci_state(uint64_t h, State *s) { SAFE(port(h)->Now(*s);) }
+void cp_sci_select(uint64_t h, const State *s) { SAFE(port(h)->SelectPlaces(*s);) }
+void cp_sci_scroll(uint64_t h, uint64_t first, float left) { SAFE(port(h)->Scroll(first, left);) }
+void cp_sci_reveal(uint64_t h) { SAFE(port(h)->Reveal();) }
+
+// How many changes there are, or the largest number when the whole text has to be taken.
+uint32_t cp_sci_changes(uint64_t h) { return port(h)->TooMany() ? UINT32_MAX : static_cast<uint32_t>(port(h)->Changes().size()); }
+void cp_sci_change(uint64_t h, uint32_t i, Change *c) { *c = port(h)->Changes()[i].first; }
+size_t cp_sci_change_text(uint64_t h, uint32_t i, uint8_t *to, size_t room) { return give(port(h)->Changes()[i].second, to, room); }
+void cp_sci_told(uint64_t h) { port(h)->Told(); }
+size_t cp_sci_text(uint64_t h, uint8_t *to, size_t room) {
+    SAFE(return give(port(h)->All(), to, room);)
+    return 0;
+}
+
+uint32_t cp_sci_draw(uint64_t h) {
+    SAFE(return port(h)->Draw();)
+    return 0;
+}
+size_t cp_sci_ops(uint64_t h) { return port(h)->Ops().size(); }
+void cp_sci_op_list(uint64_t h, Op *to, size_t room) {
+    const auto &ops = port(h)->Ops();
+    std::copy_n(ops.begin(), std::min(room, ops.size()), to);
+}
+size_t cp_sci_written(uint64_t h) { return port(h)->Written().size(); }
+size_t cp_sci_written_text(uint64_t h, uint8_t *to, size_t room) { return give(port(h)->Written(), to, room); }
+}
