@@ -1,0 +1,176 @@
+# The file has the name of the one on main on purpose: GitHub shows the "Run workflow" button only
+# for files that are on the default branch, and then runs the file of the chosen branch.
+name: Build and create packages
+
+on:
+  push:
+    branches:
+      - codepointer-blood
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: codepointer-blood
+  BLOOD_VERSION: '0.0.28'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux AppImage
+    # The oldest system that has all the libraries: the AppImage runs on this one and newer ones.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # The default needs a processor with AVX2.
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install the packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 unzip xvfb mesa-vulkan-drivers \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev
+
+      - name: Install Blood and wgpu-native
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          packaging/linux/wgpu.sh "$RUNNER_TEMP/wgpu" clang-19
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu/wgpu-clang" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: blood test app
+
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build codepointer.main --release -o "build/$APP_NAME"
+
+      - name: Create the AppImage
+        id: package
+        run: |
+          name="$APP_NAME-${GITHUB_SHA::7}-x86_64.AppImage"
+          packaging/linux/appimage.sh "build/$APP_NAME" "dist/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+
+      # After the upload, so the package is there to look at when this fails.
+      - name: Start it
+        run: packaging/linux/smoke.sh "dist/${{ steps.package.outputs.name }}"
+
+  windows:
+    name: Windows installer
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      # The default needs a processor with AVX2.
+      BLOOD_CPU: generic
+    steps:
+      - name: Keep the line ends
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP "install.ps1"
+          Invoke-WebRequest -OutFile $script `
+            "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1"
+          & $script -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      # The tests run programs of Unix, so they run on the other two systems.
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build codepointer.main --release -o "build/$APP_NAME.exe"
+
+      - name: Create the installer
+        id: package
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content app/package.blood -Raw), 'version: "([^"]+)"').Groups[1].Value
+          $name = "$env:APP_NAME-$($env:GITHUB_SHA.Substring(0, 7))-x86_64"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --yes --no-progress }
+          & $iscc "/DVersion=$version" "/DOutput=$name" packaging\windows\setup.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "name=$name.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+
+      - name: Install and start it
+        shell: pwsh
+        run: |
+          $setup = Start-Process "dist\${{ steps.package.outputs.name }}" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "The installer ended with $($setup.ExitCode)" }
+          $app = Start-Process "$env:LOCALAPPDATA\Programs\codepointer-blood\codepointer-blood.exe" -PassThru
+          if ($app.WaitForExit(10000)) { throw "The app ended with $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+
+  macos:
+    name: macOS disk image
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" \
+            "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          brew install librsvg
+
+      - name: Test
+        run: blood test app
+
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build codepointer.main --release -o "build/$APP_NAME"
+
+      - name: Create the disk image
+        id: package
+        run: |
+          version=$(sed -n 's/^ *version: "\(.*\)".*/\1/p' app/package.blood)
+          name="$APP_NAME-${GITHUB_SHA::7}-arm64.dmg"
+          packaging/macos/dmg.sh "build/$APP_NAME" "$version" "dist/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/${{ steps.package.outputs.name }}
+          if-no-files-found: error
+
+      - name: Start it
+        run: |
+          hdiutil attach "dist/${{ steps.package.outputs.name }}" -nobrowse -mountpoint "$RUNNER_TEMP/image"
+          "$RUNNER_TEMP/image/CodePointer Blood.app/Contents/MacOS/codepointer-blood" & app=$!
+          sleep 10
+          kill "$app"

@@ -19,6 +19,13 @@ Pictures without a screen, of a window in a given state (see the steps in `app/s
     blood build codepointer.shot.main --dev -o build/shot
     build/shot FOLDER "md find" --headless-render out.png --frames 4
 
+## Packages
+
+A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image on GitHub
+(`.github/workflows/build.yml`). They are the artifacts of the run. The scripts are in `packaging/`.
+On Linux, `packaging/linux/wgpu.sh FOLDER` gets wgpu-native, and `packaging/linux/appimage.sh PROGRAM OUTPUT`
+makes the AppImage. Nothing is signed with a certificate, so Windows and macOS warn at the first start.
+
 ## Parts
 
 - `app/`: everything of the app. One rule holds it together: `app.blood` is the state, `update.blood`
