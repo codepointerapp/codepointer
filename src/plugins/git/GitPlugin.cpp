@@ -41,6 +41,15 @@
 #include "plugins/git/CreateGitBranch.hpp"
 #include "plugins/git/GitPlugin.hpp"
 
+#if defined(WIN32)
+#include <Knownfolders.h>
+#include <Objbase.h>
+#include <WinNT.h>
+#include <combaseapi.h>
+#include <shlobj_core.h>
+#include <winerror.h>
+#endif
+
 QString shortGitSha1(const QString &fullSha1, int length = 7) {
     if (length <= 0) {
         return QString();
