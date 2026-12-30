@@ -1,0 +1,151 @@
+namespace ui.round21_tests
+
+@derive(Eq, Show, Copy)
+pub enum DupMsg { Reorder, RemoveBoth, Solo }
+
+@derive(Copy)
+pub struct DupApp { mode: u64 = 0 }
+
+priv fn dup_app_draw(s: DupApp, mut v: ui.View<DupMsg>) {
+    v.col("dup_root", ui.Box { gap: 4.0 }, |mut v| {
+        let opt = v.style(ui.Style { animate: true, fade_exit: true })
+        if s.mode == 0 {
+            v.button_styled("same", "First", opt, DupMsg.Reorder)
+            v.button_styled("same", "Second", opt, DupMsg.RemoveBoth)
+            v.button_styled("other", "Other", opt, DupMsg.Solo)
+        } else if s.mode == 1 {
+            v.button_styled("same", "First", opt, DupMsg.Reorder)
+            v.button_styled("other", "Other", opt, DupMsg.Solo)
+            v.button_styled("same", "Second", opt, DupMsg.RemoveBoth)
+        } else if s.mode == 2 {
+            v.button_styled("other", "Other", opt, DupMsg.Solo)
+        } else {
+            v.button_styled("same", "Solo", opt, DupMsg.RemoveBoth)
+            v.button_styled("other", "Other", opt, DupMsg.Solo)
+        }
+    })
+}
+
+priv fn dup_app_on(mut s: DupApp, move msg: DupMsg, move cmds: ui.Cmds<DupMsg>) -> ui.Cmds<DupMsg> {
+    match msg {
+        DupMsg.Reorder => { s.mode = 1 }
+        DupMsg.RemoveBoth => { s.mode = 2 }
+        DupMsg.Solo => { s.mode = 3 }
+    }
+    cmds
+}
+
+priv fn settle_dup_frames(mut w: ui.Scene<DupMsg>, mut app: DupApp, mut sh: ui.FakeShell, start_ns: u64) -> bool {
+    for i in 0..180u64 {
+        w.input_with(mut app, ui.Input.Tick { now_ns: start_ns + (i + 1u64) * 16_666_667u64 }, dup_app_draw, dup_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    }
+    w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw) is ui.engine.FrameKind.Idle
+}
+
+test "duplicate sibling keys keep motion tracks and exiting ghosts unique, bounded, and never spin" {
+    let app = DupApp {}
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<DupMsg>(4, 240.0, 160.0)
+    w.reserve(32u64)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    let same = ui.key("dup_root").child("same")
+    let other = ui.key("dup_root").child("other")
+
+    // Reordering duplicate siblings must not create a shared FLIP track that warps both nodes.
+    ui.dispatch_with(mut w, mut app, DupMsg.Reorder, dup_app_draw, dup_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    assert !w.motion.has_track(same, ui.Prop.X) && !w.motion.has_track(same, ui.Prop.Y)
+    assert w.motion.has_track(other, ui.Prop.Y)
+    assert settle_dup_frames(mut w, mut app, mut sh, 0u64)
+    assert w.motion.items.len() == 0
+
+    // Removing both duplicate siblings creates at most one ghost row for the ambiguous id and
+    // settles instead of looping over duplicate ghosts.
+    ui.dispatch_with(mut w, mut app, DupMsg.RemoveBoth, dup_app_draw, dup_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    let ghost_ids = Vec.with_capacity<u64>(w.slab.shown.id.len())
+    for k in w.slab.shown.exiting_from.to_u64()..w.slab.shown.id.len() {
+        let id = w.slab.shown.id[k]
+        assert !ghost_ids.contains(id.bits)
+        ghost_ids.push(id.bits)
+    }
+    assert settle_dup_frames(mut w, mut app, mut sh, 4_000_000_000u64)
+    assert w.motion.items.len() == 0
+
+    // A duplicate key that becomes unique again settles normally.
+    ui.dispatch_with(mut w, mut app, DupMsg.Solo, dup_app_draw, dup_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 8_016_666_667u64 }, dup_app_draw, dup_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, dup_app_draw)
+    assert settle_dup_frames(mut w, mut app, mut sh, 8_000_000_000u64)
+    assert w.motion.items.len() == 0
+}
+
+test "extreme spring 0.999 and high-damping springs settle smoothly across t = 3.9s .. 4.1s without snapping" {
+    let bounces: Vec<f32> = [0.999, -0.999]
+    for bounce in bounces {
+        let sp = motion.Spring { duration: 0.3, bounce }
+        let seg = motion.segment(sp, 0.0, 0.0, 1.0)
+        let ts = motion.settle_after(seg, 0.001)
+        assert std.f32.is_finite(ts) && ts > 0.0 && ts <= motion.MAX_SETTLE
+        assert ts < 10.0
+        for j in 0..200u64 {
+            let p = motion.pose(seg, ts + j.to_f32() * 0.01)
+            assert std.f32.is_finite(p.x) && std.f32.is_finite(p.v)
+            assert (p.x - 1.0).abs() <= 0.001_01 && p.v.abs() <= 0.010_1
+        }
+
+        // Continuity across t = 3.900s .. 4.100s at 1 ms resolution: zero pop at t = 4.0s,
+        // C1 position/velocity agreement, and exact rest from MAX_SETTLE onward.
+        let p_390 = motion.pose(seg, 3.9)
+        assert (p_390.x - 1.0).abs() < 0.02
+        let prev = p_390
+        for step in 1..201u64 {
+            let t: f32 = 3.9 + step.to_f32() * 0.001
+            let cur = motion.pose(seg, t)
+            assert std.f32.is_finite(cur.x) && std.f32.is_finite(cur.v)
+            let dx = (cur.x - prev.x).abs()
+            let dv = (cur.v - prev.v).abs()
+            // An un-tapered 0.999-bounce spring jumped by ~0.92 in x and ~19/s in v at t = 4.0s.
+            assert dx < 0.001 && dv < 0.03
+            let mid_dx = ((cur.x - prev.x) - 0.5 * (prev.v + cur.v) * 0.001).abs()
+            assert mid_dx < 0.000_05
+            if t >= 4.000_5 {
+                assert cur.x == 1.0 && cur.v == 0.0
+            }
+            prev = cur
+        }
+
+        // Thrown high-energy segment (0 -> 100, v0 = 50) is also continuous across 3.9s .. 4.1s.
+        let thrown = motion.segment(sp, 0.0, 50.0, 100.0)
+        let tp = motion.pose(thrown, 3.9)
+        for step in 1..201u64 {
+            let t: f32 = 3.9 + step.to_f32() * 0.001
+            let cur = motion.pose(thrown, t)
+            assert (cur.x - tp.x).abs() < 0.12 && (cur.v - tp.v).abs() < 3.5
+            if t >= 4.000_5 { assert cur.x == 100.0 && cur.v == 0.0 }
+            tp = cur
+        }
+
+        // Slab tracks fall back to a bounded critically damped segment: it lands smoothly and
+        // is not busy after a couple of seconds (never a 120s display-link spin).
+        let spr = ui.engine.Sprung.from(Option<motion.Spring>.Some { value: sp }, motion.Pose { x: 0.0, v: 0.0 }, 1.0, 0u64, 0.01)
+        assert spr.busy(0u64)
+        assert !spr.busy(3_000_000_000u64)
+        let end = spr.at(3_000_000_000u64)
+        assert end.x == 1.0 && end.v == 0.0
+        let tr = ui.engine.MotionTrace.new(130u64)
+        for i in 0..130u64 {
+            ui.engine.MotionTrace.push(mut tr, i * 16_666_667u64, spr.at(i * 16_666_667u64))
+        }
+        assert tr.assert_clean(1.0, 0.01).ok()
+    }
+
+    // A high-damping spring with a tiny residual error just over the epsilon lands promptly
+    // instead of stretching the slow overdamped tail to the cap.
+    let tight = motion.Spring { duration: 0.3, bounce: -0.999 }
+    let tiny = motion.segment(tight, 0.999, 0.0, 1.0)
+    let ts_tiny = motion.settle_after(tiny, 0.001)
+    assert ts_tiny >= 0.0 && ts_tiny < 0.01
+}

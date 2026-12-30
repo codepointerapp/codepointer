@@ -1,0 +1,1152 @@
+namespace ui.doc
+
+test "snap inside a combining sequence, CRLF and a supplementary ZWJ cluster before slicing" {
+    // e + U+0301, CR LF, woman + U+200D + laptop, exclamation.
+    let text = "é\r\n👩‍💻!"
+    assert boundary(text, 1, .Before) == 0
+    assert boundary(text, 2, .After) == 3
+    assert boundary(text, 4, .Before) == 3
+    assert boundary(text, 4, .After) == 5
+    assert boundary(text, 7, .Before) == 5
+    assert boundary(text, 9, .After) == 16
+    assert boundary(text, 100, .After) == 17
+    let doc = Document.new(move text, HistoryLimit {})
+    let range = Selection { anchor: 2, caret: 1 }
+    let delta = doc.apply(0, .Replace { selection: range, text: "X" })
+    assert delta == .Some(EditDelta { at: 0, deleted_len: 3, inserted_len: 1, rev: 1 })
+    assert doc.text == "X\r\n👩‍💻!"
+}
+
+test "one splice remaps two directional panes exactly once and rejects stale base edits" {
+    let doc = Document.new("abcd", HistoryLimit {})
+    let a = EditorSession<u64> { owner: 10, selection: Selection { anchor: 1, caret: 3 } }
+    let b = EditorSession<u64> { owner: 20, selection: Selection { anchor: 4, caret: 2 }, scroll_y: 31.0 }
+    let result = doc.apply(a.rev, .Replace { selection: a.selection, text: "🍐" })
+    let expected = EditDelta { at: 1, deleted_len: 2, inserted_len: 4, rev: 1 }
+    assert result == .Some(expected)
+    let .Some(delta) = result else { return }
+    let reversed = Selection { anchor: 6, caret: 5 }
+    assert remap_selection(b.selection, delta) == reversed
+    assert a.remap(doc, delta)
+    assert b.remap(doc, delta)
+    assert a.selection == Selection { anchor: 5, caret: 5 }
+    assert b.selection == reversed
+    assert b.owner == 20 && b.scroll_y == 31.0
+    assert !b.remap(doc, delta)
+    assert doc.apply(0, .Replace { selection: Selection {}, text: "old" }) is .None
+    assert b.selection == reversed && a.rev == 1 && b.rev == 1
+    assert doc.text == "a🍐d" && doc.rev == 1
+}
+
+test "inserting a joiner resnaps both carets to the far edge and undo restores the exact seam" {
+    let doc = Document.new("👩💻", HistoryLimit {})
+    let mid = Selection { anchor: 4, caret: 4 }
+    let a = EditorSession<u64> { owner: 1, selection: mid }
+    let b = EditorSession<u64> { owner: 2, selection: mid }
+    let edit = doc.apply(0, .Replace { selection: mid, text: "‍" })
+    assert edit == .Some(EditDelta { at: 4, deleted_len: 0, inserted_len: 3, rev: 1 })
+    let .Some(delta) = edit else { return }
+    assert a.remap(doc, delta)
+    assert b.remap(doc, delta)
+    assert a.selection == Selection { anchor: 11, caret: 11 }
+    assert b.selection == a.selection
+    assert doc.text == "👩‍💻"
+    assert doc.apply(1, .Undo) == .Some(EditDelta { at: 4, deleted_len: 3, inserted_len: 0, rev: 2 })
+    assert doc.text == "👩💻"
+    assert doc.apply(2, .Redo) == .Some(EditDelta { at: 4, deleted_len: 0, inserted_len: 3, rev: 3 })
+    assert doc.text == "👩‍💻"
+}
+
+test "history evicts the oldest edit, keeps monotonic revisions and discards redo on a branch" {
+    let doc = Document.new("", HistoryLimit { edits: 1, bytes: 16 })
+    let first = Selection {}
+    let end = Selection { anchor: 1, caret: 1 }
+    assert doc.apply(0, .Replace { selection: first, text: "a" }) is .Some(_)
+    assert doc.apply(1, .Replace { selection: end, text: "b" }) is .Some(_)
+    assert doc.apply(2, .Undo) is .Some(_)
+    assert doc.apply(3, .Undo) is .None
+    assert doc.text == "a" && doc.rev == 3
+    assert doc.apply(3, .Replace { selection: end, text: "c" }) is .Some(_)
+    assert doc.apply(4, .Redo) is .None
+    assert doc.text == "ac" && doc.rev == 4
+}
+
+
+test "the byte cap evicts the oldest splice while the revision keeps climbing" {
+    let doc = Document.new("", HistoryLimit { edits: 64, bytes: 6 })
+    assert doc.apply(0, .Replace { selection: Selection {}, text: "abc" }) == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 3, rev: 1 })
+    let at3 = Selection { anchor: 3, caret: 3 }
+    assert doc.apply(1, .Replace { selection: at3, text: "de" }) == .Some(EditDelta { at: 3, deleted_len: 0, inserted_len: 2, rev: 2 })
+    let at5 = Selection { anchor: 5, caret: 5 }
+    assert doc.apply(2, .Replace { selection: at5, text: "f" }) == .Some(EditDelta { at: 5, deleted_len: 0, inserted_len: 1, rev: 3 })
+    let at6 = Selection { anchor: 6, caret: 6 }
+    assert doc.apply(3, .Replace { selection: at6, text: "g" }) == .Some(EditDelta { at: 6, deleted_len: 0, inserted_len: 1, rev: 4 })
+    assert doc.text == "abcdefg"
+    assert doc.apply(4, .Undo) == .Some(EditDelta { at: 6, deleted_len: 1, inserted_len: 0, rev: 5 })
+    assert doc.text == "abcdef"
+    assert doc.apply(5, .Undo) == .Some(EditDelta { at: 5, deleted_len: 1, inserted_len: 0, rev: 6 })
+    assert doc.text == "abcde"
+    assert doc.apply(6, .Undo) == .Some(EditDelta { at: 3, deleted_len: 2, inserted_len: 0, rev: 7 })
+    assert doc.text == "abc"
+    assert doc.apply(7, .Undo) is .None
+    assert doc.text == "abc" && doc.rev == 7
+}
+
+test "an edit past the byte cap commits but leaves no history behind" {
+    let doc = Document.new("", HistoryLimit { edits: 8, bytes: 4 })
+    assert doc.apply(0, .Replace { selection: Selection {}, text: "abcdef" }) == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 6, rev: 1 })
+    assert doc.text == "abcdef" && doc.rev == 1
+    assert doc.apply(1, .Undo) is .None
+    assert doc.apply(1, .Redo) is .None
+    assert doc.text == "abcdef" && doc.rev == 1
+    let end = Selection { anchor: 6, caret: 6 }
+    assert doc.apply(1, .Replace { selection: end, text: "z" }) is .Some(_)
+    assert doc.apply(2, .Undo) == .Some(EditDelta { at: 6, deleted_len: 1, inserted_len: 0, rev: 3 })
+    assert doc.text == "abcdef" && doc.rev == 3
+}
+
+test "stale bases, offsets past the end and no-op splices refuse without a write" {
+    let doc = Document.new("abc", HistoryLimit {})
+    assert doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 1 }, text: "" }) is .None
+    assert doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 4 }, text: "x" }) is .None
+    assert doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 2 }, text: "b" }) is .None
+    assert doc.apply(5, .Replace { selection: Selection { anchor: 0, caret: 0 }, text: "x" }) is .None
+    assert doc.apply(0, .Undo) is .None && doc.apply(0, .Redo) is .None
+    assert doc.text == "abc" && doc.rev == 0
+    assert doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 2 }, text: "B" }) == .Some(EditDelta { at: 1, deleted_len: 1, inserted_len: 1, rev: 1 })
+    assert doc.text == "aBc" && doc.rev == 1
+    assert doc.apply(1, .Replace { selection: Selection { anchor: 1, caret: 2 }, text: "B" }) is .None
+    assert doc.apply(1, .Replace { selection: Selection { anchor: 2, caret: 2 }, text: "" }) is .None
+    assert doc.apply(1, .Undo) == .Some(EditDelta { at: 1, deleted_len: 1, inserted_len: 1, rev: 2 })
+    assert doc.text == "abc" && doc.rev == 2
+}
+
+test "a reversed range deletes the same span and keeps direction on an untouched pane" {
+    let doc = Document.new("abcdef", HistoryLimit {})
+    let wide = Selection { anchor: 6, caret: 1 }
+    let pick = doc.apply(0, .Replace { selection: Selection { anchor: 5, caret: 2 }, text: "-" })
+    assert pick == .Some(EditDelta { at: 2, deleted_len: 3, inserted_len: 1, rev: 1 })
+    assert doc.text == "ab-f"
+    let .Some(delta) = pick else { return }
+    assert remap_selection(wide, delta) == Selection { anchor: 4, caret: 1 }
+    let pane = EditorSession<u64> { owner: 7, selection: wide, scroll_y: 2.0 }
+    assert pane.remap(doc, delta)
+    assert pane.selection == Selection { anchor: 4, caret: 1 }
+    assert pane.owner == 7 && pane.scroll_y == 2.0
+}
+
+test "an insertion inside a scalar snaps down to the cluster start" {
+    let text = "🍐x"
+    assert boundary(text, 2, .Before) == 0
+    let doc = Document.new(move text, HistoryLimit {})
+    let inside = Selection { anchor: 2, caret: 2 }
+    assert doc.apply(0, .Replace { selection: inside, text: "!" }) == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert doc.text == "!🍐x"
+}
+
+test "a skin tone and a flag pair are replaced whole from one byte inside" {
+    let text = "👍🏽🇫🇷!"
+    assert boundary(text, 3, .Before) == 0
+    assert boundary(text, 11, .After) == 16
+    let doc = Document.new(move text, HistoryLimit {})
+    let one = doc.apply(0, .Replace { selection: Selection { anchor: 5, caret: 6 }, text: "X" })
+    assert one == .Some(EditDelta { at: 0, deleted_len: 8, inserted_len: 1, rev: 1 })
+    assert doc.text == "X🇫🇷!"
+    let two = doc.apply(1, .Replace { selection: Selection { anchor: 4, caret: 4 }, text: "Y" })
+    assert two == .Some(EditDelta { at: 1, deleted_len: 0, inserted_len: 1, rev: 2 })
+    assert doc.text == "XY🇫🇷!"
+}
+
+test "deleting one byte of a CRLF pair removes the whole break and undo restores it" {
+    let doc = Document.new("a\r\nb", HistoryLimit {})
+    assert boundary("a\r\nb", 2, .Before) == 1
+    let cut = doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 2 }, text: "" })
+    assert cut == .Some(EditDelta { at: 1, deleted_len: 2, inserted_len: 0, rev: 1 })
+    assert doc.text == "ab"
+    assert doc.apply(1, .Undo) == .Some(EditDelta { at: 1, deleted_len: 0, inserted_len: 2, rev: 2 })
+    assert doc.text == "a\r\nb"
+}
+
+test "a pane rejects a skipped revision and a replay without moving" {
+    let doc = Document.new("abcd", HistoryLimit {})
+    let a = EditorSession<u64> { owner: 1, selection: Selection { anchor: 2, caret: 2 } }
+    let b = EditorSession<u64> { owner: 2, selection: Selection { anchor: 2, caret: 2 }, scroll_y: 9.0 }
+    let first = doc.apply(0, .Replace { selection: Selection {}, text: "A" })
+    assert first == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    let .Some(one) = first else { return }
+    assert a.remap(doc, one)
+    assert a.selection == Selection { anchor: 3, caret: 3 }
+    assert !a.remap(doc, one)
+    let second = doc.apply(1, .Replace { selection: Selection { anchor: 4, caret: 4 }, text: "B" })
+    assert second == .Some(EditDelta { at: 4, deleted_len: 0, inserted_len: 1, rev: 2 })
+    let .Some(two) = second else { return }
+    assert !b.remap(doc, two)
+    assert b.selection == Selection { anchor: 2, caret: 2 } && b.rev == 0 && b.scroll_y == 9.0
+    assert a.remap(doc, two)
+    assert a.rev == 2 && a.selection == Selection { anchor: 3, caret: 3 }
+    assert !a.remap(doc, two)
+    assert !a.remap(doc, one)
+    assert a.rev == 2 && a.selection == Selection { anchor: 3, caret: 3 }
+}
+
+test "one write remaps two sessions and undo then redo names both revisions" {
+    let doc = Document.new("hello", HistoryLimit {})
+    let a = EditorSession<u64> { owner: 11, selection: Selection { anchor: 5, caret: 5 } }
+    let b = EditorSession<u64> { owner: 12, selection: Selection { anchor: 0, caret: 0 }, scroll_y: 4.0 }
+    let typed = doc.apply(0, .Replace { selection: a.selection, text: "!" })
+    assert typed == .Some(EditDelta { at: 5, deleted_len: 0, inserted_len: 1, rev: 1 })
+    let .Some(one) = typed else { return }
+    assert a.remap(doc, one) && b.remap(doc, one)
+    assert a.selection == Selection { anchor: 6, caret: 6 }
+    assert b.selection == Selection { anchor: 0, caret: 0 } && b.rev == 1 && b.scroll_y == 4.0
+    assert doc.text == "hello!"
+    let undone = doc.apply(1, .Undo)
+    assert undone == .Some(EditDelta { at: 5, deleted_len: 1, inserted_len: 0, rev: 2 })
+    let .Some(two) = undone else { return }
+    assert a.remap(doc, two) && b.remap(doc, two)
+    assert a.selection == Selection { anchor: 5, caret: 5 }
+    assert b.selection == Selection { anchor: 0, caret: 0 } && b.scroll_y == 4.0
+    assert doc.text == "hello"
+    let redone = doc.apply(2, .Redo)
+    assert redone == .Some(EditDelta { at: 5, deleted_len: 0, inserted_len: 1, rev: 3 })
+    let .Some(three) = redone else { return }
+    assert a.remap(doc, three) && b.remap(doc, three)
+    assert a.selection == Selection { anchor: 6, caret: 6 }
+    assert doc.text == "hello!" && doc.rev == 3
+}
+
+test "a new branch drops redo and keeps revisions monotonic" {
+    let doc = Document.new("ab", HistoryLimit {})
+    let end2 = Selection { anchor: 2, caret: 2 }
+    assert doc.apply(0, .Replace { selection: end2, text: "c" }) == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 1, rev: 1 })
+    let end3 = Selection { anchor: 3, caret: 3 }
+    assert doc.apply(1, .Replace { selection: end3, text: "d" }) == .Some(EditDelta { at: 3, deleted_len: 0, inserted_len: 1, rev: 2 })
+    assert doc.text == "abcd"
+    assert doc.apply(2, .Undo) == .Some(EditDelta { at: 3, deleted_len: 1, inserted_len: 0, rev: 3 })
+    assert doc.text == "abc"
+    assert doc.apply(3, .Replace { selection: end3, text: "Z" }) == .Some(EditDelta { at: 3, deleted_len: 0, inserted_len: 1, rev: 4 })
+    assert doc.text == "abcZ"
+    assert doc.apply(4, .Redo) is .None
+    assert doc.apply(4, .Undo) == .Some(EditDelta { at: 3, deleted_len: 1, inserted_len: 0, rev: 5 })
+    assert doc.text == "abc"
+    assert doc.apply(5, .Undo) == .Some(EditDelta { at: 2, deleted_len: 1, inserted_len: 0, rev: 6 })
+    assert doc.text == "ab"
+    assert doc.apply(6, .Undo) is .None
+    assert doc.text == "ab" && doc.rev == 6
+}
+
+test "a stale delta behind the document's revision is refused without moving the pane" {
+    let doc = Document.new("abcd", HistoryLimit {})
+    let b = EditorSession<u64> { owner: 3, selection: Selection { anchor: 2, caret: 1 }, scroll_y: 5.0 }
+    let first = doc.apply(0, .Replace { selection: Selection {}, text: "A" })
+    assert first == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    let .Some(one) = first else { return }
+    assert doc.apply(1, .Replace { selection: Selection { anchor: 5, caret: 5 }, text: "B" }) is .Some(_)
+    assert doc.rev == 2 && b.rev == 0
+    assert !b.remap(doc, one)
+    assert b.selection == Selection { anchor: 2, caret: 1 } && b.rev == 0 && b.scroll_y == 5.0
+}
+
+test "an edit past the byte cap also wipes the undo entries already kept" {
+    let doc = Document.new("", HistoryLimit { edits: 8, bytes: 4 })
+    assert doc.apply(0, .Replace { selection: Selection {}, text: "ab" }) == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 2, rev: 1 })
+    let end = Selection { anchor: 2, caret: 2 }
+    assert doc.apply(1, .Replace { selection: end, text: "cdefgh" }) == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 6, rev: 2 })
+    assert doc.text == "abcdefgh" && doc.rev == 2
+    assert doc.apply(2, .Undo) is .None
+    assert doc.apply(2, .Redo) is .None
+    assert doc.text == "abcdefgh" && doc.rev == 2
+}
+
+test "a delta whose insertion does not fit the current text is refused without moving the pane" {
+    let doc = Document.new("a", HistoryLimit {})
+    assert doc.apply(0, .Replace { selection: Selection { anchor: 1, caret: 1 }, text: "b" }) is .Some(_)
+    assert doc.text == "ab" && doc.rev == 1
+    let pane = EditorSession<u64> { owner: 4, selection: Selection { anchor: 1, caret: 0 }, scroll_y: 6.0 }
+    assert !pane.remap(doc, EditDelta { at: 10, deleted_len: 0, inserted_len: 5, rev: 1 })
+    assert !pane.remap(doc, EditDelta { at: 0, deleted_len: 0, inserted_len: 5, rev: 1 })
+    assert !pane.remap(doc, EditDelta { at: std.u64.MAX, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert pane.selection == Selection { anchor: 1, caret: 0 } && pane.rev == 0 && pane.scroll_y == 6.0
+    assert pane.remap(doc, EditDelta { at: 1, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert pane.selection == Selection { anchor: 2, caret: 0 } && pane.rev == 1
+}
+
+test "a pane rejects a same-revision delta from another document without moving" {
+    let a = Document.new("ab", HistoryLimit {})
+    let b = Document.new("ab", HistoryLimit {})
+    let edit_a = a.apply(0, .Replace { selection: Selection { anchor: 2, caret: 2 }, text: "x" })
+    let edit_b = b.apply(0, .Replace { selection: Selection {}, text: "x" })
+    assert edit_a == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert edit_b == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    let .Some(delta_a) = edit_a else { return }
+    let .Some(delta_b) = edit_b else { return }
+    let pane = EditorSession<u64> { owner: 8, selection: Selection {}, scroll_y: 3.0 }
+    assert !pane.remap(a, delta_b)
+    assert !pane.remap(a, EditDelta { at: 2, deleted_len: 1, inserted_len: 1, rev: 1 })
+    assert !pane.remap(a, EditDelta { at: 2, deleted_len: 0, inserted_len: 0, rev: 1 })
+    assert pane.selection == Selection {} && pane.rev == 0 && pane.scroll_y == 3.0
+    assert pane.remap(a, delta_a)
+    assert pane.selection == Selection {} && pane.rev == 1 && pane.scroll_y == 3.0
+    assert !pane.remap(a, delta_a)
+
+    let undo_a_res = a.apply(1, .Undo)
+    let undo_b_res = b.apply(1, .Undo)
+    assert undo_a_res == .Some(EditDelta { at: 2, deleted_len: 1, inserted_len: 0, rev: 2 })
+    assert undo_b_res == .Some(EditDelta { at: 0, deleted_len: 1, inserted_len: 0, rev: 2 })
+    let .Some(undo_a) = undo_a_res else { return }
+    let .Some(undo_b) = undo_b_res else { return }
+    assert !pane.remap(a, undo_b)
+    assert pane.selection == Selection {} && pane.rev == 1
+    assert pane.remap(a, undo_a)
+    assert pane.selection == Selection {} && pane.rev == 2
+
+    let redo_a_res = a.apply(2, .Redo)
+    let redo_b_res = b.apply(2, .Redo)
+    assert redo_a_res == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 1, rev: 3 })
+    assert redo_b_res == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 3 })
+    let .Some(redo_a) = redo_a_res else { return }
+    let .Some(redo_b) = redo_b_res else { return }
+    assert !pane.remap(a, redo_b)
+    assert pane.selection == Selection {} && pane.rev == 2
+    assert pane.remap(a, redo_a)
+    assert pane.selection == Selection {} && pane.rev == 3
+}
+
+test "a pane rejects a mismatched same-revision delta when history is disabled" {
+    let no_history = HistoryLimit { edits: 0, bytes: 0 }
+    let a = Document.new("ab", no_history)
+    let b = Document.new("ab", no_history)
+    let edit_a = a.apply(0, .Replace { selection: Selection { anchor: 2, caret: 2 }, text: "x" })
+    let edit_b = b.apply(0, .Replace { selection: Selection {}, text: "x" })
+    assert edit_a == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert edit_b == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert a.undo_len() == 0 && b.undo_len() == 0
+    let .Some(delta_a) = edit_a else { return }
+    let .Some(delta_b) = edit_b else { return }
+    let pane = EditorSession<u64> { owner: 9, selection: Selection {}, scroll_y: 7.0 }
+    assert !pane.remap(a, delta_b)
+    assert pane.selection == Selection {} && pane.rev == 0 && pane.scroll_y == 7.0
+    assert pane.remap(a, delta_a)
+    assert pane.selection == Selection {} && pane.rev == 1 && pane.scroll_y == 7.0
+
+    // Refused edits leave the retained latest delta intact for another pane at rev 0.
+    assert a.apply(1, .Replace { selection: Selection {}, text: "" }) is .None
+    assert a.apply(1, .Undo) is .None
+    let late = EditorSession<u64> { owner: 10, selection: Selection {} }
+    assert !late.remap(a, delta_b)
+    assert late.remap(a, delta_a)
+    assert late.selection == Selection {} && late.rev == 1
+
+    // Byte-cap eviction also preserves the latest committed delta.
+    let zero_bytes = HistoryLimit { edits: 4, bytes: 0 }
+    let c = Document.new("ab", zero_bytes)
+    let d = Document.new("ab", zero_bytes)
+    let edit_c = c.apply(0, .Replace { selection: Selection { anchor: 2, caret: 2 }, text: "x" })
+    let edit_d = d.apply(0, .Replace { selection: Selection {}, text: "x" })
+    assert edit_c == .Some(EditDelta { at: 2, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert edit_d == .Some(EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 })
+    assert c.undo_len() == 0 && d.undo_len() == 0
+    let .Some(delta_c) = edit_c else { return }
+    let .Some(delta_d) = edit_d else { return }
+    let pane_c = EditorSession<u64> { owner: 11, selection: Selection {} }
+    assert !pane_c.remap(c, delta_d)
+    assert pane_c.selection == Selection {} && pane_c.rev == 0
+    assert pane_c.remap(c, delta_c)
+    assert pane_c.selection == Selection {} && pane_c.rev == 1
+}
+
+test "offsets near the top of u64 saturate instead of wrapping" {
+    let grow = EditDelta { at: 0, deleted_len: 0, inserted_len: 1, rev: 1 }
+    assert map_offset(std.u64.MAX, grow) == std.u64.MAX
+    assert remap_selection(Selection { anchor: std.u64.MAX, caret: 0 }, grow) == Selection { anchor: std.u64.MAX, caret: 1 }
+    let far = EditDelta { at: std.u64.MAX, deleted_len: 0, inserted_len: 1, rev: 1 }
+    assert map_offset(std.u64.MAX, far) == std.u64.MAX
+    assert remap_selection(Selection { anchor: std.u64.MAX, caret: 0 }, far) == Selection { anchor: std.u64.MAX, caret: 0 }
+    let doc = Document.new("ab", HistoryLimit {})
+    let typed = doc.apply(0, .Replace { selection: Selection {}, text: "x" })
+    assert typed == .Some(grow)
+    let .Some(one) = typed else { return }
+    let pane = EditorSession<u64> { owner: 5, selection: Selection { anchor: std.u64.MAX, caret: 0 } }
+    assert pane.remap(doc, one)
+    assert pane.selection == Selection { anchor: 3, caret: 1 } && pane.rev == 1
+}
+
+priv fn make_change(rev: u64, deleted_len: u64, inserted_len: u64) -> Change {
+    Change {
+        delta: EditDelta { at: 0, deleted_len, inserted_len, rev },
+        before_caret: 0,
+        after_caret: 0,
+        removed: "",
+        inserted: "",
+    }
+}
+
+test "trim bulk-evicts many oldest undo entries while preserving exact order and byte cap" {
+    let h = History.new(HistoryLimit { edits: 4, bytes: 100 })
+    for i in 1..25 {
+        h.undo.push(make_change(i, 0, 1))
+    }
+    trim_evict(mut h)
+    assert h.undo_len() == 4 && h.redo_len() == 0
+    assert h.undo[0].delta.rev == 21 && h.undo[1].delta.rev == 22
+    assert h.undo[2].delta.rev == 23 && h.undo[3].delta.rev == 24
+    assert_history_bytes(h)
+
+    // Exact byte cap keeps the newest suffix summing to `bytes` (including a zero-byte boundary
+    // entry) and drops every older entry in one bulk prefix shift.
+    let b = History.new(HistoryLimit { edits: 64, bytes: 10 })
+    for i in 1..11 {
+        b.undo.push(make_change(i, 2, 1))
+    }
+    b.undo.push(make_change(11, 0, 0))
+    b.undo.push(make_change(12, 3, 1))
+    b.undo.push(make_change(13, 1, 2))
+    b.undo.push(make_change(14, 0, 3))
+    trim_evict(mut b)
+    assert b.undo_len() == 4
+    assert b.undo[0].delta.rev == 11 && b.undo[1].delta.rev == 12
+    assert b.undo[2].delta.rev == 13 && b.undo[3].delta.rev == 14
+    assert_history_bytes(b)
+}
+
+test "trim evicts undo before redo and handles overflowing entry costs without under-evicting" {
+    let h = History.new(HistoryLimit { edits: 4, bytes: 100 })
+    h.undo.push(make_change(1, 1, 0))
+    h.undo.push(make_change(2, 1, 0))
+    h.undo.push(make_change(3, 1, 0))
+    h.redo.push(make_change(4, 1, 0))
+    h.redo.push(make_change(5, 1, 0))
+    trim_evict(mut h)
+    assert h.undo_len() == 2 && h.redo_len() == 2
+    assert h.undo[0].delta.rev == 2 && h.undo[1].delta.rev == 3
+    assert h.redo[0].delta.rev == 4 && h.redo[1].delta.rev == 5
+    assert_history_bytes(h)
+
+    // Byte cap empties all of undo (including zero-byte entries) before evicting oldest redo.
+    let r = History.new(HistoryLimit { edits: 10, bytes: 5 })
+    r.undo.push(make_change(1, 0, 0))
+    r.undo.push(make_change(2, 0, 0))
+    r.redo.push(make_change(3, 2, 2))
+    r.redo.push(make_change(4, 2, 1))
+    r.redo.push(make_change(5, 1, 1))
+    trim_evict(mut r)
+    assert r.undo_len() == 0 && r.redo_len() == 2
+    assert r.redo[0].delta.rev == 4 && r.redo[1].delta.rev == 5
+    assert_history_bytes(r)
+
+    let z = History.new(HistoryLimit { edits: 0, bytes: 100 })
+    z.undo.push(make_change(1, 0, 0))
+    z.redo.push(make_change(2, 0, 0))
+    trim_evict(mut z)
+    assert z.undo_len() == 0 && z.redo_len() == 0
+    assert_history_bytes(z)
+
+    // Overflowing sums and a MAX byte cap stay exact without trapping or under-evicting.
+    let ov = History.new(HistoryLimit { edits: 10, bytes: 10 })
+    ov.undo.push(make_change(1, 1, 0))
+    ov.undo.push(make_change(2, std.u64.MAX, 0))
+    ov.undo.push(make_change(3, std.u64.MAX, 0))
+    trim_evict(mut ov)
+    assert ov.undo_len() == 0
+    assert_history_bytes(ov)
+
+    let max_cap = History.new(HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    max_cap.undo.push(make_change(1, std.u64.MAX, 0))
+    max_cap.redo.push(make_change(2, 1, 0))
+    trim_evict(mut max_cap)
+    assert max_cap.undo_len() == 0 && max_cap.redo_len() == 1
+    assert max_cap.redo[0].delta.rev == 2
+    assert_history_bytes(max_cap)
+
+    let single_ov = History.new(HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    single_ov.undo.push(make_change(1, std.u64.MAX, 1))
+    trim_evict(mut single_ov)
+    assert single_ov.undo_len() == 0
+    assert_history_bytes(single_ov)
+}
+
+priv fn stack_bytes(stack: Vec<Change>) -> u64 {
+    let sum: u64 = 0
+    for i in 0..stack.len() {
+        let d: EditDelta = stack[i].delta
+        sum += d.deleted_len + d.inserted_len
+    }
+    sum
+}
+
+priv fn assert_history_bytes(h: History) {
+    assert h.undo_bytes == stack_bytes(h.undo)
+    assert h.redo_bytes == stack_bytes(h.redo)
+    assert h.undo_bytes <= h.limit.bytes && h.redo_bytes <= h.limit.bytes - h.undo_bytes
+}
+
+test "history byte counters stay exact across replace, undo, redo, branching, oversize reset, and u64.MAX" {
+    // Tight byte cap with nonzero deleted_len and inserted_len, undo/redo, and post-undo branch.
+    let doc = Document.new("ab", HistoryLimit { edits: 4, bytes: 6 })
+    assert doc.apply(0, Edit.Replace { selection: Selection { anchor: 0, caret: 1 }, text: "XY" }) is .Some(_) // del 1 + ins 2 = 3
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 3 && doc.history.redo_bytes == 0
+    assert doc.apply(1, Edit.Replace { selection: Selection { anchor: 1, caret: 3 }, text: "Z" }) is .Some(_) // del 2 + ins 1 = 3 -> 6
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 6 && doc.history.undo_len() == 2
+    assert doc.apply(2, .Undo) is .Some(_)
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 3 && doc.history.redo_bytes == 3
+    assert doc.apply(3, .Redo) is .Some(_)
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 6 && doc.history.redo_bytes == 0
+    assert doc.apply(4, .Undo) is .Some(_)
+    // Branching drops redo (3 -> 0) and fits the new 3-byte edit exactly at cap 6.
+    assert doc.apply(5, Edit.Replace { selection: Selection { anchor: 0, caret: 2 }, text: "Q" }) is .Some(_) // del 2 + ins 1 = 3
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 6 && doc.history.redo_bytes == 0 && doc.history.undo_len() == 2
+    // Next 2-byte edit triggers eviction of oldest 3-byte entry -> 3 + 2 = 5.
+    assert doc.apply(6, Edit.Replace { selection: Selection { anchor: 0, caret: 0 }, text: "hi" }) is .Some(_)
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_bytes == 5 && doc.history.undo_len() == 2
+
+    // Oversize edit clears both undo and redo counters, then a cap-filling edit fits cleanly.
+    assert doc.apply(7, .Undo) is .Some(_)
+    assert doc.history.undo_bytes == 3 && doc.history.redo_bytes == 2
+    assert doc.apply(8, Edit.Replace { selection: Selection { anchor: 0, caret: 0 }, text: "1234567" }) is .Some(_)
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_len() == 0 && doc.history.undo_bytes == 0 && doc.history.redo_bytes == 0
+    assert doc.apply(9, Edit.Replace { selection: Selection { anchor: 0, caret: 3 }, text: "abc" }) is .Some(_) // 3 + 3 = 6
+    assert_history_bytes(doc.history)
+    assert doc.history.undo_len() == 1 && doc.history.undo_bytes == 6
+
+    // u64.MAX cap: pushing a 1-byte edit onto full u64.MAX undo evicts cleanly; overflowing single entry drops.
+    let mh = History.new(HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    remember(mut mh, make_change(1, std.u64.MAX, 0))
+    assert_history_bytes(mh)
+    assert mh.undo_bytes == std.u64.MAX && mh.undo_len() == 1
+    trim(mut mh)
+    assert_history_bytes(mh)
+    assert mh.undo_len() == 1
+    remember(mut mh, make_change(2, 0, 1))
+    assert_history_bytes(mh)
+    assert mh.undo_len() == 1 && mh.undo_bytes == 1 && mh.undo[0].delta.rev == 2
+    remember(mut mh, make_change(3, std.u64.MAX, 1))
+    assert_history_bytes(mh)
+    assert mh.undo_len() == 0 && mh.undo_bytes == 0
+
+    // Synthetic overflowing white-box entries on Undo and Redo fall back to trim_evict without trapping.
+    let du = Document.new("ab", HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    du.history.undo.push(make_change(1, std.u64.MAX, 1))
+    assert du.apply(0, .Undo) is .Some(_)
+    assert_history_bytes(du.history)
+    assert du.history.undo_len() == 0 && du.history.redo_len() == 0
+
+    let dr = Document.new("ab", HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    dr.history.redo.push(make_change(1, 1, std.u64.MAX))
+    assert dr.apply(0, .Redo) is .Some(_)
+    assert_history_bytes(dr.history)
+    assert dr.history.undo_len() == 0 && dr.history.redo_len() == 0
+
+    // Direct shift_bytes guard arms: undo underflow, redo overflow, redo underflow, undo overflow, and u64.MAX round-trip.
+    let sg = History.new(HistoryLimit { edits: 10, bytes: std.u64.MAX })
+    sg.undo_bytes = 2; sg.redo_bytes = 0
+    assert !shift_bytes(mut sg, make_change(1, 3, 0).delta, true)
+    assert sg.undo_bytes == 2 && sg.redo_bytes == 0
+    sg.undo_bytes = 5; sg.redo_bytes = std.u64.MAX - 2
+    assert !shift_bytes(mut sg, make_change(1, 3, 0).delta, true)
+    assert sg.undo_bytes == 5 && sg.redo_bytes == std.u64.MAX - 2
+    sg.undo_bytes = 0; sg.redo_bytes = 2
+    assert !shift_bytes(mut sg, make_change(1, 3, 0).delta, false)
+    assert sg.undo_bytes == 0 && sg.redo_bytes == 2
+    sg.undo_bytes = std.u64.MAX - 2; sg.redo_bytes = 5
+    assert !shift_bytes(mut sg, make_change(1, 3, 0).delta, false)
+    assert sg.undo_bytes == std.u64.MAX - 2 && sg.redo_bytes == 5
+    sg.undo_bytes = std.u64.MAX; sg.redo_bytes = 0
+    assert shift_bytes(mut sg, make_change(1, std.u64.MAX, 0).delta, true)
+    assert sg.undo_bytes == 0 && sg.redo_bytes == std.u64.MAX
+    assert shift_bytes(mut sg, make_change(1, std.u64.MAX, 0).delta, false)
+    assert sg.undo_bytes == std.u64.MAX && sg.redo_bytes == 0
+
+    // 5th guard arm (individual delta overflow), zero-byte delta, split delta, and exact-cap saturation.
+    sg.undo_bytes = 7; sg.redo_bytes = 9
+    assert !shift_bytes(mut sg, make_change(1, std.u64.MAX, 1).delta, true)
+    assert !shift_bytes(mut sg, make_change(1, 1, std.u64.MAX).delta, false)
+    assert sg.undo_bytes == 7 && sg.redo_bytes == 9
+    assert shift_bytes(mut sg, make_change(1, 0, 0).delta, true)
+    assert sg.undo_bytes == 7 && sg.redo_bytes == 9
+    sg.undo_bytes = 3; sg.redo_bytes = std.u64.MAX - 3
+    assert shift_bytes(mut sg, make_change(1, 1, 2).delta, true)
+    assert sg.undo_bytes == 0 && sg.redo_bytes == std.u64.MAX
+    assert shift_bytes(mut sg, make_change(1, std.u64.MAX - 1, 1).delta, false)
+    assert sg.undo_bytes == std.u64.MAX && sg.redo_bytes == 0
+
+    // Post-trim_evict edit after actually evicting an older undo entry while keeping redo non-empty.
+    let de = Document.new("abcd", HistoryLimit { edits: 10, bytes: 5 })
+    de.history.undo.push(make_change(0, 4, 0)) // oldest: evicted (4 + 2 + 3 > 5)
+    de.history.undo.push(make_change(1, 2, 0)) // kept
+    de.history.redo.push(make_change(2, 2, 1)) // kept (2 + 3 == 5)
+    trim_evict(mut de.history)
+    assert de.history.undo_len() == 1 && de.history.redo_len() == 1
+    assert de.history.undo_bytes == 2 && de.history.redo_bytes == 3
+    assert de.apply(0, Edit.Replace { selection: Selection { anchor: 0, caret: 1 }, text: "XY" }) is .Some(_) // 3 bytes
+    assert_history_bytes(de.history)
+    assert de.history.undo_len() == 2 && de.history.redo_len() == 0
+    assert de.history.redo_bytes == 0 && de.history.undo_bytes == 5
+    // Undo recovers exact counters via trim_evict when shift_bytes hits undo_bytes underflow, keeping surviving entries.
+    de.history.undo_bytes = 1
+    assert de.apply(1, .Undo) is .Some(_)
+    assert_history_bytes(de.history)
+    assert de.history.undo_len() == 1 && de.history.redo_len() == 1
+    assert de.history.undo_bytes == 2 && de.history.redo_bytes == 3
+    // Symmetric Redo recovery (redo_bytes underflow) and Undo/Redo overflow recovery keep surviving entries.
+    de.history.redo_bytes = 1
+    assert de.apply(2, .Redo) is .Some(_)
+    assert_history_bytes(de.history)
+    assert de.history.undo_len() == 2 && de.history.redo_len() == 0
+    assert de.history.undo_bytes == 5 && de.history.redo_bytes == 0
+    de.history.redo_bytes = std.u64.MAX - 1
+    assert de.apply(3, .Undo) is .Some(_)
+    assert_history_bytes(de.history)
+    assert de.history.undo_len() == 1 && de.history.redo_len() == 1
+    assert de.history.undo_bytes == 2 && de.history.redo_bytes == 3
+    de.history.undo_bytes = std.u64.MAX - 1
+    assert de.apply(4, .Redo) is .Some(_)
+    assert_history_bytes(de.history)
+    assert de.history.undo_len() == 2 && de.history.redo_len() == 0
+    assert de.history.undo_bytes == 5 && de.history.redo_bytes == 0
+}
+
+test "Document.line_count counts newline-delimited lines across empty, trailing-LF, and multi-block text" {
+    assert Document.new("", HistoryLimit {}).line_count() == 1u64
+    assert Document.new("a", HistoryLimit {}).line_count() == 1u64
+    assert Document.new("a\n", HistoryLimit {}).line_count() == 2u64
+    assert Document.new("a\nb", HistoryLimit {}).line_count() == 2u64
+    assert Document.new("\n\n", HistoryLimit {}).line_count() == 3u64
+    let long: str = std.text.with_capacity(420u64)
+    for _i in 0u64..100u64 { long.push("abc") }
+    long.push("\n")
+    for _i in 0u64..30u64 { long.push("xyz") }
+    long.push("\n")
+    assert Document.new(move long, HistoryLimit {}).line_count() == 3u64
+}
+
+test "map_offset_biased and map_offset_tracked handle inserts, replacements, deletions, and saturation" {
+    // Pure insertion at 3: "abc" + "XY" + "def".
+    let ins = EditDelta { at: 3, deleted_len: 0, inserted_len: 2, rev: 1 }
+    assert map_offset_biased(2, ins, .Before) == 2 && map_offset_biased(2, ins, .After) == 2
+    assert map_offset_biased(3, ins, .Before) == 3 && map_offset_biased(3, ins, .After) == 5
+    assert map_offset_biased(4, ins, .Before) == 6 && map_offset_biased(4, ins, .After) == 6
+    assert map_offset_tracked(3, ins, .Before) == .Some(3)
+    assert map_offset_tracked(3, ins, .After) == .Some(5)
+
+    // Replacement of [2, 5) ("cde") with "Z" (len 1).
+    let rep = EditDelta { at: 2, deleted_len: 3, inserted_len: 1, rev: 2 }
+    assert map_offset_biased(1, rep, .After) == 1
+    assert map_offset_biased(2, rep, .Before) == 2 && map_offset_biased(2, rep, .After) == 3
+    assert map_offset_biased(3, rep, .Before) == 2 && map_offset_biased(3, rep, .After) == 3
+    assert map_offset_biased(5, rep, .Before) == 2 && map_offset_biased(5, rep, .After) == 3
+    assert map_offset_biased(6, rep, .Before) == 4 && map_offset_biased(6, rep, .After) == 4
+    // map_offset matches .After across every boundary.
+    for p in 0u64..8u64 {
+        assert map_offset(p, rep) == map_offset_biased(p, rep, .After)
+    }
+    // Tracked drops strictly interior offsets (3, 4) and retains edges (2, 5).
+    assert map_offset_tracked(1, rep, .After) == .Some(1)
+    assert map_offset_tracked(2, rep, .Before) == .Some(2)
+    assert map_offset_tracked(2, rep, .After) == .Some(3)
+    assert map_offset_tracked(3, rep, .Before) is .None
+    assert map_offset_tracked(4, rep, .After) is .None
+    assert map_offset_tracked(5, rep, .Before) == .Some(2)
+    assert map_offset_tracked(5, rep, .After) == .Some(3)
+    assert map_offset_tracked(6, rep, .Before) == .Some(4)
+
+    // Overflow / saturation guards (including at + deleted_len > u64.MAX).
+    let top_ins = EditDelta { at: std.u64.MAX, deleted_len: 0, inserted_len: 5, rev: 3 }
+    assert map_offset_biased(std.u64.MAX, top_ins, .Before) == std.u64.MAX
+    assert map_offset_biased(std.u64.MAX, top_ins, .After) == std.u64.MAX
+    let top_del = EditDelta { at: std.u64.MAX - 2, deleted_len: 10, inserted_len: 5, rev: 4 }
+    assert map_offset_biased(std.u64.MAX - 1, top_del, .Before) == std.u64.MAX - 2
+    assert map_offset_biased(std.u64.MAX - 1, top_del, .After) == std.u64.MAX
+    assert map_offset_tracked(std.u64.MAX - 1, top_del, .Before) is .None
+    assert map_offset_tracked(std.u64.MAX - 2, top_del, .Before) == .Some(std.u64.MAX - 2)
+}
+
+test "remap_span covers exclusive, inclusive, partial-overlap, collapse, and undo round-trips" {
+    assert (ByteSpan { start: 2, end: 5 }).len() == 3u64
+    assert (ByteSpan { start: 5, end: 5 }).len() == 0u64
+    assert (ByteSpan { start: 7, end: 5 }).len() == 0u64
+
+    // Empty and inverted inputs always return .None.
+    let noop = EditDelta { at: 0, deleted_len: 0, inserted_len: 0, rev: 1 }
+    assert remap_span(ByteSpan { start: 3, end: 3 }, noop, .Before, .After) is .None
+    assert remap_span(ByteSpan { start: 4, end: 2 }, noop, .Before, .After) is .None
+
+    // "hello world": mark on "world" [6, 11).
+    let world = ByteSpan { start: 6, end: 11 }
+    let hello_sp = ByteSpan { start: 0, end: 6 }
+
+    // Typing "!" at start (6) and "?" at end (11).
+    let ins_start = EditDelta { at: 6, deleted_len: 0, inserted_len: 1, rev: 1 }
+    assert remap_span(world, ins_start, .After, .Before) == .Some(ByteSpan { start: 7, end: 12 })
+    assert remap_span(world, ins_start, .Before, .After) == .Some(ByteSpan { start: 6, end: 12 })
+    let ins_end = EditDelta { at: 11, deleted_len: 0, inserted_len: 1, rev: 2 }
+    assert remap_span(world, ins_end, .After, .Before) == .Some(ByteSpan { start: 6, end: 11 })
+    assert remap_span(world, ins_end, .After, .After) == .Some(ByteSpan { start: 6, end: 12 })
+
+    // Replacing "world" [6, 11) with "earth" drops exclusive mark, keeps inclusive mark, leaves neighbor intact.
+    let rep_world = EditDelta { at: 6, deleted_len: 5, inserted_len: 5, rev: 3 }
+    assert remap_span(world, rep_world, .After, .Before) is .None
+    assert remap_span(world, rep_world, .Before, .After) == .Some(ByteSpan { start: 6, end: 11 })
+    assert remap_span(hello_sp, rep_world, .After, .Before) == .Some(ByteSpan { start: 0, end: 6 })
+
+    // Deleting "world" completely drops even an inclusive mark.
+    let del_world = EditDelta { at: 6, deleted_len: 5, inserted_len: 0, rev: 4 }
+    assert remap_span(world, del_world, .Before, .After) is .None
+
+    // Partial edit inside "world" ("or" -> "i") shrinks exclusive mark to "wild" [6, 10).
+    let inner = EditDelta { at: 7, deleted_len: 2, inserted_len: 1, rev: 5 }
+    assert remap_span(world, inner, .After, .Before) == .Some(ByteSpan { start: 6, end: 10 })
+
+    // Overlapping edit across start ("llo wo" [2, 8) -> "XY") trims to surviving tail "rld" [4, 7).
+    let overlap_l = EditDelta { at: 2, deleted_len: 6, inserted_len: 2, rev: 6 }
+    assert remap_span(world, overlap_l, .After, .Before) == .Some(ByteSpan { start: 4, end: 7 })
+    assert remap_span(world, overlap_l, .Before, .Before) == .Some(ByteSpan { start: 2, end: 7 })
+
+    // Saturation collapse near u64.MAX returns .None instead of wrapping.
+    let sat = EditDelta { at: 0, deleted_len: 0, inserted_len: 4, rev: 7 }
+    assert remap_span(ByteSpan { start: std.u64.MAX - 2, end: std.u64.MAX }, sat, .After, .Before) is .None
+
+    // End-to-end Document apply + undo round-trip preserves exclusive span on untouched word.
+    let doc = Document.new("hello world", HistoryLimit {})
+    let .Some(d1) = doc.apply(0, .Replace { selection: Selection { anchor: 0, caret: 5 }, text: "hi" }) else { assert false; return }
+    let .Some(s1) = remap_span(world, d1, .After, .Before) else { assert false; return }
+    assert doc.text[s1.start..s1.end] == "world"
+    let .Some(d2) = doc.apply(1, .Undo) else { assert false; return }
+    let .Some(s2) = remap_span(s1, d2, .After, .Before) else { assert false; return }
+    assert s2 == world && doc.text[s2.start..s2.end] == "world"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_doc_zero_alloc(
+    clusters: str,
+    mut document: Document,
+    committed: EditDelta,
+    mut history: History,
+) {
+    assert (ByteSpan { start: 2, end: 7 }).len() == 5
+    assert (ByteSpan { start: 4, end: 4 }).len() == 0
+    assert (ByteSpan { start: 9, end: 4 }).len() == 0
+
+    assert boundary(clusters, 0, .Before) == 0
+    assert boundary(clusters, 100, .After) == 19
+    assert boundary(clusters, 17, .Before) == 17
+    assert boundary(clusters, 1, .Before) == 0
+    assert boundary(clusters, 2, .After) == 3
+    assert boundary(clusters, 4, .Before) == 3
+    assert boundary(clusters, 4, .After) == 5
+    assert snap(clusters, 3, .Before) == 3
+    assert snap(clusters, 7, .Before) == 5
+    assert snap(clusters, 9, .After) == 16
+    assert snap(document.text, 2, .Before) == 0
+    assert snap(document.text, 2, .After) == 11
+
+    let shrink_delta = EditDelta { at: 2, deleted_len: 3, inserted_len: 1, rev: 2 }
+    let grow_delta = EditDelta { at: 2, deleted_len: 1, inserted_len: 4, rev: 3 }
+    let saturate_delta = EditDelta { at: std.u64.MAX - 1, deleted_len: 0, inserted_len: 4, rev: 4 }
+    assert map_offset_biased(1, shrink_delta, .After) == 1
+    assert map_offset_biased(3, shrink_delta, .Before) == 2
+    assert map_offset_biased(3, shrink_delta, .After) == 3
+    assert map_offset_biased(6, shrink_delta, .Before) == 4
+    assert map_offset_biased(5, grow_delta, .After) == 8
+    assert map_offset_biased(std.u64.MAX, saturate_delta, .After) == std.u64.MAX
+
+    assert map_offset_tracked(3, shrink_delta, .Before) is .None
+    assert map_offset_tracked(2, shrink_delta, .Before) == .Some(2)
+    assert map_offset_tracked(5, shrink_delta, .After) == .Some(3)
+    assert map_offset_tracked(6, shrink_delta, .After) == .Some(4)
+    assert map_offset(3, shrink_delta) == 3
+    assert map_offset(5, grow_delta) == 8
+
+    let shifted = remap_selection(Selection { anchor: 6, caret: 3 }, shrink_delta)
+    assert shifted == Selection { anchor: 4, caret: 3 }
+    assert remap_span(ByteSpan { start: 3, end: 3 }, shrink_delta, .Before, .After) is .None
+    assert remap_span(ByteSpan { start: 5, end: 2 }, shrink_delta, .Before, .After) is .None
+    assert remap_span(ByteSpan { start: 2, end: 5 }, shrink_delta, .After, .Before) is .None
+    let inclusive = remap_span(ByteSpan { start: 2, end: 5 }, shrink_delta, .Before, .After)
+    assert inclusive == .Some(ByteSpan { start: 2, end: 3 })
+    let grown = remap_span(ByteSpan { start: 4, end: 7 }, grow_delta, .After, .Before)
+    assert grown == .Some(ByteSpan { start: 7, end: 10 })
+
+    let initial = Selection { anchor: 10, caret: 4 }
+    let expected = Selection { anchor: 13, caret: 11 }
+    assert reconcile(initial, 0, document, committed) == .Some(expected)
+    assert reconcile(initial, 0, document, EditDelta { rev: 0, ..committed }) is .None
+    assert reconcile(initial, 1, document, committed) is .None
+    assert reconcile(initial, 1, document, EditDelta { rev: 2, ..committed }) is .None
+    assert reconcile(initial, 0, document, EditDelta { at: 0, ..committed }) is .None
+
+    let pane = EditorSession<u64> { owner: 7, selection: initial, scroll_y: 12.5 }
+    assert pane.remap(document, committed)
+    assert pane.selection == expected
+    assert pane.rev == 1
+    assert pane.owner == 7
+    assert pane.scroll_y == 12.5
+    assert !pane.remap(document, committed)
+
+    // Exercise both the incremental update and the underflow recount back to the true count.
+    assert document.newlines == 3
+    shift_newlines(mut document, 1, 2)
+    assert document.newlines == 4
+    shift_newlines(mut document, 10, 0)
+    assert document.newlines == 3
+
+    let step_delta = EditDelta { at: 0, deleted_len: 2, inserted_len: 3, rev: 1 }
+    let overflow_delta = EditDelta { at: 0, deleted_len: std.u64.MAX, inserted_len: 1, rev: 2 }
+    history.undo_bytes = 5
+    history.redo_bytes = 0
+    assert !shift_bytes(mut history, overflow_delta, true)
+    assert shift_bytes(mut history, step_delta, true)
+    assert history.undo_bytes == 0
+    assert history.redo_bytes == 5
+    assert !shift_bytes(mut history, step_delta, true)
+    assert shift_bytes(mut history, step_delta, false)
+    assert history.undo_bytes == 5
+    assert history.redo_bytes == 0
+    assert !shift_bytes(mut history, step_delta, false)
+    history.redo_bytes = std.u64.MAX - 2
+    assert !shift_bytes(mut history, step_delta, true)
+    history.undo_bytes = std.u64.MAX - 2
+    history.redo_bytes = 5
+    assert !shift_bytes(mut history, step_delta, false)
+}
+
+test "document boundary, remap and counter helpers perform zero heap allocations" {
+    // e + U+0301, CR LF, woman + U+200D + laptop, then ASCII tail "!xy" (19 bytes).
+    let clusters = "e\u{0301}\r\n\u{1F469}\u{200D}\u{1F4BB}!xy"
+    // Heap-backed text (> 23 bytes) whose seam fuses into one 11-byte ZWJ cluster on insert.
+    let document = Document.new("\u{1F469}\u{1F4BB}\nalpha\nbeta\ngamma", HistoryLimit {})
+    let seam = Selection { anchor: 4, caret: 4 }
+    let joiner_edit = Edit.Replace { selection: seam, text: "\u{200D}" }
+    let .Some(committed) = document.apply(0, joiner_edit) else { assert false; return }
+    let history = History.new(HistoryLimit { edits: 4, bytes: std.u64.MAX })
+    exercise_doc_zero_alloc(clusters, mut document, committed, mut history)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_append_zero_alloc(mut document: Document, text: str) -> Option<EditDelta> {
+    let end = document.len()
+    let base_rev = document.rev()
+    let selection = Selection { anchor: end, caret: end }
+    document.apply(base_rev, .Replace { selection, text: text.clone() })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_edit_zero_alloc(mut document: Document, edit: Edit) -> Option<EditDelta> {
+    let base_rev = document.rev()
+    document.apply(base_rev, edit)
+}
+
+test "short tail appends with spare capacity allocate nothing" {
+    let seed = std.text.repeat("0123456789abcde\n", 256u64)
+    assert seed.len() == 4096u64
+    std.text.reserve(mut seed, 1024u64)
+    // Default HistoryLimit preallocates 64 undo slots, so 32 appends do not grow the undo Vec.
+    let document = Document.new(move seed, HistoryLimit {})
+
+    let pieces: [str; 8] = [
+        "a", "b", "\n", "e", "\u{0301}", "\u{1F375}", "\r\n", "tail",
+    ]
+    let expected_len: u64 = 4096u64
+    let expected_lines: u64 = 257u64
+    let expected_rev: u64 = 0u64
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    let copies_before = std.perf.buffer_copies()
+    for _round in 0..4 {
+        for piece in pieces {
+            let .Some(delta) = apply_append_zero_alloc(mut document, piece) else {
+                assert false
+                return
+            }
+            expected_rev += 1u64
+            assert delta.at == expected_len
+            assert delta.deleted_len == 0u64
+            assert delta.inserted_len == piece.len()
+            assert delta.rev == expected_rev
+            expected_len += piece.len()
+            expected_lines += std.bytes.count_byte(piece, 10u8)
+        }
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert std.perf.heap_bytes() == bytes_before
+    assert std.perf.buffer_copies() == copies_before
+    assert document.len() == expected_len
+    assert document.line_count() == expected_lines
+
+    // A heap-backed >23-byte append into spare capacity only allocates the retained history copy,
+    // never the 4 KiB document prefix.
+    let long_tail = std.text.repeat("abcd", 8u64)
+    let end = document.len()
+    let rev = document.rev()
+    let long_selection = Selection { anchor: end, caret: end }
+    let long_edit = Edit.Replace { selection: long_selection, text: long_tail.clone() }
+    let long_bytes_before = std.perf.heap_bytes()
+    assert document.apply(rev, long_edit) is .Some
+    assert std.perf.heap_bytes() - long_bytes_before < 256u64
+    assert document.text().ends_with(long_tail)
+
+    // Redoing a tail append reuses spare capacity without copying the existing prefix.
+    let undo_rev = document.rev()
+    assert document.apply(undo_rev, .Undo) is .Some
+    std.text.reserve(mut document.text, 128u64)
+    let redo_allocs = std.perf.heap_allocs()
+    let redo_bytes = std.perf.heap_bytes()
+    let redo_copies = std.perf.buffer_copies()
+    assert apply_edit_zero_alloc(mut document, .Redo) is .Some
+    assert std.perf.heap_allocs() == redo_allocs
+    assert std.perf.heap_bytes() == redo_bytes
+    assert std.perf.buffer_copies() == redo_copies
+    assert document.text().ends_with(long_tail)
+
+    // Undoing a tail deletion also appends the removed suffix in place.
+    let before_delete = document.len()
+    let delete_span = Selection { anchor: before_delete - 4u64, caret: before_delete }
+    let delete_rev = document.rev()
+    assert document.apply(delete_rev, .Replace { selection: delete_span, text: "" }) is .Some
+    std.text.reserve(mut document.text, 128u64)
+    let undo_allocs = std.perf.heap_allocs()
+    let undo_bytes = std.perf.heap_bytes()
+    let undo_copies = std.perf.buffer_copies()
+    assert apply_edit_zero_alloc(mut document, .Undo) is .Some
+    assert std.perf.heap_allocs() == undo_allocs
+    assert std.perf.heap_bytes() == undo_bytes
+    assert std.perf.buffer_copies() == undo_copies
+    assert document.len() == before_delete
+    assert document.text().ends_with(long_tail)
+}
+
+test "repeated single-byte appends grow geometrically and handle static initial text" {
+    // Disabling history isolates document-buffer growth across SSO (<= 23 B) and heap classes.
+    let growing = Document.new("", HistoryLimit { edits: 0, bytes: 0 })
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    for step in 0u64..4096u64 {
+        let edit = Edit.Replace { selection: Selection { anchor: step, caret: step }, text: "z" }
+        assert growing.apply(step, edit) is .Some
+    }
+    assert std.perf.heap_allocs() - allocs_before <= 32u64
+    assert std.perf.heap_bytes() - bytes_before <= 32_768u64
+    assert growing.len() == 4096u64
+    assert growing.text() == std.text.repeat("z", 4096u64)
+
+    // Appending onto a static literal > 23 bytes promotes cleanly to an owned heap buffer.
+    let literal = "static prefix longer than twenty-three bytes"
+    let from_literal = Document.new("static prefix longer than twenty-three bytes", HistoryLimit {})
+    let literal_len = from_literal.len()
+    let selection = Selection { anchor: literal_len, caret: literal_len }
+    assert from_literal.apply(0u64, .Replace { selection, text: "!" }) is .Some
+    assert from_literal.text() == "static prefix longer than twenty-three bytes!"
+    assert from_literal.apply(1u64, .Undo) is .Some
+    assert from_literal.text() == literal
+}
+
+priv fn flat_splice_reference(source: str, start: u64, end: u64, insert: str) -> str {
+    let out = std.text.with_capacity(source.len() - (end - start) + insert.len())
+    out.push(source[0..start])
+    out.push(insert)
+    out.push(source[end..source.len()])
+    out
+}
+
+test "in-place append matches a flat splice reference across mixed edits and undo/redo" {
+    let corpus: [str; 13] = [
+        "",
+        "a",
+        "\r",
+        "\n",
+        "\r\n",
+        "e",
+        "\u{0301}",
+        "\u{1F1FA}\u{1F1F8}",
+        "\u{1F1EF}",
+        "\u{1F469}",
+        "\u{200D}",
+        "\u{1F4BB}",
+        "thirty-byte-heap-payload-01234",
+    ]
+    let document = Document.new("", HistoryLimit { edits: 512 })
+    let model = ""
+    let model_rev: u64 = 0u64
+    let model_undo: Vec<(u64, str, str)> = []
+    let model_redo: Vec<(u64, str, str)> = []
+    let random_state: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+    for _step in 0..240 {
+        random_state = std.hash.mix64(random_state ^ 0xD1B5_4A32_D192_ED03u64)
+        let action = random_state % 10u64
+        let len = model.len()
+        if action < 4u64 {
+            // Tail append (including empty no-op and cluster-fusing pieces).
+            let piece = corpus[(random_state >> 8u64) % corpus.len()]
+            let selection = Selection { anchor: len, caret: len }
+            let edit = Edit.Replace { selection, text: piece.clone() }
+            let got = document.apply(model_rev, edit)
+            if piece.is_empty() {
+                assert got is .None
+            } else {
+                model = flat_splice_reference(model, len, len, piece)
+                model_rev += 1u64
+                model_redo.clear()
+                model_undo.push((len, "", piece.clone()))
+                let want = EditDelta {
+                    at: len, deleted_len: 0u64, inserted_len: piece.len(), rev: model_rev,
+                }
+                assert got == .Some(want)
+            }
+        } else if action < 7u64 {
+            // Arbitrary (possibly reversed, mid-cluster, or out-of-bounds) replacement.
+            let anchor = (random_state >> 8u64) % (len + 2u64)
+            let caret = (random_state >> 20u64) % (len + 2u64)
+            let piece = corpus[(random_state >> 32u64) % corpus.len()]
+            let selection = Selection { anchor, caret }
+            let edit = Edit.Replace { selection, text: piece.clone() }
+            let got = document.apply(model_rev, edit)
+            if anchor > len || caret > len {
+                assert got is .None
+            } else {
+                let raw_start = if anchor < caret { anchor } else { caret }
+                let raw_end = if anchor < caret { caret } else { anchor }
+                let start = snap(model, raw_start, .Before)
+                let end = if raw_end == raw_start { start } else { snap(model, raw_end, .After) }
+                if model[start..end] == piece {
+                    assert got is .None
+                } else {
+                    let removed = model[start..end].clone()
+                    model = flat_splice_reference(model, start, end, piece)
+                    model_rev += 1u64
+                    model_redo.clear()
+                    model_undo.push((start, removed.clone(), piece.clone()))
+                    let want = EditDelta {
+                        at: start,
+                        deleted_len: removed.len(),
+                        inserted_len: piece.len(),
+                        rev: model_rev,
+                    }
+                    assert got == .Some(want)
+                }
+            }
+        } else if action == 7u64 {
+            // Stale revision is always refused without mutating text or history.
+            let stale = model_rev + 1u64
+            let edit = Edit.Replace { selection: Selection { anchor: len, caret: len }, text: "x" }
+            assert document.apply(stale, edit) is .None
+        } else if action == 8u64 {
+            let got = document.apply(model_rev, .Undo)
+            if model_undo.is_empty() {
+                assert got is .None
+            } else {
+                let (at, removed, inserted) = model_undo.pop()?
+                model = flat_splice_reference(model, at, at + inserted.len(), removed)
+                model_rev += 1u64
+                let want = EditDelta {
+                    at,
+                    deleted_len: inserted.len(),
+                    inserted_len: removed.len(),
+                    rev: model_rev,
+                }
+                model_redo.push((at, move removed, move inserted))
+                assert got == .Some(want)
+            }
+        } else {
+            let got = document.apply(model_rev, .Redo)
+            if model_redo.is_empty() {
+                assert got is .None
+            } else {
+                let (at, removed, inserted) = model_redo.pop()?
+                model = flat_splice_reference(model, at, at + removed.len(), inserted)
+                model_rev += 1u64
+                let want = EditDelta {
+                    at,
+                    deleted_len: removed.len(),
+                    inserted_len: inserted.len(),
+                    rev: model_rev,
+                }
+                model_undo.push((at, move removed, move inserted))
+                assert got == .Some(want)
+            }
+        }
+        assert document.text() == model
+        assert document.rev() == model_rev
+        assert document.line_count() == std.bytes.count_byte(model, 10u8) + 1u64
+        assert document.undo_len() == model_undo.len()
+        assert document.redo_len() == model_redo.len()
+    }
+}
+
+test "short non-append edits and their undo and redo stay inline with zero allocations" {
+    // Default HistoryLimit preallocates 64 undo slots; std.text.reserve keeps <= 23 B inline.
+    let document = Document.new("abc", HistoryLimit {})
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+
+    let middle = Edit.Replace { selection: Selection { anchor: 1u64, caret: 2u64 }, text: "X" }
+    assert apply_edit_zero_alloc(mut document, middle) is .Some
+    assert document.text() == "aXc"
+    assert apply_edit_zero_alloc(mut document, .Undo) is .Some
+    assert document.text() == "abc"
+    assert apply_edit_zero_alloc(mut document, .Redo) is .Some
+    assert document.text() == "aXc"
+
+    // Boundary of the 23-byte inline string representation, including undo of a short append.
+    let fill = Edit.Replace {
+        selection: Selection { anchor: 1u64, caret: 2u64 },
+        text: "01234567890123456789",
+    }
+    assert apply_edit_zero_alloc(mut document, fill) is .Some
+    assert document.len() == 22u64
+    assert apply_append_zero_alloc(mut document, "!") is .Some
+    assert document.len() == 23u64
+    assert apply_edit_zero_alloc(mut document, .Undo) is .Some
+    assert document.len() == 22u64
+    assert std.perf.heap_allocs() == allocs_before
+    assert std.perf.heap_bytes() == bytes_before
+}
+
+test "undo and redo restore pre-edit and post-edit carets across trimming" {
+    let cases: [(str, u64, u64, str, u64, u64); 8] = [
+        ("abcd", 2, 2, "XY", 2, 4), ("abcd", 1, 2, "", 2, 1),
+        ("abcd", 2, 1, "", 1, 1), ("one two", 4, 0, "", 0, 0),
+        ("abcdef", 1, 4, "X", 4, 2), ("abcdef", 4, 1, "X", 1, 2),
+        ("Ae\u{0301}Z", 3, 2, "", 1, 1), ("\u{1F1FA}x\u{1F1F8}", 5, 4, "", 4, 8),
+    ]
+    for (seed, a, c, repl, before_c, after_c) in cases {
+        let doc = Document.new(seed.clone(), HistoryLimit {})
+        let sel = Selection { anchor: a, caret: c }
+        assert doc.last_caret() is .None
+        assert doc.apply(0, .Replace { selection: sel, text: repl.clone() }) is .Some
+        let edited = doc.to_str()
+        assert doc.last_caret() == .Some(after_c)
+        assert doc.apply(0, .Undo) is .None
+        assert doc.last_caret() == .Some(after_c)
+        assert doc.apply(1, .Undo) is .Some
+        assert doc.text() == seed
+        assert doc.last_caret() == .Some(before_c)
+        assert doc.apply(2, .Redo) is .Some
+        assert doc.text() == edited
+        assert doc.last_caret() == .Some(after_c)
+    }
+    let d = Document.new("abcdef", HistoryLimit { edits: 10, bytes: 3 })
+    let trims: [(u64, u64, u64); 3] = [(0, 0, 2), (1, 2, 0), (2, 1, 2)]
+    for (rev, a, c) in trims {
+        let sel = Selection { anchor: a, caret: c }
+        assert d.apply(rev, .Replace { selection: sel, text: "" }) is .Some
+    }
+    assert d.apply(3, .Undo) is .Some
+    assert d.last_caret() == .Some(2)
+    assert d.apply(4, .Undo) is .Some
+    assert d.text() == "cdef"
+    assert d.last_caret() == .Some(0)
+    assert d.apply(5, .Undo) is .None
+    assert d.last_caret() == .Some(0)
+    let clear: Edit = .Replace { selection: Selection { anchor: 4, caret: 0 }, text: "" }
+    assert d.apply(5, clear) is .Some
+    assert d.undo_len() == 0
+    assert d.redo_len() == 0
+    assert d.last_caret() == .Some(0)
+}

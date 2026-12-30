@@ -1,0 +1,465 @@
+/// The tabs: opening, saving, closing, the find form and the preview, and what comes back after a
+/// restart.
+namespace codepointer.tabs
+
+fn add(mut a: codepointer.app.App, move t: codepointer.app.Tab) {
+    a.tabs.push(move t)
+    select(mut a, a.tabs.len() - 1)
+}
+
+fn new_id(mut a: codepointer.app.App) -> u64 {
+    a.next_id += 1
+    a.next_id
+}
+
+pub fn select(mut a: codepointer.app.App, i: u64) {
+    if i >= a.tabs.len() { return }
+    a.current = i
+    a.focus = .Edit { id: if a.tabs[i].kind == .Commit { .Message } else { .Text } }
+    a.lists[codepointer.app.ListId.Tree.at()] = codepointer.lists.List {}
+    refresh_preview(mut a)
+    // Its text may be the same as when it was shown last, but the list is new.
+    fill_tree(mut a)
+}
+
+fn file_tab(mut a: codepointer.app.App, move doc: codepointer.document.Document, text: str) -> codepointer.app.Tab {
+    let ed = codepointer.editor.Editor.new(text)
+    ed.tab_width = std.num.clamp(a.settings.int("editor", "tab_width"), 1, 16).to_u64()
+    let t = codepointer.app.Tab { id: new_id(mut a), doc: move doc, ed: move ed, incremental: codepointer.find.Incremental.new() }
+    set_preview(a, mut t)
+    t
+}
+
+/// A file with another name may have another preview.
+fn set_preview(a: codepointer.app.App, mut t: codepointer.app.Tab) {
+    let kind = codepointer.preview.kind_of(t.doc.path)
+    if kind == t.preview.kind { return }
+    t.preview = codepointer.app.Preview { kind, on: a.settings.bool("editor", "auto_preview") }
+    if kind.is_none() { t.editor_on = true }
+}
+
+pub fn new_untitled(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let n: u64 = 1
+    let taken = codepointer.document.untitled_backups()
+    while taken.contains(n) || a.tabs.any({ t => t.doc.untitled == n }) { n += 1 }
+    let t = file_tab(mut a, codepointer.document.Document.untitled(n), "")
+    add(mut a, move t)
+}
+
+/// A tab with a text to read. One that shows the same already is used again.
+pub fn view(mut a: codepointer.app.App, key: str, title: str, tooltip: str, text: str) {
+    let found = a.tabs.find_index { t => t.kind == .View && t.key == key }
+    let i = if found is .Some(i) { i } else {
+        let id = new_id(mut a)
+        a.tabs.push(codepointer.app.Tab { id, kind: .View, key: key.clone(), doc: codepointer.document.Document.nothing(), ed: codepointer.editor.Editor.view(""), incremental: codepointer.find.Incremental.new() })
+        a.tabs.len() - 1
+    }
+    a.tabs[i].title = title.clone()
+    a.tabs[i].tooltip = tooltip.clone()
+    a.tabs[i].ed = codepointer.editor.Editor.view(text)
+    a.tabs[i].ed.tints = codepointer.git.diff_tints(text)
+    select(mut a, i)
+}
+
+/// The tab to commit in, one for each repository. Tells whether it is new.
+pub fn commit(mut a: codepointer.app.App, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let found = a.tabs.find_index { t => t.kind == .Commit && t.key == root }
+    if found is .Some(i) {
+        select(mut a, i)
+        return false
+    }
+    let id = new_id(mut a)
+    add(mut a, codepointer.app.Tab {
+        id
+        kind: .Commit
+        key: root.clone()
+        title: "Commit: ${codepointer.files.name_of(root)}"
+        tooltip: "Commit in $root"
+        doc: codepointer.document.Document.nothing()
+        ed: codepointer.editor.Editor.view("")
+        incremental: codepointer.find.Incremental.new()
+        page: codepointer.gitui.CommitPage.open(root)
+    })
+    true
+}
+
+pub fn title(t: codepointer.app.Tab) -> str {
+    if t.kind != .File { return t.title.clone() }
+    if t.doc.is_modified(t.ed.buf) { "*${t.doc.title()}" } else { t.doc.title() }
+}
+
+pub fn tooltip(t: codepointer.app.Tab) -> str {
+    if t.kind != .File { t.tooltip.clone() } else if t.doc.path.is_empty() { "${t.doc.title()} (not saved yet)" } else { t.doc.path.clone() }
+}
+
+// Opening
+
+/// Opens a file with the plugin that is best at it, or shows the tab that has it.
+pub fn open(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let full = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    if a.tabs.find_index({ t => t.doc.path == full }) is .Some(i) {
+        select(mut a, i)
+        return
+    }
+    if !codepointer.files.is_file(full) {
+        a.message("Open", "There is no file $full.", true)
+        return
+    }
+    if !a.request(.OpenFile { path: full.clone() }) { a.message("Open", "No plugin can open $full.", true) }
+}
+
+/// What the text editor does with a file.
+pub fn open_text(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    match codepointer.document.Document.open(path) {
+        .Ok(found) => {
+            let backup = found.0.backup()
+            let t = file_tab(mut a, found.0.clone(), found.1)
+            // The text of a session that did not save it.
+            if backup is .Some(text) && text != found.1 { t.ed.set_text(text) }
+            t.doc.check(t.ed.buf)
+            // An empty new document only waited for this one.
+            let first = a.tabs.len() == 1 && a.tabs[0].kind == .File && a.tabs[0].doc.path.is_empty() && a.tabs[0].ed.buf.text().is_empty()
+            if first {
+                a.tabs[0].doc.drop_backup()
+                a.tabs.clear()
+            }
+            add(mut a, move t)
+            a.say("Opened $path")
+        }
+        .Err(e) => {
+            a.say("Not opened $path: $e")
+            a.message("Open", "Could not open the file:\n$e", true)
+        }
+    }
+}
+
+/// Opens a file at a place, for a match or an issue.
+pub fn open_at(mut a: codepointer.app.App, path: str, line: u64, from: u64, to: u64) needs { std.sys.Fs, std.sys.Env } {
+    open(mut a, path)
+    if a.current_file() != ((try std.sys.Fs.resolve(path)).ok() ?? path.clone()) { return }
+    codepointer.layout.arrange(mut a)
+    let i = a.current
+    a.tabs[i].editor_on = true
+    a.tabs[i].ed.select(codepointer.text.Range { from: codepointer.text.Pos { line, col: from }, to: codepointer.text.Pos { line, col: to } })
+}
+
+// Saving
+
+/// Saves a tab to its file. One without a file asks for a name, and then goes on with closing `rest`.
+pub fn save(mut a: codepointer.app.App, id: u64, move rest: Vec<u64>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return false }
+    if a.tabs[i].kind != .File { return true }
+    if a.tabs[i].doc.path.is_empty() {
+        codepointer.dialogs.choose_file(mut a, .SaveAs { id }, move rest)
+        return false
+    }
+    let path = a.tabs[i].doc.path.clone()
+    save_to(mut a, id, path)
+}
+
+pub fn save_to(mut a: codepointer.app.App, id: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return false }
+    let buf = a.tabs[i].ed.buf.clone()
+    a.tabs[i].doc.save_to(path, buf) catch { e => {
+        a.message("Save", "Could not save $path:\n${codepointer.files.why(e)}", true)
+        return false
+    } }
+    let t = a.tabs[i].clone()
+    set_preview(a, mut t)
+    a.tabs[i] = move t
+    a.say("Saved $path")
+    a.event(.Saved { path: path.clone() })
+    true
+}
+
+/// Saves every changed file that has a name, before a task.
+pub fn save_all(mut a: codepointer.app.App) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ids: Vec<u64> = []
+    for t in a.tabs { if t.kind == .File && !t.doc.path.is_empty() && t.doc.is_modified(t.ed.buf) { ids.push(t.id) } }
+    for id in ids { if !save(mut a, id, []) { return false } }
+    true
+}
+
+// Closing
+
+fn remove(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } {
+    if a.tabs[i].kind == .File { a.tabs[i].doc.drop_backup() }
+    if a.tabs[i].kind == .Commit { a.tabs[i].page.keep_draft() }
+    a.tabs.remove(i) catch { _ => return }
+    if a.current > i || a.current >= a.tabs.len() { a.current = if a.current > 0 { a.current - 1 } else { 0 } }
+    if a.tabs.is_empty() { a.focus = .None } else {
+        let at = a.current
+        select(mut a, at)
+    }
+}
+
+/// Closes tabs one after the other. The first one with unsaved text stops to ask.
+pub fn close(mut a: codepointer.app.App, move ids: Vec<u64>) needs { std.sys.Fs, std.sys.Env } {
+    for n in 0..ids.len() {
+        let .Some(i) = a.tab_index(ids[n]) else { continue }
+        if a.tabs[i].kind == .File && a.tabs[i].doc.is_modified(a.tabs[i].ed.buf) {
+            select(mut a, i)
+            a.dialog = .Some(.Unsaved { id: ids[n], rest: ids[n + 1..].to_vec() })
+            return
+        }
+        remove(mut a, i)
+    }
+}
+
+/// Closes a tab whose text is not wanted, and then the others.
+pub fn drop_and_close(mut a: codepointer.app.App, id: u64, move rest: Vec<u64>) needs { std.sys.Fs, std.sys.Env } {
+    if a.tab_index(id) is .Some(i) { remove(mut a, i) }
+    close(mut a, move rest)
+}
+
+// The files on the disk
+
+/// Keeps the texts that are not on the disk, and looks whether the shown file has changed there.
+pub fn tick(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let failed = ""
+    for i in 0..a.tabs.len() {
+        if a.tabs[i].kind == .File {
+            let buf = a.tabs[i].ed.buf.clone()
+            if a.tabs[i].doc.back_up(buf) is .Some(why) { failed = why.clone() }
+        }
+        if a.tabs[i].kind == .Commit { a.tabs[i].page.keep_draft() }
+    }
+    // Told once, and not again at every tick.
+    if !failed.is_empty() && a.not_kept.is_empty() { a.say("A text is not kept: $failed") }
+    a.not_kept = move failed
+    store_session(mut a)
+    if a.dialog.is_some() || !(a.popup is .None) || a.current_file().is_empty() { return }
+    let i = a.current
+    let at = codepointer.files.changed_at(a.tabs[i].doc.path)
+    if at == a.tabs[i].asked { return }
+    match a.tabs[i].doc.external() {
+        .Same => ()
+        .Deleted => {
+            a.tabs[i].asked = at
+            a.say("${a.tabs[i].doc.path} is not on the disk any more")
+        }
+        .Modified => {
+            a.tabs[i].asked = at
+            let id = a.tabs[i].id
+            a.ask("File changed", "File has been modified outside the editor.\nDo you want to reload it?", "Reload", false, .Reload { id })
+        }
+    }
+}
+
+pub fn reload(mut a: codepointer.app.App, id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return }
+    match a.tabs[i].doc.reload() {
+        .Ok(text) => {
+            a.tabs[i].ed.set_text(text)
+            let buf = a.tabs[i].ed.buf.clone()
+            a.tabs[i].doc.loaded(buf)
+        }
+        .Err(e) => a.say("Not reloaded: $e")
+    }
+}
+
+/// After Git has changed files: those without unsaved text follow the disk.
+pub fn follow_disk(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let ids: Vec<u64> = []
+    for t in a.tabs { if t.kind == .File && !t.doc.is_modified(t.ed.buf) && t.doc.external() == .Modified { ids.push(t.id) } }
+    for id in ids { reload(mut a, id) }
+}
+
+// The session
+
+pub fn store_session(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let s = codepointer.settings.Session {}
+    for i in 0..a.tabs.len() {
+        let t = a.tabs[i]
+        if t.kind != .File { continue }
+        if i == a.current { s.current = s.documents.len() }
+        s.documents.push(if t.doc.path.is_empty() { "untitled:${t.doc.untitled}" } else { t.doc.path.clone() })
+    }
+    for p in a.projects { s.projects.push(p.saved.clone()) }
+    s.current_project = a.project ?? 0
+    a.settings.store(s)
+    let g = codepointer.settings.GLOBAL
+    a.settings.set_int(g, "width", a.w.to_i64())
+    a.settings.set_int(g, "height", a.h.to_i64())
+    a.settings.set_bool(g, "hide_menus", a.hide_menus)
+    if a.settings.dirty { a.settings.save() catch { e => a.say("The settings are not saved: ${codepointer.files.why(e)}") } }
+}
+
+/// Opens what was open, in the same order. Nothing is asked.
+pub fn restore_session(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let s = a.settings.session()
+    let wanted: Option<u64> = .None
+    let backups = codepointer.document.untitled_backups()
+    let documents = s.documents.clone()
+    // A crash can leave a text that the session does not know of.
+    for n in backups { if !documents.contains("untitled:$n") { documents.push("untitled:$n") } }
+    for n in 0..documents.len() {
+        let name = documents[n]
+        if (try name.strip_prefix("untitled:")).ok() is .Some(number) {
+            let doc = codepointer.document.Document.untitled(codepointer.files.parse_u64(number) ?? 0)
+            let .Some(text) = doc.backup() else { continue }
+            let t = file_tab(mut a, move doc, "")
+            if !text.is_empty() { t.ed.set_text(text) }
+            t.doc.check(t.ed.buf)
+            add(mut a, move t)
+        } else if codepointer.files.is_file(name) {
+            let before = a.tabs.len()
+            open_text(mut a, name)
+            // Nobody asked for this file now, so nobody has to confirm that it is gone.
+            a.dialog = .None
+            if a.tabs.len() == before { continue }
+        } else {
+            a.say("Not restored, missing: $name")
+            continue
+        }
+        if n == s.current { wanted = .Some(a.tabs.len() - 1) }
+    }
+    if wanted is .Some(i) { select(mut a, i) }
+    for p in s.projects { codepointer.projects.add(mut a, p) }
+    if !a.projects.is_empty() { codepointer.projects.activate(mut a, std.num.min(s.current_project, a.projects.len() - 1)) }
+}
+
+// The find form (section M7.3a)
+
+pub fn set_form(mut a: codepointer.app.App, form: codepointer.app.Form) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let inside = a.focus is .Edit { id } && id is .Input { .. }
+    a.tabs[i].status = ""
+    if a.tabs[i].form == form || form == .Hidden {
+        a.tabs[i].form = .Hidden
+        a.focus = .Edit { id: .Text }
+        return
+    }
+    if form == .Replace && a.tabs[i].ed.read_only { return }
+    a.tabs[i].form = form
+    a.tabs[i].editor_on = true
+    let r = a.tabs[i].ed.buf.selection()
+    if form == .Line {
+        a.set_input(.Line, "${a.tabs[i].ed.buf.caret.line + 1}")
+        a.focus_input(.Line)
+        return
+    }
+    if !inside && !r.is_empty() && r.from.line == r.to.line {
+        let text = a.tabs[i].ed.selected()
+        a.set_input(.Find, text)
+    }
+    a.focus_input(.Find)
+}
+
+/// Searches while the text is typed.
+pub fn find_changed(mut a: codepointer.app.App) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let needle = a.input(.Find)
+    let buf = a.tabs[i].ed.buf.clone()
+    let found = a.tabs[i].incremental.search(buf, needle)
+    a.tabs[i].ed.select(found.0)
+    a.tabs[i].status = if found.1 || needle.is_empty() { "" } else { "Not found" }
+}
+
+pub fn find_step(mut a: codepointer.app.App, forward: bool) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let needle = a.input(.Find)
+    if needle.is_empty() {
+        a.tabs[i].status = "Type what to find"
+        if a.tabs[i].form == .Hidden { set_form(mut a, .Find) }
+        return
+    }
+    let r = a.tabs[i].ed.buf.selection()
+    let hit = if forward { codepointer.find.forward(a.tabs[i].ed.buf, needle, r.to) } else { codepointer.find.backward(a.tabs[i].ed.buf, needle, r.from) }
+    if hit is .Some(at) { a.tabs[i].ed.select(at) }
+    a.tabs[i].status = if hit.is_some() { "" } else { "Not found" }
+}
+
+pub fn replace(mut a: codepointer.app.App, all: bool) {
+    if !a.has_tab() || a.tabs[a.current].ed.read_only { return }
+    let i = a.current
+    let needle = a.input(.Find)
+    let with = a.input(.Replace)
+    if needle.is_empty() {
+        a.tabs[i].status = "Type what to find"
+        return
+    }
+    if all {
+        let n = codepointer.find.replace_all(mut a.tabs[i].ed.buf, needle, with)
+        a.tabs[i].status = "Replaced $n"
+        a.tabs[i].ed.show_caret()
+        return
+    }
+    // Only a match is replaced; the first press goes to it.
+    if a.tabs[i].ed.selected() == needle { a.tabs[i].ed.insert(with) }
+    find_step(mut a, true)
+}
+
+pub fn go_to_line(mut a: codepointer.app.App) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let last = a.tabs[i].ed.buf.line_count()
+    let .Some(n) = codepointer.files.parse_u64(a.input(.Line).trim()) else {
+        a.tabs[i].status = "Enter a line number"
+        return
+    }
+    if n < 1 || n > last {
+        a.tabs[i].status = "Line is 1 to $last"
+        return
+    }
+    a.tabs[i].status = ""
+    a.tabs[i].ed.go_to(n - 1, 0)
+}
+
+// The preview
+
+/// Reads the text again when it has changed. A hidden preview does nothing.
+pub fn refresh_preview(mut a: codepointer.app.App) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let rev = a.tabs[i].ed.buf.rev + 1
+    let .Some(kind) = a.tabs[i].preview.kind else { return }
+    if !a.tabs[i].preview.on || a.tabs[i].preview.shown_rev == rev { return }
+    let text = a.tabs[i].ed.buf.text()
+    if a.tabs[i].preview.kind.is_some() {
+        a.tabs[i].preview.shown_rev = rev
+        if kind == .Markdown { a.tabs[i].preview.page = codepointer.preview.markdown(text) } else { a.tabs[i].preview.nodes = codepointer.preview.tree(kind, text) }
+    }
+    fill_tree(mut a)
+}
+
+fn fill_tree(mut a: codepointer.app.App) {
+    let i = a.current
+    let widest: u64 = 0
+    let count: u64 = 0
+    if a.tabs[i].preview.kind.is_some() {
+        if a.tabs[i].preview.kind == .Some(.Markdown) { return }
+        a.tabs[i].preview.rows = codepointer.preview.visible(a.tabs[i].preview.nodes, a.tabs[i].preview.flipped)
+        count = a.tabs[i].preview.rows.len()
+        for r in a.tabs[i].preview.rows { widest = std.num.max(widest, a.tabs[i].preview.nodes[r].text.str_width() + a.tabs[i].preview.nodes[r].depth * 2 + 2) }
+    }
+    a.lists[codepointer.app.ListId.Tree.at()].set_count(count, widest.to_f32() * 8.0)
+}
+
+/// Opens or closes a branch of the tree.
+pub fn flip(mut a: codepointer.app.App, row: u64) {
+    if !a.has_tab() { return }
+    if a.tabs[a.current].preview.kind.is_some() {
+        if row >= a.tabs[a.current].preview.rows.len() { return }
+        let node = a.tabs[a.current].preview.nodes[a.tabs[a.current].preview.rows[row]].clone()
+        if !node.branch { return }
+        if a.tabs[a.current].preview.flipped.contains(node.path) { a.tabs[a.current].preview.flipped.remove(node.path) } else { a.tabs[a.current].preview.flipped.insert(node.path, true) }
+    }
+    fill_tree(mut a)
+}
+
+/// Shows or hides one side. The other side comes back when both would be hidden.
+pub fn toggle_side(mut a: codepointer.app.App, page: bool) {
+    if !a.has_tab() { return }
+    let i = a.current
+    let editor_on = a.tabs[i].editor_on
+    if a.tabs[i].preview.kind.is_some() {
+        if page { a.tabs[i].preview.on = !a.tabs[i].preview.on } else { editor_on = !editor_on }
+        if !a.tabs[i].preview.on && !editor_on { if page { editor_on = true } else { a.tabs[i].preview.on = true } }
+    }
+    a.tabs[i].editor_on = editor_on
+    refresh_preview(mut a)
+}

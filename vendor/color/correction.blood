@@ -1,0 +1,225 @@
+/// CPU correction primitives on straight linear RGB. Defaults are neutral, not display clamps:
+/// signed shadows and highlights above 1 survive. Exposure, lift/gamma/gain and levels are
+/// channel operations in the current basis. White balance (`primaries.blood`) and the perceptual
+/// stage use linear Rec.709. Supply a compiled `Curve` for optional tone or channel curves.
+namespace color
+
+@inline
+priv fn control(x: f32, neutral: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { neutral }
+}
+
+/// Multiply light by `2^stops`, bounded to `±32` stops.
+@cold
+priv fn exp2_slow(s: f64) -> f64 { std.f64.exp2(s) }
+
+@inline(always)
+pub fn exposure(rgb: Rgb, stops: f32) -> Rgb {
+    let c = rgb.clean()
+    if stops == 0.0 || !std.f32.is_finite(stops) { return c }
+    let s = std.f32.clamp(stops, -32.0, 32.0).to_f64()
+    let si = s.to_i32()
+    let k = if si.to_f64() == s { std.f64.from_bits((si + 1023).to_u64() << 52u64) } else { exp2_slow(s) }
+    Rgb.new(channel(k * c.r.to_f64()), channel(k * c.g.to_f64()), channel(k * c.b.to_f64()))
+}
+
+@cold
+priv fn gamma_power_slow(x: f64, g: f64) -> f64 {
+    if x == 0.0 || x == 1.0 || x == -1.0 { return x }
+    std.f64.copysign(std.f64.exp2(std.f64.log2(x.abs()) / g), x)
+}
+
+// Invalid gamma is neutral. Reflect the power law for out-of-gamut or lifted negative channels.
+@inline(always)
+priv fn gamma_power(x: f64, gamma: f32) -> f64 {
+    if gamma == 1.0 || !(gamma > 0.0) || !std.f32.is_finite(gamma) { return x }
+    gamma_power_slow(x, std.f32.clamp(gamma, 0.0625, 16.0).to_f64())
+}
+
+/// Independent shadow and highlight wheels, followed by a midtone power. Before gamma,
+/// input zero lands on `lift` and input one on `gain`, even when the two wheels differ.
+@derive(Eq, Copy)
+pub struct LiftGammaGain {
+    pub lift: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+    pub gamma: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    pub gain: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+}
+
+@inline(always)
+priv fn wheel(x: f32, lift: f32, gamma: f32, gain: f32) -> f32 {
+    let a = control(lift, 0.0).to_f64()
+    let b = control(gain, 1.0).to_f64()
+    if a == b { return channel(gamma_power(a, gamma)) }
+    channel(gamma_power((1.0 - x.to_f64()) * a + x.to_f64() * b, gamma))
+}
+
+/// Apply lift, gain and midtone gamma to `rgb`.
+@inline(always)
+pub fn LiftGammaGain.apply(w: LiftGammaGain, rgb: Rgb) -> Rgb {
+    let c = rgb.clean()
+    Rgb.new(wheel(c.r, w.lift.r, w.gamma.r, w.gain.r),
+            wheel(c.g, w.lift.g, w.gamma.g, w.gain.g),
+            wheel(c.b, w.lift.b, w.gamma.b, w.gain.b))
+}
+
+/// Map the input range to the output range with a signed `1/gamma` power between them.
+/// Continues outside both endpoints. A collapsed, reversed or non-finite input range bypasses
+/// the adjustment; a reversed output range makes a negative.
+@derive(Eq, Copy)
+pub struct Levels {
+    pub input_black: f32 = 0.0
+    pub input_white: f32 = 1.0
+    pub gamma: f32 = 1.0
+    pub output_black: f32 = 0.0
+    pub output_white: f32 = 1.0
+}
+
+@inline(always) @overflow(wrap)
+priv fn level_remap(t: f64, a: f64, b: f64, out_span: f64) -> f32 {
+    let y0 = a + out_span * t
+    let y1 = b - out_span * (1.0 - t)
+    let m = 0u64 - (if t <= 0.5 { 1u64 } else { 0u64 })
+    channel(std.f64.from_bits(y1.to_bits() ^ ((y0.to_bits() ^ y1.to_bits()) & m)))
+}
+
+priv fn levels_gamma(ur: f64, ug: f64, ub: f64, gamma: f32, a: f64, b: f64, out_span: f64) -> Rgb {
+    let g = std.f32.clamp(gamma, 0.0625, 16.0).to_f64()
+    Rgb.new(level_remap(gamma_power_slow(ur, g), a, b, out_span),
+            level_remap(gamma_power_slow(ug, g), a, b, out_span),
+            level_remap(gamma_power_slow(ub, g), a, b, out_span))
+}
+
+/// Apply the levels mapping to `rgb`.
+@inline(always)
+pub fn Levels.apply(l: Levels, rgb: Rgb) -> Rgb {
+    let c = rgb.clean()
+    let black = l.input_black.to_f64()
+    let white = l.input_white.to_f64()
+    let span = white - black
+    if !(span > 0.0) || !std.f64.is_finite(span) { return c }
+    let a = control(l.output_black, 0.0).to_f64()
+    let b = control(l.output_white, 1.0).to_f64()
+    if a == b { let v = a.to_f32(); return Rgb.new(v, v, v) }
+    let has_gamma = l.gamma != 1.0 && l.gamma > 0.0 && std.f32.is_finite(l.gamma)
+    // Adding +0.0 normalizes -0.0 to +0.0 while leaving every other finite f32 unchanged.
+    if !has_gamma && a == black && b == white { return Rgb.new(c.r + 0.0, c.g + 0.0, c.b + 0.0) }
+    let out_span = b - a
+    let unit_span = span == 1.0
+    let tr = if unit_span { c.r.to_f64() - black } else { (c.r.to_f64() - black) / span }
+    let tg = if unit_span { c.g.to_f64() - black } else { (c.g.to_f64() - black) / span }
+    let tb = if unit_span { c.b.to_f64() - black } else { (c.b.to_f64() - black) / span }
+    if has_gamma {
+        return levels_gamma(tr, tg, tb, l.gamma, a, b, out_span)
+    }
+    Rgb.new(level_remap(tr, a, b, out_span), level_remap(tg, a, b, out_span), level_remap(tb, a, b, out_span))
+}
+
+// Ottosson's 2021 Oklab transform. Signed cube roots handle negative LMS values.
+@derive(Copy)
+priv struct Lab { priv l: f64, priv a: f64, priv b: f64 }
+
+@cold
+priv fn cbrt3_slow(l0: f64, m0: f64, s0: f64) -> (f64, f64, f64) {
+    (std.f64.cbrt(l0), std.f64.cbrt(m0), std.f64.cbrt(s0))
+}
+
+@inline(always) @overflow(wrap)
+priv fn cbrt3(l0: f64, m0: f64, s0: f64) -> (f64, f64, f64) {
+    let bl = l0.to_bits(); let bm = m0.to_bits(); let bs = s0.to_bits()
+    let ul = bl & 0x7fff_ffff_ffff_ffffu64; let um = bm & 0x7fff_ffff_ffff_ffffu64; let us = bs & 0x7fff_ffff_ffff_ffffu64
+    let lo_b: u64 = 0x03d0_0000_0000_0000u64; let span_b: u64 = 0x7ff0_0000_0000_0000u64 - lo_b
+    if ((ul - lo_b) | (um - lo_b) | (us - lo_b)) >= span_b { return cbrt3_slow(l0, m0, s0) }
+    let t = std.simd.f64x4.from_array([std.f64.from_bits(ul), std.f64.from_bits(um), std.f64.from_bits(us), 1.0])
+    let three = std.simd.f64x4.splat(3.0)
+    let y = std.simd.f64x4.from_array([
+        std.f64.from_bits(ul / 3u64 + 0x2aa0_0000_0000_0000u64),
+        std.f64.from_bits(um / 3u64 + 0x2aa0_0000_0000_0000u64),
+        std.f64.from_bits(us / 3u64 + 0x2aa0_0000_0000_0000u64),
+        1.0,
+    ])
+    y = y + (t / (y * y) - y) / three
+    y = y + (t / (y * y) - y) / three
+    y = y + (t / (y * y) - y) / three
+    y = y + (t / (y * y) - y) / three
+    let out = std.simd.f64x4.to_array(y)
+    let sm: u64 = 0x8000_0000_0000_0000u64
+    (std.f64.from_bits(out[0].to_bits() | (bl & sm)),
+     std.f64.from_bits(out[1].to_bits() | (bm & sm)),
+     std.f64.from_bits(out[2].to_bits() | (bs & sm)))
+}
+
+@inline
+priv fn oklab(c: Rgb) -> Lab {
+    let r = c.r.to_f64()
+    let g = c.g.to_f64()
+    let b = c.b.to_f64()
+    let (l, m, s) = cbrt3(
+        0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b,
+        0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
+        0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    Lab {
+        l: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    }
+}
+
+@inline
+priv fn cubed(x: f64) -> f64 { x * x * x }
+
+@inline
+priv fn oklab_to_linear_srgb_f64(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let x = cubed(l + 0.3963377774 * a + 0.2158037573 * b)
+    let y = cubed(l - 0.1055613458 * a - 0.0638541728 * b)
+    let z = cubed(l - 0.0894841775 * a - 1.2914855480 * b)
+    (4.0767416621 * x - 3.3077115913 * y + 0.2309699292 * z,
+     -1.2684380046 * x + 2.6097574011 * y - 0.3413193965 * z,
+     -0.0041960863 * x - 0.7034186147 * y + 1.7076147010 * z)
+}
+
+@inline
+priv fn linear709(l: f64, a: f64, b: f64) -> Rgb {
+    let (r, g, bl) = oklab_to_linear_srgb_f64(l, a, b)
+    Rgb.new(channel(r), channel(g), channel(bl))
+}
+
+/// Hue rotation in degrees, chroma multiplier (`0..4`), additive Oklab lightness (`-1..1`),
+/// then vibrance (`-1..1`). Set just one or combine all four in one Oklab round trip.
+@derive(Eq, Copy)
+pub struct Perceptual {
+    pub hue_deg: f32 = 0.0
+    pub saturation: f32 = 1.0
+    pub lightness: f32 = 0.0
+    pub vibrance: f32 = 0.0
+}
+
+/// Apply the perceptual adjustment to linear Rec.709 `rgb`.
+@inline(always)
+pub fn Perceptual.apply(p: Perceptual, rgb: Rgb) -> Rgb {
+    let c = rgb.clean()
+    let angle = if p.hue_deg == 0.0 { p.hue_deg.to_f64() }
+        else if !std.f32.is_finite(p.hue_deg) { 0.0 }
+        else { hue_deg_to_rad(p.hue_deg.to_f64()) }
+    let sat = std.f32.clamp(control(p.saturation, 1.0), 0.0, 4.0).to_f64()
+    let delta = std.f32.clamp(control(p.lightness, 0.0), -1.0, 1.0).to_f64()
+    let v = std.f32.clamp(control(p.vibrance, 0.0), -1.0, 1.0).to_f64()
+    if angle == 0.0 && sat == 1.0 && delta == 0.0 && v == 0.0 { return c }
+    if c.r == c.g && c.g == c.b {
+        if delta == 0.0 { return c }
+        let grey = channel(cubed(std.f64.cbrt(c.r.to_f64()) + delta))
+        return Rgb.new(grey, grey, grey)
+    }
+    let lab = oklab(c)
+    let l = lab.l + delta
+    // Relative chroma keeps vibrance exposure-independent. A C/|L| of 0.4 or more is
+    // already saturated. Neutral and zero-lightness colours cannot acquire a hue.
+    let scale = if v == 0.0 { sat } else {
+        let limit = 0.16 * l * l; let chroma2 = sat * sat * (lab.a * lab.a + lab.b * lab.b)
+        sat * (1.0 + v * (if chroma2 < limit { 1.0 - chroma2 / limit } else { 0.0 }))
+    }
+    if angle == 0.0 && scale == 1.0 && delta == 0.0 { return c }
+    let (sa, ca): (f64, f64) = if angle == 0.0 { (angle, 1.0) } else { std.f64.sin_cos(angle) }
+    let x = scale * ca
+    let y = scale * sa
+    linear709(l, x * lab.a - y * lab.b, y * lab.a + x * lab.b)
+}

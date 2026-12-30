@@ -1,0 +1,429 @@
+/// Direct unit tests for VT100 double-width / double-height line attributes (`DECDHL`/`DECDWL`/`DECSWL`).
+namespace vt
+
+priv fn ls_live_meta(s: Screen, row: u64) -> RowMeta {
+    s.row_meta(s.live_abs_row(row))
+}
+
+priv fn ls_link_id_at(s: Screen, row: u64, col: u64) -> u16 {
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    s.pages.pages[pid].links.get_id_for_cell((loc.cell_off + col).to_u32())
+}
+
+priv fn ls_link_refcount(s: Screen, row: u64, lid: u16) -> u32 {
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    s.pages.pages[pid].links.refcounts[lid.to_u64()]
+}
+
+priv fn ls_live_links(s: Screen, row: u64) -> u64 {
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    s.pages.pages[pid].links.live_links
+}
+
+priv fn ls_assert_empty_cols(t: Terminal, row: u64, start_col: u64, end_col: u64) {
+    let c: u64 = start_col
+    while c < end_col {
+        let cell: Cell = t.cell(row, c)
+        assert cell.raw() == 0u64 && cell.is_empty() && cell.width_bits() == WIDE_NARROW
+        assert !cell.has_hyperlink()
+        c += 1u64
+    }
+}
+
+priv fn ls_assert_eff_double(sz: LineSize) {
+    assert line_size_effective_cols(0u64, sz) == 1u64
+    assert line_size_effective_cols(1u64, sz) == 1u64
+    assert line_size_effective_cols(2u64, sz) == 1u64
+    assert line_size_effective_cols(3u64, sz) == 1u64
+    assert line_size_effective_cols(79u64, sz) == 39u64
+    assert line_size_effective_cols(80u64, sz) == 40u64
+    assert line_size_effective_cols(120u64, sz) == 60u64
+}
+
+priv fn ls_assert_esc_hash_prefix(sz: LineSize, final_b: u8) {
+    let p: str = line_size_esc_prefix(sz)
+    let bs: [u8] = p[0u64..p.len()]
+    assert bs.len() == 3u64 && bs[0u64] == 0x1Bu8 && bs[1u64] == '#' && bs[2u64] == final_b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ls_zero_alloc_helpers() -> bool {
+    let f: u16 = row_flags_with_size(ROW_WRAP | ROW_STYLED, .DoubleHeightTop)
+    let m: RowMeta = RowMeta { id: 1u64, gen: 1u32, flags: f, used_cols: 0u16 }
+    let eff: u64 = line_size_effective_cols(80u64, m.line_size())
+    let parsed: Option<LineSize> = line_size_from_esc_hash('6')
+    m.is_double_width() && eff == 40u64 && (parsed is .Some(.DoubleWidth))
+}
+
+test "LineSize bit packing roundtrips and preserves all lower RowMeta flags" {
+    assert ls_zero_alloc_helpers()
+    assert ROW_SIZE_SHIFT == 5u16
+    assert ROW_SIZE_MASK == 0x0060u16
+
+    assert LineSize.to_bits(.Single) == 0u16 && !LineSize.is_double_width(.Single)
+    assert LineSize.to_bits(.DoubleWidth) == 1u16 && LineSize.is_double_width(.DoubleWidth)
+    assert LineSize.to_bits(.DoubleHeightTop) == 2u16 && LineSize.is_double_width(.DoubleHeightTop)
+    assert LineSize.to_bits(.DoubleHeightBottom) == 3u16 && LineSize.is_double_width(.DoubleHeightBottom)
+
+    assert LineSize.from_bits(0u16) == .Single
+    assert LineSize.from_bits(1u16) == .DoubleWidth
+    assert LineSize.from_bits(2u16) == .DoubleHeightTop
+    assert LineSize.from_bits(3u16) == .DoubleHeightBottom
+    assert LineSize.from_bits(4u16) == .Single
+    assert LineSize.from_bits(0xFFFFu16) == .Single
+
+    let all_lower: u16 = ROW_WRAP | ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK | ROW_STYLED | ROW_HAS_WIDE
+    assert all_lower == 0x001Fu16
+    assert (all_lower & ROW_SIZE_MASK) == 0u16
+
+    let upper_bits: u16 = 0xFF80u16
+    let lower: u16 = 0u16
+    while lower <= all_lower {
+        let base: u16 = lower | upper_bits
+        let bits: u16 = 0u16
+        while bits < 4u16 {
+            let sz: LineSize = LineSize.from_bits(bits)
+            assert sz.to_bits() == bits
+            let packed: u16 = row_flags_with_size(base, sz)
+            assert (packed & all_lower) == lower
+            assert (packed & upper_bits) == upper_bits
+            let m: RowMeta = RowMeta { id: 7u64, gen: 1u32, flags: packed, used_cols: 0u16 }
+            assert m.line_size() == sz
+            assert m.is_double_width() == sz.is_double_width()
+            let cleared: u16 = row_flags_with_size(packed, .Single)
+            assert cleared == base
+            bits += 1u16
+        }
+        lower += 1u16
+    }
+}
+
+test "line_size_effective_cols matches VT100 half-width rules" {
+    assert line_size_effective_cols(0u64, .Single) == 0u64
+    assert line_size_effective_cols(1u64, .Single) == 1u64
+    assert line_size_effective_cols(2u64, .Single) == 2u64
+    assert line_size_effective_cols(3u64, .Single) == 3u64
+    assert line_size_effective_cols(79u64, .Single) == 79u64
+    assert line_size_effective_cols(80u64, .Single) == 80u64
+    assert line_size_effective_cols(120u64, .Single) == 120u64
+
+    ls_assert_eff_double(.DoubleWidth)
+    ls_assert_eff_double(.DoubleHeightTop)
+    ls_assert_eff_double(.DoubleHeightBottom)
+}
+
+test "line_size_from_esc_hash and line_size_esc_prefix match DECDHL/DECDWL/DECSWL" {
+    assert line_size_from_esc_hash('3') == .Some(.DoubleHeightTop)
+    assert line_size_from_esc_hash('4') == .Some(.DoubleHeightBottom)
+    assert line_size_from_esc_hash('5') == .Some(.Single)
+    assert line_size_from_esc_hash('6') == .Some(.DoubleWidth)
+    assert line_size_from_esc_hash('8') is .None
+    assert line_size_from_esc_hash('0') is .None
+    assert line_size_from_esc_hash('2') is .None
+    assert line_size_from_esc_hash('7') is .None
+    assert line_size_from_esc_hash('A') is .None
+    assert line_size_from_esc_hash(0u8) is .None
+
+    assert line_size_esc_prefix(.Single) == ""
+    assert line_size_esc_prefix(.DoubleHeightTop) == "\x1b#3"
+    assert line_size_esc_prefix(.DoubleHeightBottom) == "\x1b#4"
+    assert line_size_esc_prefix(.DoubleWidth) == "\x1b#6"
+    ls_assert_esc_hash_prefix(.DoubleHeightTop, '3')
+    ls_assert_esc_hash_prefix(.DoubleHeightBottom, '4')
+    ls_assert_esc_hash_prefix(.DoubleWidth, '6')
+}
+
+test "screen_set_line_size truncates right half, clamps cursor, and clears wrap flags" {
+    let t: Terminal = Terminal.new(4u64, 10u64)
+    // Populate row 1 with ROW_WRAP | ROW_STYLED to confirm other rows stay untouched.
+    t.feed_str("\x1b[2;1H\x1b[1mABCDEFGHIJ\x1b[0mZ")
+    let row1_flags_before: u16 = ls_live_meta(t.primary, 1u64).flags
+    assert (row1_flags_before & ROW_WRAP) != 0u16 && (row1_flags_before & ROW_STYLED) != 0u16
+
+    // Fill row 0 completely so cursor lands at col 9 with pending_wrap, then mark ROW_WRAP.
+    t.feed_str("\x1b[1;1H0123456789")
+    assert t.cursor().row == 0u64 && t.cursor().col == 9u64 && t.cursor().pending_wrap
+    let loc0: RowLoc = t.primary.cursor_row_loc()
+    set_row_flag(mut t.primary, loc0, ROW_WRAP)
+    assert ls_live_meta(t.primary, 0u64).is_wrapped()
+
+    let gen0: RowGen = t.row_gen(0u64)
+    let gen1: RowGen = t.row_gen(1u64)
+    t.clear_dirty()
+
+    screen_set_line_size(mut t.primary, .DoubleWidth)
+
+    assert screen_row_line_size(t.primary, 0u64) == .DoubleWidth
+    assert screen_row_effective_cols(t.primary, 0u64) == 5u64
+    assert t.row_text(0u64) == "01234"
+    ls_assert_empty_cols(t, 0u64, 5u64, 10u64)
+    let meta0: RowMeta = ls_live_meta(t.primary, 0u64)
+    assert meta0.used_cols == 5u16
+    assert !meta0.is_wrapped()
+    assert t.cursor().row == 0u64 && t.cursor().col == 4u64 && !t.cursor().pending_wrap
+    assert t.row_gen(0u64).raw() == wrap_add_u32(gen0.raw(), 1u32)
+    assert t.is_dirty(0u64)
+
+    // Untouched sibling rows and out-of-bounds queries.
+    assert ls_live_meta(t.primary, 1u64).flags == row1_flags_before
+    assert t.row_gen(1u64) == gen1
+    assert screen_row_line_size(t.primary, 1u64) == .Single
+    assert screen_row_effective_cols(t.primary, 1u64) == 10u64
+    assert screen_row_line_size(t.primary, 4u64) == .Single
+    assert screen_row_effective_cols(t.primary, 99u64) == 10u64
+
+    // Cursor already strictly before `eff` stays put while `pending_wrap` is cleared.
+    t.feed_str("\x1b[1;3H")
+    t.primary.cursor.pending_wrap = true
+    screen_set_line_size(mut t.primary, .DoubleHeightBottom)
+    assert screen_row_line_size(t.primary, 0u64) == .DoubleHeightBottom
+    assert t.cursor().col == 2u64 && !t.cursor().pending_wrap
+
+    // 1-column screen (`eff == 1 == cols`) does not underflow and clears wrap/pending_wrap.
+    let narrow: Terminal = Terminal.new(2u64, 1u64)
+    narrow.feed_str("X")
+    assert narrow.cursor().col == 0u64 && narrow.cursor().pending_wrap
+    let nloc: RowLoc = narrow.primary.cursor_row_loc()
+    set_row_flag(mut narrow.primary, nloc, ROW_WRAP)
+    screen_set_line_size(mut narrow.primary, .DoubleWidth)
+    assert screen_row_line_size(narrow.primary, 0u64) == .DoubleWidth
+    assert narrow.row_text(0u64) == "X"
+    assert narrow.cursor().col == 0u64 && !narrow.cursor().pending_wrap
+    assert !ls_live_meta(narrow.primary, 0u64).is_wrapped()
+}
+
+test "screen_set_line_size clears straddling wide char without orphans or BCE leak" {
+    let t: Terminal = Terminal.new(2u64, 10u64)
+    // '中' spans cols 4 (WIDE_PRIMARY) and 5 (WIDE_TAIL), straddling eff = 5.
+    t.feed_str("0123中6789")
+    assert t.cell(0u64, 4u64).width_bits() == WIDE_PRIMARY
+    assert t.cell(0u64, 5u64).width_bits() == WIDE_TAIL
+    assert (ls_live_meta(t.primary, 0u64).flags & ROW_STYLED) == 0u16
+
+    // Activate a non-default RGB background so `cached_erase_raw != 0`.
+    t.feed_str("\x1b[48;2;10;20;30m")
+    assert t.primary.cached_erase_raw != 0u64
+
+    screen_set_line_size(mut t.primary, .DoubleWidth)
+
+    assert t.row_text(0u64) == "0123"
+    ls_assert_empty_cols(t, 0u64, 4u64, 10u64)
+    let m0: RowMeta = ls_live_meta(t.primary, 0u64)
+    assert (m0.flags & ROW_STYLED) == 0u16
+    assert m0.used_cols == 4u16
+
+    // 3-col row (`eff = 1`): splitting a wide char wrapped from the previous row clears its WIDE_HEAD spacer.
+    let w: Terminal = Terminal.new(3u64, 3u64)
+    w.feed_str("ab中")
+    assert w.cell(0u64, 2u64).width_bits() == WIDE_HEAD
+    assert w.cell(1u64, 0u64).width_bits() == WIDE_PRIMARY
+    assert w.cell(1u64, 1u64).width_bits() == WIDE_TAIL
+    assert w.cursor().row == 1u64
+
+    screen_set_line_size(mut w.primary, .DoubleWidth)
+
+    ls_assert_empty_cols(w, 1u64, 0u64, 3u64)
+    assert w.cell(0u64, 2u64).raw() == 0u64 && w.cell(0u64, 2u64).width_bits() == WIDE_NARROW
+    assert ls_live_meta(w.primary, 0u64).used_cols == 2u16
+    assert ls_live_meta(w.primary, 1u64).used_cols == 0u16
+    assert w.cursor().row == 1u64 && w.cursor().col == 0u64
+}
+
+test "screen_set_line_size unbinds hyperlinks past eff while preserving left half" {
+    let t: Terminal = Terminal.new(2u64, 10u64)
+    t.feed_str("012\x1b]8;id=u1;https://example.com\x0734567\x1b]8;;\x0789")
+    let lid: u16 = ls_link_id_at(t.primary, 0u64, 3u64)
+    assert lid != 0u16
+    assert ls_link_refcount(t.primary, 0u64, lid) == 5u32
+    assert ls_live_links(t.primary, 0u64) == 1u64
+
+    screen_set_line_size(mut t.primary, .DoubleWidth)
+
+    let c_keep: u64 = 3u64
+    while c_keep < 5u64 {
+        assert t.cell(0u64, c_keep).has_hyperlink()
+        assert ls_link_id_at(t.primary, 0u64, c_keep) == lid
+        if t.hyperlink_at(0u64, c_keep) is .Some(hl) {
+            assert hl.id == "u1" && hl.uri == "https://example.com"
+        } else {
+            assert false
+        }
+        c_keep += 1u64
+    }
+    let c_drop: u64 = 5u64
+    while c_drop < 10u64 {
+        assert t.cell(0u64, c_drop).raw() == 0u64
+        assert !t.cell(0u64, c_drop).has_hyperlink()
+        assert t.hyperlink_at(0u64, c_drop) is .None
+        assert ls_link_id_at(t.primary, 0u64, c_drop) == 0u16
+        c_drop += 1u64
+    }
+    assert ls_link_refcount(t.primary, 0u64, lid) == 2u32
+    assert ls_live_links(t.primary, 0u64) == 1u64
+
+    // Linked wide char straddling `eff` releases both halves and drops `live_links` to 0.
+    let w: Terminal = Terminal.new(2u64, 10u64)
+    w.feed_str("0123\x1b]8;id=w1;https://w.example\x07中\x1b]8;;\x076789")
+    assert ls_live_links(w.primary, 0u64) == 1u64
+    screen_set_line_size(mut w.primary, .DoubleWidth)
+    ls_assert_empty_cols(w, 0u64, 4u64, 10u64)
+    assert ls_link_id_at(w.primary, 0u64, 4u64) == 0u16
+    assert ls_link_id_at(w.primary, 0u64, 5u64) == 0u16
+    assert ls_live_links(w.primary, 0u64) == 0u64
+}
+
+test "screen_set_line_size returning to Single preserves text and skips redundant gen bump" {
+    let t: Terminal = Terminal.new(2u64, 10u64)
+    t.feed_str("0123456789")
+    let gen_init: RowGen = t.row_gen(0u64)
+    let sgen_init: u64 = t.primary.generation
+    t.clear_dirty()
+
+    // Already `.Single`: strict no-op.
+    screen_set_line_size(mut t.primary, .Single)
+    assert t.row_gen(0u64) == gen_init
+    assert t.primary.generation == sgen_init
+    assert !t.is_dirty(0u64)
+    assert t.row_text(0u64) == "0123456789"
+
+    screen_set_line_size(mut t.primary, .DoubleHeightTop)
+    assert t.row_text(0u64) == "01234"
+    let gen_dw: RowGen = t.row_gen(0u64)
+    assert gen_dw.raw() == wrap_add_u32(gen_init.raw(), 1u32)
+    t.clear_dirty()
+
+    // Returning to `.Single` clears size bits without altering remaining `0..5` cells.
+    screen_set_line_size(mut t.primary, .Single)
+    assert screen_row_line_size(t.primary, 0u64) == .Single
+    assert t.row_text(0u64) == "01234"
+    ls_assert_empty_cols(t, 0u64, 5u64, 10u64)
+    let gen_back: RowGen = t.row_gen(0u64)
+    assert gen_back.raw() == wrap_add_u32(gen_dw.raw(), 1u32)
+    assert t.is_dirty(0u64)
+
+    // Repeated `.Single` does not bump `row_gen`.
+    t.clear_dirty()
+    screen_set_line_size(mut t.primary, .Single)
+    assert t.row_gen(0u64) == gen_back
+    assert !t.is_dirty(0u64)
+}
+
+test "Terminal.row_line_size tracks primary, alt screen, and scroll_offset" {
+    let t: Terminal = Terminal.new(3u64, 10u64)
+    t.feed_str("L0")
+    screen_set_line_size(mut t.primary, .DoubleHeightTop)
+    t.feed_str("\r\nL1")
+    screen_set_line_size(mut t.primary, .DoubleHeightBottom)
+    t.feed_str("\r\nL2")
+    t.feed_str("\r\nL3")
+    screen_set_line_size(mut t.primary, .DoubleWidth)
+    t.feed_str("\r\nL4")
+
+    assert t.scrollback_len() == 2u64
+    assert t.viewport_offset() == 0u64
+    assert t.row_line_size(0u64) == .Single
+    assert t.row_line_size(1u64) == .DoubleWidth
+    assert t.row_line_size(2u64) == .Single
+
+    t.scroll(.Delta(1i64))
+    assert t.viewport_offset() == 1u64
+    assert t.row_line_size(0u64) == .DoubleHeightBottom
+    assert t.row_line_size(1u64) == .Single
+    assert t.row_line_size(2u64) == .DoubleWidth
+
+    t.scroll(.Top)
+    assert t.viewport_offset() == 2u64
+    assert t.row_line_size(0u64) == .DoubleHeightTop
+    assert t.row_line_size(1u64) == .DoubleHeightBottom
+    assert t.row_line_size(2u64) == .Single
+
+    // Alternate screen maintains independent line sizes without disturbing primary.
+    t.feed_str("\x1b[?1049h")
+    assert t.is_alt_screen()
+    assert t.row_line_size(0u64) == .Single
+    assert t.row_line_size(1u64) == .Single
+    assert t.row_line_size(2u64) == .Single
+
+    t.feed_str("\x1b[2;1HALT123456")
+    screen_set_line_size(mut t.alt, .DoubleWidth)
+    assert t.row_line_size(0u64) == .Single
+    assert t.row_line_size(1u64) == .DoubleWidth
+    assert t.row_text(1u64) == "ALT12"
+    assert t.primary.row_meta(0u64).line_size() == .DoubleHeightTop
+
+    t.feed_str("\x1b[?1049l")
+    assert !t.is_alt_screen()
+    assert t.viewport_offset() == 2u64
+    assert t.row_line_size(0u64) == .DoubleHeightTop
+    assert t.row_line_size(1u64) == .DoubleHeightBottom
+    assert t.row_line_size(2u64) == .Single
+
+    t.scroll(.Bottom)
+    assert t.row_line_size(0u64) == .Single
+    assert t.row_line_size(1u64) == .DoubleWidth
+    assert t.row_line_size(2u64) == .Single
+}
+
+test "wrapped DECDWL and DECDHL rows use effective width in plain export and selection" {
+    let t: Terminal = Terminal.new(4u64, 10u64)
+    // Row 0: DECDWL (effective width 5), wraps "ABCDEFGH" -> "ABCDE" (wrapped) + "FGH".
+    // Row 2: DECDHL top (effective width 5), wraps "123456" -> "12345" (wrapped) + "6".
+    t.feed_str("\x1b#6ABCDEFGH\r\n\x1b#3123456")
+    assert ls_live_meta(t.primary, 0u64).line_size() == .DoubleWidth
+    assert ls_live_meta(t.primary, 0u64).is_wrapped()
+    assert ls_live_meta(t.primary, 2u64).line_size() == .DoubleHeightTop
+    assert ls_live_meta(t.primary, 2u64).is_wrapped()
+
+    // Without effective-width clamping, each wrapped row appends five phantom spaces from 5..10.
+    assert t.format_plain(0u64) == "ABCDEFGH\n123456"
+
+    let char_sel = Selection {
+        anchor: AbsPoint.new(0u64, 0u64),
+        focus: AbsPoint.new(3u64, 0u64),
+        kind: .Char,
+    }
+    assert selection_extract_text(t.primary, char_sel) == "ABCDEFGH\n123456"
+    assert selection_extract_html(t.primary, char_sel, t.palette) == "<pre>ABCDEFGH\n123456</pre>"
+
+    let line_sel = Selection {
+        anchor: AbsPoint.new(0u64, 2u64),
+        focus: AbsPoint.new(0u64, 2u64),
+        kind: .Line,
+    }
+    assert selection_extract_text(t.primary, line_sel) == "ABCDEFGH"
+    assert selection_extract_html(t.primary, line_sel, t.palette) == "<pre>ABCDEFGH</pre>"
+
+    let word_sel = Selection {
+        anchor: AbsPoint.new(2u64, 1u64),
+        focus: AbsPoint.new(3u64, 0u64),
+        kind: .Word,
+    }
+    assert selection_extract_text(t.primary, word_sel) == "123456"
+
+    // Also exercise the cold-cache branch of `fm_plain_screen_into` and `cm_cache_row_meta`.
+    let ct = Terminal.with_config(Config {
+        size: GridSize.new(4u64, 10u64),
+        scrollback: .Bytes(4u64 * 1024u64 * 1024u64),
+        ..Config {}
+    })
+    ct.feed_str("\x1b#6ABCDEFGH")
+    let rcap = ct.primary.pages.rows_cap
+    let i: u64 = 0u64
+    while i < rcap * 2u64 + 10u64 {
+        ct.feed_str("\r\npad")
+        i += 1u64
+    }
+    let _ = ct.compress_cold_scrollback(1000u64)
+    let pid = ct.primary.pages.locate(0u64).page_id.to_u64()
+    assert ct.primary.pages.pages[pid].is_cold()
+    assert ct.format_plain(ct.scrollback_len()).starts_with("ABCDEFGH\npad")
+    let cold_line = Selection {
+        anchor: AbsPoint.new(0u64, 0u64),
+        focus: AbsPoint.new(0u64, 0u64),
+        kind: .Line,
+    }
+    assert selection_extract_text(ct.primary, cold_line) == "ABCDEFGH"
+}

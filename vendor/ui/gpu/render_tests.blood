@@ -1,0 +1,222 @@
+namespace ui.engine_render_tests
+
+@derive(Copy)
+struct Surface { slot: ui.ExternalSlot }
+
+priv fn surface_draw(s: Surface, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        let size = ui.Size { w: 112.0, h: 84.0 }
+        v.image("scene", size, ui.ImageId.external(s.slot))
+        v.image("thumbnail", size, ui.ImageId.external(s.slot))
+        v.text("title", "Background", ui.StyleId.none())
+        let panel_st = v.style(ui.Style { overlay: true, frost: 0.6, glass: .Surface })
+        v.col("panel", ui.Box { style: panel_st }, |mut v| {
+            v.text("label", "Foreground", ui.StyleId.none())
+        })
+    })
+}
+
+fn pass(index: u32) -> ui.render_plan.PassId { ui.render_plan.PassId { index } }
+
+test "encoding chains external color and glyphs into the glass backdrop and refuses misordered or unresolved GPU reads" {
+    let w = ui.Scene.open<u64>(16, 300.0, 160.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Surface { slot: ui.ExternalSlot { raw: 3 } }
+    let .Some(tex) = sh.core.gpu.bind_external(app.slot) else { assert false; return }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+    assert sh.core.gpu.error is .None && sh.core.fb.images.len() == 2
+    assert sh.core.gpu.plan.passes.len() == 8
+    assert sh.core.gpu.plan.passes[0] is .Color && sh.core.gpu.plan.passes[1] is .Atlas
+    assert sh.core.gpu.plan.passes[2] == .External { color: pass(0), texture: tex }
+    assert sh.core.gpu.plan.passes[3] == .Glyphs { color: pass(2), atlas: pass(1) }
+    assert sh.core.gpu.plan.passes[4] == .Backdrop(pass(3))
+    assert sh.core.gpu.plan.passes[5] == .Glass { color: pass(3), backdrop: pass(4) }
+    assert sh.core.gpu.plan.passes[6] == .Glyphs { color: pass(5), atlas: pass(1) }
+    assert sh.core.gpu.plan.passes[7] == .Present(pass(6))
+    sh.core.gpu.plan.passes[4] = .Backdrop(pass(0))
+    assert (try sh.core.gpu.submit()) is .Err(.BadBackdrop)
+    sh.core.gpu.plan.passes[4] = .Backdrop(pass(4))
+    assert (try sh.core.gpu.submit()) is .Err(.Feedback)
+    sh.core.gpu.plan.passes[4] = .Backdrop(pass(5))
+    assert (try sh.core.gpu.submit()) is .Err(.ForwardRead)
+    sh.core.gpu.plan.passes = [.Depth(4), .Scene { depth: pass(0), samples: 4 }, .Present(pass(1))]
+    assert (try sh.core.gpu.submit()) is .Err(.Unresolved)
+    sh.core.gpu.plan.passes[2] = .Resolve(pass(1))
+    sh.core.gpu.plan.passes.push(.Present(pass(2)))
+    let .Ok(first) = (try sh.core.gpu.submit()) else { assert false; return }
+    assert sh.core.gpu.complete(first) && !sh.core.gpu.complete(first)
+    assert sh.core.gpu.retire_external(tex) && sh.core.gpu.reclaim_external() == .Some(tex)
+}
+
+@budget(max_heap_allocs: 0)
+fn resize_scene(
+    mut w: ui.Scene<u64>,
+    mut sh: ui.Window,
+    app: Surface,
+    foreign: gpu.Fence,
+    late_first: bool,
+) -> bool {
+    let .Some(old) = sh.core.gpu.bind_external(app.slot) else { return false }
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+    let .Ok(early) = (try sh.core.gpu.submit()) else { return false }
+    let .Ok(late) = (try sh.core.gpu.submit()) else { return false }
+    if !sh.core.gpu.retire_external(old) || sh.core.gpu.retire_external(old) { return false }
+    let .Some(fresh) = sh.core.gpu.bind_external(app.slot) else { return false }
+    if old == fresh || !((try sh.core.gpu.submit()) is .Err(.StaleTexture)) { return false }
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+    let .Ok(current) = (try sh.core.gpu.submit()) else { return false }
+    // Either fence may land first; only the second of the two releases `old`.
+    let first = if late_first { late } else { early }
+    let second = if late_first { early } else { late }
+    if !sh.core.gpu.complete(first) || sh.core.gpu.complete(first) { return false }
+    if sh.core.gpu.reclaim_external() is .Some(_) { return false }
+    if sh.core.gpu.complete(foreign) { return false }
+    if sh.core.gpu.reclaim_external() is .Some(_) || !sh.core.gpu.complete(second) { return false }
+    if sh.core.gpu.reclaim_external() != .Some(old) || sh.core.gpu.reclaim_external() is .Some(_) { return false }
+    if !sh.core.gpu.retire_external(fresh) || sh.core.gpu.reclaim_external() is .Some(_) { return false }
+    sh.core.gpu.complete(current) && sh.core.gpu.reclaim_external() == .Some(fresh) && sh.core.gpu.reclaim_external() is .None
+}
+
+test "resized external scenes hold both exact fences in either completion order, reject encoded stale generations and reclaim each texture once" {
+    let w = ui.Scene.open<u64>(16, 300.0, 160.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Surface { slot: ui.ExternalSlot { raw: ui.MAX_EXTERNAL } }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+    assert sh.core.gpu.error is .None
+    assert sh.core.gpu.plan.passes[2] == .Glyphs { color: pass(0), atlas: pass(1) }
+    let .Some(initial) = sh.core.begin_frame() else { assert false; return }
+    assert sh.core.gpu.complete(initial)
+    let other_leases = ui.render_plan.LeaseTracker.new(0, 1, 0)
+    let .Ok(foreign) = (try ui.render_plan.submit(
+        mut other_leases,
+        ui.render_plan.RenderPlan { device_gen: 99, passes: [.Color, .Present(pass(0))] }
+    )) else { assert false; return }
+    let before = std.perf.heap_allocs()
+    for i in 0..64u64 { assert resize_scene(mut w, mut sh, app, foreign, i % 2 == 0) }
+    assert std.perf.heap_allocs() == before
+}
+
+fn external_image(slot: ui.ExternalSlot) -> ui.engine.ImageInst {
+    ui.engine.image_inst(ui.Rect.zero(), ui.Rect.zero(), ui.ImageId.external(slot), 0, 1.0)
+}
+
+test "a direct FrameBuffers flush skips empty slots and samples a later binding" {
+    let sh = ui.Window.headless(.Dark)
+    let slot = ui.ExternalSlot { raw: 3 }
+    sh.core.fb.images.push(external_image(ui.ExternalSlot { raw: 1 }))
+    sh.core.fb.images.push(external_image(slot))
+    let .Some(plain) = sh.core.begin_frame() else { assert false; return }
+    assert sh.core.gpu.plan.passes.len() == 2
+    assert sh.core.gpu.plan.passes[1] == .Present(pass(0))
+    sh.core.gpu.settle(plain, 0, 0)
+    assert sh.core.gpu.plan.passes.len() == 0
+
+    let .Some(tex) = sh.core.gpu.bind_external(slot) else { assert false; return }
+    let .Some(frame) = sh.core.begin_frame() else { assert false; return }
+    assert sh.core.gpu.error is .None
+    assert sh.core.gpu.plan.passes[1] == .External { color: pass(0), texture: tex }
+    sh.core.gpu.settle(frame, 0, 21)
+    assert sh.core.gpu.plan.passes.len() == 0
+    assert sh.core.gpu.retire_external(tex)
+    let .Some(fresh) = sh.core.gpu.bind_external(slot) else { assert false; return }
+    assert fresh != tex && sh.core.gpu.reclaim_external() is .None
+    assert !sh.core.gpu.land(22) && sh.core.gpu.reclaim_external() is .None
+    assert sh.core.gpu.land(21) && !sh.core.gpu.land(21)
+    assert sh.core.gpu.reclaim_external() == .Some(tex) && sh.core.gpu.reclaim_external() is .None
+}
+
+test "dropped frames settle at once, so more than FLIGHTS of them neither exhaust the queue nor release an earlier frame's lease" {
+    let sh = ui.Window.headless(.Dark)
+    let slot = ui.ExternalSlot { raw: 5 }
+    let .Some(tex) = sh.core.gpu.bind_external(slot) else { assert false; return }
+    sh.core.fb.images.push(external_image(slot))
+    let .Some(held) = sh.core.begin_frame() else { assert false; return }
+    sh.core.gpu.settle(held, 0, 41)
+    // Twelve presents the host dropped: its latest GPU serial never advances past 41.
+    for i in 0..12u64 {
+        let .Some(dropped) = sh.core.begin_frame() else { assert false; return }
+        sh.core.gpu.settle(dropped, 41, 41)
+        assert !sh.core.gpu.complete(dropped)
+    }
+    assert sh.core.gpu.error is .None
+    assert sh.core.gpu.retire_external(tex) && sh.core.gpu.reclaim_external() is .None
+    assert sh.core.gpu.land(41) && !sh.core.gpu.complete(held)
+    assert sh.core.gpu.reclaim_external() == .Some(tex) && sh.core.gpu.reclaim_external() is .None
+}
+
+test "replace_image and release_image cannot change an external slot between planning and flush" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(64.0, 64.0, "external slot", .Dark, .Headless {})
+        defer sh.close()
+        assert sh.is_open()
+        let slot = ui.ExternalSlot { raw: 1 }
+        let id = ui.ImageId.external(slot)
+        let rect = ui.Rect.new(0.0, 0.0, 64.0, 64.0)
+        sh.core.fb.images.push(ui.engine.image_inst(rect, rect, id, 0, 1.0))
+        sh.core.plan_frame()
+
+        let green = b"\x00\xff\x00\xff"
+        let image = sh.upload_image(green, 1, 1)
+        assert !image.is_none()
+        assert sh.replace_image(image, green, 1, 1) == image
+        sh.release_image(image)
+        assert sh.replace_image(id, green, 1, 1).is_none()
+        let _ = sh.flush_offscreen(b"", .Paint, false)
+        assert sh.core.gpu.error is .None
+        let size = sh.pixel_size().byte_len()
+        assert size > 0
+        let pixels = Vec.filled<u8>(size, 0)
+        assert sh.read_pixels(mut pixels) == size
+        assert pixels[1] < 255
+
+        if sh.has_cap(ui.CAP_EXTERNAL_TEX) {
+            assert sh.upload_external(slot, green, 1, 1, .Rgba8)
+        } else if std.os.target_os() == 0 {
+            let raw = id.raw.to_u64()
+            assert ui.WindowHost.image(sh.host_handle(), raw, green, 1, 1) == raw
+            assert sh.replace_slot(slot, true)
+        } else { return }
+        assert (try sh.core.gpu.submit()) is .Err(.StaleTexture)
+        sh.core.plan_frame()
+        sh.release_image(id)
+        let _ = sh.flush_offscreen(b"", .Paint, false)
+        assert sh.core.gpu.error is .None
+        assert sh.read_pixels(mut pixels) == size
+        assert pixels[1] == 255
+    }
+}
+
+test "Metal offscreen flush binds a texture, refuses the pre-resize plan and completes the replacement" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost } {
+        let app = Surface { slot: ui.ExternalSlot { raw: 4 } }
+        let w = ui.Scene.open<u64>(16, 300.0, 160.0)
+        let sh = ui.Window.open(300.0, 160.0, "external lease", .Dark, .Headless {})
+        defer sh.close()
+        assert sh.is_open()
+        let first = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+        assert sh.has_pending_submit()
+        let _ = sh.flush(w.slab.v.decl.bytes.view_of(), first, false)
+        assert !sh.has_pending_submit() && sh.core.gpu.error is .None
+
+        assert sh.upload_external(app.slot, b"\x18\x60\x41\xff", 1, 1, .Rgba8)
+        assert sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), first, false) == 0
+        assert sh.core.gpu.error == .Some(.StaleTexture)
+        w.pending = .Paint
+        let kind = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
+        assert sh.core.gpu.error is .None && ui.WindowHost.gpu_fence(sh.host_handle(), 0) == 0
+        assert sh.upload_external(app.slot, b"\x11\x10\x29\xff\xff\x24\x17\xff", 2, 1, .Rgba8)
+        assert sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false) == 0
+        assert sh.core.gpu.error == .Some(.StaleTexture)
+        w.pending = .Paint
+        let second = w.step_with(app, mut sh, ui.OutlineText {}, surface_draw)
+        let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), second, false)
+        assert sh.core.gpu.error is .None && ui.WindowHost.gpu_fence(sh.host_handle(), 0) == 0
+        sh.clear_external(app.slot)
+        assert (try sh.core.gpu.submit()) is .Err(.StaleTexture)
+    }
+}

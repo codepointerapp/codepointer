@@ -1,0 +1,279 @@
+/// The text of a document: lines, edits that can be undone, and searching. It knows no window.
+namespace codepointer.text
+
+/// A place in the text. `col` counts bytes, and is never inside a letter.
+@derive(Copy, Eq, Ord, Show)
+pub struct Pos {
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: Pos
+    pub to: Pos
+}
+
+pub fn Range.ordered(a: Pos, b: Pos) -> Range {
+    if b < a { Range { from: b, to: a } } else { Range { from: a, to: b } }
+}
+
+pub fn Range.is_empty(r: Range) -> bool { r.from == r.to }
+
+/// One replacement: `old` stood at `from`, and `new` stands there now.
+priv struct Step {
+    from: Pos
+    old: str
+    new: str
+    /// Steps with the same number are undone together.
+    group: u64
+}
+
+pub struct Buffer {
+    priv lines: Vec<str>
+    priv undo_steps: Vec<Step> = []
+    priv redo_steps: Vec<Step> = []
+    priv group: u64 = 1
+    /// Typing goes on in the same group until something else happens.
+    priv typing_at: Option<Pos> = .None
+    /// Changes with every edit.
+    pub rev: u64 = 1
+    pub anchor: Pos = Pos {}
+    pub caret: Pos = Pos {}
+}
+
+pub fn Buffer.new(text: str) -> Buffer { Buffer { lines: split_lines(text) } }
+
+/// Always at least one line. Knows "\n" only: the document handles the others.
+pub fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+pub fn Buffer.line_count(b: Buffer) -> u64 { b.lines.len() }
+
+pub fn Buffer.line(b: Buffer, at: u64) -> view str { b.lines[at] }
+
+pub fn Buffer.text(b: Buffer) -> str {
+    let size: u64 = 0
+    for l in b.lines { size += l.len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for i in 0..b.lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(b.lines[i])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Buffer.end(b: Buffer) -> Pos {
+    let last = b.lines.len() - 1
+    Pos { line: last, col: b.lines[last].len() }
+}
+
+/// The nearest place that is in the text and not inside a letter.
+pub fn Buffer.clamp(b: Buffer, p: Pos) -> Pos {
+    if p.line >= b.lines.len() { return b.end() }
+    Pos { line: p.line, col: b.lines[p.line].floor_char_boundary(std.num.min(p.col, b.lines[p.line].len())) }
+}
+
+pub fn Buffer.selection(b: Buffer) -> Range { Range.ordered(b.anchor, b.caret) }
+
+pub fn Buffer.has_selection(b: Buffer) -> bool { b.anchor != b.caret }
+
+pub fn Buffer.select(mut b: Buffer, anchor: Pos, caret: Pos) {
+    let a = b.clamp(anchor)
+    let c = b.clamp(caret)
+    b.anchor = a
+    b.caret = c
+    b.typing_at = .None
+}
+
+pub fn Buffer.slice(b: Buffer, r: Range) -> str {
+    if r.from.line == r.to.line { return b.lines[r.from.line][r.from.col..r.to.col].clone() }
+    let out = b.lines[r.from.line][r.from.col..].clone()
+    for i in r.from.line + 1..r.to.line {
+        out.push("\n")
+        out.push(b.lines[i])
+    }
+    out.push("\n")
+    out.push(b.lines[r.to.line][..r.to.col])
+    out
+}
+
+/// Where a text that starts at `from` ends.
+priv fn end_of(from: Pos, text: str) -> Pos {
+    let line = from.line
+    let col = from.col
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            line += 1
+            col = 0
+        } else { col += 1 }
+    }
+    Pos { line, col }
+}
+
+/// Puts `text` in place of a range, without remembering it.
+priv fn Buffer.put(mut b: Buffer, r: Range, text: str) {
+    b.rev += 1
+    let has_break = text.contains("\n")
+    if r.from.line == r.to.line && !has_break {
+        let line = std.mem.take(mut b.lines[r.from.line])
+        let next = line[..r.from.col].clone()
+        next.push(text)
+        next.push(line[r.to.col..])
+        b.lines[r.from.line] = move next
+        return
+    }
+    let fresh = split_lines(text)
+    let tail = b.lines[r.to.line][r.to.col..].clone()
+    let first = b.lines[r.from.line][..r.from.col].clone()
+    first.push(fresh[0])
+    fresh[0] = move first
+    let last = fresh.len() - 1
+    fresh[last].push(tail)
+    let removed = r.to.line - r.from.line + 1
+    let added = fresh.len()
+    let common = std.num.min(removed, added)
+    for i in 0..common { b.lines[r.from.line + i] = std.mem.take(mut fresh[i]) }
+    if added == removed { return }
+    // The rest of the lines moves once, however many there are.
+    let old = std.mem.take(mut b.lines)
+    let out: Vec<str> = Vec.with_capacity(old.len() + added - removed)
+    for i in 0..r.from.line + common { out.push(std.mem.take(mut old[i])) }
+    for i in common..added { out.push(std.mem.take(mut fresh[i])) }
+    for i in r.to.line + 1..old.len() { out.push(std.mem.take(mut old[i])) }
+    b.lines = move out
+}
+
+/// The one way to change the text. The caret goes behind the new text.
+pub fn Buffer.replace(mut b: Buffer, r: Range, text: str) {
+    let from = b.clamp(r.from)
+    let to = b.clamp(r.to)
+    let range = Range.ordered(from, to)
+    let old = b.slice(range)
+    if old.is_empty() && text.is_empty() { return }
+    b.put(range, text)
+    b.redo_steps.clear()
+    b.undo_steps.push(Step { from: range.from, old: move old, new: text.clone(), group: b.group })
+    b.caret = end_of(range.from, text)
+    b.anchor = b.caret
+}
+
+/// What is replaced from here on is undone on its own.
+pub fn Buffer.new_group(mut b: Buffer) {
+    b.group += 1
+    b.typing_at = .None
+}
+
+/// Typed text replaces the selection. Letters typed one after the other are undone together, up to
+/// a space or a new line.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    let goes_on = b.typing_at == .Some(b.caret) && !b.has_selection() && !text.contains("\n") && text != " "
+    if !goes_on { b.new_group() }
+    b.replace(b.selection(), text)
+    b.typing_at = .Some(b.caret)
+}
+
+pub fn Buffer.insert(mut b: Buffer, text: str) {
+    b.new_group()
+    b.replace(b.selection(), text)
+    b.new_group()
+}
+
+pub fn Buffer.can_undo(b: Buffer) -> bool { !b.undo_steps.is_empty() }
+
+pub fn Buffer.can_redo(b: Buffer) -> bool { !b.redo_steps.is_empty() }
+
+pub fn Buffer.undo(mut b: Buffer) {
+    b.new_group()
+    let group: Option<u64> = .None
+    while (try b.undo_steps.pop()).ok() is .Some(step) {
+        if group is .Some(g) && g != step.group {
+            b.undo_steps.push(step)
+            break
+        }
+        group = .Some(step.group)
+        b.put(Range { from: step.from, to: end_of(step.from, step.new) }, step.old)
+        b.anchor = step.from
+        b.caret = end_of(step.from, step.old)
+        b.redo_steps.push(step)
+    }
+}
+
+pub fn Buffer.redo(mut b: Buffer) {
+    b.new_group()
+    let group: Option<u64> = .None
+    while (try b.redo_steps.pop()).ok() is .Some(step) {
+        if group is .Some(g) && g != step.group {
+            b.redo_steps.push(step)
+            break
+        }
+        group = .Some(step.group)
+        b.put(Range { from: step.from, to: end_of(step.from, step.old) }, step.new)
+        b.caret = end_of(step.from, step.new)
+        b.anchor = b.caret
+        b.undo_steps.push(step)
+    }
+}
+
+// Moving
+
+pub fn Buffer.left_of(b: Buffer, p: Pos) -> Pos {
+    if p.col > 0 { return Pos { line: p.line, col: b.lines[p.line].floor_char_boundary(p.col - 1) } }
+    if p.line == 0 { return p }
+    Pos { line: p.line - 1, col: b.lines[p.line - 1].len() }
+}
+
+pub fn Buffer.right_of(b: Buffer, p: Pos) -> Pos {
+    let line = b.line(p.line)
+    if p.col < line.len() {
+        let at = p.col + 1
+        while !line.is_char_boundary(at) { at += 1 }
+        return Pos { line: p.line, col: at }
+    }
+    if p.line + 1 >= b.lines.len() { return p }
+    Pos { line: p.line + 1, col: 0 }
+}
+
+pub fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c > 127
+}
+
+pub fn Buffer.word_left(b: Buffer, p: Pos) -> Pos {
+    if p.col == 0 { return b.left_of(p) }
+    let line = b.line(p.line)
+    let at = p.col
+    while at > 0 && !is_word(line.byte(at - 1)) { at -= 1 }
+    while at > 0 && is_word(line.byte(at - 1)) { at -= 1 }
+    Pos { line: p.line, col: at }
+}
+
+pub fn Buffer.word_right(b: Buffer, p: Pos) -> Pos {
+    let line = b.line(p.line)
+    if p.col >= line.len() { return b.right_of(p) }
+    let at = p.col
+    while at < line.len() && is_word(line.byte(at)) { at += 1 }
+    while at < line.len() && !is_word(line.byte(at)) { at += 1 }
+    Pos { line: p.line, col: at }
+}
+
+/// The word around a place, or the one letter there.
+pub fn Buffer.word_at(b: Buffer, p: Pos) -> Range {
+    let line = b.line(p.line)
+    let from = p.col
+    while from > 0 && is_word(line.byte(from - 1)) { from -= 1 }
+    let to = p.col
+    while to < line.len() && is_word(line.byte(to)) { to += 1 }
+    if from == to { return Range { from: p, to: b.right_of(p) } }
+    Range { from: Pos { line: p.line, col: from }, to: Pos { line: p.line, col: to } }
+}

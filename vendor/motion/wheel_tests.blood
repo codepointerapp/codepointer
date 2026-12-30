@@ -1,0 +1,226 @@
+/// Unit tests for `motion.WheelEase`, `wheel_duration`, `on_grid_or_end`, and `WheelDeltaKind`.
+namespace motion
+
+priv fn wheel_near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_wheel() -> f64 {
+    let e = WheelEase.new(0.0, 100.0, 2.0, .Chromium)
+    e.advance(1.0 / 60.0, false)
+    e.advance(1.0 / 60.0, false)
+    let _ = e.retarget(200.0, 2.0)
+    e.advance(1.0 / 60.0, false)
+    let k = WheelDeltaKind.new()
+    let _ = k.step(1.0, true)
+    on_grid_or_end(e.value(), 500.0, 2.0)
+}
+
+test "wheel_duration follows Chromium kInverseDelta ramp at 1x and 2x scale" {
+    let eps = 1.0e-12
+    // 1x scale: <= 120 px -> 12/60 (200 ms), 300 px -> 9/60 (150 ms), >= 480 px -> 6/60 (100 ms).
+    assert wheel_near(wheel_duration(0.0, 1.0), 0.2, eps)
+    assert wheel_near(wheel_duration(100.0, 1.0), 0.2, eps)
+    assert wheel_near(wheel_duration(-120.0, 1.0), 0.2, eps)
+    assert wheel_near(wheel_duration(300.0, 1.0), 0.15, eps)
+    assert wheel_near(wheel_duration(-300.0, 1.0), 0.15, eps)
+    assert wheel_near(wheel_duration(480.0, 1.0), 0.1, eps)
+    assert wheel_near(wheel_duration(1200.0, 1.0), 0.1, eps)
+
+    // 2x scale: 60 pt = 120 px, 150 pt = 300 px, 240 pt = 480 px.
+    assert wheel_near(wheel_duration(60.0, 2.0), 0.2, eps)
+    assert wheel_near(wheel_duration(150.0, 2.0), 0.15, eps)
+    assert wheel_near(wheel_duration(240.0, 2.0), 0.1, eps)
+    assert wheel_near(wheel_duration(500.0, 2.0), 0.1, eps)
+}
+
+test "single notch Chromium curve anchors on first real frame and eases symmetrically" {
+    let e = WheelEase.new(0.0, 100.0, 1.0, .Chromium)
+    assert e.is_fresh()
+    assert !e.done()
+    assert wheel_near(e.duration(), 0.2, 1.0e-12)
+    assert e.value() == 0.0
+    assert e.velocity() == 0.0
+
+    // Zero dt and catch-up dt do not consume the fresh anchor frame.
+    e.advance(0.0, false)
+    assert e.is_fresh() && e.value() == 0.0
+    e.advance(0.05, true)
+    assert e.is_fresh() && e.value() == 0.0
+
+    // First real frame anchors the start time without moving.
+    e.advance(0.016, false)
+    assert !e.is_fresh() && e.value() == 0.0
+
+    // Midpoint of cubic-bezier(0.42, 0, 0.58, 1) is exactly 0.5.
+    e.advance(0.1, false)
+    assert wheel_near(e.value(), 50.0, 1.0e-3)
+    assert e.velocity() > 500.0
+
+    // Reaches target at 0.2 s and stops.
+    e.advance(0.1, false)
+    assert e.done()
+    assert e.value() == 100.0
+    assert e.velocity() == 0.0
+}
+
+test "stacked pre-frame notches keep fresh and recompute duration from rest" {
+    let e = WheelEase.still(0.0, .Chromium)
+    assert e.done()
+    assert e.retarget(100.0, 1.0)
+    assert e.is_fresh()
+    assert wheel_near(e.duration(), 0.2, 1.0e-12)
+
+    // Two more notches before the first frame: 300 px total -> 150 ms, still fresh.
+    assert e.retarget(300.0, 1.0)
+    assert e.is_fresh()
+    assert wheel_near(e.duration(), 0.15, 1.0e-12)
+    assert e.value() == 0.0
+
+    // First real frame anchors; second frame moves.
+    e.advance(1.0 / 60.0, false)
+    assert !e.is_fresh() && e.value() == 0.0
+    e.advance(0.075, false)
+    assert wheel_near(e.value(), 150.0, 1.0e-2)
+}
+
+test "mid-flight retarget preserves position and velocity and applies 2.5x duration bound" {
+    let e = WheelEase.new(0.0, 100.0, 1.0, .Chromium)
+    e.advance(1.0 / 60.0, false)
+    e.advance(0.1, false)
+    let pos_before = e.value()
+    let vel_before = e.velocity()
+    assert vel_before > 800.0
+
+    // Retarget slightly ahead so delta / v * 2.5 < 0.2 s (2.5x bound kicks in).
+    let to = pos_before + 20.0
+    let want_bound = 20.0 / vel_before * 2.5
+    assert want_bound < 0.2 && want_bound >= 0.01
+    assert e.retarget(to, 1.0)
+    assert !e.is_fresh()
+    assert wheel_near(e.duration(), want_bound, 1.0e-9)
+    assert wheel_near(e.value(), pos_before, 1.0e-6)
+    assert wheel_near(e.velocity(), vel_before, 1.0)
+
+    // Retarget further ahead with a larger step also keeps velocity continuous.
+    let e2 = WheelEase.new(0.0, 100.0, 1.0, .Chromium)
+    e2.advance(1.0 / 60.0, false)
+    e2.advance(0.1, false)
+    let v2 = e2.velocity()
+    let p2 = e2.value()
+    assert e2.retarget(200.0, 1.0)
+    assert wheel_near(e2.value(), p2, 1.0e-6)
+    assert wheel_near(e2.velocity(), v2, 1.0)
+}
+
+test "sharp reversal keeps velocity past EASE_SLOPE_MAX without truncation and clamps at 1000" {
+    let e = WheelEase.new(0.0, 480.0, 1.0, .Chromium)
+    e.advance(1.0 / 60.0, false)
+    e.advance(0.05, false)
+    let pos = e.value()
+    let vel = e.velocity()
+    // Peak velocity of 480 pt over 0.1 s is ~8900 pt/s.
+    assert vel > 5000.0
+
+    // Reverse by only -10 pt: slope = vel * 0.2 / -10 ≈ -178, well past EASE_SLOPE_MAX (64).
+    assert e.retarget(pos - 10.0, 1.0)
+    assert wheel_near(e.duration(), 0.2, 1.0e-12)
+    assert wheel_near(e.velocity(), vel, 10.0)
+
+    // Extreme reversal by -0.5 pt: slope = vel * 0.2 / -0.5 << -1000, clamped to -1000.
+    let e2 = WheelEase.new(0.0, 480.0, 1.0, .Chromium)
+    e2.advance(1.0 / 60.0, false)
+    e2.advance(0.05, false)
+    let p2 = e2.value()
+    assert e2.retarget(p2 - 0.5, 1.0)
+    let expected_clamped_v = (-1000.0) * (-0.5) / 0.2
+    assert wheel_near(e2.velocity(), expected_clamped_v, 1.0)
+    // Still lands cleanly at the reversed target.
+    e2.advance(0.2, false)
+    assert e2.done()
+    assert wheel_near(e2.value(), p2 - 0.5, 1.0e-9)
+}
+
+test "flick back to start before first frame lands immediately" {
+    let e = WheelEase.new(50.0, 150.0, 1.0, .Chromium)
+    assert !e.retarget(50.0, 1.0)
+    assert e.done()
+    assert e.value() == 50.0
+    assert e.target() == 50.0
+}
+
+test "on_grid_or_end snaps to whole device pixels and snaps within 1 px of max" {
+    assert on_grid_or_end(10.4, 100.0, 1.0) == 10.0
+    assert on_grid_or_end(10.6, 100.0, 1.0) == 11.0
+    assert on_grid_or_end(10.3, 100.0, 2.0) == 10.5
+    assert on_grid_or_end(-5.0, 100.0, 2.0) == 0.0
+    // Within 1 device pixel of a fractional max snaps directly to max.
+    assert on_grid_or_end(99.2, 99.7, 1.0) == 99.7
+    assert on_grid_or_end(99.1, 99.7, 2.0) == 99.0
+    assert on_grid_or_end(99.4, 99.7, 2.0) == 99.7
+    assert on_grid_or_end(120.0, 99.7, 2.0) == 99.7
+}
+
+test "follow shifts from and to by external layout adjustment and preserves applied" {
+    let e = WheelEase.new(0.0, 100.0, 1.0, .Chromium)
+    e.advance(1.0 / 60.0, false)
+    e.advance(0.1, false)
+    let v0 = e.value()
+    e.applied(50.0)
+    // Rows above grew by 25 pt; anchor moved viewport from 50 to 75.
+    e.follow(75.0)
+    assert wheel_near(e.target(), 125.0, 1.0e-12)
+    assert wheel_near(e.value(), v0 + 25.0, 1.0e-9)
+    // Calling follow again with the same offset is a no-op.
+    e.follow(75.0)
+    assert wheel_near(e.target(), 125.0, 1.0e-12)
+}
+
+test "infinite dt lands Bezier and spring eases immediately for reduced motion" {
+    let b = WheelEase.new(10.0, 110.0, 1.0, .Chromium)
+    b.aimed_at_end(true)
+    assert b.ends_at_end()
+    b.advance(std.f64.INFINITY, false)
+    assert !b.is_fresh()
+    assert b.done()
+    assert b.value() == 110.0
+
+    let s = WheelEase.new(10.0, 110.0, 1.0, .FastStart)
+    s.advance(std.f64.INFINITY, false)
+    assert !s.is_fresh()
+    assert s.done()
+    assert s.value() == 110.0
+}
+
+test "FastStart spring steps on first real frame and settles cleanly" {
+    let s = WheelEase.new(0.0, 100.0, 1.0, .FastStart)
+    s.advance(0.02, true)
+    assert s.is_fresh() && s.value() == 0.0
+    s.advance(1.0 / 60.0, false)
+    assert !s.is_fresh() && s.value() > 0.0
+    for _ in 0..60 {
+        s.advance(1.0 / 60.0, false)
+    }
+    assert s.done()
+    assert s.value() == 100.0
+}
+
+test "WheelDeltaKind latches precise for 0.5 s and resets strictly after 0.5 s idle" {
+    let k = WheelDeltaKind.new()
+    assert k.step(1.0, true)
+    assert k.step(1.1, true)
+    // First fractional delta (PTP / high-res wheel) locks the run to Precise.
+    assert !k.step(1.2, false)
+    // A PTP swipe emitting an exact 120 mid-swipe stays Precise (including at exactly +0.5 s).
+    assert !k.step(1.3, true)
+    assert !k.step(1.8, true)
+    // Strictly greater than 0.5 s idle starts a fresh run.
+    assert k.step(2.301, true)
+    k.reset()
+    assert k is .Idle
+}
+
+test "WheelEase and WheelDeltaKind perform zero heap allocations" {
+    assert run_zero_alloc_wheel() > 0.0
+}

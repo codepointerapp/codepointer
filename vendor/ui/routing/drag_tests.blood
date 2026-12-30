@@ -1,0 +1,421 @@
+namespace ui.drag_tests
+
+@derive(Copy, Eq)
+priv enum Msg {
+    Click
+    Drag { tag: u8, ev: ui.DragEvent }
+    Scoped { ev: ui.DragEvent }
+    Noop
+}
+
+@derive(Copy, Eq)
+priv enum ChildMsg {
+    Inner { ev: ui.DragEvent }
+}
+
+priv struct DragApp {
+    events: Vec<ui.DragEvent> = []
+    tags: Vec<u8> = []
+    clicks: u64 = 0u64
+    scoped_events: Vec<ui.DragEvent> = []
+    mounted: bool = true
+    disabled: bool = false
+    ignore_move: bool = false
+    use_memo: bool = false
+    memo_stamp: u64 = 1u64
+    fail_scope_before: bool = false
+    use_scope: bool = false
+    unmount_on_move: bool = false
+    disable_on_move: bool = false
+}
+
+@derive(Copy)
+priv struct ScopeBoom {}
+
+priv fn maybe_boom(yes: bool) fails { ScopeBoom } {
+    if yes { fail ScopeBoom {} }
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) < 0.01
+}
+
+priv fn drag_draw(s: DragApp, mut v: ui.View<Msg>) {
+    let scope_failed = false
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        let st = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface) })
+        if s.mounted {
+            if s.use_memo {
+                match v.begin_memo("m1", s.memo_stamp) {
+                    .Some(mg) => {
+                    v.rect("handle", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: st })
+                    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                        if s.ignore_move && ev.kind is .Move { .None }
+                        else { .Some(.Drag { tag: 1u8, ev }) }
+                    })
+                    v.end_memo(move mg)
+                    }
+                    .None => ()
+                }
+                match v.begin_memo("m2", 7u64) {
+                    .Some(mg2) => {
+                    v.rect("sibling", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: st })
+                    v.end_memo(move mg2)
+                    }
+                    .None => ()
+                }
+            } else {
+                v.button_box("btn", "DragBtn", .Fixed(100.0), .Fixed(40.0), st, .Click)
+                if s.disabled { v.describe(ui.DISABLED, "") }
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    if s.ignore_move && ev.kind is .Move { .None }
+                    else { .Some(.Drag { tag: 1u8, ev }) }
+                })
+
+                v.rect("knob", ui.Box { w: .Fixed(80.0), h: .Fixed(20.0), style: st })
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    .Some(.Drag { tag: 2u8, ev })
+                })
+                if s.disabled { v.describe(ui.DISABLED, "") }
+            }
+        }
+        if s.use_scope {
+            try {
+                v.scope<Msg, ChildMsg>("boom", |move cm: ChildMsg| -> Msg {
+                    match cm { .Inner { ev } => .Scoped { ev } }
+                }, |mut cv| {
+                    cv.rect("x", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) })
+                    maybe_boom(s.fail_scope_before)?
+                })
+            } catch { ScopeBoom {} => { scope_failed = true } }
+            v.scope<Msg, ChildMsg>("child", |move cm: ChildMsg| -> Msg {
+                match cm { .Inner { ev } => .Scoped { ev } }
+            }, |mut cv| {
+                let cst = cv.style(ui.Style { bg: .Some(ui.Theme.dark().surface) })
+                cv.rect("pad", ui.Box { w: .Fixed(60.0), h: .Fixed(30.0), style: cst })
+                cv.on_drag(|ev: ui.DragEvent| -> Option<ChildMsg> { .Some(.Inner { ev }) })
+            })
+        }
+    })
+    assert scope_failed == (s.use_scope && s.fail_scope_before)
+}
+
+priv fn drag_on(mut s: DragApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Click => { s.clicks += 1u64 }
+        .Drag { tag, ev } => {
+            s.tags.push(tag)
+            s.events.push(ev)
+            if ev.kind is .Move && s.unmount_on_move { s.mounted = false }
+            if ev.kind is .Move && s.disable_on_move { s.disabled = true }
+        }
+        .Scoped { ev } => { s.scoped_events.push(ev) }
+        .Noop => ()
+    }
+    cmds
+}
+
+test "on_drag delivers Start, Move (including outside bounds), End, suppresses click, preserves Activate" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let app = DragApp {}
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+    assert !w.is_dragging() && w.drag_id().is_none()
+
+    let btn_id = ui.key("root").child("btn")
+    // Down on btn at (25, 10) -> Start; btn rect is [0, 0, 100, 40].
+    let _ = w.input_serial_with(mut app, .Down { x: 25.0, y: 10.0 }, 1u64, drag_draw, drag_on)
+    assert w.is_dragging() && w.drag_id() == btn_id
+    assert app.events.len() == 1u64 && app.events[0].kind is .Start
+    assert near(app.events[0].dx, 0.0) && near(app.events[0].rect.w, 100.0)
+    assert near(app.events[0].ratio_x(), 0.25) && near(app.events[0].ratio_y(), 0.25)
+
+    // Move far outside control (including negative y) -> still captured.
+    w.input_with(mut app, .Move { x: 150.0, y: -20.0 }, drag_draw, drag_on)
+    assert w.is_dragging() && app.events.len() == 2u64
+    assert app.events[1].kind is .Move && near(app.events[1].dx, 125.0) && near(app.events[1].dy, -30.0)
+    assert near(app.events[1].ratio_x(), 1.0) && near(app.events[1].ratio_y(), 0.0)
+
+    // Non-finite Move is ignored without ending or clobbering pointer coords.
+    w.input_with(mut app, .Move { x: std.f32.NAN, y: 10.0 }, drag_draw, drag_on)
+    assert w.is_dragging() && app.events.len() == 2u64
+
+    // Stale Up serial is skipped without ending drag.
+    let _ = w.input_serial_with(mut app, .Up { x: 10.0, y: 10.0 }, 99u64, drag_draw, drag_on)
+    assert w.is_dragging() && app.events.len() == 2u64
+
+    // Matching Up over btn fires End and suppresses Click.
+    let _ = w.input_serial_with(mut app, .Up { x: 50.0, y: 20.0 }, 1u64, drag_draw, drag_on)
+    assert !w.is_dragging() && w.drag_id().is_none()
+    assert app.events.len() == 3u64 && app.events[2].kind is .End
+    assert near(app.events[2].dx, 25.0) && near(app.events[2].dy, 10.0)
+    assert app.clicks == 0u64
+
+    // Keyboard/a11y Activate still fires Click.
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+    w.input_with(mut app, .Activate { id: btn_id }, drag_draw, drag_on)
+    assert app.clicks == 1u64
+}
+
+test "on_drag works on plain rect without on_click, fires Cancel, and handles non-finite Up" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let app = DragApp {}
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+
+    // knob sits directly below btn at [0, 40, 80, 20].
+    w.input_with(mut app, .Down { x: 40.0, y: 50.0 }, drag_draw, drag_on)
+    assert w.is_dragging() && app.tags.len() == 1u64 && app.tags[0] == 2u8
+    w.input_with(mut app, .Move { x: 60.0, y: 55.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Cancel, drag_draw, drag_on)
+    assert !w.is_dragging() && app.events.len() == 3u64 && app.events[2].kind is .Cancel
+    assert near(app.events[2].x, 60.0) && near(app.events[2].y, 55.0)
+
+    // Non-finite Up falls back to last finite pointer position.
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+    w.input_with(mut app, .Down { x: 20.0, y: 45.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Move { x: 35.0, y: 48.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Up { x: std.f32.INFINITY, y: 0.0 }, drag_draw, drag_on)
+    assert !w.is_dragging() && app.events.len() == 6u64 && app.events[5].kind is .End
+    assert near(app.events[5].x, 35.0) && near(app.events[5].y, 48.0)
+}
+
+test "on_drag honors disabled, unmount/disable mid-drag, View.scope rollback, and begin_memo" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    // Disabled (both before and after on_drag) blocks drag.
+    let app_d = DragApp { disabled: true }
+    let _ = w.step_with(app_d, mut sh, text, drag_draw)
+    w.input_with(mut app_d, .Down { x: 10.0, y: 10.0 }, drag_draw, drag_on)
+    w.input_with(mut app_d, .Down { x: 10.0, y: 50.0 }, drag_draw, drag_on)
+    assert !w.is_dragging() && app_d.events.len() == 0u64
+
+    // Unmount mid-drag clears drag grip cleanly without emitting End.
+    let wu = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    wu.prefer(.Instant)
+    let app_u = DragApp { unmount_on_move: true }
+    let _ = wu.step_with(app_u, mut sh, text, drag_draw)
+    // Idle Input.Move (not dragging) runs with zero heap allocations.
+    let a0 = std.perf.heap_allocs()
+    wu.input_with(mut app_u, .Move { x: 5.0, y: 5.0 }, drag_draw, drag_on)
+    assert std.perf.heap_allocs() == a0
+    wu.input_with(mut app_u, .Down { x: 10.0, y: 10.0 }, drag_draw, drag_on)
+    wu.input_with(mut app_u, .Move { x: 20.0, y: 10.0 }, drag_draw, drag_on)
+    assert !wu.is_dragging() && app_u.events.len() == 2u64
+    wu.input_with(mut app_u, .Up { x: 20.0, y: 10.0 }, drag_draw, drag_on)
+    assert app_u.events.len() == 2u64
+
+    // Disable mid-drag clears drag grip cleanly.
+    let wdis = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    wdis.prefer(.Instant)
+    let app_dis = DragApp { disable_on_move: true }
+    let _ = wdis.step_with(app_dis, mut sh, text, drag_draw)
+    wdis.input_with(mut app_dis, .Down { x: 10.0, y: 10.0 }, drag_draw, drag_on)
+    wdis.input_with(mut app_dis, .Move { x: 20.0, y: 10.0 }, drag_draw, drag_on)
+    assert !wdis.is_dragging() && app_dis.events.len() == 2u64
+
+    // View.scope wraps ChildMsg -> Msg and unwinding prior scope preserves drag_request.
+    let ws = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    ws.prefer(.Instant)
+    let app_s = DragApp { mounted: false, use_scope: true, fail_scope_before: true }
+    let _ = ws.step_with(app_s, mut sh, text, drag_draw)
+    ws.input_with(mut app_s, .Down { x: 15.0, y: 15.0 }, drag_draw, drag_on)
+    ws.input_with(mut app_s, .Up { x: 30.0, y: 15.0 }, drag_draw, drag_on)
+    assert app_s.scoped_events.len() == 2u64
+    assert app_s.scoped_events[0].kind is .Start && app_s.scoped_events[1].kind is .End
+
+    // begin_memo replays with 0 allocs and still delivers drag events; returning None leaves sibling memo intact.
+    let wm = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    wm.prefer(.Instant)
+    let app_m = DragApp { use_memo: true, ignore_move: true }
+    let _ = wm.step_with(app_m, mut sh, text, drag_draw)
+    let _ = wm.step_with(app_m, mut sh, text, drag_draw)
+    wm.input_with(mut app_m, .Down { x: 10.0, y: 10.0 }, drag_draw, drag_on)
+    assert wm.is_dragging() && app_m.events.len() == 1u64 && app_m.events[0].kind is .Start
+    // After Down's refresh_live, the live MemoBook is staged in draft; Move returning None preserves
+    // the staged draft and MemoBook in draft without advancing draw, bumping entries, or leaking entries into slab.v.
+    let memo_draw = wm.draft.memo.draw
+    let memo_len = wm.draft.memo.entries.len()
+    let memo_serial = wm.draft.memo.serial
+    assert memo_len == 2u64
+    wm.input_with(mut app_m, .Move { x: 15.0, y: 10.0 }, drag_draw, drag_on)
+    assert wm.is_dragging() && app_m.events.len() == 1u64
+    assert wm.staged && wm.draft.memo.entries.len() == memo_len && wm.draft.memo.draw == memo_draw
+    assert wm.draft.memo.serial == memo_serial && wm.slab.v.memo.entries.len() == 0u64
+    wm.input_with(mut app_m, .Up { x: 20.0, y: 10.0 }, drag_draw, drag_on)
+    assert !wm.is_dragging() && app_m.events.len() == 2u64 && app_m.events[1].kind is .End
+    let _ = wm.step_with(app_m, mut sh, text, drag_draw)
+    assert wm.slab.shown.find(ui.key("root").child("sibling")) is .Some(_)
+}
+
+test "on_drag is ignored on empty View, Scroll, and text_field, and cleans up on unwinding *_with draw" {
+    let v = ui.View.new<Msg>(16u64, 200.0, 100.0)
+    v.on_drag(|_ev| .Some(.Noop))
+    assert v.decl.marks.len() == 0u64
+
+    let g = v.open_scroll("sc", ui.Box { w: .Fixed(100.0), h: .Fixed(50.0) })
+    v.on_drag(|_ev| .Some(.Noop))
+    v.end(move g)
+    assert !ui.engine.is_draggable_node(v.decl, 0u64)
+
+    let tf = ui.TextField {}
+    v.text_field("tf", "Field", tf, ui.FieldSpec {}, |move _c| .Noop)
+    v.on_drag(|_ev| .Some(.Noop))
+    assert !ui.engine.is_draggable_node(v.decl, v.decl.len() - 1u64)
+    v.finish_build()
+
+    // Unwinding draw during a drag probe clears drag_request cleanly.
+    let w = ui.Scene.open<Msg>(32u64, 200.0, 100.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let st_val: u64 = 0u64
+    let _ = w.step_with(st_val, mut sh, text, |_s: u64, mut v: ui.View<Msg>| {
+        v.rect("h", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+        v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev }))
+    })
+    let caught = false
+    try {
+        input_drag_boom(mut w, mut st_val)?
+    } catch { ScopeBoom {} => { caught = true } }
+    assert caught && !w.is_dragging() && w.draft.drag_request is .None && !w.draft.request_consumed && w.draft.reply is .None
+}
+
+priv fn draw_drag_handle(_s: u64, mut v: ui.View<Msg>) {
+    v.rect("h", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) })
+    v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev }))
+}
+
+priv fn input_drag_boom(mut w: ui.Scene<Msg>, mut st_val: u64) fails { ScopeBoom } {
+    w.input_with(
+        mut st_val,
+        .Down { x: 10.0, y: 10.0 },
+        |s: u64, mut v: ui.View<Msg>| {
+            maybe_boom(true)?
+            draw_drag_handle(s, mut v)
+        },
+        |mut _s: u64, move _m: Msg, move cmds: ui.Cmds<Msg>| {
+            maybe_boom(false)?
+            cmds
+        },
+    )
+}
+test "on_drag handles double-Down Cancel->Start, press_to(none), dropping on_drag, and mark dedup" {
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let app = DragApp {}
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+
+    // Double-Down: A gets Start, Move, then Down on B delivers Cancel to A (at last finite Move) then Start to B.
+    w.input_with(mut app, .Down { x: 20.0, y: 10.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Move { x: 30.0, y: 12.0 }, drag_draw, drag_on)
+    w.input_with(mut app, .Down { x: 40.0, y: 50.0 }, drag_draw, drag_on)
+    assert w.is_dragging() && w.drag_id() == ui.key("root").child("knob")
+    assert app.tags == [1u8, 1u8, 1u8, 2u8]
+    assert app.events[2u64].kind is .Cancel && near(app.events[2u64].x, 30.0)
+    assert app.events[3u64].kind is .Start && near(app.events[3u64].x, 40.0)
+
+    // Double-Down onto empty space cancels B without starting a new drag.
+    w.input_with(mut app, .Down { x: 250.0, y: 180.0 }, drag_draw, drag_on)
+    assert !w.is_dragging() && app.tags.len() == 5u64
+    assert app.tags[4u64] == 2u8 && app.events[4u64].kind is .Cancel
+
+    // press_to(none) clears active drag so a drag cannot stick after Activate/revoke/cancel.
+    let _ = w.step_with(app, mut sh, text, drag_draw)
+    let _ = w.input_serial_with(mut app, .Down { x: 20.0, y: 10.0 }, 7u64, drag_draw, drag_on)
+    assert w.is_dragging()
+    let _ = w.eph.press_to(ui.Id.none())
+    assert !w.is_dragging()
+
+    // Removing on_drag while keeping Action.Press (button_box) clears drag and grip (no stray Click on Up) and restores on_click on the next gesture.
+    let wc = ui.Scene.open<Msg>(32u64, 200.0, 100.0)
+    wc.prefer(.Instant)
+    let st_c = (true, 0u64, 0u64)
+    let _ = wc.step_with(st_c, mut sh, text, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    })
+    wc.input_with(mut st_c, .Down { x: 10.0, y: 10.0 }, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    }, |mut s: (bool, u64, u64), move m: Msg, move cmds: ui.Cmds<Msg>| {
+        if m is .Drag { tag: _, ev: _ } { s.1 += 1u64; s.0 = false }
+        cmds
+    })
+    assert !wc.is_dragging() && st_c.1 == 1u64
+    // Completing the already-dragged gesture with Up must NOT fire a stray Click.
+    wc.input_with(mut st_c, .Up { x: 10.0, y: 10.0 }, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    }, |mut s: (bool, u64, u64), move m: Msg, move cmds: ui.Cmds<Msg>| {
+        if m is .Click { s.2 += 1u64 }
+        cmds
+    })
+    assert st_c.2 == 0u64
+    let _ = wc.step_with(st_c, mut sh, text, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    })
+    wc.input_with(mut st_c, .Down { x: 10.0, y: 10.0 }, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    }, |mut _s: (bool, u64, u64), move _m: Msg, move cmds: ui.Cmds<Msg>| cmds)
+    wc.input_with(mut st_c, .Up { x: 10.0, y: 10.0 }, |s: (bool, u64, u64), mut v: ui.View<Msg>| {
+        v.button_box("b", "B", .Fixed(80.0), .Fixed(40.0), ui.StyleId.none(), .Click)
+        if s.0 { v.on_drag(|ev| .Some(.Drag { tag: 1u8, ev })) }
+    }, |mut s: (bool, u64, u64), move m: Msg, move cmds: ui.Cmds<Msg>| {
+        if m is .Click { s.2 += 1u64 }
+        cmds
+    })
+    assert !wc.is_dragging() && st_c.2 == 1u64
+
+    // Non-adjacent duplicate on_drag does not push a duplicate draggable Mark.
+    let vd = ui.View.new<Msg>(8u64, 100.0, 100.0)
+    vd.rect("r", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) })
+    vd.on_drag(|_ev| .None)
+    vd.describe(0u8, "x")
+    vd.on_drag(|_ev| .None)
+    let drag_marks: u64 = 0u64
+    for mk in vd.decl.marks { if mk.draggable { drag_marks += 1u64 } }
+    assert drag_marks == 1u64
+    vd.finish_build()
+
+    // Copy struct sizes stay <= 64 B.
+    assert std.mem.size_of<ui.DragEvent>() <= 64u64
+    assert std.mem.size_of<ui.engine.DragRequest>() <= 64u64
+    assert std.mem.size_of<ui.engine.DragGrip>() <= 64u64
+    assert std.mem.size_of<ui.engine.DisplayedRect>() <= 64u64
+
+    // Syncing a route-less frame after a routed frame clears m.ids; is_member_draggable must not trap.
+    let we = ui.Scene.open<Msg>(16u64, 100.0, 100.0)
+    we.prefer(.Instant)
+    let _ = we.step_with(true, mut sh, text, |has_btn: bool, mut v: ui.View<Msg>| {
+        if has_btn {
+            v.rect("d", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) })
+            v.on_drag(|_ev| .None)
+        } else {
+            v.text("plain", "ok", ui.StyleId.none())
+        }
+    })
+    let d_owner = we.members.live[0u64].owner
+    we.invalidate()
+    let _ = we.step_with(false, mut sh, text, |has_btn: bool, mut v: ui.View<Msg>| {
+        if has_btn {
+            v.rect("d", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) })
+            v.on_drag(|_ev| .None)
+        } else {
+            v.text("plain", "ok", ui.StyleId.none())
+        }
+    })
+    assert we.members.ids.len() == 0u64 && !ui.engine.is_member_draggable(we.members, d_owner)
+}

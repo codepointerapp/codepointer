@@ -1,0 +1,2070 @@
+/// Budget and run-expansion tests for `HostText`, UTF-8 helpers, wrapping, and run geometry.
+namespace ui.engine
+
+/// Generation 0 and low word 42 (zero-based slot 41, above `UI_MAX_WINDOWS`) fail the desktop
+/// `ui_host_table_decode` validity checks (Linux without wgpu uses stubs; iOS and Android use
+/// separate lookups), while still taking `handle != 0` paths through `HostTextProbe.Live` and
+/// `ui.WindowHost`.
+priv const UNREGISTERED_HOST_HANDLE: u64 = 42
+priv const SAMPLE_FONTSET_REV: u64 = 7
+
+priv const PROBE_HANDLE_VALID: u64 = 1
+priv const PROBE_HANDLE_ALT: u64 = 2
+priv const PROBE_HANDLE_INVALID_METRICS: u64 = 3
+priv const PROBE_HANDLE_NEGATIVE: u64 = 4
+priv const PROBE_HANDLE_NAN: u64 = 5
+priv const PROBE_HANDLE_INF: u64 = 6
+priv const PROBE_HANDLE_NEG_INF: u64 = 7
+priv const PROBE_HANDLE_UNIT: u64 = 8
+priv const PROBE_HANDLE_ZERO_CAP: u64 = 9
+
+priv const FAILING_PROBE_HANDLES: [u64; 5] = [
+    PROBE_HANDLE_INVALID_METRICS,
+    PROBE_HANDLE_NEGATIVE,
+    PROBE_HANDLE_NAN,
+    PROBE_HANDLE_INF,
+    PROBE_HANDLE_NEG_INF,
+]
+
+priv const BODY_SIZE_PT: f32 = 13.0
+priv const DEFAULT_FALLBACK_ADVANCE: f32 = 7.8
+priv const PROBE_CHAR_WIDTH: f32 = 10.0
+priv const PROBE_SPACE_WIDTH: f32 = 5.0
+priv const PROBE_ALT_WIDTH: f32 = 20.0
+priv const PROBE_FALLBACK_ADVANCE: f32 = 8.0
+
+priv const NEGATIVE_ZERO: f32 = std.f32.from_bits(std.f32.SIGN)
+priv const NAN_OR_NON_POSITIVE: [f32; 3] = [std.f32.NAN, 0.0, -1.0]
+priv const NON_FINITE_OR_NON_POSITIVE: [f32; 6] = [
+    std.f32.NAN,
+    std.f32.INFINITY,
+    std.f32.NEG_INFINITY,
+    NEGATIVE_ZERO,
+    0.0,
+    -1.0,
+]
+
+priv const PROBE_METRICS: ui.FontMetrics = ui.FontMetrics {
+    ascent: 12.5,
+    descent: 3.5,
+    leading: 2.0,
+    cap_height: 9.0,
+}
+
+priv const HOST_SAMPLE_BYTES: [u8; 11] = b"hello world"
+priv const HOST_SAMPLE_WORD_LEN: u32 = 5
+
+priv const LONG_ASCII_EXTRA: u64 = 10
+/// 1 base byte plus 2050 two-byte U+0301 marks yields a 4101-byte cluster above
+/// `MAX_TEXT_PROBE_BYTES` (4096), placing a continuation byte at index 4096.
+priv const HUGE_CLUSTER_MARKS: u64 = 2050
+/// 1 base byte plus 20 two-byte U+0301 marks yields a 41-byte cluster above `MIN_CHUNK_EST_BYTES`
+/// (32) so the first exponential-probe candidate snaps back to `lo_fit`.
+priv const WIDE_CLUSTER_MARKS: u64 = 20
+
+priv const INITIAL_RUN_RECTS: [ui.Rect; 3] = [
+    ui.Rect { x: 2.0, y: 4.0, w: 10.0, h: 20.0 },
+    ui.Rect { x: 6.0, y: 8.0, w: 12.0, h: 16.0 },
+    ui.Rect { x: -4.0, y: 2.0, w: 8.0, h: 10.0 },
+]
+
+/// Stateless `HostTextProbe` keyed by `handle` so valid, alternate, unit, and failing host replies
+/// run predictably without heap state.
+priv layer HostTextProbe.Scripted: HostTextProbe {
+    fn measure(handle: u64, text: [u8], _size_pt: f32, _face: u32) -> f32 {
+        if handle == PROBE_HANDLE_VALID || handle == PROBE_HANDLE_ZERO_CAP {
+            let total: f32 = 0.0
+            for byte in text {
+                total += if byte == ' ' { PROBE_SPACE_WIDTH } else { PROBE_CHAR_WIDTH }
+            }
+            total
+        } else if handle == PROBE_HANDLE_ALT {
+            text.len().to_f32() * PROBE_ALT_WIDTH
+        } else if handle == PROBE_HANDLE_UNIT {
+            text.len().to_f32()
+        } else if handle == PROBE_HANDLE_INVALID_METRICS {
+            0.0
+        } else if handle == PROBE_HANDLE_NEGATIVE {
+            -5.0
+        } else if handle == PROBE_HANDLE_NAN {
+            std.f32.NAN
+        } else if handle == PROBE_HANDLE_INF {
+            std.f32.INFINITY
+        } else {
+            std.f32.NEG_INFINITY
+        }
+    }
+
+    fn metrics(handle: u64, _size_pt: f32, face: u8) -> Option<ui.FontMetrics> {
+        if handle == PROBE_HANDLE_VALID {
+            .Some(ui.FontMetrics { ascent: PROBE_METRICS.ascent + face.to_f32(), ..PROBE_METRICS })
+        } else if handle == PROBE_HANDLE_ZERO_CAP {
+            .Some(ui.FontMetrics { cap_height: 0.0, ..PROBE_METRICS })
+        } else if handle == PROBE_HANDLE_INVALID_METRICS {
+            .Some(ui.FontMetrics { ascent: 0.0, ..PROBE_METRICS })
+        } else {
+            .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SpaceCursorInput {
+    priv line_lo: u64 = 0,
+    priv line_hi: u64 = 0,
+    priv spaces: u64,
+    priv cur_w: f32 = 0.0,
+    priv space_w: f32 = PROBE_SPACE_WIDTH,
+    priv lim: f32,
+}
+
+@derive(Copy)
+priv struct ExpectedWrapLine {
+    priv lo: u64,
+    priv hi: u64,
+    priv width: f32,
+}
+
+priv fn build_combining_cluster(mark_count: u64, suffix: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(1 + mark_count * 2 + suffix.len())
+    out.push('a')
+    for _ in 0..mark_count {
+        out.push(0xCC)
+        out.push(0x81)
+    }
+    out.push_bytes(suffix)
+    out
+}
+
+priv fn new_measure_context(handle: u64, size_pt: f32, scale: f32) -> MeasureCtx {
+    MeasureCtx {
+        t: HostText { handle, fallback_adv: PROBE_FALLBACK_ADVANCE },
+        size_pt,
+        sc: scale,
+        face: 0,
+    }
+}
+
+priv fn new_space_cursor(input: SpaceCursorInput) -> WrapCursor {
+    let end = input.line_hi + input.spaces
+    WrapCursor {
+        hi: end,
+        pos: end,
+        line_lo: input.line_lo,
+        line_hi: input.line_hi,
+        cur_w: input.cur_w,
+        spaces: input.spaces,
+        word_lo: end,
+        word_hi: end,
+        word_w: 0.0,
+        space_w: input.space_w,
+        lim: input.lim,
+        has_word: false,
+        breaking_word: false,
+        flushing_tail: false,
+        at_newline: false,
+        done: false,
+    }
+}
+
+priv const INDEXED_BANDED: u8 = RUN_CLIP_INDEX | RUN_BANDED
+
+priv fn body_run(
+    rect: ui.Rect, clip: ui.Rect, span: (u32, u32), align: u8 = INDEXED_BANDED,
+) -> TextRun {
+    text_run(rect, clip, span.0, span.1, BODY_SIZE_PT, ui.FACE_REGULAR, align, 0, 0, 0, 255)
+}
+
+priv fn slot_clip(scale_x: f32, scale_y: f32, pitch: f32 = 0.0) -> ui.Rect {
+    ui.Rect.new(std.f32.from_bits(0), pitch, scale_x, scale_y)
+}
+
+priv fn new_sample_run(rect: ui.Rect, align: u8, clip: [f32; 4]) -> TextRun {
+    body_run(rect, ui.Rect.new(clip[0], clip[1], clip[2], clip[3]), (0, 1), align)
+}
+
+priv fn assert_decoded_scalar(actual: (u32, u64), scalar: u32, length: u64) {
+    assert actual.0 == scalar
+    assert actual.1 == length
+}
+
+priv fn assert_resolved_fallback(resolved: TxaMetrics, scale: f32) {
+    assert !resolved.host
+    assert resolved.m == ui.FontMetrics.fallback(scale)
+}
+
+priv fn assert_checked_width(actual: (f32, bool), width: f32) {
+    assert actual.0 == width
+    assert actual.1
+}
+
+priv fn assert_checked_fallback(actual: (f32, bool), width: f32) {
+    assert actual.0 == width
+    assert !actual.1
+}
+
+priv fn assert_cache_slot(cache: SpanCache, slot: u64, lo: u64, len: u64, width: f32) {
+    assert cache.lo[slot] == lo
+    assert cache.len[slot] == len
+    assert cache.width[slot] == width
+}
+
+priv fn assert_fit_prefix(actual: (u64, f32, bool), end: u64, width: f32) {
+    assert actual.0 == end
+    assert actual.1 == width
+    assert !actual.2
+}
+
+priv fn assert_fit_prefix_capped(actual: (u64, f32, bool), end: u64, width: f32) {
+    assert actual.0 == end
+    assert actual.1 == width
+    assert actual.2
+}
+
+priv fn assert_fit_word(actual: (u64, f32), end: u64, width: f32) {
+    assert actual.0 == end
+    assert actual.1 == width
+}
+
+priv fn assert_space_break_some(actual: Option<(u64, u64, f32)>, lo: u64, hi: u64, width: f32) {
+    let .Some(line) = actual else { assert false; return }
+    assert line.0 == lo
+    assert line.1 == hi
+    assert line.2 == width
+}
+
+priv fn assert_space_cursor_state(
+    cursor: WrapCursor,
+    line_lo: u64,
+    line_hi: u64,
+    cur_w: f32,
+    spaces: u64,
+) {
+    assert cursor.line_lo == line_lo
+    assert cursor.line_hi == line_hi
+    assert cursor.cur_w == cur_w
+    assert cursor.spaces == spaces
+}
+
+priv fn assert_wrapped_lines(
+    context: MeasureCtx,
+    bytes: [u8],
+    lo: u64,
+    hi: u64,
+    lim: f32,
+    expected: [ExpectedWrapLine],
+) needs { HostTextProbe } {
+    // Scope a fresh cache to each slice so cached offsets never index a different buffer.
+    let cache = span_cache_new()
+    let cursor = wrap_cursor_new(context, bytes, lo, hi, lim, mut cache)
+    let index: u64 = 0
+    while wrap_cursor_next(mut cursor, context, bytes, mut cache) is .Some(line) {
+        assert index < expected.len()
+        let want = expected[index]
+        assert line.0 == want.lo
+        assert line.1 == want.hi
+        assert line.2 == want.width
+        index += 1
+    }
+    assert index == expected.len()
+}
+
+priv fn assert_scale_pair(actual: (f32, f32), scale_x: f32, scale_y: f32) {
+    assert actual.0 == scale_x
+    assert actual.1 == scale_y
+}
+
+priv fn assert_run_rects(runs: [TextRun], expected: [ui.Rect]) {
+    assert runs.len() == expected.len()
+    for index in 0..expected.len() {
+        let lanes = std.simd.f32x4.to_array(runs[index].rect)
+        let want = expected[index]
+        assert lanes[0] == want.x
+        assert lanes[1] == want.y
+        assert lanes[2] == want.w
+        assert lanes[3] == want.h
+    }
+}
+
+priv fn assert_no_clip_bounds(actual: RunClipBounds) {
+    assert !actual.has_clip
+    assert actual.x0 == 0.0
+    assert actual.y0 == 0.0
+    assert actual.x1 == 0.0
+    assert actual.y1 == 0.0
+}
+
+priv fn assert_clip_invalid(actual: RunClipBounds) {
+    assert !actual.valid
+    assert_no_clip_bounds(actual)
+}
+
+priv fn assert_clip_unclipped(actual: RunClipBounds) {
+    assert actual.valid
+    assert_no_clip_bounds(actual)
+}
+
+priv fn assert_clip_bounds(actual: RunClipBounds, x0: f32, y0: f32, x1: f32, y1: f32) {
+    assert actual.valid
+    assert actual.has_clip
+    assert actual.x0 == x0
+    assert actual.y0 == y0
+    assert actual.x1 == x1
+    assert actual.y1 == y1
+}
+
+priv fn assert_keeps_tail(
+    host: HostText, runs: [TextRun], clips: [ClipRect], max_run_dp: f32 = 400.0,
+) needs { HostTextProbe, std.test.Asserts } {
+    let out: Vec<TextRun> = []
+    let frame_bytes: Vec<u8> = []
+    assert expand_frame_runs_with(
+        host, runs, b"abcdef", clips, max_run_dp, 1, false, mut out, mut frame_bytes,
+    )
+    assert out.len() == 1
+    assert out[0].byte_off == 5
+    assert out[0].byte_len == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_host_text_metrics_zero_alloc() {
+    let headless = HostText.headless()
+    assert headless == HostText {
+        handle: 0,
+        path_breaks: false,
+        fallback_adv: DEFAULT_FALLBACK_ADVANCE,
+        fontset_rev: 0,
+    }
+
+    let valid_slots = [
+        PROBE_METRICS.ascent,
+        PROBE_METRICS.descent,
+        PROBE_METRICS.leading,
+        PROBE_METRICS.cap_height,
+    ]
+    let extra_slots = [
+        PROBE_METRICS.ascent,
+        PROBE_METRICS.descent,
+        PROBE_METRICS.leading,
+        PROBE_METRICS.cap_height,
+        99.0,
+    ]
+    let short_slots = [PROBE_METRICS.ascent, PROBE_METRICS.descent, PROBE_METRICS.leading]
+    let tight_metrics = ui.FontMetrics { ascent: 10.0, descent: 0.0, leading: 0.0, cap_height: 0.0 }
+    assert txa_host_reply(ui.FONT_METRICS_LEN, valid_slots) == .Some(PROBE_METRICS)
+    assert txa_host_reply(ui.FONT_METRICS_LEN, extra_slots) == .Some(PROBE_METRICS)
+    assert txa_host_reply(ui.FONT_METRICS_LEN, [tight_metrics.ascent, 0.0, 0.0, 0.0])
+        == .Some(tight_metrics)
+    assert txa_host_reply(ui.FONT_METRICS_LEN, []) is .None
+    assert txa_host_reply(ui.FONT_METRICS_LEN, short_slots) is .None
+
+    let fallback_one_half = ui.FontMetrics.fallback(1.5)
+    assert txa_metrics_from_host(ui.FONT_METRICS_LEN, valid_slots, 1.5) == PROBE_METRICS
+    assert txa_metrics_from_host(ui.FONT_METRICS_LEN, short_slots, 1.5) == fallback_one_half
+    assert txa_metrics_from_host(0, valid_slots, -2.0) == ui.FontMetrics.fallback(0.0)
+
+    for bad_count in [ui.FONT_METRICS_LEN - 1, 0, ui.FONT_METRICS_LEN + 1] {
+        assert txa_host_reply(bad_count, valid_slots) is .None
+        assert txa_metrics_from_host(bad_count, valid_slots, 1.5) == fallback_one_half
+    }
+
+    let bad_slots = [
+        [std.f32.NAN, 3.0, 0.0, 9.0],
+        [12.0, std.f32.NEG_INFINITY, 0.0, 9.0],
+        [12.0, 3.0, std.f32.NAN, 9.0],
+        [12.0, 3.0, 0.0, std.f32.INFINITY],
+        [0.0, 3.0, 0.0, 9.0],
+        [-1.0, 3.0, 0.0, 9.0],
+        [12.0, -0.5, 0.0, 9.0],
+        [12.0, 3.0, -0.25, 9.0],
+        [12.0, 3.0, 0.0, -1.0],
+    ]
+    for candidate in bad_slots {
+        assert txa_host_reply(ui.FONT_METRICS_LEN, candidate) is .None
+        assert txa_metrics_from_host(ui.FONT_METRICS_LEN, candidate, 1.5) == fallback_one_half
+    }
+
+    let valid_host = HostText { handle: PROBE_HANDLE_VALID }
+    let alt_host = HostText { handle: PROBE_HANDLE_ALT }
+    let invalid_host = HostText { handle: PROBE_HANDLE_INVALID_METRICS }
+    let bold_metrics = ui.FontMetrics {
+        ascent: PROBE_METRICS.ascent + ui.FACE_BOLD.to_f32(),
+        ..PROBE_METRICS
+    }
+
+    provide { HostTextProbe.Scripted } {
+        assert txa_fetch_metrics_probe(0, BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+        for bad_size in NON_FINITE_OR_NON_POSITIVE {
+            assert txa_fetch_metrics_probe(PROBE_HANDLE_VALID, bad_size, ui.FACE_REGULAR) is .None
+        }
+        assert txa_fetch_metrics_probe(PROBE_HANDLE_VALID, BODY_SIZE_PT, ui.FACE_REGULAR)
+            == .Some(PROBE_METRICS)
+        assert txa_fetch_metrics_probe(
+            PROBE_HANDLE_INVALID_METRICS, BODY_SIZE_PT, ui.FACE_REGULAR,
+        ) is .None
+        assert txa_fetch_metrics_probe(PROBE_HANDLE_ALT, BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+
+        let resolved_host = txa_resolve_pt_probe(valid_host, BODY_SIZE_PT, 1.0, ui.FACE_REGULAR)
+        assert resolved_host.host
+        assert resolved_host.m == PROBE_METRICS
+        assert_resolved_fallback(
+            txa_resolve_pt_probe(headless, BODY_SIZE_PT, 2.0, ui.FACE_REGULAR),
+            2.0,
+        )
+        assert_resolved_fallback(txa_resolve_pt_probe(valid_host, 0.0, 2.0, ui.FACE_REGULAR), 2.0)
+        assert_resolved_fallback(
+            txa_resolve_pt_probe(alt_host, BODY_SIZE_PT, 2.0, ui.FACE_REGULAR),
+            2.0,
+        )
+        assert_resolved_fallback(
+            txa_resolve_pt_probe(invalid_host, BODY_SIZE_PT, 2.0, ui.FACE_REGULAR),
+            2.0,
+        )
+
+        let bold_2x = ui.Font.sized(26.0, ui.FACE_BOLD)
+        let resolved_bold = txa_resolve_probe(valid_host, bold_2x)
+        assert resolved_bold.host
+        assert resolved_bold.m == bold_metrics
+        assert_resolved_fallback(txa_resolve_probe(headless, bold_2x), 2.0)
+        assert_resolved_fallback(txa_resolve_probe(valid_host, ui.Font { scale: 0.0 }), 0.0)
+        assert_resolved_fallback(txa_resolve_probe(alt_host, ui.Font.body()), 1.0)
+
+        assert txa_fallback_line_h(0.0) == 0.0
+        assert txa_fallback_line_h(1.5) == 24.0
+
+        // Carry distinct metrics when `host` is false so the fallback branch is observable.
+        let resolved_fallback = TxaMetrics { m: PROBE_METRICS, host: false }
+        assert txa_line_h(resolved_host, 1.5) == 18.0
+        assert txa_line_h(resolved_fallback, 1.5) == 24.0
+
+        let fallback_single = GlyphMetrics { w: 10.0, h: 24.0, base: 18.0, cap: 13.5 }
+        assert txa_fallback_ink(1.5, 10.0, 0) == fallback_single
+        assert txa_fallback_ink(1.5, 10.0, 1) == fallback_single
+        assert txa_fallback_ink(1.5, 10.0, 3)
+            == GlyphMetrics { w: 10.0, h: 72.0, base: 18.0, cap: 13.5 }
+
+        let host_single = GlyphMetrics { w: 10.0, h: 18.0, base: 13.5, cap: 9.0 }
+        assert txa_ink(resolved_host, 1.5, 10.0, 0) == host_single
+        assert txa_ink(resolved_host, 1.5, 10.0, 1) == host_single
+        assert txa_ink(resolved_host, 1.5, 10.0, 3)
+            == GlyphMetrics { w: 10.0, h: 54.0, base: 13.5, cap: 9.0 }
+        assert txa_ink(resolved_fallback, 1.5, 10.0, 0) == fallback_single
+        assert txa_ink(resolved_fallback, 1.5, 10.0, 2)
+            == GlyphMetrics { w: 10.0, h: 48.0, base: 18.0, cap: 13.5 }
+    }
+
+    assert_decoded_scalar(txa_decode(b"", 0, 0), 0xFFFD, 0)
+    assert_decoded_scalar(txa_decode(b"ab", 2, 2), 0xFFFD, 0)
+    assert_decoded_scalar(txa_decode(b"ab", 3, 2), 0xFFFD, 0)
+
+    assert_decoded_scalar(txa_decode(b"\x00", 0, 1), 0x00, 1)
+    assert_decoded_scalar(txa_decode(b"A", 0, 1), 0x41, 1)
+    assert_decoded_scalar(txa_decode(b"\x7F", 0, 1), 0x7F, 1)
+
+    // Continuation bytes, overlong 2-byte leads (0xC0..=0xC1), and leads above 0xF4.
+    for bad_lead in [b"\x80", b"\xBF", b"\xC0", b"\xC1", b"\xF5", b"\xFF"] {
+        assert_decoded_scalar(txa_decode(bad_lead, 0, 1), 0xFFFD, 1)
+    }
+
+    assert_decoded_scalar(txa_decode(b"\xC3\xA9", 0, 1), 0xFFFD, 1)
+    assert_decoded_scalar(txa_decode(b"\xE2\x82\xAC", 0, 2), 0xFFFD, 1)
+    assert_decoded_scalar(txa_decode(b"\xF0\x9F\x9A\x80", 0, 3), 0xFFFD, 1)
+
+    for bad_two in [b"\xC3\x28", b"\xC3\xC0"] {
+        assert_decoded_scalar(txa_decode(bad_two, 0, 2), 0xFFFD, 1)
+    }
+    assert_decoded_scalar(txa_decode(b"\xC2\x80", 0, 2), 0x0080, 2)
+    assert_decoded_scalar(txa_decode(b"\xC3\xA9", 0, 2), 0x00E9, 2)
+    assert_decoded_scalar(txa_decode(b"\xDF\xBF", 0, 2), 0x07FF, 2)
+
+    // Bad third byte, overlong 3-byte scalars (< 0x0800), and UTF-16 surrogate endpoints.
+    for bad_three in [
+        b"\xE2\x82\x28",
+        b"\xE0\x80\x80",
+        b"\xE0\x9F\xBF",
+        b"\xED\xA0\x80",
+        b"\xED\xBF\xBF",
+    ] {
+        assert_decoded_scalar(txa_decode(bad_three, 0, 3), 0xFFFD, 1)
+    }
+    assert_decoded_scalar(txa_decode(b"\xE0\xA0\x80", 0, 3), 0x0800, 3)
+    assert_decoded_scalar(txa_decode(b"\xED\x9F\xBF", 0, 3), 0xD7FF, 3)
+    assert_decoded_scalar(txa_decode(b"\xEE\x80\x80", 0, 3), 0xE000, 3)
+    assert_decoded_scalar(txa_decode(b"\xEF\xBF\xBF", 0, 3), 0xFFFF, 3)
+    assert_decoded_scalar(txa_decode(b"x\xE2\x82\xAC", 1, 4), 0x20AC, 3)
+
+    // Bad fourth byte, overlong 4-byte scalars (< 0x10000), and first value above U+10FFFF.
+    for bad_four in [
+        b"\xF0\x9F\x9A\x28",
+        b"\xF0\x80\x80\x80",
+        b"\xF0\x8F\xBF\xBF",
+        b"\xF4\x90\x80\x80",
+    ] {
+        assert_decoded_scalar(txa_decode(bad_four, 0, 4), 0xFFFD, 1)
+    }
+    assert_decoded_scalar(txa_decode(b"\xF0\x90\x80\x80", 0, 4), 0x10000, 4)
+    assert_decoded_scalar(txa_decode(b"\xF4\x8F\xBF\xBF", 0, 4), 0x10FFFF, 4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_span_cache_and_measure_zero_alloc(long_span: [u8]) {
+    let cache = span_cache_new()
+    for index in 0..cache.lo.len() {
+        assert_cache_slot(cache, index, 0, 0, 0.0)
+    }
+
+    let fnv_basis: u64 = 0xCBF2_9CE4_8422_2325
+    assert host_span_hash(b"ab", 0, 0) == fnv_basis
+    assert host_span_hash(b"ab", 2, 1) == fnv_basis
+    assert host_span_hash(b"a", 0, 1) == 0xAF63_DC4C_8601_EC8C
+    let ab_hash = host_span_hash(b"ab", 0, 2)
+    assert ab_hash == 0x089C_4407_B545_986A
+    assert host_span_hash(b"xxab", 2, 4) == ab_hash
+    assert host_span_hash(b"ba", 0, 2) != ab_hash
+
+    let eq_bytes = b"ab_ab_ac_xb"
+    assert host_bytes_eq(eq_bytes, 0, 0, 2)
+    assert host_bytes_eq(eq_bytes, 0, 6, 0)
+    assert host_bytes_eq(eq_bytes, 0, 3, 2)
+    assert !host_bytes_eq(eq_bytes, 0, 9, 2)
+    assert !host_bytes_eq(eq_bytes, 0, 6, 2)
+
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"") == 0.0
+    for bad_scale in NON_FINITE_OR_NON_POSITIVE {
+        assert host_fallback_width(PROBE_FALLBACK_ADVANCE, bad_scale, b"abc") == 0.0
+    }
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.5, b"abc") == 36.0
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"a\xC3\xA9\xE2\x82\xAC") == 24.0
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"\x80\x80") == 0.0
+    assert host_fallback_width(-5.0, 1.0, b"ab") == 0.0
+    assert host_fallback_width(std.f32.NAN, 1.0, b"ab") == 0.0
+
+    // Magnitudes 256 (linear boundary, 256/4096 em) and 384 (3x slope, 640/4096 em) are exact f32.
+    let fine_magnitude: u32 = 256
+    let coarse_magnitude: u32 = 384
+    let sign_bit: u32 = 0x4_0000
+    let fine_key = fine_magnitude << 8
+    let coarse_key = coarse_magnitude << 8
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"ab", fine_key) == 17.625
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"ab", fine_key | 0x2_00FF) == 17.625
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 2.0, b"ab", coarse_key) == 40.125
+    assert host_fallback_width(PROBE_FALLBACK_ADVANCE, 1.0, b"ab", fine_key | sign_bit) == 14.375
+    assert host_fallback_width(1.0, 1.0, b"ab", coarse_key | sign_bit) == 0.0
+
+    let valid_ctx = new_measure_context(PROBE_HANDLE_VALID, BODY_SIZE_PT, 1.0)
+    let alt_ctx = new_measure_context(PROBE_HANDLE_ALT, BODY_SIZE_PT, 1.0)
+    let nan_ctx = new_measure_context(PROBE_HANDLE_NAN, BODY_SIZE_PT, 1.0)
+    let headless_ctx = new_measure_context(0, BODY_SIZE_PT, 1.0)
+    let tracked_headless = MeasureCtx { face: fine_key, ..headless_ctx }
+
+    assert host_single_cluster_fallback(new_measure_context(0, 19.5, 1.5)) == 12.0
+    assert host_single_cluster_fallback(new_measure_context(0, BODY_SIZE_PT, 0.0)) == 0.0
+    for bad_advance in [std.f32.NAN, -4.0] {
+        let bad_ctx = MeasureCtx {
+            t: HostText { fallback_adv: bad_advance },
+            size_pt: 26.0,
+            sc: 2.0,
+            face: 0,
+        }
+        assert host_single_cluster_fallback(bad_ctx) == 0.0
+    }
+
+    provide { HostTextProbe.Scripted } {
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 6, 2), 0.0)
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 6, 9), 0.0)
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 3, 1), 0.0)
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 2, 2), 0.0)
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 2, 99), 20.0)
+        assert_checked_width(host_measure_span_checked(valid_ctx, b"abcd", 0, 4), 40.0)
+        for bad_scale in NAN_OR_NON_POSITIVE {
+            let scaled_ctx = MeasureCtx { sc: bad_scale, ..valid_ctx }
+            assert_checked_width(host_measure_span_checked(scaled_ctx, b"ab", 0, 2), 0.0)
+            assert host_measure_cached(scaled_ctx, b"ab", 0, 2, mut cache) == 0.0
+        }
+        assert_checked_width(host_measure_span_checked(headless_ctx, b"ab", 0, 2), 16.0)
+        assert_checked_width(host_measure_span_checked(tracked_headless, b"ab", 0, 2), 17.625)
+        for bad_pt in NAN_OR_NON_POSITIVE {
+            let pt_ctx = MeasureCtx { size_pt: bad_pt, ..valid_ctx }
+            assert_checked_width(host_measure_span_checked(pt_ctx, b"ab", 0, 2), 16.0)
+        }
+        for failing_handle in FAILING_PROBE_HANDLES {
+            let fail_ctx = new_measure_context(failing_handle, BODY_SIZE_PT, 1.0)
+            assert_checked_fallback(host_measure_span_checked(fail_ctx, b"ab", 0, 2), 16.0)
+        }
+
+        assert host_measure_cached(valid_ctx, b"ab", 1, 1, mut cache) == 0.0
+        assert host_measure_cached(valid_ctx, b"ab", 2, 1, mut cache) == 0.0
+
+        // Out-of-bounds `hi` bypasses the cache even when `hi - lo <= SPAN_CACHE_MAX_LEN`.
+        assert host_measure_cached(valid_ctx, b"ab", 1, 5, mut cache) == 10.0
+        assert host_measure_cached(alt_ctx, b"ab", 1, 5, mut cache) == 20.0
+
+        // "ab", "ar", and "abd" collide in FNV-1a slot 10; "xa" lands in slot 2.
+        let sample = b"ab_ab_ar_abd_xa"
+        let shared_slot = host_span_hash(sample, 0, 2) & SPAN_CACHE_MASK
+        let other_slot = host_span_hash(sample, 13, 15) & SPAN_CACHE_MASK
+        assert (host_span_hash(sample, 6, 8) & SPAN_CACHE_MASK) == shared_slot
+        assert (host_span_hash(sample, 9, 12) & SPAN_CACHE_MASK) == shared_slot
+        assert other_slot != shared_slot
+
+        assert host_measure_cached(valid_ctx, sample, 0, 2, mut cache) == 20.0
+        assert_cache_slot(cache, shared_slot, 0, 2, 20.0)
+
+        // Switching to `alt_ctx` proves both same-offset and equal-byte lookups hit the cache.
+        assert host_measure_cached(alt_ctx, sample, 0, 2, mut cache) == 20.0
+        assert host_measure_cached(alt_ctx, sample, 3, 5, mut cache) == 20.0
+
+        // Same-slot, same-length, distinct-byte collision misses and replaces the entry.
+        assert host_measure_cached(alt_ctx, sample, 6, 8, mut cache) == 40.0
+        assert_cache_slot(cache, shared_slot, 6, 2, 40.0)
+
+        // Same-slot, distinct-length collision misses and replaces the entry.
+        assert host_measure_cached(valid_ctx, sample, 9, 12, mut cache) == 30.0
+        assert_cache_slot(cache, shared_slot, 9, 3, 30.0)
+
+        // Uncacheable fallback replies neither fill an empty slot nor overwrite an occupied one.
+        assert host_measure_cached(nan_ctx, sample, 13, 15, mut cache) == 16.0
+        assert cache.len[other_slot] == 0
+        assert host_measure_cached(nan_ctx, sample, 0, 2, mut cache) == 16.0
+        assert_cache_slot(cache, shared_slot, 9, 3, 30.0)
+
+        // Headless fallback widths are cacheable, unlike failed live-host replies.
+        let headless_cache = span_cache_new()
+        assert host_measure_cached(headless_ctx, sample, 0, 2, mut headless_cache) == 16.0
+        assert_cache_slot(headless_cache, shared_slot, 0, 2, 16.0)
+
+        let long_cache = span_cache_new()
+        let over_len = long_span.len()
+        let exact_slot = host_span_hash(long_span, 0, SPAN_CACHE_MAX_LEN) & SPAN_CACHE_MASK
+        let over_slot = host_span_hash(long_span, 0, over_len) & SPAN_CACHE_MASK
+        assert exact_slot != over_slot
+        let exact_width = SPAN_CACHE_MAX_LEN.to_f32() * PROBE_CHAR_WIDTH
+        assert host_measure_cached(valid_ctx, long_span, 0, SPAN_CACHE_MAX_LEN, mut long_cache)
+            == exact_width
+        assert long_cache.len[exact_slot] == SPAN_CACHE_MAX_LEN
+        assert host_measure_cached(alt_ctx, long_span, 0, SPAN_CACHE_MAX_LEN, mut long_cache)
+            == exact_width
+        assert host_measure_cached(valid_ctx, long_span, 0, over_len, mut long_cache)
+            == over_len.to_f32() * PROBE_CHAR_WIDTH
+        assert long_cache.len[over_slot] == 0
+        assert host_measure_cached(alt_ctx, long_span, 0, over_len, mut long_cache)
+            == over_len.to_f32() * PROBE_ALT_WIDTH
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_bounded_probe_and_fit_zero_alloc(
+    long_ascii: [u8],
+    split_cluster: [u8],
+    huge_cluster: [u8],
+    all_continuations: [u8],
+    wide_clusters: [u8],
+) {
+    let four_byte = b"x\xF0\x9F\x9A\x80z"
+    assert snap_utf8_scalar_down(four_byte, 2, 0) == 0
+    assert snap_utf8_scalar_down(four_byte, 2, 2) == 2
+    assert snap_utf8_scalar_down(four_byte, 0, 1) == 1
+    assert snap_utf8_scalar_down(four_byte, 0, 2) == 1
+    assert snap_utf8_scalar_down(four_byte, 0, 3) == 1
+    assert snap_utf8_scalar_down(four_byte, 0, 4) == 1
+    assert snap_utf8_scalar_down(four_byte, 0, 5) == 5
+    assert snap_utf8_scalar_down(b"\x80\x80\x80\x80", 1, 3) == 1
+
+    let long_len = long_ascii.len()
+    let long_width = long_len.to_f32()
+    let cap_width = MAX_TEXT_PROBE_BYTES.to_f32()
+    let huge_len = huge_cluster.len()
+    let huge_end = 1 + HUGE_CLUSTER_MARKS * 2
+    let huge_prefix_width = (MAX_TEXT_PROBE_BYTES - 1).to_f32()
+
+    assert snap_probe_end(long_ascii, 5, 5) == 5
+    assert snap_probe_end(long_ascii, 5, 3) == 5
+    assert snap_probe_end(long_ascii, 0, 10) == 10
+    assert snap_probe_end(long_ascii, 0, MAX_TEXT_PROBE_BYTES) == MAX_TEXT_PROBE_BYTES
+    assert snap_probe_end(long_ascii, 0, long_len) == MAX_TEXT_PROBE_BYTES
+    assert snap_probe_end(split_cluster, 0, split_cluster.len()) == MAX_TEXT_PROBE_BYTES - 1
+    assert snap_probe_end(huge_cluster, 0, huge_len) == huge_end
+
+    let unit_ctx = new_measure_context(PROBE_HANDLE_UNIT, BODY_SIZE_PT, 1.0)
+    let headless_ctx = new_measure_context(0, BODY_SIZE_PT, 1.0)
+
+    provide { HostTextProbe.Scripted } {
+        let ascii_cache = span_cache_new()
+        assert measure_cluster_bounded(unit_ctx, long_ascii, 4, 4, mut ascii_cache) == 0.0
+        assert measure_cluster_bounded(unit_ctx, long_ascii, 4, 2, mut ascii_cache) == 0.0
+        for bad_scale in NAN_OR_NON_POSITIVE {
+            let scaled_ctx = MeasureCtx { sc: bad_scale, ..unit_ctx }
+            assert measure_cluster_bounded(scaled_ctx, long_ascii, 0, 4, mut ascii_cache) == 0.0
+        }
+        assert measure_cluster_bounded(unit_ctx, long_ascii, 0, 4, mut ascii_cache) == 4.0
+        assert measure_cluster_bounded(
+            unit_ctx, long_ascii, 0, MAX_TEXT_PROBE_BYTES, mut ascii_cache,
+        ) == cap_width
+
+        let huge_cache = span_cache_new()
+        assert measure_cluster_bounded(headless_ctx, huge_cluster, 0, huge_end, mut huge_cache)
+            == PROBE_FALLBACK_ADVANCE
+        for bad_pt in NAN_OR_NON_POSITIVE {
+            let pt_ctx = MeasureCtx { size_pt: bad_pt, ..unit_ctx }
+            assert measure_cluster_bounded(pt_ctx, huge_cluster, 0, huge_end, mut huge_cache)
+                == PROBE_FALLBACK_ADVANCE
+        }
+        assert measure_cluster_bounded(unit_ctx, huge_cluster, 0, huge_end, mut huge_cache)
+            == huge_prefix_width
+        for failing_handle in FAILING_PROBE_HANDLES {
+            let fail_ctx = new_measure_context(failing_handle, BODY_SIZE_PT, 1.0)
+            assert measure_cluster_bounded(fail_ctx, huge_cluster, 0, huge_end, mut huge_cache)
+                == PROBE_FALLBACK_ADVANCE
+        }
+
+        // All-continuation input snaps `prefix_end` back to `pos`, skipping the host probe.
+        let cont_cache = span_cache_new()
+        assert measure_cluster_bounded(
+            unit_ctx, all_continuations, 0, all_continuations.len(), mut cont_cache,
+        ) == PROBE_FALLBACK_ADVANCE
+
+        assert host_measure_long(unit_ctx, long_ascii, 3, 3, mut ascii_cache) == 0.0
+        assert host_measure_long(unit_ctx, long_ascii, 5, 3, mut ascii_cache) == 0.0
+        assert host_measure_long(unit_ctx, long_ascii, 0, 12, mut ascii_cache) == 12.0
+        assert host_measure_long(unit_ctx, long_ascii, 0, long_len, mut ascii_cache) == long_width
+        assert host_measure_long(unit_ctx, huge_cluster, 0, huge_len, mut huge_cache)
+            == huge_prefix_width + 1.0
+        // Starting at `bytes.len()` with a span above the probe cap drives `end <= pos` directly.
+        let short_cache = span_cache_new()
+        assert host_measure_long(unit_ctx, b"a", 1, MAX_TEXT_PROBE_BYTES + 2, mut short_cache)
+            == 0.0
+        let headless_long_cache = span_cache_new()
+        assert host_measure_long(headless_ctx, long_ascii, 0, long_len, mut headless_long_cache)
+            == long_width * PROBE_FALLBACK_ADVANCE
+
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 2, 2, 10.0, mut ascii_cache) == 0.0
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 3, 2, 10.0, mut ascii_cache) == 0.0
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 0, 12, 10.0, mut ascii_cache) == 12.0
+        assert measure_word_for_wrap(
+            unit_ctx, long_ascii, 0, MAX_TEXT_PROBE_BYTES, 10.0, mut ascii_cache,
+        ) == cap_width
+        // When the first capped probe already exceeds `lim`, the trailing bytes are skipped.
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 0, long_len, 1000.0, mut ascii_cache)
+            == cap_width
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 0, long_len, cap_width, mut ascii_cache)
+            == long_width
+        assert measure_word_for_wrap(unit_ctx, long_ascii, 0, long_len, 5000.0, mut ascii_cache)
+            == long_width
+        for unbounded in NAN_OR_NON_POSITIVE {
+            assert measure_word_for_wrap(
+                unit_ctx, long_ascii, 0, long_len, unbounded, mut ascii_cache,
+            ) == long_width
+        }
+        let headless_word_cache = span_cache_new()
+        assert measure_word_for_wrap(
+            headless_ctx, long_ascii, 0, 12, 100.0, mut headless_word_cache,
+        ) == 96.0
+        assert measure_word_for_wrap(
+            headless_ctx, long_ascii, 0, long_len, 1000.0, mut headless_word_cache,
+        ) == cap_width * PROBE_FALLBACK_ADVANCE
+
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, b"a", 1, 1, 10.0, mut short_cache), 1, 0.0,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, b"a", 0, 1, 10.0, mut short_cache), 1, 1.0,
+        )
+        assert_fit_prefix_capped(
+            fit_cluster_prefix_bounded(unit_ctx, huge_cluster, 0, huge_len, 5000.0, mut huge_cache),
+            huge_end,
+            huge_prefix_width,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, huge_cluster, 0, huge_len, 100.0, mut huge_cache),
+            huge_end,
+            huge_prefix_width,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, huge_cluster, 0, huge_end, 5000.0, mut huge_cache),
+            huge_end,
+            huge_prefix_width,
+        )
+
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, long_ascii, 0, long_len, 0.0, mut ascii_cache),
+            1,
+            1.0,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, long_ascii, 0, long_len, 1000.0, mut ascii_cache),
+            1000,
+            1000.0,
+        )
+        for wide_limit in [cap_width, 100_000.0, std.f32.INFINITY] {
+            assert_fit_prefix_capped(
+                fit_cluster_prefix_bounded(
+                    unit_ctx, long_ascii, 0, long_len, wide_limit, mut ascii_cache,
+                ),
+                MAX_TEXT_PROBE_BYTES,
+                cap_width,
+            )
+        }
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(
+                unit_ctx, long_ascii, 0, MAX_TEXT_PROBE_BYTES, std.f32.NAN, mut ascii_cache,
+            ),
+            MAX_TEXT_PROBE_BYTES,
+            cap_width,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(
+                unit_ctx, long_ascii, LONG_ASCII_EXTRA, long_len, 5000.0, mut ascii_cache,
+            ),
+            long_len,
+            cap_width,
+        )
+
+        let zero_pt_ctx = MeasureCtx {
+            t: HostText { handle: 0, fallback_adv: 1.0 },
+            size_pt: 0.0,
+            sc: 1.0,
+            face: 0,
+        }
+        let fallback_cache = span_cache_new()
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(zero_pt_ctx, long_ascii, 0, 100, 50.0, mut fallback_cache),
+            50,
+            50.0,
+        )
+
+        let wide_cache = span_cache_new()
+        let wide_first = 1 + WIDE_CLUSTER_MARKS * 2
+        let wide_len = wide_clusters.len()
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, wide_clusters, 0, wide_len, 40.0, mut wide_cache),
+            wide_first,
+            wide_first.to_f32(),
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, wide_clusters, 0, wide_len, 42.0, mut wide_cache),
+            wide_first + 1,
+            (wide_first + 1).to_f32(),
+        )
+
+        // A 5-byte leading cluster in 7 bytes makes `mid_raw = 3` snap to 0, then advance to 5 < 7.
+        let mid_bytes = b"a\xCC\x81\xCC\x81bc"
+        let mid_cache = span_cache_new()
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, mid_bytes, 0, 7, 5.0, mut mid_cache), 5, 5.0,
+        )
+        assert_fit_prefix(
+            fit_cluster_prefix_bounded(unit_ctx, mid_bytes, 0, 7, 2.0, mut mid_cache), 5, 5.0,
+        )
+
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 5, 5, 20.0, mut ascii_cache), 5, 0.0,
+        )
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 6, 5, 20.0, mut ascii_cache), 6, 0.0,
+        )
+        for bad_lim in NAN_OR_NON_POSITIVE {
+            assert_fit_word(
+                fit_word_line_bounded(unit_ctx, long_ascii, 0, 10, bad_lim, mut ascii_cache),
+                0,
+                0.0,
+            )
+        }
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 0, 100, 25.0, mut ascii_cache), 25, 25.0,
+        )
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 0, 10, 0.5, mut ascii_cache), 1, 1.0,
+        )
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 0, long_len, cap_width, mut ascii_cache),
+            MAX_TEXT_PROBE_BYTES,
+            cap_width,
+        )
+        // 0.5 pt remains after the first 4096-byte window, so the next 1 pt cluster is rejected.
+        assert_fit_word(
+            fit_word_line_bounded(
+                unit_ctx, long_ascii, 0, long_len, cap_width + 0.5, mut ascii_cache,
+            ),
+            MAX_TEXT_PROBE_BYTES,
+            cap_width,
+        )
+        assert_fit_word(
+            fit_word_line_bounded(
+                unit_ctx, long_ascii, 0, long_len, cap_width + 4.0, mut ascii_cache,
+            ),
+            MAX_TEXT_PROBE_BYTES + 4,
+            cap_width + 4.0,
+        )
+        assert_fit_word(
+            fit_word_line_bounded(unit_ctx, long_ascii, 0, long_len, 5000.0, mut ascii_cache),
+            long_len,
+            long_width,
+        )
+        let headless_fit_cache = span_cache_new()
+        assert_fit_word(
+            fit_word_line_bounded(headless_ctx, long_ascii, 0, 100, 25.0, mut headless_fit_cache),
+            3,
+            24.0,
+        )
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_wrap_cursor_zero_alloc() {
+    assert is_ascii_space_cluster(b" ", 0, 1)
+    assert !is_ascii_space_cluster(b"a", 0, 1)
+    assert !is_ascii_space_cluster(b"\t", 0, 1)
+    assert !is_ascii_space_cluster(b"\n", 0, 1)
+    assert !is_ascii_space_cluster(b" ", 0, 0)
+    // U+0020 followed by combining U+0301 forms one 3-byte cluster, not a breakable ASCII space.
+    assert !is_ascii_space_cluster(b" \xCC\x81", 0, 3)
+
+    assert is_newline_cluster(b"\n", 0, 1)
+    assert is_newline_cluster(b"\r", 0, 1)
+    assert !is_newline_cluster(b" ", 0, 1)
+    assert !is_newline_cluster(b"a", 0, 1)
+    assert is_newline_cluster(b"\r\n", 0, 2)
+    assert !is_newline_cluster(b"\rx", 0, 2)
+    assert !is_newline_cluster(b"\n\r", 0, 2)
+    assert !is_newline_cluster(b"ab", 0, 2)
+    assert !is_newline_cluster(b"\r\n", 0, 0)
+    assert !is_newline_cluster(b"\r\nx", 0, 3)
+
+    let fit_cursor = new_space_cursor(SpaceCursorInput {
+        line_lo: 1, line_hi: 3, spaces: 2, cur_w: 10.0, lim: 25.0,
+    })
+    assert step_break_one_space(mut fit_cursor, 5.0) is .None
+    assert_space_cursor_state(fit_cursor, 1, 5, 20.0, 0)
+
+    let nan_lim_cursor = new_space_cursor(SpaceCursorInput {
+        line_hi: 1, spaces: 1, cur_w: 10.0, lim: std.f32.NAN,
+    })
+    assert step_break_one_space(mut nan_lim_cursor, 10.0) is .None
+    assert_space_cursor_state(nan_lim_cursor, 0, 2, 15.0, 0)
+
+    let zero_lim_nonempty = new_space_cursor(SpaceCursorInput {
+        line_hi: 2, spaces: 3, cur_w: 20.0, lim: 0.0,
+    })
+    assert_space_break_some(step_break_one_space(mut zero_lim_nonempty, 10.0), 0, 2, 20.0)
+    assert_space_cursor_state(zero_lim_nonempty, 5, 5, 0.0, 0)
+
+    let neg_lim_empty = new_space_cursor(SpaceCursorInput {
+        line_hi: 2, spaces: 3, cur_w: 0.0, lim: -1.0,
+    })
+    assert step_break_one_space(mut neg_lim_empty, 10.0) is .None
+    assert_space_cursor_state(neg_lim_empty, 5, 5, 0.0, 0)
+
+    let room_fits_gap = new_space_cursor(SpaceCursorInput {
+        line_hi: 1, spaces: 3, cur_w: 10.0, lim: 25.0,
+    })
+    assert_space_break_some(step_break_one_space(mut room_fits_gap, 10.0), 0, 3, 20.0)
+    assert_space_cursor_state(room_fits_gap, 4, 4, 0.0, 0)
+
+    let partial_spaces = new_space_cursor(SpaceCursorInput {
+        line_hi: 1, spaces: 4, cur_w: 10.0, lim: 22.0,
+    })
+    assert_space_break_some(step_break_one_space(mut partial_spaces, 0.0), 0, 2, 15.0)
+    assert_space_cursor_state(partial_spaces, 3, 3, 0.0, 2)
+
+    // In f32, `lim < 7.8 * 16_777_219.to_f32()` (130_862_320.0), yet `lim / 7.8` is 16_777_220.
+    let round_spaces: u64 = 16_777_219
+    let round_cursor = new_space_cursor(SpaceCursorInput {
+        spaces: round_spaces, space_w: DEFAULT_FALLBACK_ADVANCE, lim: 130_862_312.0,
+    })
+    assert_space_break_some(
+        step_break_one_space(mut round_cursor, 0.0), 0, round_spaces - 1, 130_862_304.0,
+    )
+    assert_space_cursor_state(round_cursor, round_spaces, round_spaces, 0.0, 0)
+
+    let no_space_fits = new_space_cursor(SpaceCursorInput {
+        line_hi: 2, spaces: 2, cur_w: 20.0, lim: 22.0,
+    })
+    assert_space_break_some(step_break_one_space(mut no_space_fits, 10.0), 0, 2, 20.0)
+    assert_space_cursor_state(no_space_fits, 3, 3, 0.0, 1)
+
+    let overfull_line = new_space_cursor(SpaceCursorInput {
+        line_hi: 2, spaces: 1, cur_w: 25.0, lim: 22.0,
+    })
+    assert_space_break_some(step_break_one_space(mut overfull_line, 10.0), 0, 2, 25.0)
+    assert_space_cursor_state(overfull_line, 3, 3, 0.0, 0)
+
+    let zero_width_space = new_space_cursor(SpaceCursorInput {
+        line_hi: 1, spaces: 2, cur_w: 10.0, space_w: 0.0, lim: 15.0,
+    })
+    assert_space_break_some(step_break_one_space(mut zero_width_space, 10.0), 0, 2, 10.0)
+    assert_space_cursor_state(zero_width_space, 3, 3, 0.0, 0)
+
+    let valid_ctx = new_measure_context(PROBE_HANDLE_VALID, BODY_SIZE_PT, 1.0)
+    let headless_ctx = new_measure_context(0, BODY_SIZE_PT, 1.0)
+    let path_ctx = MeasureCtx {
+        t: HostText {
+            handle: PROBE_HANDLE_VALID,
+            path_breaks: true,
+            fallback_adv: PROBE_FALLBACK_ADVANCE,
+        },
+        ..valid_ctx
+    }
+
+    provide { HostTextProbe.Scripted } {
+        let empty_cache = span_cache_new()
+        let empty_cursor = wrap_cursor_new(valid_ctx, b"", 0, 0, 20.0, mut empty_cache)
+        assert empty_cursor.lo == 0
+        assert empty_cursor.hi == 0
+        assert empty_cursor.pos == 0
+        assert_space_cursor_state(empty_cursor, 0, 0, 0.0, 0)
+        assert empty_cursor.word_lo == 0
+        assert empty_cursor.word_hi == 0
+        assert empty_cursor.word_w == 0.0
+        assert empty_cursor.space_w == PROBE_FALLBACK_ADVANCE
+        assert empty_cursor.lim == 20.0
+        assert !empty_cursor.has_word
+        assert !empty_cursor.breaking_word
+        assert !empty_cursor.flushing_tail
+        assert !empty_cursor.at_newline
+        assert !empty_cursor.done
+        assert_space_break_some(
+            wrap_cursor_next(mut empty_cursor, valid_ctx, b"", mut empty_cache), 0, 0, 0.0,
+        )
+        assert wrap_cursor_next(mut empty_cursor, valid_ctx, b"", mut empty_cache) is .None
+        assert empty_cursor.done
+
+        let marked_cache = span_cache_new()
+        let marked_cursor = wrap_cursor_new(valid_ctx, b"a \xCC\x81b", 0, 5, 40.0, mut marked_cache)
+        assert marked_cursor.space_w == PROBE_FALLBACK_ADVANCE
+
+        let skip_cache = span_cache_new()
+        let skip_cursor = wrap_cursor_new(valid_ctx, b" abc", 1, 4, 40.0, mut skip_cache)
+        assert skip_cursor.lo == 1
+        assert skip_cursor.space_w == PROBE_FALLBACK_ADVANCE
+
+        let spaced_cache = span_cache_new()
+        let spaced_cursor = wrap_cursor_new(valid_ctx, b"a b", 0, 3, 40.0, mut spaced_cache)
+        assert spaced_cursor.space_w == PROBE_SPACE_WIDTH
+        assert_space_break_some(
+            wrap_cursor_next(mut spaced_cursor, valid_ctx, b"a b", mut spaced_cache), 0, 3, 25.0,
+        )
+        assert wrap_cursor_next(mut spaced_cursor, valid_ctx, b"a b", mut spaced_cache) is .None
+        assert spaced_cursor.done
+
+        let headless_cache = span_cache_new()
+        let headless_cursor = wrap_cursor_new(headless_ctx, b"ab c", 0, 4, 20.0, mut headless_cache)
+        assert headless_cursor.lo == 0
+        assert headless_cursor.hi == 4
+        assert headless_cursor.space_w == PROBE_FALLBACK_ADVANCE
+        assert headless_cursor.lim == 20.0
+        assert !headless_cursor.done
+        assert_space_break_some(
+            wrap_cursor_next(mut headless_cursor, headless_ctx, b"ab c", mut headless_cache),
+            0, 2, 16.0,
+        )
+        assert_space_break_some(
+            wrap_cursor_next(mut headless_cursor, headless_ctx, b"ab c", mut headless_cache),
+            3, 4, 8.0,
+        )
+        assert wrap_cursor_next(
+            mut headless_cursor, headless_ctx, b"ab c", mut headless_cache,
+        ) is .None
+        assert headless_cursor.done
+
+        assert_wrapped_lines(valid_ctx, b"a    ", 0, 5, 15.0, [
+            ExpectedWrapLine { lo: 0, hi: 1, width: 10.0 },
+            ExpectedWrapLine { lo: 2, hi: 5, width: 15.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"   ", 0, 3, 20.0, [
+            ExpectedWrapLine { lo: 0, hi: 3, width: 15.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"  a", 0, 3, 20.0, [
+            ExpectedWrapLine { lo: 0, hi: 3, width: 20.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"ab\nc\r\nd\re\n", 0, 10, 100.0, [
+            ExpectedWrapLine { lo: 0, hi: 2, width: 20.0 },
+            ExpectedWrapLine { lo: 3, hi: 4, width: 10.0 },
+            ExpectedWrapLine { lo: 6, hi: 7, width: 10.0 },
+            ExpectedWrapLine { lo: 8, hi: 9, width: 10.0 },
+            ExpectedWrapLine { lo: 10, hi: 10, width: 0.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"ab   cd", 0, 7, 30.0, [
+            ExpectedWrapLine { lo: 0, hi: 3, width: 25.0 },
+            ExpectedWrapLine { lo: 4, hi: 7, width: 25.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"ab cd", 0, 5, 0.0, [
+            ExpectedWrapLine { lo: 0, hi: 2, width: 20.0 },
+            ExpectedWrapLine { lo: 3, hi: 5, width: 20.0 },
+        ])
+        // `path_breaks` yields adjacent spaceless segments, exercising `cur_w + word_w > lim`.
+        assert_wrapped_lines(path_ctx, b"ab/cde", 0, 6, 40.0, [
+            ExpectedWrapLine { lo: 0, hi: 3, width: 30.0 },
+            ExpectedWrapLine { lo: 3, hi: 6, width: 30.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"ab/cde", 0, 6, 40.0, [
+            ExpectedWrapLine { lo: 0, hi: 4, width: 40.0 },
+            ExpectedWrapLine { lo: 4, hi: 6, width: 20.0 },
+        ])
+        assert_wrapped_lines(path_ctx, b"ab/cde", 0, 6, 60.0, [
+            ExpectedWrapLine { lo: 0, hi: 6, width: 60.0 },
+        ])
+        assert_wrapped_lines(path_ctx, b"ab/cde", 0, 6, 0.0, [
+            ExpectedWrapLine { lo: 0, hi: 6, width: 60.0 },
+        ])
+        assert_wrapped_lines(valid_ctx, b"abcde", 0, 5, 20.0, [
+            ExpectedWrapLine { lo: 0, hi: 2, width: 20.0 },
+            ExpectedWrapLine { lo: 2, hi: 4, width: 20.0 },
+            ExpectedWrapLine { lo: 4, hi: 5, width: 10.0 },
+        ])
+
+        let body = ui.Font.body()
+        let valid_host = valid_ctx.t
+        let headless_host = headless_ctx.t
+        assert valid_host.wrap_with(body, b"xxab cdyy", 2, 5, 25.0)
+            == GlyphMetrics { w: 20.0, h: 36.0, base: 13.5, cap: 9.0 }
+        assert valid_host.wrap_with(body, b"abcd e", 0, 6, 40.0)
+            == GlyphMetrics { w: 40.0, h: 36.0, base: 13.5, cap: 9.0 }
+        assert valid_host.wrap_with(body, b"a bcde", 0, 6, 40.0)
+            == GlyphMetrics { w: 40.0, h: 36.0, base: 13.5, cap: 9.0 }
+        assert valid_host.wrap_with(body, b"xxab", 2, std.u32.MAX, 100.0)
+            == GlyphMetrics { w: 20.0, h: 18.0, base: 13.5, cap: 9.0 }
+        assert valid_host.wrap_with(body, b"ab", 99, 5, 100.0)
+            == GlyphMetrics { w: 0.0, h: 18.0, base: 13.5, cap: 9.0 }
+        for bad_width in [std.f32.NAN, -5.0] {
+            assert valid_host.wrap_with(body, b"abcd", 0, 4, bad_width)
+                == GlyphMetrics { w: 40.0, h: 18.0, base: 13.5, cap: 9.0 }
+        }
+        assert headless_host.wrap_with(body, b"ab cd", 0, 5, 20.0)
+            == GlyphMetrics { w: 16.0, h: 32.0, base: 12.0, cap: 9.0 }
+        assert valid_host.wrap_with(ui.Font { line_height: 24.0 }, b"ab cd", 0, 5, 25.0)
+            == GlyphMetrics { w: 20.0, h: 42.0, base: 13.5, cap: 9.0 }
+        let untrimmed = ui.Font { line_height: 24.0, trim_line_height: false }
+        assert valid_host.wrap_with(untrimmed, b"ab cd", 0, 5, 25.0)
+            == GlyphMetrics { w: 20.0, h: 48.0, base: 18.0, cap: 9.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_host_text_window_ops_zero_alloc(sample: Vec<u8>) needs { ui.WindowHost } {
+    assert txa_fetch_metrics(0, BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+    for bad_size in NON_FINITE_OR_NON_POSITIVE {
+        assert txa_fetch_metrics(UNREGISTERED_HOST_HANDLE, bad_size, ui.FACE_REGULAR) is .None
+    }
+    assert txa_fetch_metrics(UNREGISTERED_HOST_HANDLE, BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+    assert txa_fetch_metrics(UNREGISTERED_HOST_HANDLE, 26.0, ui.FACE_BOLD) is .None
+
+    let body = ui.Font.body()
+    let bold_2x = ui.Font.sized(26.0, ui.FACE_BOLD)
+    let mono_2x = ui.Font.sized(26.0, ui.FACE_MONO)
+    let untrimmed = ui.Font { line_height: 20.0, trim_line_height: false }
+    let sample_len = HOST_SAMPLE_BYTES.len().to_u32()
+    let headless_host = HostText { handle: 0, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let unregistered_host = HostText {
+        handle: UNREGISTERED_HOST_HANDLE,
+        fallback_adv: PROBE_FALLBACK_ADVANCE,
+    }
+
+    let word_ink = GlyphMetrics { w: 40.0, h: 16.0, base: 12.0, cap: 9.0 }
+    let wrapped_ink = GlyphMetrics { w: 40.0, h: 32.0, base: 12.0, cap: 9.0 }
+    let empty_ink = GlyphMetrics { w: 0.0, h: 16.0, base: 12.0, cap: 9.0 }
+
+    assert headless_host.line(body, sample, 0, HOST_SAMPLE_WORD_LEN) == word_ink
+    assert headless_host.line(bold_2x, sample, 0, HOST_SAMPLE_WORD_LEN)
+        == GlyphMetrics { w: 80.0, h: 32.0, base: 24.0, cap: 18.0 }
+    assert headless_host.line(body, sample, HOST_SAMPLE_WORD_LEN + 1, std.u32.MAX) == word_ink
+    assert headless_host.line(body, sample, 99, 4) == empty_ink
+    assert headless_host.line(untrimmed, sample, 0, HOST_SAMPLE_WORD_LEN)
+        == GlyphMetrics { w: 40.0, h: 20.0, base: 15.0, cap: 9.0 }
+    assert unregistered_host.line(body, sample, 0, HOST_SAMPLE_WORD_LEN) == word_ink
+
+    assert headless_host.wrap(body, sample, 0, sample_len, 48.0) == wrapped_ink
+    assert headless_host.wrap(body, sample, 0, sample_len, 200.0)
+        == GlyphMetrics { w: 88.0, h: 16.0, base: 12.0, cap: 9.0 }
+    assert headless_host.wrap(body, sample, 99, 5, 48.0) == empty_ink
+    assert unregistered_host.wrap(body, sample, 0, sample_len, 48.0) == wrapped_ink
+
+    assert headless_host.empty(body) == empty_ink
+    assert headless_host.empty(mono_2x)
+        == GlyphMetrics { w: 0.0, h: 32.0, base: 24.0, cap: 18.0 }
+    assert headless_host.empty(untrimmed)
+        == GlyphMetrics { w: 0.0, h: 20.0, base: 15.0, cap: 9.0 }
+    assert unregistered_host.empty(body) == empty_ink
+
+    // Distinct `OutlineText` metrics prove `LiveHostText` overrides the `TextSystem` fallback.
+    let outline = ui.OutlineText { advance: 6.0, line: 20.0, ascent: 14.0, cap: 10.0 }
+    provide { NoHostText } {
+        assert text_line(outline, body, sample, 0, HOST_SAMPLE_WORD_LEN)
+            == GlyphMetrics { w: 30.0, h: 20.0, base: 14.0, cap: 10.0 }
+        assert text_wrap(outline, body, sample, 0, sample_len, 36.0)
+            == GlyphMetrics { w: 30.0, h: 40.0, base: 14.0, cap: 10.0 }
+        assert text_empty(outline, body)
+            == GlyphMetrics { w: 0.0, h: 20.0, base: 14.0, cap: 10.0 }
+    }
+    provide { LiveHostText(headless_host) } {
+        assert text_line(outline, body, sample, 0, HOST_SAMPLE_WORD_LEN) == word_ink
+        assert text_wrap(outline, body, sample, 0, sample_len, 48.0) == wrapped_ink
+        assert text_empty(outline, body) == empty_ink
+    }
+    provide { LiveHostText(unregistered_host) } {
+        assert text_line(NoText {}, body, sample, 0, HOST_SAMPLE_WORD_LEN) == word_ink
+        assert text_wrap(NoText {}, body, sample, 0, sample_len, 48.0) == wrapped_ink
+        assert text_empty(NoText {}, body) == empty_ink
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_live_host_text_zero_alloc(
+    live: ui.Window,
+    sample: Vec<u8>,
+    expected_metrics: Option<ui.FontMetrics>,
+    expected_width: f32,
+) needs { ui.WindowHost } {
+    let handle = live.host_handle()
+    let live_text = live.host_text()
+    assert live_text == HostText {
+        handle,
+        path_breaks: false,
+        fallback_adv: DEFAULT_FALLBACK_ADVANCE,
+        fontset_rev: live.fontset_rev,
+    }
+
+    let body = ui.Font.body()
+    assert live.font_metrics(BODY_SIZE_PT, ui.FACE_REGULAR) == expected_metrics
+    assert txa_fetch_metrics(handle, BODY_SIZE_PT, ui.FACE_REGULAR) == expected_metrics
+
+    let expected_empty = match expected_metrics {
+        .Some(metrics) => metrics.ink(0.0, 1)
+        .None => txa_fallback_ink(1.0, 0.0, 1)
+    }
+    let expected_line = GlyphMetrics { w: expected_width, ..expected_empty }
+    let wrap_width = expected_width + 10.0
+
+    assert live_text.line(body, sample, 0, HOST_SAMPLE_WORD_LEN) == expected_line
+    assert live_text.wrap(body, sample, 0, HOST_SAMPLE_WORD_LEN, wrap_width) == expected_line
+    assert live_text.empty(body) == expected_empty
+    provide { LiveHostText(live_text) } {
+        assert text_line(NoText {}, body, sample, 0, HOST_SAMPLE_WORD_LEN) == expected_line
+        assert text_wrap(NoText {}, body, sample, 0, HOST_SAMPLE_WORD_LEN, wrap_width)
+            == expected_line
+        assert text_empty(NoText {}, body) == expected_empty
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_run_geometry_zero_alloc(mut runs: Vec<TextRun>, mut empty_runs: Vec<TextRun>) {
+    let unit_rect = ui.Rect.new(0.0, 0.0, 10.0, 10.0)
+    let indexed_banded = RUN_CLIP_INDEX | RUN_BANDED
+
+    for align in [RUN_CLIP_INDEX, RUN_BANDED, 0] {
+        let run = new_sample_run(unit_rect, align, [0.0, 0.0, 2.0, 3.0])
+        assert_scale_pair(presentation_scale_xy(run), 1.0, 1.0)
+    }
+    assert_scale_pair(
+        presentation_scale_xy(new_sample_run(unit_rect, indexed_banded | 1, [0.0, 0.0, 2.0, 3.5])),
+        2.0,
+        3.5,
+    )
+    for bad in NON_FINITE_OR_NON_POSITIVE {
+        let inherit_y = new_sample_run(unit_rect, indexed_banded, [0.0, 0.0, 2.5, bad])
+        assert_scale_pair(presentation_scale_xy(inherit_y), 2.5, 2.5)
+        let default_x = new_sample_run(unit_rect, indexed_banded, [0.0, 0.0, bad, 3.0])
+        assert_scale_pair(presentation_scale_xy(default_x), 1.0, 3.0)
+    }
+    assert_scale_pair(
+        presentation_scale_xy(new_sample_run(unit_rect, indexed_banded, [0.0, 0.0, 0.0, 0.0])),
+        1.0,
+        1.0,
+    )
+    assert_scale_pair(
+        presentation_scale_xy(new_sample_run(
+            unit_rect, indexed_banded, [0.0, 0.0, std.f32.NAN, std.f32.INFINITY],
+        )),
+        1.0,
+        1.0,
+    )
+
+    scale_chunks(mut empty_runs, 0, 2.0, 3.0, 0.0, 0.0)
+
+    scale_chunks(mut runs, 0, 1.0, 1.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), INITIAL_RUN_RECTS)
+
+    let scaled_second = ui.Rect.new(12.0, 8.0, 24.0, 16.0)
+    scale_chunks(mut runs, 1, 2.0, 1.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), [
+        INITIAL_RUN_RECTS[0],
+        scaled_second,
+        ui.Rect.new(-8.0, 2.0, 16.0, 10.0),
+    ])
+
+    scale_chunks(mut runs, 2, 1.0, 3.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), [
+        INITIAL_RUN_RECTS[0],
+        scaled_second,
+        ui.Rect.new(-8.0, 6.0, 16.0, 30.0),
+    ])
+
+    let final_rects = [
+        ui.Rect.new(1.0, 8.0, 5.0, 40.0),
+        ui.Rect.new(6.0, 16.0, 12.0, 32.0),
+        ui.Rect.new(-4.0, 12.0, 8.0, 60.0),
+    ]
+    scale_chunks(mut runs, 0, 0.5, 2.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), final_rects)
+    let run_count = runs.len()
+    scale_chunks(mut runs, run_count, 4.0, 5.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), final_rects)
+    scale_chunks(mut runs, run_count + 2, 4.0, 5.0, 0.0, 0.0)
+    assert_run_rects(runs.view_of(), final_rects)
+
+    let non_finite = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    assert finite4(0.0, -1.5, std.f32.MAX, std.f32.MIN)
+    for bad in non_finite {
+        assert !finite4(bad, 1.0, 2.0, 3.0)
+        assert !finite4(1.0, bad, 2.0, 3.0)
+        assert !finite4(1.0, 2.0, bad, 3.0)
+        assert !finite4(1.0, 2.0, 3.0, bad)
+    }
+
+    let clips = [
+        clip_rect(ui.Rect.new(10.0, 20.0, 30.0, 40.0)),
+        clip_rect(ui.Rect.zero()),
+        clip_rect(ui.Rect.new(5.0, 5.0, 0.0, 10.0)),
+    ]
+    assert_clip_unclipped(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, 0, [0.0, 0.0, 0.0, 0.0]), clips, 2.0, 3.0,
+    ))
+    assert_clip_bounds(
+        resolve_run_clip_bounds(
+            new_sample_run(unit_rect, RUN_BANDED, [10.0, 20.0, 30.0, 40.0]), clips, 2.0, -5.0,
+        ),
+        8.0, 25.0, 38.0, 65.0,
+    )
+
+    let bad_clips = [
+        [std.f32.NAN, 0.0, 10.0, 10.0],
+        [0.0, std.f32.INFINITY, 10.0, 10.0],
+        [0.0, 0.0, std.f32.NEG_INFINITY, 10.0],
+        [0.0, 0.0, 10.0, std.f32.NAN],
+        [10.0, 0.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0, 0.0],
+        [0.0, 0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0, 10.0],
+        [1.0, 2.0, -5.0, 10.0],
+        [1.0, 2.0, 10.0, -5.0],
+    ]
+    for raw_clip in bad_clips {
+        assert_clip_invalid(
+            resolve_run_clip_bounds(new_sample_run(unit_rect, 0, raw_clip), clips, 0.0, 0.0),
+        )
+    }
+
+    // Finite positive clip rects whose shifted edges overflow f32 or combine with non-finite shift.
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, 0, [3.0e38, 0.0, 1.0e38, 10.0]), clips, 0.0, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, 0, [0.0, 3.0e38, 10.0, 1.0e38]), clips, 0.0, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, 0, [-3.0e38, 0.0, 10.0, 10.0]), clips, 1.0e38, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, 0, [0.0, -3.0e38, 10.0, 10.0]), clips, 0.0, 1.0e38,
+    ))
+    let valid_raw = new_sample_run(unit_rect, 0, [10.0, 20.0, 30.0, 40.0])
+    assert_clip_invalid(resolve_run_clip_bounds(valid_raw, clips, std.f32.NAN, 0.0))
+    assert_clip_invalid(resolve_run_clip_bounds(valid_raw, clips, 0.0, std.f32.INFINITY))
+
+    let no_clip_lane = std.f32.from_bits(NO_CLIP)
+    let slot_zero = std.f32.from_bits(0)
+    assert_clip_unclipped(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, indexed_banded, [no_clip_lane, 0.0, 2.0, 4.0]), clips, 0.0, 0.0,
+    ))
+    // `NO_CLIP` only means unclipped when `RUN_BANDED` is also set; otherwise it is out of bounds.
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, RUN_CLIP_INDEX, [no_clip_lane, 0.0, 0.0, 0.0]), clips, 0.0, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(
+            unit_rect, indexed_banded, [std.f32.from_bits(clips.len().to_u32()), 0.0, 1.0, 1.0],
+        ),
+        clips, 0.0, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, RUN_CLIP_INDEX, [slot_zero, 0.0, 0.0, 0.0]), [], 0.0, 0.0,
+    ))
+    assert_clip_unclipped(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, RUN_CLIP_INDEX, [std.f32.from_bits(1), 0.0, 0.0, 0.0]),
+        clips, 0.0, 0.0,
+    ))
+    assert_clip_invalid(resolve_run_clip_bounds(
+        new_sample_run(unit_rect, RUN_CLIP_INDEX, [std.f32.from_bits(2), 0.0, 0.0, 0.0]),
+        clips, 0.0, 0.0,
+    ))
+    // Clip bounds stay in shifted screen space regardless of presentation scale, including
+    // subnormal scales that would overflow f32 if divided into natural space.
+    let min_subnormal = std.f32.from_bits(1)
+    for (align, kx, ky) in [
+        (indexed_banded, min_subnormal, std.f32.MIN_POSITIVE),
+        (indexed_banded, 2.0, 4.0),
+        (RUN_CLIP_INDEX, 2.0, 4.0),
+    ] {
+        assert_clip_bounds(
+            resolve_run_clip_bounds(
+                new_sample_run(unit_rect, align, [slot_zero, 0.0, kx, ky]), clips, 2.0, 4.0,
+            ),
+            8.0, 16.0, 38.0, 56.0,
+        )
+    }
+    let max_clips = [clip_rect(ui.Rect.new(0.0, 0.0, std.f32.MAX, std.f32.MAX))]
+    assert_clip_bounds(
+        resolve_run_clip_bounds(
+            new_sample_run(
+                unit_rect, indexed_banded, [slot_zero, 0.0, min_subnormal, min_subnormal],
+            ),
+            max_clips, 0.0, 0.0,
+        ),
+        0.0, 0.0, std.f32.MAX, std.f32.MAX,
+    )
+
+    let zero_clip = [0.0f32, 0.0, 0.0, 0.0]
+    assert is_drawable_screen_size(1.5, 1.5)
+    assert !is_drawable_screen_size(2.0, 1.0)
+    for bad in NON_FINITE_OR_NON_POSITIVE {
+        assert !is_drawable_screen_size(bad, 2.0)
+        assert !is_drawable_screen_size(2.0, bad)
+    }
+    assert has_drawable_screen_rect(new_sample_run(ui.Rect.new(0.0, 0.0, 1.5, 1.5), 0, zero_clip))
+    assert !has_drawable_screen_rect(new_sample_run(ui.Rect.new(0.0, 0.0, 1.0, 2.0), 0, zero_clip))
+    assert !has_drawable_screen_rect(
+        new_sample_run(ui.Rect.new(0.0, 0.0, 2.0, std.f32.NAN), 0, zero_clip),
+    )
+    assert !has_drawable_screen_rect(
+        new_sample_run(ui.Rect.new(0.0, 0.0, std.f32.INFINITY, 2.0), 0, zero_clip),
+    )
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        assert !has_drawable_screen_rect(
+            new_sample_run(ui.Rect.new(bad, 0.0, 2.0, 2.0), 0, zero_clip),
+        )
+        assert !has_drawable_screen_rect(
+            new_sample_run(ui.Rect.new(0.0, bad, 2.0, 2.0), 0, zero_clip),
+        )
+    }
+
+    assert span_hits_clip(3.0, 2.0, 4.0, 14.0)
+    assert !span_hits_clip(50.0, 40.0, 0.0, 50.0)
+    assert !span_hits_clip(10.0, 40.0, 50.0, 60.0)
+    // 0.1 + 49.9 rounds to 50.0 in f32 (matching Linux, macOS, and Windows float clip math at zero
+    // shift), while positive overflow to +Inf still exceeds any finite clip_lo.
+    assert !span_hits_clip(0.1, 49.9, 50.0, 60.0)
+    assert span_hits_clip(3.0e38, 2.0e38, 3.2e38, std.f32.MAX)
+    assert !span_hits_clip(std.f32.NAN, 10.0, 0.0, 50.0)
+    assert chunk_past_clip_left(10.0, 10.0, 10.0, 0.5, 19.0)
+    assert !chunk_past_clip_left(10.0, 10.0, 10.0, 0.5, 20.0)
+    assert chunk_past_clip_left(0.0, 1.0, 1.0, min_subnormal, 0.0)
+
+    for bad in NON_FINITE_OR_NON_POSITIVE {
+        assert pos_finite_f32(bad).to_bits() == 0
+    }
+    assert pos_finite_f32(std.f32.MIN).to_bits() == 0
+    assert pos_finite_f32(0.25) == 0.25
+    assert pos_finite_f32(std.f32.MAX) == std.f32.MAX
+
+    assert aligned_line_x(10.0, 100.0, 40.0, 1) == 40.0
+    assert aligned_line_x(10.0, 100.0, 40.0, 2) == 70.0
+    assert aligned_line_x(10.0, 100.0, 40.0, 0) == 70.0
+    for width in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 100.0, 140.0] {
+        assert aligned_line_x(10.0, 100.0, width, 1) == 10.0
+        assert aligned_line_x(10.0, 100.0, width, 2) == 10.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_window_text_zero_alloc(
+    closed: ui.Window,
+    unregistered: ui.Window,
+) needs { ui.WindowHost } {
+    assert closed.host_text() == HostText.headless()
+    assert unregistered.host_text() == HostText {
+        handle: UNREGISTERED_HOST_HANDLE,
+        path_breaks: false,
+        fallback_adv: DEFAULT_FALLBACK_ADVANCE,
+        fontset_rev: SAMPLE_FONTSET_REV,
+    }
+
+    assert closed.font_metrics(BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+    assert closed.font_metrics(24.0, ui.FACE_USER) is .None
+    for bad_size in NON_FINITE_OR_NON_POSITIVE {
+        assert closed.font_metrics(bad_size, ui.FACE_REGULAR) is .None
+        assert unregistered.font_metrics(bad_size, ui.FACE_BOLD) is .None
+    }
+    assert unregistered.font_metrics(BODY_SIZE_PT, ui.FACE_REGULAR) is .None
+    assert unregistered.font_metrics(16.0, ui.FACE_MONO) is .None
+}
+
+test "host text metrics resolution and UTF-8 decoding perform zero heap allocations" {
+    exercise_host_text_metrics_zero_alloc()
+}
+
+test "span cache, fallback width, and span measurement perform zero heap allocations" {
+    let long_span: Vec<u8> = Vec.filled(SPAN_CACHE_MAX_LEN + 1, 'a')
+    exercise_span_cache_and_measure_zero_alloc(long_span.view_of())
+}
+
+test "bounded text probing and cluster prefix fitting perform zero heap allocations" {
+    let long_ascii: Vec<u8> = Vec.filled(MAX_TEXT_PROBE_BYTES + LONG_ASCII_EXTRA, 'a')
+    let split_cluster: Vec<u8> = Vec.filled(MAX_TEXT_PROBE_BYTES - 1, 'a')
+    split_cluster.push_bytes(b"e\xCC\x81z")
+    let huge_cluster = build_combining_cluster(HUGE_CLUSTER_MARKS, b"b")
+    let all_continuations: Vec<u8> = Vec.filled(MAX_TEXT_PROBE_BYTES + 2, 0x80)
+    let wide_clusters = build_combining_cluster(WIDE_CLUSTER_MARKS, b"bc")
+    exercise_bounded_probe_and_fit_zero_alloc(
+        long_ascii.view_of(),
+        split_cluster.view_of(),
+        huge_cluster.view_of(),
+        all_continuations.view_of(),
+        wide_clusters.view_of(),
+    )
+}
+
+test "wrap cursor and HostText.wrap_with perform zero heap allocations" {
+    exercise_wrap_cursor_zero_alloc()
+}
+
+test "WindowHost text methods and HostTextOps dispatch perform zero heap allocations" {
+    let sample = Vec.with_capacity<u8>(HOST_SAMPLE_BYTES.len())
+    sample.push_bytes(HOST_SAMPLE_BYTES)
+    provide { ui.WindowHost } {
+        exercise_host_text_window_ops_zero_alloc(sample)
+
+        // Also cover a real display-free host handle when the linked platform backend provides one.
+        if !ui.host_capabilities().is_empty() {
+            let live = ui.Window.open(128.0, 64.0, "host-text-budget", .Dark, .Headless {})
+            defer live.close()
+            if live.is_open() {
+                let handle = live.host_handle()
+                let raw_slots: [f32; 4] = [0.0; 4]
+                let got = ui.WindowHost.font_metrics(
+                    handle, BODY_SIZE_PT, ui.FACE_REGULAR.to_u64(), mut raw_slots,
+                )
+                let expected_metrics = txa_host_reply(got, raw_slots)
+                let sample_view = sample.view_of()
+                let word = sample_view[0..HOST_SAMPLE_WORD_LEN.to_u64()]
+                let raw_width = ui.WindowHost.measure_text(
+                    handle, word, BODY_SIZE_PT, ui.FACE_REGULAR.to_u64(), b"",
+                )
+                let expected_width = if std.f32.is_finite(raw_width) && raw_width > 0.0 {
+                    raw_width
+                } else {
+                    host_fallback_width(DEFAULT_FALLBACK_ADVANCE, 1.0, word)
+                }
+                exercise_live_host_text_zero_alloc(live, sample, expected_metrics, expected_width)
+            }
+        }
+    }
+}
+
+test "text run scaling, clip bounds, and alignment helpers perform zero heap allocations" {
+    let runs: Vec<TextRun> = []
+    for rect in INITIAL_RUN_RECTS {
+        runs.push(new_sample_run(rect, 0, [0.0, 0.0, 0.0, 0.0]))
+    }
+    let empty_runs: Vec<TextRun> = []
+    exercise_run_geometry_zero_alloc(mut runs, mut empty_runs)
+}
+
+test "expand_frame_runs_with skips screen rects at most 1.0 and clips in screen space" {
+    let host = HostText { handle: PROBE_HANDLE_VALID, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let indexed_banded = RUN_CLIP_INDEX | RUN_BANDED
+    let trim_cap = indexed_banded | RUN_TRIM_CAP
+    let unit_clip = slot_clip(1.0, 1.0)
+    let clip_x75 = slot_clip(0.75, 1.0)
+    let clip_y75 = slot_clip(1.0, 0.75)
+    let clip_y02 = slot_clip(1.0, 0.02)
+    let no_clip = std.f32.from_bits(NO_CLIP)
+    let out: Vec<TextRun> = []
+    let frame_bytes: Vec<u8> = []
+
+    provide { HostTextProbe.Scripted } {
+        // Screen-space widths or heights <= 1.0 are dropped by native hosts even when dividing by
+        // a presentation scale below 1 produces natural dimensions above 1.0.
+        let at_most_one_cases = [
+            new_sample_run(
+                ui.Rect.new(0.0, 0.0, 1.0e-35, 1.0e-35),
+                indexed_banded,
+                [no_clip, 0.0, 1.0e-37, 0.0],
+            ),
+            new_sample_run(
+                ui.Rect.new(0.0, 0.0, 1.0, 40.0), indexed_banded, [no_clip, 0.0, 0.5, 1.0],
+            ),
+            new_sample_run(
+                ui.Rect.new(0.0, 0.0, 40.0, 1.0), indexed_banded, [no_clip, 0.0, 1.0, 0.02],
+            ),
+        ]
+        for run in at_most_one_cases {
+            let expanded = expand_frame_runs_with(
+                host, [run], b"a", [], 400.0, 8, false, mut out, mut frame_bytes,
+            )
+            assert !expanded
+            assert out.is_empty()
+        }
+
+        // At scale 2^-126, screen [3, 5] divides to finite f32 rx0 (1.5 * 2^127) and rw0 (2^127)
+        // whose sum (2.5 * 2^127) and clip edge 4 / 2^-126 (2^128) both overflow f32 to +Inf;
+        // screen-space clipping keeps the overlapping run (natural height 2 / 0.0625 = 32 > 28.6,
+        // emitted line height 18 * 0.0625 = 1.125 > 1.0) and still culls the disjoint one.
+        let wrapped_run = body_run(
+            ui.Rect.new(3.0, 0.0, 2.0, 2.0),
+            slot_clip(std.f32.MIN_POSITIVE, 0.0625), (0, 2), indexed_banded | 2,
+        )
+        let overlap_x = [clip_rect(ui.Rect.new(4.0, 0.0, 10.0, 10.0))]
+        assert expand_frame_runs_with(
+            host, [wrapped_run], b"ab", overlap_x, 400.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        let wrapped_rect = std.simd.f32x4.to_array(out[0].rect)
+        assert wrapped_rect[0] == 3.0
+        assert wrapped_rect[2] == 2.0
+        assert wrapped_rect[3] == 1.125
+        let disjoint_x = [clip_rect(ui.Rect.new(6.0, 0.0, 10.0, 10.0))]
+        assert expand_frame_runs_with(
+            host, [wrapped_run], b"ab", disjoint_x, 400.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.is_empty()
+
+        // Same boundary on Y for a single-line chunked run (RUN_TRIM_CAP stays off the wrap path).
+        let chunked_run = body_run(
+            ui.Rect.new(0.0, 3.0, 100.0, 2.0),
+            slot_clip(1.0, std.f32.MIN_POSITIVE), (0, 6), trim_cap,
+        )
+        let overlap_y = [clip_rect(ui.Rect.new(0.0, 4.0, 100.0, 10.0))]
+        assert expand_frame_runs_with(
+            host, [chunked_run], b"abcdef", overlap_y, 25.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.len() == 3
+        let chunk_rect = std.simd.f32x4.to_array(out[0].rect)
+        assert chunk_rect[1] == 3.0
+        assert chunk_rect[3] == 2.0
+        let disjoint_y = [clip_rect(ui.Rect.new(0.0, 6.0, 100.0, 10.0))]
+        assert expand_frame_runs_with(
+            host, [chunked_run], b"abcdef", disjoint_y, 25.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.is_empty()
+
+        // Exact-touch screen boundaries at non-power-of-two scales (50 / 0.75 rounds down in f32;
+        // (15 / 0.3) * 0.3 rounds below 15 in f32) must cull without taking a max_runs slot from
+        // the following visible run.
+        let touch_clip_50 = [clip_rect(ui.Rect.new(0.0, 0.0, 50.0, 50.0))]
+        let visible_run = body_run(ui.Rect.new(0.0, 0.0, 40.0, 20.0), unit_clip, (5, 1))
+        let touch_50_cases = [
+            body_run(ui.Rect.new(50.0, 0.0, 40.0, 40.0), clip_x75, (0, 6)),
+            body_run(ui.Rect.new(0.0, 50.0, 40.0, 40.0), clip_y75, (0, 6)),
+            body_run(ui.Rect.new(50.0, 0.0, 100.0, 20.0), clip_x75, (0, 6), trim_cap),
+            body_run(ui.Rect.new(0.0, 50.0, 100.0, 20.0), clip_y75, (0, 6), trim_cap),
+        ]
+        for offscreen in touch_50_cases {
+            assert_keeps_tail(host, [offscreen, visible_run], touch_clip_50, 25.0)
+        }
+        let touch_clip_15 = [clip_rect(ui.Rect.new(0.0, 0.0, 15.0, 15.0))]
+        let visible_15 = body_run(ui.Rect.new(0.0, 0.0, 10.0, 10.0), unit_clip, (5, 1))
+        for offscreen in [
+            body_run(ui.Rect.new(15.0, 0.0, 40.0, 40.0), slot_clip(0.3, 1.0), (0, 6)),
+            body_run(ui.Rect.new(0.0, 15.0, 40.0, 40.0), slot_clip(1.0, 0.3), (0, 6)),
+        ] {
+            assert_keeps_tail(host, [offscreen, visible_15], touch_clip_15)
+        }
+
+        // Generated wrapped line 1 starts at 18 * 0.75 = 13.5: culled at clip.y1 = 13.5, kept at
+        // 14.5 (still below natural 18, so dropping the zoom_y rescale would fail).
+        let line_touch_clip = [clip_rect(ui.Rect.new(0.0, 0.0, 40.0, 13.5))]
+        let two_line = body_run(ui.Rect.new(0.0, 0.0, 25.0, 40.0), clip_y75, (0, 5))
+        assert expand_frame_runs_with(
+            host, [two_line], b"ab cd", line_touch_clip, 400.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 0
+        assert out[0].byte_len == 2
+        let line_keep_clip = [clip_rect(ui.Rect.new(0.0, 0.0, 40.0, 14.5))]
+        assert expand_frame_runs_with(
+            host, [two_line], b"ab cd", line_keep_clip, 400.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.len() == 2
+        assert out[1].byte_off == 3
+        assert out[1].byte_len == 2
+
+        // Generated chunk 1 starts at 20 * 0.75 = 15.0: culled at clip.x1 = 15.0, kept at 16.0
+        // (still below natural 20, so dropping the zoom rescale would fail).
+        let scaled_chunk = body_run(ui.Rect.new(0.0, 0.0, 100.0, 20.0), clip_x75, (0, 6))
+        assert expand_frame_runs_with(
+            host, [scaled_chunk], b"abcdef", touch_clip_15, 25.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 0
+        assert out[0].byte_len == 2
+        let chunk_keep_clip = [clip_rect(ui.Rect.new(0.0, 0.0, 16.0, 15.0))]
+        assert expand_frame_runs_with(
+            host, [scaled_chunk], b"abcdef", chunk_keep_clip, 25.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 2
+        assert out[1].byte_off == 2
+        assert out[1].byte_len == 2
+
+        // Identity-scale f32 endpoint rounding matches Linux, macOS, and Windows initial float
+        // clip math at zero shift (Android's ui_clip_intersect_aabb sums in double): 0.3 + 18.0
+        // equals 18.3 and 0.1 + 49.9 equals 50.0 in f32, so neither item takes the slot.
+        let round_y_run = body_run(ui.Rect.new(0.0, 0.3, 25.0, 40.0), unit_clip, (0, 5))
+        let round_y_clip = [clip_rect(ui.Rect.new(0.0, 18.3, 25.0, 30.0))]
+        assert expand_frame_runs_with(
+            host, [round_y_run], b"ab cd", round_y_clip, 400.0, 1, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 3
+        assert out[0].byte_len == 2
+        let round_x_off = body_run(ui.Rect.new(0.1, 0.0, 49.9, 40.0), unit_clip, (0, 6))
+        let round_x_vis = body_run(ui.Rect.new(50.0, 0.0, 10.0, 20.0), unit_clip, (5, 1))
+        let round_x_clip = [clip_rect(ui.Rect.new(50.0, 0.0, 10.0, 40.0))]
+        assert_keeps_tail(host, [round_x_off, round_x_vis], round_x_clip)
+
+        // Contracted untrimmed wrapped lines (bit 31 set, pitch = 160 / 16 = 10.0, scripted
+        // line_h = 18.0, baseline = 13.5 -> line_inset = -2.0) overhang both top and bottom of rc.
+        let kept_style: u32 = 3u32 | (512u32 << 8u32)
+        let untrimmed_pitch_10 = std.f32.from_bits(0x8000_0000 | (160 << 19) | kept_style)
+        let pitch_clip = slot_clip(1.0, 1.0, untrimmed_pitch_10)
+        let top_overhang = body_run(ui.Rect.new(0.0, 50.0, 25.0, 40.0), pitch_clip, (0, 5))
+        let above_clip = [clip_rect(ui.Rect.new(0.0, 0.0, 25.0, 50.0))]
+        assert expand_frame_runs_with(
+            host, [top_overhang], b"ab cd", above_clip, 400.0, 8, false, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 0
+        assert out[0].byte_len == 2
+        let top_rect = std.simd.f32x4.to_array(out[0].rect)
+        assert top_rect[1] == 48.0
+        assert top_rect[3] == 18.0
+        let top_clip = std.simd.f32x4.to_array(out[0].clip)
+        assert top_clip[1].to_bits() == kept_style
+        assert top_clip[2] == 1.0
+        assert top_clip[3] == 1.0
+        let bottom_overhang = body_run(ui.Rect.new(0.0, 20.0, 25.0, 30.0), pitch_clip, (0, 8))
+        let below_clip = [clip_rect(ui.Rect.new(0.0, 50.0, 25.0, 20.0))]
+        assert expand_frame_runs_with(
+            host, [bottom_overhang], b"ab cd ef", below_clip, 400.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 6
+        assert out[0].byte_len == 2
+        let bottom_rect = std.simd.f32x4.to_array(out[0].rect)
+        assert bottom_rect[1] == 38.0
+        assert bottom_rect[3] == 18.0
+
+        // Untrimmed single-line RUN_TRIM_CAP skips the line_inset shift when cap_height > 0
+        // (hosts center on cap height), and still shifts + clears pitch bits when cap_height == 0.
+        let cap_run = body_run(ui.Rect.new(0.0, 20.0, 40.0, 40.0), pitch_clip, (0, 2), trim_cap)
+        let cap_clip = [clip_rect(ui.Rect.new(0.0, 0.0, 100.0, 100.0))]
+        assert !expand_frame_runs_with(
+            host, [cap_run], b"ab", cap_clip, 400.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        let zero_cap_host = HostText {
+            handle: PROBE_HANDLE_ZERO_CAP,
+            fallback_adv: PROBE_FALLBACK_ADVANCE,
+        }
+        assert expand_frame_runs_with(
+            zero_cap_host, [cap_run], b"ab", cap_clip, 400.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        let zc_rect = std.simd.f32x4.to_array(out[0].rect)
+        assert zc_rect[1] == 33.0
+        assert zc_rect[3] == 18.0
+        assert std.simd.f32x4.to_array(out[0].clip)[1].to_bits() == kept_style
+
+        // Undersized screen-space runs (<= 1.0) must not consume max_runs slots either before
+        // expansion (prefix copy) or after expansion starts, while keeping the no-expansion fast
+        // path when no other run expands.
+        let undersized_before = body_run(ui.Rect.new(50.0, 0.0, 40.0, 1.0), clip_y02, (0, 6))
+        let visible_wrapped = body_run(ui.Rect.new(0.0, 0.0, 40.0, 40.0), unit_clip, (5, 1))
+        assert_keeps_tail(host, [undersized_before, visible_wrapped], touch_clip_50)
+        let culled_wrapped = body_run(ui.Rect.new(50.0, 0.0, 40.0, 40.0), unit_clip, (0, 6))
+        let undersized_after = body_run(ui.Rect.new(0.0, 0.0, 40.0, 1.0), clip_y02, (0, 6))
+        assert_keeps_tail(host, [culled_wrapped, undersized_after, visible_run], touch_clip_50)
+        assert !expand_frame_runs_with(
+            host, [undersized_after, visible_run], b"abcdef", touch_clip_50, 400.0, 1, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.is_empty()
+
+        // Original 0.1 + 12.3 is 12.4000006 > 12.4 in f32, but after dividing and rescaling by
+        // 0.75 the emitted span sums to 12.3999996 == 12.4 in f32 (and < 12.4 in f64), so all four
+        // hosts reject it; check the rescaled span before taking a max_runs slot.
+        let rescale_clip_x = [clip_rect(ui.Rect.new(12.4, 0.0, 40.0, 40.0))]
+        let rescale_vis_x = body_run(ui.Rect.new(15.0, 0.0, 20.0, 20.0), unit_clip, (5, 1))
+        let rescale_wrapped_x = body_run(ui.Rect.new(0.1, 0.0, 12.3, 40.0), clip_x75, (0, 1))
+        assert_keeps_tail(host, [rescale_wrapped_x, rescale_vis_x], rescale_clip_x)
+        let rescale_chunk_x = body_run(ui.Rect.new(0.1, 0.0, 12.3, 20.0), clip_x75, (0, 2))
+        assert_keeps_tail(host, [rescale_chunk_x, rescale_vis_x], rescale_clip_x, 12.0)
+        let rescale_clip_y = [clip_rect(ui.Rect.new(0.0, 12.4, 100.0, 40.0))]
+        let rescale_vis_y = body_run(ui.Rect.new(0.0, 15.0, 20.0, 20.0), unit_clip, (5, 1))
+        let rescale_chunk_y = body_run(
+            ui.Rect.new(0.0, 0.1, 100.0, 12.3), clip_y75, (0, 6), trim_cap,
+        )
+        assert_keeps_tail(host, [rescale_chunk_y, rescale_vis_y], rescale_clip_y, 25.0)
+
+        // Generated runs whose rescaled screen width or height drops to <= 1.0 must also be
+        // skipped before consuming max_runs slots: wrapped line height 18 * 0.03125 = 0.5625,
+        // untrimmed single-line adjusted height 18 * 0.03125 = 0.5625, and trailing chunk width
+        // (21.5 - 20.0) * 0.5 = 0.75 (natural 1.5 > 1.0) for both left- and right-aligned runs.
+        let thin_wrapped = body_run(
+            ui.Rect.new(3.0, 0.0, 2.0, 2.0),
+            slot_clip(std.f32.MIN_POSITIVE, 0.03125), (0, 2), indexed_banded | 2,
+        )
+        let visible_overlap = body_run(ui.Rect.new(4.0, 0.0, 10.0, 10.0), unit_clip, (5, 1))
+        assert_keeps_tail(host, [thin_wrapped, visible_overlap], overlap_x)
+        let thin_untrimmed = text_run(
+            ui.Rect.new(0.0, 0.0, 40.0, 2.0),
+            slot_clip(1.0, 0.03125, untrimmed_pitch_10),
+            0, 2, 32.0, ui.FACE_REGULAR, indexed_banded, 0, 0, 0, 255,
+        )
+        assert_keeps_tail(host, [thin_untrimmed, visible_run], touch_clip_50)
+        // Untrimmed single-line height 18 * 1e38 overflows f32 to +Inf and must be skipped.
+        let overflow_untrimmed = body_run(
+            ui.Rect.new(0.0, 0.0, 40.0, 2.0e38), slot_clip(1.0, 1.0e38, untrimmed_pitch_10), (0, 2),
+        )
+        assert_keeps_tail(host, [overflow_untrimmed, visible_run], touch_clip_50)
+        // Chunk 0's rescaled width overflows f32 to +Inf; skip it and keep finite chunk 1.
+        let overflow_lead = body_run(
+            ui.Rect.new(-1.0e38, 0.0, std.f32.MAX, 20.0), slot_clip(1.0e37, 1.0), (0, 4),
+        )
+        assert expand_frame_runs_with(
+            host, [overflow_lead], b"abcd", touch_clip_50, 12.0, 8, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 1
+        assert out[0].byte_len == 1
+        assert has_drawable_screen_rect(out[0])
+        // Non-finite origins (input NaN or untrimmed ry0 * zoom_y overflow) must not take a slot.
+        let nan_origin = body_run(ui.Rect.new(std.f32.NAN, 0.0, 40.0, 20.0), unit_clip, (0, 1))
+        let overflow_y = body_run(
+            ui.Rect.new(0.0, 3.4e38, 40.0, 2.0e38),
+            slot_clip(1.0, 1.0e37, untrimmed_pitch_10), (0, 2),
+        )
+        assert expand_frame_runs_with(
+            host, [nan_origin, overflow_y, visible_run], b"abcdef", touch_clip_50, 400.0, 1, false,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 5
+        // Ellipsized runs skip invalid or clipped-out clips before copying into frame_bytes.
+        let ell_vis = body_run(ui.Rect.new(0.0, 0.0, 45.0, 20.0), unit_clip, (0, 6))
+        assert expand_frame_runs_with(
+            host, [ell_vis], b"abcdef", touch_clip_50, 400.0, 8, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 6
+        assert out[0].byte_len == 4
+        assert frame_bytes.len() == 10
+        let oob_clip = ui.Rect.new(std.f32.from_bits(1u32), 0.0, 1.0, 1.0)
+        let ell_skip = [
+            body_run(ui.Rect.new(50.0, 0.0, 45.0, 20.0), unit_clip, (0, 6)),
+            body_run(ui.Rect.new(0.0, 50.0, 45.0, 20.0), unit_clip, (0, 6)),
+            body_run(ui.Rect.new(0.0, 0.0, 45.0, 20.0), oob_clip, (0, 6)),
+        ]
+        for skipped in ell_skip {
+            assert expand_frame_runs_with(
+                host, [skipped, visible_run], b"abcdef", touch_clip_50, 400.0, 1, true,
+                mut out, mut frame_bytes,
+            )
+            assert out.len() == 1
+            assert out[0].byte_off == 5
+            assert frame_bytes.is_empty()
+        }
+        let ell_rescale_y = body_run(ui.Rect.new(0.0, 0.1, 45.0, 12.3), clip_y75, (0, 6), trim_cap)
+        assert expand_frame_runs_with(
+            host, [ell_rescale_y, rescale_vis_y], b"abcdef", rescale_clip_y, 25.0, 1, true,
+            mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_off == 5
+        assert frame_bytes.is_empty()
+        for align in [indexed_banded, indexed_banded | 2] {
+            let narrow_tail = body_run(
+                ui.Rect.new(0.0, 0.0, 10.75, 20.0), slot_clip(0.5, 1.0), (0, 3), align,
+            )
+            assert expand_frame_runs_with(
+                host, [narrow_tail, visible_run], b"abcdef", touch_clip_50, 25.0, 2, false,
+                mut out, mut frame_bytes,
+            )
+            assert out.len() == 2
+            assert out[0].byte_off == 0
+            assert out[0].byte_len == 2
+            assert out[1].byte_off == 5
+            assert out[1].byte_len == 1
+        }
+    }
+}
+
+test "expand_frame_runs_with preserves and retargets locale markers and fits dots-only ellipsis" {
+    let host = HostText { handle: PROBE_HANDLE_VALID, fallback_adv: PROBE_FALLBACK_ADVANCE }
+    let flags = RUN_CLIP_INDEX | RUN_BANDED
+    let no_clip = ui.Rect.new(std.f32.from_bits(NO_CLIP), 0.0, 1.0, 1.0)
+    // "abcdef" (0..6), "ab cd" (6..11), "xy" (11..13), "ja" (13..15), "fr" (15..17)
+    let buf = b"abcdefab cdxyjafr"
+    let m_pre = locale_marker_run(0, 6, 13, 2)
+    let r_ell = body_run(ui.Rect.new(0.0, 0.0, 45.0, 20.0), no_clip, (0, 6))
+    let m_wrap = locale_marker_run(6, 5, 13, 2)
+    let r_wrap = body_run(ui.Rect.new(0.0, 0.0, 25.0, 40.0), no_clip, (6, 5))
+    let m_post = locale_marker_run(11, 2, 15, 2)
+    let r_post = body_run(ui.Rect.new(0.0, 0.0, 80.0, 20.0), no_clip, (11, 2))
+    let out: Vec<TextRun> = []
+    let frame_bytes: Vec<u8> = []
+    provide { HostTextProbe.Scripted } {
+        // No expansion keeps the fast path untouched when only a marker and fitting run exist.
+        assert !expand_frame_runs_with(
+            host, [m_post, r_post], buf, [], 400.0, 8, true, mut out, mut frame_bytes,
+        )
+        // Prefix, wrapped, ellipsized (retargeted in place), and post-expansion markers survive.
+        let input = [m_pre, r_ell, m_wrap, r_wrap, m_post, r_post]
+        assert expand_frame_runs_with(
+            host, input, buf, [], 400.0, 16, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 7
+        assert frame_bytes.len() == 21
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert out[1].byte_off == 17
+        assert out[1].byte_len == 4
+        assert locale_marker_span(out[2], frame_bytes.len()) == .Some((6u64, 5u64, 13u32, 2u32))
+        assert out[3].byte_off == 6
+        assert out[4].byte_off == 9
+        assert locale_marker_span(out[5], frame_bytes.len()) == .Some((11u64, 2u64, 15u32, 2u32))
+        assert out[6].byte_off == 11
+
+        // In-place retarget fits inside max_runs == 2, and max_runs == 1 never overflows.
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 400.0, 2, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 2
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 400.0, 1, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+
+        // Chunked ellipsis (a + dots = 40 > max_run_dp 30) still retargets one covering marker.
+        assert expand_frame_runs_with(
+            host, [m_pre, r_ell], buf, [], 30.0, 4, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 3
+        assert locale_marker_span(out[0], frame_bytes.len()) == .Some((17u64, 4u64, 13u32, 2u32))
+        assert out[1].byte_off == 17
+        assert out[2].byte_off == 18
+
+        // Dots-only ellipsis (adv 10 > room 5, dot_w 30 <= max_run_dp 35 < adv + dot_w 40)
+        // stays a single unchunked run, keeping right alignment and the full 35 pt rect width.
+        let r_dots = body_run(ui.Rect.new(0.0, 0.0, 35.0, 20.0), no_clip, (0, 4), flags | 2u8)
+        assert expand_frame_runs_with(
+            host, [r_dots], b"abcd", [], 35.0, 4, true, mut out, mut frame_bytes,
+        )
+        assert out.len() == 1
+        assert out[0].byte_len == 3
+        assert out[0].align == (flags | 2u8)
+        assert std.simd.f32x4.to_array(out[0].rect)[2] == 35.0
+    }
+}
+
+test "Window.host_text and Window.font_metrics perform zero heap allocations" {
+    let closed = ui.Window.headless(.Dark)
+    let unregistered = ui.Window.headless(.Dark)
+    unregistered.core.handle = UNREGISTERED_HOST_HANDLE
+    unregistered.fontset_rev = SAMPLE_FONTSET_REV
+    provide { ui.WindowHost } {
+        exercise_window_text_zero_alloc(closed, unregistered)
+    }
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_utf8_clusters_zero_alloc() {
+    assert next_utf8_cluster(b"", 0, 0) == 0
+    assert next_utf8_cluster(b"", 0, 5) == 0
+    assert next_utf8_cluster(b"ab", 2, 2) == 2
+    assert next_utf8_cluster(b"ab", 5, 2) == 2
+    assert next_utf8_cluster(b"ab", 2, std.u64.MAX) == 2
+    assert next_utf8_cluster(b"ab", 0, 2) == 1
+    assert next_utf8_cluster(b"ab", 1, std.u64.MAX) == 2
+
+    assert next_utf8_cluster(b"\r\nx", 0, 3) == 2
+    assert next_utf8_cluster(b"\r\nx", 0, 1) == 1
+    assert next_utf8_cluster(b"\rx", 0, 2) == 1
+
+    let combining = b"e\xCC\x81z"
+    assert next_utf8_cluster(combining, 0, 4) == 3
+    assert next_utf8_cluster(combining, 3, 4) == 4
+    assert next_utf8_cluster(combining, 0, 1) == 1
+    // Truncating U+0301 at byte 2 turns 0xCC into a standalone 1-byte malformed cluster.
+    assert next_utf8_cluster(combining, 0, 2) == 1
+    assert next_utf8_cluster(combining, 1, 2) == 2
+
+    let zwj = b"\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9z"
+    assert next_utf8_cluster(zwj, 0, zwj.len()) == 11
+    let flag = b"\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8"
+    assert next_utf8_cluster(flag, 0, flag.len()) == 8
+    let malformed = b"\x80\xFFa"
+    assert next_utf8_cluster(malformed, 0, 3) == 1
+    assert next_utf8_cluster(malformed, 1, 3) == 2
+    assert next_utf8_cluster(malformed, 2, 3) == 3
+
+    let scalars = b"a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x9A\x80"
+    ui.engine.assert_decoded_scalar(utf8_scalar(b"", 0, 0), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(b"", 0, 4), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 3, 3), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 5, 3), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, scalars.len(), 99), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 99, std.u64.MAX), 0xFFFD, 0)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 0, scalars.len()), 0x61, 1)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 1, scalars.len()), 0x00E9, 2)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 3, scalars.len()), 0x20AC, 3)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 6, std.u64.MAX), 0x1F680, 4)
+    ui.engine.assert_decoded_scalar(utf8_scalar(scalars, 6, 9), 0xFFFD, 1)
+    ui.engine.assert_decoded_scalar(utf8_scalar(b"\xC3", 0, std.u64.MAX), 0xFFFD, 1)
+    ui.engine.assert_decoded_scalar(utf8_scalar(malformed, 0, 3), 0xFFFD, 1)
+
+    let prefixed = b"xe\xCC\x81z"
+    assert prev_utf8_cluster(b"", 0, 0) == 0
+    assert prev_utf8_cluster(prefixed, 2, 2) == 2
+    assert prev_utf8_cluster(prefixed, 3, 1) == 3
+    assert prev_utf8_cluster(prefixed, 10, 20) == 10
+    assert prev_utf8_cluster(b"\r\nx", 0, 2) == 0
+    assert prev_utf8_cluster(combining, 0, 4) == 3
+    assert prev_utf8_cluster(combining, 0, 3) == 0
+    assert prev_utf8_cluster(combining, 0, 2) == 1
+    assert prev_utf8_cluster(zwj, 0, 11) == 0
+    assert prev_utf8_cluster(malformed, 0, 2) == 1
+    assert prev_utf8_cluster(prefixed, 1, 5) == 4
+    assert prev_utf8_cluster(prefixed, 1, 4) == 1
+    assert prev_utf8_cluster(prefixed, 2, 4) == 2
+    assert prev_utf8_cluster(b"xe\xCC\x81", 1, std.u64.MAX) == 1
+
+    assert snap_utf8_cluster(prefixed, 2, 5, 2) == 2
+    assert snap_utf8_cluster(prefixed, 2, 5, 1) == 2
+    assert snap_utf8_cluster(prefixed, 4, 4, 6) == 4
+    assert snap_utf8_cluster(prefixed, 4, 2, 6) == 4
+    assert snap_utf8_cluster(prefixed, 10, 20, 15) == 10
+    assert snap_utf8_cluster(prefixed, 0, 4, 4) == 4
+    assert snap_utf8_cluster(prefixed, 0, 4, 9) == 4
+    assert snap_utf8_cluster(prefixed, 0, std.u64.MAX, 9) == prefixed.len()
+    assert snap_utf8_cluster(b"\xC3\xA9z", 0, 3, 1) == 0
+    assert snap_utf8_cluster(b"x\xC3\xA9z", 1, 4, 2) == 1
+    assert snap_utf8_cluster(b"\x80\x80\x80", 0, 3, 2) == 0
+    assert snap_utf8_cluster(b"x\xC3\xA9z", 0, 4, 2) == 1
+    assert snap_utf8_cluster(prefixed, 0, 5, 4) == 4
+    assert snap_utf8_cluster(prefixed, 0, 5, 2) == 1
+    assert snap_utf8_cluster(prefixed, 0, 5, 3) == 1
+    assert snap_utf8_cluster(prefixed, 1, 5, 2) == 1
+    assert snap_utf8_cluster(prefixed, 0, 3, 2) == 2
+    assert snap_utf8_cluster(b"a\r\nb", 0, 4, 2) == 1
+}
+
+test "UTF-8 cluster and scalar helpers perform zero heap allocations" {
+    exercise_utf8_clusters_zero_alloc()
+}

@@ -1,0 +1,146 @@
+/// Retained-node-free `PaintTextAt` record and `FrameBuffers.runs` emitter.
+namespace ui.engine
+
+priv const PT_FLAG_TRIM_CAP: u8 = 16u8
+
+priv fn pin_from_code(code: u8) -> ui.Pin {
+    if code == 1u8 { .Center } else if code == 2u8 { .End } else { .Start }
+}
+
+/// Compact retained-node-free text mark stored in `Decl.paint_texts` (68 bytes, `Copy`).
+@derive(Copy)
+pub struct PaintTextAt {
+    pub node: u32
+    pub byte_off: u32
+    pub byte_len: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    shift_x: f32
+    shift_y: f32
+    fade_y: f32
+    scale: f32
+    size_pt: f32
+    run_style: u32
+    color_a: f32
+    ink_lin: f32
+    rgb: [u8; 3]
+    face: u8
+    align: u8
+    flags: u8
+}
+
+/// Emits every consecutive `decl.paint_texts` entry attached to presented node `i`, computing
+/// the group's clip, radii, and backdrop luminance once for the whole batch.
+priv fn emit_paint_texts_at(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    theme: ui.tokens.Theme,
+    i: u64,
+    from: u64,
+    mut bands: DrawBands,
+    mut fb: ui.engine.FrameBuffers,
+) -> u64 {
+    let total = decl.paint_texts.len()
+    let end = from
+    while end < total && decl.paint_texts[end].node.to_u64() == i { end += 1u64 }
+    if end == from { return end }
+
+    let box = shown.presented[i]
+    let alpha = shown.alpha[i]
+    if !(box.w > 0.0 && box.h > 0.0 && alpha > 0.0 && alpha <= 1.0) { return end }
+    if !ui.paint_bounds_ok(box) { return end }
+    let base_clip = safe_clip(shown.clip[i])
+    let base_r = shown.clip_radii_at(i)
+    let st = shown.style[i]
+    let (run_clip, run_r) = if st.clip_children {
+        let (inner, own_r) = ui.engine.inner_clip_box(st, box)
+        ui.engine.clip_rounded_to(base_clip, base_r, inner, own_r)
+    } else {
+        (base_clip, base_r)
+    }
+    let overlay = st.overlay
+    // Node `i` itself is the immediate surface underneath its local paint marks.
+    let bg_lin = resolve_backdrop_lin_y(decl, shown, theme, i, true)
+    let overlay_bit: u8 = if overlay { ui.engine.RUN_OVERLAY } else { 0u8 }
+    let bytes_len = decl.bytes.len()
+    let scale = shown.scale_at(i)
+    let scale_y = shown.scale_y_at(i)
+    let rest_box: Option<(f32, f32)> = if shown.snap_scaled_text_origin
+        && scale != 1.0 && scale == scale_y {
+        unscaled_origin(decl, shown, i)
+    } else {
+        .None
+    }
+
+    for idx in from..end {
+        let it = decl.paint_texts[idx]
+        if it.byte_len == 0u32 { continue }
+        let off = it.byte_off.to_u64()
+        let len = it.byte_len.to_u64()
+        if off > bytes_len || len > bytes_len - off { continue }
+        let a_u8 = alpha_u8(it.color_a * alpha)
+        if a_u8 == 0u8 { continue }
+        let px = pin_from_code(it.flags & 3u8)
+        let py = pin_from_code((it.flags >> 2u8) & 3u8)
+        let local = scale_rect_xy(ui.Rect.new(it.x, it.y, it.w, it.h), scale, scale_y)
+        let run_tr = local.offset(box.x + px.offset(box.w - local.w), box.y + py.offset(box.h - local.h))
+        if it.scale != 1.0 {
+            run_tr.x += run_tr.w * (1.0 - it.scale) * 0.5
+            run_tr.y += run_tr.h * (1.0 - it.scale) * 0.5
+            run_tr.w *= it.scale
+            run_tr.h *= it.scale
+        }
+        if !ui.paint_bounds_ok(run_tr) { continue }
+        let shifted_tr = ui.Rect.new(run_tr.x + it.shift_x * scale, run_tr.y + it.shift_y * scale_y, run_tr.w, run_tr.h)
+        if !ui.paint_bounds_ok(shifted_tr) { continue }
+        let pad = 16.0 * (it.size_pt / 13.0)
+        if !touches_clip(shifted_tr, run_clip, pad) { continue }
+
+        fb.glyph_layers |= if overlay { 2u8 } else { 1u8 }
+        let pol_bit: u8 = if it.ink_lin < bg_lin { ui.engine.RUN_ON_LIGHT } else { ui.engine.RUN_ON_DARK }
+        let trim_bit: u8 = if (it.flags & PT_FLAG_TRIM_CAP) != 0u8 { ui.engine.RUN_TRIM_CAP } else { 0u8 }
+        let align: u8 = (it.align & 3u8) | trim_bit | pol_bit | overlay_bit
+        let run = ui.engine.text_run(
+            run_tr, run_clip, it.byte_off, it.byte_len, it.size_pt, it.face, align,
+            it.rgb[0u64], it.rgb[1u64], it.rgb[2u64], a_u8,
+        )
+        let sx = it.shift_x * scale
+        let sy = it.shift_y * scale_y
+        if scale * it.scale != 1.0 || scale_y * it.scale != 1.0 {
+            let snapped = false
+            if it.scale == 1.0 && rest_box is .Some((bx, by)) {
+                let rest_w = box.w / scale
+                let rest_h = box.h / scale
+                if std.f32.is_finite(rest_w) && std.f32.is_finite(rest_h) {
+                    let rest_x = bx + it.x + px.offset(rest_w - it.w)
+                    let rest_y = by + it.y + py.offset(rest_h - it.h)
+                    let dx = run_tr.x - rest_x + sx
+                    let dy = run_tr.y - rest_y + sy
+                    if std.f32.is_finite(rest_x) && std.f32.is_finite(rest_y)
+                        && std.f32.is_finite(dx) && std.f32.is_finite(dy) {
+                        run.rect = std.simd.f32x4.from_array(
+                            [rest_x, rest_y, run_tr.w, run_tr.h],
+                        )
+                        run = run.shifted(dx, dy, 0.0)
+                        snapped = true
+                    }
+                }
+            }
+            if !snapped {
+                run = run.shifted(sx, sy, 1.0)
+            }
+        } else if it.shift_x != 0.0 || it.shift_y != 0.0 {
+            run = run.shifted(sx, sy, 0.0)
+        }
+        if it.fade_y != 0.0 { run.fade_y = it.fade_y * scale_y }
+        let run_band: u32 = if shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
+            band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
+        } else {
+            band_current(bands, overlay)
+        }
+        fb.runs.push(apply_run_clip_and_band(run, run_clip, run_r, run_band, mut fb, scale * it.scale, it.run_style, scale_y * it.scale))
+    }
+    end
+}

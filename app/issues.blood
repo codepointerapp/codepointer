@@ -1,0 +1,148 @@
+/// Errors and warnings in what a compiler wrote (section M9): GCC and Clang, MSVC, Cargo, Go, CMake,
+/// and what looks like them.
+namespace codepointer.issues
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity { Error, Warning, Other }
+
+@derive(Eq)
+pub struct Issue {
+    pub severity: Severity
+    pub file: str
+    /// Both count from 0.
+    pub line: u64
+    pub column: u64
+    pub message: str
+    /// Where it is in the output.
+    pub output_line: u64
+}
+
+pub struct Decoder {
+    gcc: regex.Matcher
+    msvc: regex.Matcher
+    rustc: regex.Matcher
+    rustc_place: regex.Matcher
+    cmake: regex.Matcher
+    go: regex.Matcher
+    place: regex.Matcher
+}
+
+fn compile(pattern: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(pattern, regex.CompileOptions {})? }
+
+// A path may start with a drive: "C:\...".
+const FILE: str = r"(?P<file>(?:[A-Za-z]:[\\/])?[^:\s][^:]*)"
+
+pub fn Decoder.new() -> Decoder fails { regex.Refused } {
+    let place = r":(?P<line>\d+)(?::(?P<column>\d+))?:?\s+"
+    let kind = r"(?P<kind>(?i:fatal error|error|warning|note)):?\s+(?P<text>.*)$"
+    Decoder {
+        gcc: compile("^${FILE}${place}${kind}")?
+        msvc: compile(r"^\s*(?:\d+>)?(?P<file>[^()]+?)\((?P<line>\d+)(?:,(?P<column>\d+))?\)\s*:\s+(?P<kind>fatal error|error|warning|note)\s*(?P<text>[^:]*:.*)$")?
+        rustc: compile(r"^(?P<kind>error|warning)(?:\[\w+\])?: (?P<text>.*)$")?
+        rustc_place: compile("^\\s*--> ${FILE}:(?P<line>\\d+):(?P<column>\\d+)\\s*$$")?
+        cmake: compile(r"^CMake (?P<kind>Error|Warning|Deprecation Warning)(?: \(dev\))? at (?P<file>.+?):(?P<line>\d+)\b")?
+        go: compile(r"^(?:vet: )?(?P<file>(?:[A-Za-z]:)?[^:\s]+\.go):(?P<line>\d+)(?::(?P<column>\d+))?: (?P<text>.+)$")?
+        place: compile("^${FILE}${place}(?P<text>.+)$$")?
+    }
+}
+
+fn part(c: regex.Captures, line: str, name: str) -> str {
+    if c.name(name) is .Some(s) { line[s.lo..s.hi].clone() } else { "" }
+}
+
+fn severity(kind: str) -> Severity {
+    let k = kind.ascii_lower_str()
+    if k.ends_with("error") { .Error } else if k.ends_with("warning") { .Warning } else { .Other }
+}
+
+/// The path of a file the compiler named, from the first folder that has it.
+fn find(name: str, folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for f in folders {
+        let path = std.path.normalize(std.path.join(f, name))
+        if codepointer.files.is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn issue(c: regex.Captures, line: str, severity: Severity, message: str, at: u64, folders: Vec<str>) -> Issue needs { std.sys.Fs } {
+    let name = part(c, line, "file").trim()
+    let number = codepointer.files.parse_u64(part(c, line, "line")) ?? 1
+    let column = codepointer.files.parse_u64(part(c, line, "column")) ?? 1
+    Issue {
+        severity
+        file: find(name, folders) ?? name.clone()
+        line: std.num.max(number, 1) - 1
+        column: std.num.max(column, 1) - 1
+        message: message.trim()
+        output_line: at
+    }
+}
+
+/// Every issue once, the errors first.
+pub fn Decoder.decode(d: Decoder, lines: Vec<str>, folders: Vec<str>) -> Vec<Issue> needs { std.sys.Fs } {
+    let out: Vec<Issue> = []
+    // Cargo tells the message first, and then the place.
+    let rustc: Option<(Severity, str, u64)> = .None
+    // CMake tells the place first. Its message is on the next lines.
+    let cmake: Option<u64> = .None
+    for i in 0..lines.len() {
+        let line = lines[i].trim_end()
+        if cmake is .Some(at) {
+            if line.starts_with("  ") {
+                out[at].message = line.trim()
+                cmake = .None
+                continue
+            }
+            if !line.is_empty() { cmake = .None }
+        }
+        // Most lines have none of it, and the patterns are slow.
+        if !line.contains(":") { continue }
+        if d.rustc.captures(line) is .Some(c) {
+            rustc = .Some((severity(part(c, line, "kind")), part(c, line, "text"), i))
+        } else if d.rustc_place.captures(line) is .Some(c) {
+            // The other places of a message are about the same issue.
+            if rustc is .Some(r) { out.push(issue(c, line, r.0, r.1, r.2, folders)) }
+            rustc = .None
+        } else if d.cmake.captures(line) is .Some(c) {
+            cmake = .Some(out.len())
+            out.push(issue(c, line, severity(part(c, line, "kind")), line, i, folders))
+        } else if d.gcc.captures(line) is .Some(c) {
+            out.push(issue(c, line, severity(part(c, line, "kind")), part(c, line, "text"), i, folders))
+        } else if d.msvc.captures(line) is .Some(c) {
+            out.push(issue(c, line, severity(part(c, line, "kind")), part(c, line, "text"), i, folders))
+        } else if d.go.captures(line) is .Some(c) {
+            out.push(issue(c, line, .Error, part(c, line, "text"), i, folders))
+        } else if d.place.captures(line) is .Some(c) {
+            if find(part(c, line, "file"), folders).is_none() { continue }
+            // The linker names the place, but not that it is an error.
+            let text = part(c, line, "text")
+            out.push(issue(c, line, if text.starts_with("undefined reference") { .Error } else { .Other }, text, i, folders))
+        }
+    }
+    // A header is compiled many times.
+    let seen: Map<str, bool> = Map.new()
+    let once: Vec<Issue> = []
+    for e in out {
+        let key = "${e.file}\n${e.line}\n${e.column}\n${e.message}"
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        once.push(e.clone())
+    }
+    let sorted: Vec<Issue> = []
+    for s in [Severity.Error, Severity.Warning, Severity.Other] {
+        for e in once { if e.severity == s { sorted.push(e.clone()) } }
+    }
+    sorted
+}
+
+pub fn count(all: Vec<Issue>, s: Severity) -> u64 { all.count { i => i.severity == s } }
+
+/// Such as "2 errors, 1 warning", or nothing.
+pub fn summary(all: Vec<Issue>) -> str {
+    let parts: Vec<str> = []
+    for s in [(Severity.Error, "error"), (Severity.Warning, "warning")] {
+        let n = count(all, s.0)
+        if n > 0 { parts.push("$n ${s.1}${if n == 1 { "" } else { "s" }}") }
+    }
+    std.text.join(parts, ", ")
+}

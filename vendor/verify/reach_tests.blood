@@ -1,0 +1,831 @@
+namespace verify.tests
+
+test "ReachTracker: always fails immediately on false and catches vacuous 0-hit on check_all" {
+    let ok_rt: verify.ReachTracker = verify.ReachTracker.new()
+    ok_rt.expect(.Always, "non_neg")
+    assert ok_rt.always("non_neg", true)
+    assert ok_rt.always("non_neg", true)
+    assert !ok_rt.failed()
+    assert ok_rt.immediate_failure() is Option.None
+    assert ok_rt.check_all().len() == 0u64
+    ok_rt.assert_all()
+    let assert .Some(s) = ok_rt.site("non_neg")
+    assert s.hits == 2 && s.true_hits == 2 && s.false_hits() == 0 && s.kind == .Always
+
+    // Immediate failure on false
+    let bad_rt: verify.ReachTracker = verify.ReachTracker.new()
+    assert bad_rt.always("bound", true)
+    assert !bad_rt.always("bound", false)
+    assert bad_rt.failed()
+    let assert .Some(rf) = bad_rt.immediate_failure()
+    assert rf is .Contract { name: "bound", kind: .Always, breach: .Immediate, .. }
+    assert bad_rt.check_all().len() == 1u64
+
+    // Vacuous 0-hit always fails check_all (no silent vacuous pass!)
+    let vac_rt: verify.ReachTracker = verify.ReachTracker.new()
+    vac_rt.expect(.Always, "never_evaluated")
+    assert !vac_rt.failed()
+    let vfails: Vec<verify.ReachFailure> = vac_rt.check_all()
+    assert vfails.len() == 1 && (vfails[0] is verify.ReachFailure.Contract { name: "never_evaluated", breach: verify.ReachBreach.EndOfRun, .. }) && vfails[0].detail().contains("vacuous")
+
+    // always_or_unreachable allows 0-hit vacuous pass, but fails immediately on false
+    let aou_rt: verify.ReachTracker = verify.ReachTracker.new()
+    aou_rt.expect(.AlwaysOrUnreachable, "opt_inv")
+    assert aou_rt.check_all().len() == 0
+    assert aou_rt.always_or_unreachable("opt_inv", true)
+    assert aou_rt.check_all().len() == 0
+    assert !aou_rt.always_or_unreachable("opt_inv", false)
+    assert aou_rt.failed()
+    assert aou_rt.check_all().len() == 1
+}
+
+test "ReachTracker: sometimes, reachable, unreachable, watermarks, merge and kind conflict" {
+    let t1: verify.ReachTracker = verify.ReachTracker.new()
+    t1.expect(.Sometimes, "wal.torn_tail")
+    t1.expect(.Reachable, "wal.recover")
+    t1.expect(.Unreachable, "wal.corrupt_commit")
+    assert !t1.sometimes("wal.torn_tail", false)
+    assert !t1.failed()
+    assert t1.maximize("queue_depth", 4i64)
+    assert !t1.maximize("queue_depth", 2i64)
+    assert t1.minimize("skew_ms", -10i64)
+    assert !t1.minimize("skew_ms", 5i64)
+
+    // After trial 1 alone: sometimes was never true, reachable was never reached
+    let mid_fails: Vec<verify.ReachFailure> = t1.check_all()
+    assert mid_fails.len() == 2
+
+    // Trial 2 hits both sometimes(true) and reachable, plus better watermarks
+    let t2: verify.ReachTracker = verify.ReachTracker.new()
+    assert t2.sometimes("wal.torn_tail", true)
+    t2.reachable("wal.recover")
+    assert t2.maximize("queue_depth", 19i64)
+    assert t2.minimize("skew_ms", -250i64)
+
+    t1.merge(t2)
+    assert t1.check_all().len() == 0
+    t1.assert_all()
+    let assert .Some(w_depth) = t1.watermark("queue_depth")
+    assert w_depth.best == 19i64 && w_depth.hits == 3 && w_depth.dir == .Maximize
+    let assert .Some(w_skew) = t1.watermark("skew_ms")
+    assert w_skew.best == -250i64 && w_skew.hits == 3 && w_skew.dir == .Minimize
+    let text: str = t1.summary()
+    assert text.contains("sometimes wal.torn_tail: hits=2 true=1 false=1")
+    assert text.contains("reachable wal.recover: hits=1")
+    assert text.contains("max queue_depth: best=19")
+    assert text.contains("min skew_ms: best=-250")
+
+    // unreachable fails immediately
+    let u_rt: verify.ReachTracker = verify.ReachTracker.new()
+    u_rt.unreachable("impossible_branch")
+    assert u_rt.failed()
+    assert u_rt.check_all().len() == 1
+    let assert .Some(rf) = u_rt.immediate_failure()
+    assert rf is .Contract { kind: .Unreachable, name: "impossible_branch", .. }
+
+    // Conflicting kinds on the same name fail immediately
+    let c_rt: verify.ReachTracker = verify.ReachTracker.new()
+    assert c_rt.always("dup", true)
+    let _s: bool = c_rt.sometimes("dup", true)
+    assert c_rt.failed()
+    assert c_rt.check_all().len() == 1
+}
+
+test "Groce swarm_mask & swarm_fault_mask sample diverse subsets and handle edge widths" {
+    assert verify.SwarmMask.all(0).active_count() == 0
+    assert verify.SwarmMask.all(64).active_count() == 64
+    assert verify.SwarmMask.all(99).active_count() == 64
+    let custom: verify.SwarmMask = verify.SwarmMask.from_bits(0x16u64, 4)
+    assert custom.active_count() == 2 && !custom.enabled(0) && custom.enabled(1) && custom.enabled(2) && !custom.enabled(3) && !custom.enabled(4)
+
+    let t0: std.Tape = std.tape.fresh(1)
+    assert verify.swarm_mask(mut t0, 0).active_count() == 0
+    assert verify.swarm_mask(mut t0, 1).bits() == 1u64
+    assert verify.swarm_mask(mut t0, 64).active_count() >= 1
+
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let saw_partial: bool = false
+    let saw_empty_fault: bool = false
+    let saw_nonzero_fault: bool = false
+    for seed in 0..64u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        let before: u64 = t.at
+        let m: verify.SwarmMask = verify.swarm_mask(mut t, 6)
+        assert t.at - before == 6u64
+        assert m.active_count() >= 1 && m.active_count() <= 6
+        if m.active_count() < 6 { saw_partial = true }
+        for f in 0..6u64 {
+            let _on: bool = reach.sometimes("feat_${f}_on", m.enabled(f))
+            let _off: bool = reach.sometimes("feat_${f}_off", !m.enabled(f))
+        }
+        assert m.pick_enabled(mut t) is .Some(chosen) && m.enabled(chosen)
+        let fm: verify.SwarmMask = verify.swarm_fault_mask(mut t, 3)
+        if fm.active_count() == 0 {
+            saw_empty_fault = true
+            assert fm.pick_enabled(mut t) is Option.None
+        } else {
+            saw_nonzero_fault = true
+            assert fm.pick_enabled(mut t) is Option.Some
+        }
+    }
+    assert saw_partial && saw_empty_fault && saw_nonzero_fault
+    reach.assert_all()
+}
+
+test "simulate: catches unexercised sometimes, unreached pre-declared always, and unreachable" {
+    // 1. Dead sometimes fails at campaign end
+    let dead_some = verify.simulate(
+        "dead_sometimes",
+        verify.CampaignOptions { seed: 1, trials: 32, shrink_replays: 32 },
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let x: u64 = t.pick(8)
+            let _ok: bool = rt.always("in_range", x < 8)
+            let _never: bool = rt.sometimes("impossible_eq_9", x == 9)
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { id: dead_id, detail: dead_detail, .. } = dead_some
+    assert dead_id.op == "reach" && dead_detail.contains("never true")
+    assert dead_id.kind == .Reach { kind: .Sometimes, name: "impossible_eq_9" }
+
+    // 2. Pre-declared always that is never evaluated fails via simulate_with
+    let pre: verify.ReachTracker = verify.ReachTracker.new()
+    pre.expect(.Always, "guard_checked")
+    let vacuous = verify.simulate_with(
+        "vacuous_always",
+        verify.CampaignOptions { seed: 1, trials: 16, shrink_replays: 16 },
+        mut pre,
+        |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+            let _x: u64 = t.pick(4)
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { id: vac_id, detail: vac_detail, .. } = vacuous
+    assert vac_id.op == "reach" && vac_detail.contains("vacuous")
+    assert vac_id.kind == .Reach { kind: .Always, name: "guard_checked" }
+
+    // 3. unreachable fails immediately and ShortLex-shrinks to minimal bt1_ witness
+    let unreach = verify.simulate(
+        "hit_unreachable",
+        verify.CampaignOptions { seed: 10, trials: 64, shrink_replays: 256 },
+        overflow_12_body,
+    )
+    let assert .Violated { id, witness: .Tape { witness: report }, .. } = unreach
+    assert id.op == "reach" && id.kind == .Reach { kind: .Unreachable, name: "overflow_12" }
+    let assert .Trial { token: .Some(token), steps: .None, .. } = report.origin
+    let rp: std.tape.Replay = std.tape.decode_token(token)?
+    // Minimum steps to reach sum >= 12 with draws in 0..7 is 2 steps (e.g. [2, 5, 7]) -> 3 draws
+    assert rp.draws.len() == 3 && rp.draws[0] == 2 && rp.draws[1] + rp.draws[2] >= 12
+    let r_rt: verify.ReachTracker = verify.ReachTracker.new()
+    let replayed = verify.replay_simulate(token, mut r_rt, overflow_12_body)
+    let assert .Ok(.Fail { op, kind, .. }) = replayed
+    assert op == "reach" && kind == .Reach { kind: .Unreachable, name: "overflow_12" }
+}
+
+priv fn overflow_12_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let len_slot: u64 = t.at
+    let steps: u64 = t.pick(16)
+    let sum: u64 = 0
+    for _i in 0..steps {
+        let start: u64 = t.at
+        let v: u64 = t.pick(8)
+        t.mark(len_slot, start)
+        sum = sum + v
+        if sum >= 12 {
+            rt.unreachable("overflow_12")
+            return verify.Check.Pass
+        }
+    }
+    verify.Check.Pass
+}
+
+priv fn swarm_bug_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let acts: verify.SwarmMask = verify.swarm_mask(mut t, 4)
+    let faults: verify.SwarmMask = verify.swarm_fault_mask(mut t, 3)
+    let len_slot: u64 = t.at
+    let steps: u64 = t.pick(20)
+    let depth: u64 = 0
+    for _i in 0..steps {
+        let start: u64 = t.at
+        let op: u64 = acts.pick_enabled(mut t) ?? 0
+        t.mark(len_slot, start)
+        if op == 1 {
+            depth = depth + 1
+            let _m: bool = rt.maximize("depth", depth.to_i64())
+        } else if op == 2 {
+            depth = 0
+        }
+        if faults.enabled(1) && depth >= 3 {
+            return verify.Check.fail("queue", verify.FailureKind.Custom("overflow"), "depth reached ${depth} under fault 1")
+        }
+    }
+    verify.Check.Pass
+}
+
+test "simulate + swarm_mask + spans: shrinks swarm features and steps to minimal strict bt1_ token" {
+    // 4 actions: 0=noop, 1=push, 2=reset (interferes with push!), 3=noop2; 3 faults (only fault 1 matters).
+    // Bug triggers when fault 1 is on AND push reaches depth >= 3.
+    let verdict = verify.simulate(
+        "swarm_bug",
+        verify.CampaignOptions { seed: 7, trials: 128, shrink_replays: 512 },
+        swarm_bug_body,
+    )
+    let assert .Violated { id, witness: .Tape { witness: report }, .. } = verdict
+    assert id.suite_name() == .Some("swarm_bug") && id.op == "queue"
+    assert id.kind == .Custom("overflow")
+    let assert .Some(tok) = report.token()
+    let rp: std.tape.Replay = std.tape.decode_token(tok)?
+    // Swarm draws: 4 (acts: only action 1 -> [1, 0, 0, 0]) + 3 (faults: only fault 1 -> [0, 1, 0])
+    // + 1 (steps = 3) + 3 (pick_enabled draws = [0, 0, 0]) = 11 draws!
+    assert rp.draws.len() <= 11
+    assert rp.draws[4] == 0 && rp.draws[5] == 1 && rp.draws[6] == 0
+    let r_rt: verify.ReachTracker = verify.ReachTracker.new()
+    let chk = verify.replay_simulate(tok, mut r_rt, swarm_bug_body)
+    assert chk is .Ok(.Fail { op: "queue", kind: .Custom("overflow"), .. })
+}
+
+priv fn run_simfs_trial(n: u64, mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let mk_ok = (try std.sys.Fs.make_dir_all("/sim")) is .Ok
+        if !mk_ok { return verify.Check.fail("fs", .Custom("mkdir"), "mkdir failed") }
+        let last: Vec<u8> = []
+        for i in 0..n {
+            let v: u8 = t.pick(200).to_u8()
+            let payload: Vec<u8> = [i.to_u8(), v]
+            let ok_w = (try std.sys.Fs.write("/sim/f", payload)) is .Ok
+            if !ok_w { return verify.Check.fail("fs", .Custom("write"), "write failed") }
+            last = payload
+        }
+        let .Ok(got) = try std.sys.Fs.read("/sim/f")
+            else { return verify.Check.fail("fs", .Custom("read"), "read failed") }
+        let _a: bool = rt.always("fs.roundtrip", std.Eq.eq(got, last))
+        let _s: bool = rt.sometimes("fs.multi_write", n >= 3)
+        rt.reachable("fs.verified")
+        let _m: bool = rt.maximize("writes_per_trial", n.to_i64())
+        verify.Check.Pass
+    }
+}
+
+test "simulate: works inside pure provide { SimDisk, SimFs } campaign and excludes rejected trials" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    reach.expect(.Always, "fs.roundtrip")
+    reach.expect(.Sometimes, "fs.multi_write")
+    reach.expect(.Reachable, "fs.verified")
+    let verdict = verify.simulate_with(
+        "simfs_dst",
+        verify.CampaignOptions { seed: 11, trials: 32, shrink_replays: 32 },
+        mut reach,
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let n: u64 = t.pick(5)
+            if n == 0 { return verify.Check.Reject }
+            run_simfs_trial(n, mut t, mut rt)
+        },
+    )
+    let assert .Sampled { accepted, rejected, masked } = verdict
+    assert accepted > 0 && accepted < 32 && accepted + rejected == 32 && masked == 0
+    reach.assert_all()
+    assert reach.watermark("writes_per_trial") is .Some(w) && w.best == 4i64
+}
+
+test "simulate: locks primary bug during ShortLex shrink and harvests secondary bug" {
+    let verdict = verify.simulate(
+        "two_bugs",
+        verify.CampaignOptions { seed: 2, trials: 64, shrink_replays: 128 },
+        |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+            let x: u64 = t.pick(16)
+            if x == 0 {
+                return verify.Check.fail("op", verify.FailureKind.Custom("zero_bug"), "hit zero bug")
+            }
+            if x >= 5 {
+                return verify.Check.fail("op", verify.FailureKind.Custom("high_bug"), "hit high bug at ${x}")
+            }
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { id, witness: .Tape { witness: report }, secondary, .. } = verdict
+    assert id.suite_name() == .Some("two_bugs") && id.op == "op" && id.kind == .Custom("high_bug")
+    let rp: std.tape.Replay = std.tape.decode_token(report.token() ?? "")?
+    // Must shrink high_bug to x == 5 (not adopt x == 0's zero_bug) and harvest zero_bug.
+    assert std.Eq.eq(rp.draws, [5u64])
+    assert secondary.len() == 1 && secondary[0].kind == .Custom("zero_bug")
+}
+test "check_all keeps site kind mismatches alongside other failures and campaign-end simulate_with emits no bogus bt1_ token" {
+    // 1. Kind mismatch in rt.first_failure must still appear in check_all when another site also fails.
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "x")
+    let _m: bool = rt.sometimes("x", true)
+    let _s: bool = rt.sometimes("never_true", false)
+    let fails: Vec<verify.ReachFailure> = rt.check_all()
+    let saw_mismatch: bool = false
+    let saw_never: bool = false
+    for f in fails {
+        if (f is verify.ReachFailure.Mismatch { name: "x", mismatch: verify.ReachMismatch.SiteKind, .. }) && f.detail().contains("declared as") { saw_mismatch = true }
+        if f is verify.ReachFailure.Contract { name: "never_true", .. } { saw_never = true }
+    }
+    assert saw_mismatch && saw_never
+
+    // 2. Campaign-end failure emits no bogus []-draw bt1_ token, and replay_simulate rejects it cleanly (never false-passes).
+    let zero_draw = verify.simulate(
+        "camp_end_zero",
+        verify.CampaignOptions { seed: 5, trials: 8, shrink_replays: 8 },
+        |mut _t: std.Tape, mut r: verify.ReachTracker| -> verify.Check {
+            let _ = r.sometimes("never_hit", false)
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { witness: .Tape { witness: report }, .. } = zero_draw
+    assert report.origin == .CampaignEnd { seed: 5, attempted: 8 }
+    assert report.token() is .None
+    let r_rt: verify.ReachTracker = verify.ReachTracker.new()
+    let rep = verify.replay_simulate(report.token() ?? "", mut r_rt, { mut _t, mut r =>
+        let _ = r.sometimes("never_hit", false)
+        .Pass
+    })
+    assert rep is .Err
+}
+
+test "ReachTracker: kind mismatch never corrupts site counters and watermark dir conflict is caught" {
+    // 1. Calling sometimes(false) on an Always site must NOT add false_hits to the Always site
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "inv")
+    let _ = rt.sometimes("inv", false)
+    assert rt.failed()
+    let assert .Some(s) = rt.site("inv")
+    assert s.kind == .Always && s.hits == 0 && s.false_hits() == 0
+    let fails: Vec<verify.ReachFailure> = rt.check_all()
+    let saw_mismatch: bool = false
+    let saw_vacuous: bool = false
+    let saw_bogus_false: bool = false
+    for f in fails {
+        if f.detail().contains("declared as always then used as sometimes") { saw_mismatch = true }
+        if f.detail().contains("vacuous") { saw_vacuous = true }
+        if f.detail().contains("failed 1/1") { saw_bogus_false = true }
+    }
+    assert saw_mismatch && saw_vacuous && !saw_bogus_false
+
+    // 2. Merging an incompatible site kind must NOT mask a vacuous Always site
+    let dst: verify.ReachTracker = verify.ReachTracker.new()
+    dst.expect(.Always, "guarded")
+    let src: verify.ReachTracker = verify.ReachTracker.new()
+    let _ = src.sometimes("guarded", true)
+    dst.merge(src)
+    assert dst.failed()
+    assert dst.site("guarded") is .Some(s2) && s2.hits == 0 && s2.true_hits == 0
+
+    // 3. Conflicting watermark direction (maximize then minimize) fails immediately without corrupting best
+    let wm: verify.ReachTracker = verify.ReachTracker.new()
+    assert wm.maximize("depth", 10i64)
+    assert !wm.minimize("depth", 3i64)
+    assert wm.failed()
+    let assert .Some(w) = wm.watermark("depth")
+    assert w.dir == .Maximize && w.best == 10i64 && w.hits == 1
+    assert wm.check_all().len() == 1
+
+    // 4. Merging conflicting watermark directions fails immediately without corrupting best
+    let wm_dst: verify.ReachTracker = verify.ReachTracker.new()
+    let _ = wm_dst.maximize("lat", 50i64)
+    let wm_src: verify.ReachTracker = verify.ReachTracker.new()
+    let _ = wm_src.minimize("lat", 5i64)
+    wm_dst.merge(wm_src)
+    assert wm_dst.failed()
+    let assert .Some(w2) = wm_dst.watermark("lat")
+    assert w2.dir == .Maximize && w2.best == 50i64 && w2.hits == 1
+}
+
+test "SwarmMask: constructors enforce count <= 64 and mask high bits behind private fields" {
+    let raw: verify.SwarmMask = verify.SwarmMask.from_bits(0xffu64, 2u64)
+    assert raw.count() == 2u64 && raw.bits() == 0x3u64 && raw.active_count() == 2u64
+    assert raw.enabled(0) && raw.enabled(1) && !raw.enabled(2) && !raw.enabled(7)
+    for seed in 0..32u64 {
+        let t: std.Tape = std.tape.fresh(seed)
+        assert raw.pick_enabled(mut t) is .Some(chosen) && chosen < 2u64
+    }
+
+    let wide: verify.SwarmMask = verify.SwarmMask.from_bits(1u64, 100u64)
+    assert wide.count() == 64u64 && wide.bits() == 1u64 && wide.active_count() == 1u64
+    assert wide.enabled(0) && !wide.enabled(64) && !wide.enabled(99)
+    assert verify.SwarmMask.all(100u64).count() == 64u64 && verify.SwarmMask.all(100u64).bits() == std.u64.MAX
+    let tw: std.Tape = std.tape.fresh(1)
+    assert verify.swarm_mask(mut tw, 100u64).count() == 64u64
+    assert verify.swarm_fault_mask(mut tw, 100u64).count() == 64u64
+    assert wide.pick_enabled(mut tw) is .Some(0u64)
+}
+
+priv fn swap_span_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let len_slot: u64 = t.at
+    let steps: u64 = t.pick(8)
+    let saw_a: bool = false
+    let saw_b: bool = false
+    for _i in 0..steps {
+        let start: u64 = t.at
+        let v: u64 = t.pick(8)
+        t.mark(len_slot, start)
+        if v == 1 { saw_a = true }
+        if v == 5 { saw_b = true }
+    }
+    if saw_a && saw_b {
+        verify.Check.fail("pair", verify.FailureKind.Custom("both"), "saw both 1 and 5")
+    } else {
+        verify.Check.Pass
+    }
+}
+
+test "simulate & shrink_tape_fn: stopped honesty under tight budget, span-swap convergence, and replay_simulate t.rejected" {
+    // 1. Tight budget (shrink_replays: 1) on a non-minimal failure MUST report stopped == true
+    let tight = verify.simulate(
+        "tight_budget",
+        verify.CampaignOptions { seed: 7, trials: 64, shrink_replays: 1 },
+        |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+            let a: u64 = t.pick(16)
+            let b: u64 = t.pick(16)
+            if a + b >= 10 { verify.Check.fail("sum", verify.FailureKind.Custom("big"), "sum=${a + b}") } else { verify.Check.Pass }
+        },
+    )
+    let assert .Violated { witness: .Tape { witness: tight_report }, .. } = tight
+    assert tight_report.shrink.stopped && tight_report.shrink.replays == 1
+
+    // 2. Order-independent 2-span bug converges via span swap to canonical ShortLex [2, 1, 5] (never stuck at [2, 5, 1])
+    let swapped = verify.simulate(
+        "swap_spans",
+        verify.CampaignOptions { seed: 3, trials: 256, shrink_replays: 512 },
+        swap_span_body,
+    )
+    let assert .Violated { witness: .Tape { witness: report }, .. } = swapped
+    let swap_tok: str = report.token() ?? ""
+    let rp: std.tape.Replay = std.tape.decode_token(swap_tok)?
+    assert std.Eq.eq(rp.draws, [2u64, 1u64, 5u64])
+    let r_rt: verify.ReachTracker = verify.ReachTracker.new()
+    let rep = verify.replay_simulate(swap_tok, mut r_rt, swap_span_body)
+    assert rep is .Ok(.Fail)
+
+    // 3. replay_simulate honors t.reject() even when body returns Check.Pass
+    let tok: str = std.tape.replay_token("rej_tok", 1, [0u64])
+    let r_rt2: verify.ReachTracker = verify.ReachTracker.new()
+    let rej = verify.replay_simulate(
+        tok,
+        mut r_rt2,
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let x: u64 = t.pick(4)
+            if x == 0 {
+                let _ = rt.always("ignored_on_reject", false)
+                t.reject()
+            }
+            verify.Check.Pass
+        },
+    )
+    assert rej is Result.Ok(verify.Check.Reject)
+}
+
+test "ReachTracker.check_all returns a filed violation, never empty" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Always, "bounded")
+    assert !rt.always("bounded", false)
+    let fails: Vec<verify.ReachFailure> = rt.check_all()
+    assert fails.len() == 1u64
+    assert (fails[0] is verify.ReachFailure.Contract { name: "bounded", kind: verify.ReachKind.Always, .. }) && fails[0].detail().contains("bounded")
+}
+
+test "replay_simulate isolates trial tracker from prior failures in caller reach" {
+    let reach: verify.ReachTracker = verify.ReachTracker.new()
+    let old_proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+        "old_sim",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, shrink_replays: 4u64 },
+        mut reach,
+        |mut _t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            rt.unreachable("old")
+            verify.Check.Pass
+        },
+    )
+    assert reach.failed()
+    let assert .Violated { witness: .Tape { witness: report }, .. } = old_proof
+    // Replaying with the already-failed tracker and a clean no-draw body must return Pass.
+    let tok: str = report.token() ?? ""
+    let reused = verify.replay_simulate(tok, mut reach, { mut _t, mut rt =>
+        rt.reachable("fixed_hit")
+        .Pass
+    })
+    assert reused is .Ok(.Pass)
+    assert reach.site("fixed_hit") is .Some
+
+    // A rejected replay must return Reject and not merge its observations into reach.
+    let rej = verify.replay_simulate(tok, mut reach, { mut _t, mut rt =>
+        rt.reachable("never_merged")
+        .Reject
+    })
+    assert rej is .Ok(.Reject)
+    assert reach.site("never_merged") is .None
+}
+
+test "reach mismatches keep distinct FailureIds from always(x, false) during shrinking and merge" {
+    assert verify.FailureKind.ReachSiteMismatch { name: "x" }.text() == "reach.site_mismatch.x"
+    assert verify.FailureKind.ReachWatermarkMismatch { name: "x" }.text() == "reach.watermark_mismatch.x"
+    assert verify.FailureKind.ReachSiteMismatch { name: "x" } != verify.FailureKind.ReachWatermarkMismatch { name: "x" }
+    assert verify.FailureKind.ReachSiteMismatch { name: "x" } != verify.FailureKind.Reach { kind: verify.ReachKind.Always, name: "x" }
+    assert verify.FailureKind.ReachWatermarkMismatch { name: "x" } != verify.FailureKind.Reach { kind: verify.ReachKind.Always, name: "x" }
+
+    // Same seed/draw range as two_bugs (seed 2, pick(16)): first failure hits x >= 5 before x == 0.
+    let wm_v = verify.simulate(
+        "r7_wm",
+        verify.CampaignOptions { seed: 2u64, trials: 64u64, shrink_replays: 128u64 },
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let x: u64 = t.pick(16u64)
+            if x == 0u64 {
+                let _ = rt.maximize("x", 1i64)
+                let _ = rt.minimize("x", 0i64)
+            } else if x >= 5u64 {
+                let _ = rt.always("x", false)
+            }
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { id, witness: .Tape { witness: rep }, secondary: sec, .. } = wm_v
+    assert id.kind == .Reach { kind: .Always, name: "x" }
+    let rp: std.tape.Replay = std.tape.decode_token(rep.token() ?? "")?
+    assert std.Eq.eq(rp.draws, [5u64])
+    assert sec.len() == 1u64 && sec[0].kind == .ReachWatermarkMismatch { name: "x" }
+
+    let sk_v = verify.simulate(
+        "r7_sk",
+        verify.CampaignOptions { seed: 2u64, trials: 64u64, shrink_replays: 128u64 },
+        |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+            let x: u64 = t.pick(16u64)
+            if x == 0u64 {
+                let _ = rt.sometimes("x", true)
+                let _ = rt.always("x", false)
+            } else if x >= 5u64 {
+                let _ = rt.always("x", false)
+            }
+            verify.Check.Pass
+        },
+    )
+    let assert .Violated { id: id2, witness: .Tape { witness: rep2 }, secondary: sec2, .. } = sk_v
+    assert id2.kind == .Reach { kind: .Always, name: "x" }
+    let rp2: std.tape.Replay = std.tape.decode_token(rep2.token() ?? "")?
+    assert std.Eq.eq(rp2.draws, [5u64])
+    assert sec2.len() == 1u64 && sec2[0].kind == .ReachSiteMismatch { name: "x" }
+
+    // Merge conflicts emit ReachSiteMismatch / ReachWatermarkMismatch even alongside a real always failure.
+    let dst: verify.ReachTracker = verify.ReachTracker.new()
+    let _ = dst.sometimes("x", true)
+    let _ = dst.maximize("x", 1i64)
+    let src: verify.ReachTracker = verify.ReachTracker.new()
+    let _ = src.always("x", true)
+    let _ = src.minimize("x", 0i64)
+    dst.merge(src)
+    let fails: Vec<verify.ReachFailure> = dst.check_all()
+    let saw_site: bool = false
+    let saw_wm: bool = false
+    for f in fails {
+        if f is verify.ReachFailure.Mismatch { mismatch: verify.ReachMismatch.SiteKind, .. } { saw_site = true }
+        if f is verify.ReachFailure.Mismatch { mismatch: verify.ReachMismatch.WatermarkDir, .. } { saw_wm = true }
+    }
+    assert saw_site && saw_wm
+
+    let camp_end = verify.simulate_with(
+        "r7_merge",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, shrink_replays: 4u64 },
+        mut dst,
+        |mut _t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check { verify.Check.Pass },
+    )
+    let assert .Violated { id: id3, secondary: sec3, .. } = camp_end
+    assert id3.kind == .ReachSiteMismatch { name: "x" }
+    assert sec3.len() == 1u64 && sec3[0].kind == .ReachWatermarkMismatch { name: "x" }
+}
+
+test "simulate_with returns Unknown(.NoTrials) before checking predeclared Reachable" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(.Reachable, "never_run_branch")
+    let proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+        "zero_with_expect",
+        verify.CampaignOptions { seed: 7u64, trials: 0u64, shrink_replays: 0u64 },
+        mut rt,
+        |mut _t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check { verify.Check.Pass },
+    )
+    assert proof is verify.Proof.Unknown { reason: verify.UnknownReason.NoTrials, .. }
+    assert verify.breaks("zero_trial_mutant", proof, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Unknown, .. }
+}
+
+test "simulate_with returns Unknown(.AllRejected) before checking predeclared Reachable" {
+    let rt_chk = verify.ReachTracker.new()
+    rt_chk.expect(.Reachable, "never_run_branch")
+    rt_chk.expect(.Always, "never_checked_always")
+    rt_chk.expect(.Sometimes, "never_checked_sometimes")
+    let chk_proof = verify.simulate_with(
+        "all_reject_check",
+        verify.CampaignOptions { seed: 7, trials: 5, shrink_replays: 0 },
+        mut rt_chk,
+        { mut _t, mut _rt => .Reject },
+    )
+    assert chk_proof is .Unknown { reason: .AllRejected, .. }
+    assert verify.breaks("all_reject_check_mutant", chk_proof, .{}) is .Survived { kind: .Unknown, .. }
+
+    let rt_tape = verify.ReachTracker.new()
+    rt_tape.expect(.Reachable, "never_run_branch")
+    let tape_proof = verify.simulate_with(
+        "all_reject_tape",
+        verify.CampaignOptions { seed: 7, trials: 5, shrink_replays: 0 },
+        mut rt_tape,
+        { mut t, mut _rt =>
+            t.reject()
+            return .Pass
+        },
+    )
+    assert tape_proof is .Unknown { reason: .AllRejected, .. }
+    assert verify.breaks("all_reject_tape_mutant", tape_proof, .{}) is .Survived { kind: .Unknown, .. }
+
+    let one_seed: Option<u64> = .None
+    for s in 0u64..64 {
+        let probe = verify.simulate(
+            "one_accept_probe",
+            verify.CampaignOptions { seed: s, trials: 4, shrink_replays: 0 },
+            { mut t, mut _rt => if t.pick(4) == 0 { .Pass } else { .Reject } },
+        )
+        if probe is .Sampled { accepted: 1, rejected: 3, .. } {
+            one_seed = .Some(s)
+            break
+        }
+    }
+    let assert .Some(seed) = one_seed
+    let rt_one = verify.ReachTracker.new()
+    rt_one.expect(.Reachable, "unmet_after_one_accept")
+    let one_proof = verify.simulate_with(
+        "one_accept_unmet",
+        verify.CampaignOptions { seed, trials: 4, shrink_replays: 0 },
+        mut rt_one,
+        { mut t, mut _rt => if t.pick(4) == 0 { .Pass } else { .Reject } },
+    )
+    assert one_proof is .Violated
+}
+
+test "ReachTracker.expect covers all five ReachKind variants with ReachBreach semantics" {
+    let rt: verify.ReachTracker = verify.ReachTracker.new()
+    rt.expect(verify.ReachKind.Always, "a_unseen")
+    rt.expect(verify.ReachKind.AlwaysOrUnreachable, "aou_unseen")
+    rt.expect(verify.ReachKind.Sometimes, "s_unseen")
+    rt.expect(verify.ReachKind.Reachable, "r_unseen")
+    rt.expect(verify.ReachKind.Unreachable, "u_unseen")
+    let end_fails: Vec<verify.ReachFailure> = rt.check_all()
+    assert end_fails.len() == 3u64
+    for f in end_fails {
+        assert f is verify.ReachFailure.Contract { breach: verify.ReachBreach.EndOfRun, .. }
+    }
+
+    let imm: verify.ReachTracker = verify.ReachTracker.new()
+    imm.expect(.AlwaysOrUnreachable, "aou_bad")
+    imm.expect(.Unreachable, "u_hit")
+    let _ = imm.always_or_unreachable("aou_bad", false)
+    imm.unreachable("u_hit")
+    let imm_fails: Vec<verify.ReachFailure> = imm.check_all()
+    assert imm_fails.len() == 2u64
+    assert imm_fails[0] is verify.ReachFailure.Contract { name: "aou_bad", breach: verify.ReachBreach.Immediate, .. }
+    assert imm_fails[1] is verify.ReachFailure.Contract { name: "u_hit", breach: verify.ReachBreach.Immediate, .. }
+    assert verify.ReachBreach.Immediate != verify.ReachBreach.EndOfRun
+    assert std.text.show(verify.ReachBreach.Immediate).len() > 0u64
+}
+
+priv fn append_fiber_tag(log: std.sync.Mutex<u64>, tag: u64) {
+    std.tasks.fiber_yield()
+    log.with(|mut acc: u64| -> () { acc = acc * 10 + tag })
+}
+
+priv fn run_three_fibers() -> u64 {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let log = std.sync.Mutex.new<u64>(0)
+        scope {
+            let f1 = fork { append_fiber_tag(log, 1) }
+            let f2 = fork { append_fiber_tag(log, 2) }
+            let f3 = fork { append_fiber_tag(log, 3) }
+            let _ = std.tasks.Task.join(move f1)
+            let _ = std.tasks.Task.join(move f2)
+            let _ = std.tasks.Task.join(move f3)
+        }
+        std.sync.Mutex.into_inner<u64>(move log)
+    }
+}
+
+priv fn gated_reverse_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let gate = t.pick(64)
+    let _noise = t.pick(1000)
+    let seq = run_three_fibers()
+    if gate >= 5 && seq == 321 {
+        verify.Check.fail("schedule", .Custom("reverse"), "saw 321")
+    } else {
+        .Pass
+    }
+}
+
+priv fn nodraw_reverse_body(mut _t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    if run_three_fibers() == 321 {
+        verify.Check.fail("schedule", .Custom("reverse"), "saw 321")
+    } else {
+        .Pass
+    }
+}
+
+priv fn override_seed_reverse_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    std.tasks.fiber_seed(t.pick(500) + 1)
+    if run_three_fibers() == 321 {
+        verify.Check.fail("schedule", .Custom("reverse"), "saw 321")
+    } else {
+        .Pass
+    }
+}
+
+priv fn report_order_body(mut _t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let seq = run_three_fibers()
+    verify.Check.fail("schedule", .Custom("observed"), "$seq")
+}
+
+test "simulate: fiber-schedule failure shrinks and replays deterministically from bt1_ token" {
+    assert std.perf.steps() != 0
+
+    // With tape draws: shrinks under the failing trial's fiber seed without adding a tape draw,
+    // and replays identically even when the ambient scheduler RNG is scrambled between replays.
+    let gated = verify.simulate("fiber_gated", .{ seed: 1, trials: 200, shrink_replays: 128 }, gated_reverse_body)
+    let assert .Violated { witness: .Tape { witness: gw }, .. } = gated
+    let assert .Trial { draws: g_draws, token: .Some(g_tok), .. } = gw.origin
+    assert gw.shrink.draws_before == 2 && gw.shrink.draws_after == 2
+    assert g_draws == [5, 0]
+    for i: u64 in 0..12 {
+        std.tasks.fiber_seed(10_000 + i)
+        let rt = verify.ReachTracker.new()
+        let assert .Ok(chk) = verify.replay_simulate(g_tok, mut rt, gated_reverse_body)
+        assert chk is .Fail { .. }
+    }
+
+    // Zero-draw body: trial_seed inside the bt1_ token alone reproduces the interleaving.
+    let nodraw = verify.simulate("fiber_nodraw", .{ seed: 7, trials: 200 }, nodraw_reverse_body)
+    let assert .Violated { witness: .Tape { witness: nw }, .. } = nodraw
+    let assert .Trial { draws: n_draws, token: .Some(n_tok), .. } = nw.origin
+    assert n_draws.len() == 0
+    for i: u64 in 0..12 {
+        std.tasks.fiber_seed(20_000 + i)
+        let rt = verify.ReachTracker.new()
+        let assert .Ok(chk) = verify.replay_simulate(n_tok, mut rt, nodraw_reverse_body)
+        assert chk is .Fail { .. }
+    }
+
+    // An explicit fiber_seed inside body overrides the per-trial seed and replays cleanly.
+    let explicit = verify.simulate("fiber_override", .{ seed: 1, trials: 200, shrink_replays: 128 }, override_seed_reverse_body)
+    let assert .Violated { witness: .Tape { witness: ew }, .. } = explicit
+    let assert .Trial { draws: e_draws, token: .Some(e_tok), .. } = ew.origin
+    assert e_draws.len() == 1
+    std.tasks.fiber_seed(e_draws[0] + 1)
+    assert run_three_fibers() == 321
+    // Replay the same draw under a token seed whose own schedule is not 321, proving the
+    // callback's explicit fiber_seed overrides replay_simulate's per-trial seed.
+    let non_rev_seed: u64 = 0
+    for s: u64 in 1..64 {
+        std.tasks.fiber_seed(s)
+        if run_three_fibers() != 321 { non_rev_seed = s; break }
+    }
+    assert non_rev_seed != 0
+    let alt_tok = std.tape.replay_token("fiber_override", non_rev_seed, e_draws)
+    let alt_rt = verify.ReachTracker.new()
+    let assert .Ok(alt_chk) = verify.replay_simulate(alt_tok, mut alt_rt, override_seed_reverse_body)
+    assert alt_chk is .Fail { .. }
+    for i: u64 in 0..12 {
+        std.tasks.fiber_seed(30_000 + i)
+        let rt = verify.ReachTracker.new()
+        let assert .Ok(chk) = verify.replay_simulate(e_tok, mut rt, override_seed_reverse_body)
+        assert chk is .Fail { .. }
+    }
+
+    // Seed 0 in a bt1_ token replays the same schedule as std.tasks.fiber_seed(0).
+    std.tasks.fiber_seed(0)
+    let want_zero = "${run_three_fibers()}"
+    let zero_tok = std.tape.replay_token("fiber_zero", 0, [])
+    for i: u64 in 0..6 {
+        std.tasks.fiber_seed(40_000 + i)
+        let rt = verify.ReachTracker.new()
+        let assert .Ok(.Fail { detail, .. }) = verify.replay_simulate(zero_tok, mut rt, report_order_body)
+        assert detail == want_zero
+    }
+}
+
+priv fn const_always_pass(mut _t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check { .Pass }
+
+priv fn const_fail_ge_two(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    if t.pick(8) >= 2 { verify.Check.fail("c", .Custom("ge2"), "hit") } else { .Pass }
+}
+
+priv fn const_shrink_and_replay_ok() -> bool {
+    let shrunk_ok = match verify.simulate("s", .{ seed: 1, trials: 16, shrink_replays: 16 }, const_fail_ge_two) {
+        .Violated { witness: .Tape { witness }, .. } => match witness.origin {
+            .Trial { draws, .. } => draws == [2],
+            _ => false,
+        },
+        _ => false,
+    }
+    let tok = std.tape.replay_token("s", 7, [])
+    let rt = verify.ReachTracker.new()
+    let replay_ok = verify.replay_simulate(tok, mut rt, const_always_pass) is .Ok(.Pass)
+    shrunk_ok && replay_ok
+}
+
+priv const CONST_SIM_OK: bool = verify.simulate("s", .{ trials: 1 }, const_always_pass) is .Sampled
+priv const CONST_SHRINK_REPLAY_OK: bool = const_shrink_and_replay_ok()
+
+test "simulate, shrink, and replay_simulate stay usable in scalar const initializers" {
+    assert CONST_SIM_OK && CONST_SHRINK_REPLAY_OK
+}

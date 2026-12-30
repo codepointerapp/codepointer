@@ -1,0 +1,1038 @@
+namespace verify.conc_models_tests
+
+/// Small models of the concurrency protocols under `std.sync`, `std.rt` and the reactor, each proved
+/// in its correct form and then broken on purpose.
+///
+/// A proof here covers the model, not the runtime, and only some models describe code that exists.
+/// Test names say which: `model (matches dev)` follows code merged on `dev`, and
+/// `spec (target v2)` proves a design before the change that implements it lands.
+///
+/// | Section | Protocol | Status |
+/// | --- | --- | --- |
+/// | 1 | `park_cancel` | target v2 |
+/// | 2 | `WaitFlag`: `STATE_SET` and `STATE_HAS_WAKE` | matches `dev` |
+/// | 2 | `Latch`: the unwind wakes `wake_b` too, and a waiter checks the poison across the `1 -> 2` bump | matches `dev` |
+/// | 3 | `Channel` cancel | target v2 |
+/// | 3 | `ChanWait` with a `wake` word apart from `claim` | target v2 |
+/// | 3 | `with_timeout`: a filled slot beats the timer | target v2 |
+/// | 4 | `pool_wait_slot` | target v2 |
+/// | 5 | `ReactorLease` generations, `ConnId.reactor_id` | target v2 |
+///
+/// Do not read a target v2 proof as a claim about `dev`. Three of the mutants have the shape `dev` has
+/// today: `ReuseClaimWordAsWake` (`chan_wait_node` gets the claim word as `wake_a`), `OmitLeaseGen` (a
+/// reactor claims by id alone) and `OmitReactorId` (`ConnId` is a slot and a generation).
+///
+/// Breadth-first models (`verify.Model`) cover the protocols. Spurious wakes and kernel slices come
+/// from a budget of one, so a wake that is really lost shows up as a deadlock instead of being
+/// rescued by the next spurious one.
+priv fn bfs(name: str) -> verify.ExploreOptions { .{ name: name.clone(), max_states: .Some(20_000), deadlock: true } }
+
+priv fn broke(op: str, why: str) -> verify.FailureId { verify.FailureId.invariant(op, verify.FailureKind.Custom(why.clone())) }
+
+/// The mutant must leave someone waiting forever.
+priv fn strands<A>(mutant: str, proof: verify.Proof<A>) -> verify.BreakVerdict {
+    verify.breaks(mutant, proof, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock))
+}
+
+/// The mutant must break the invariant `op`/`why`.
+priv fn trips<A>(mutant: str, proof: verify.Proof<A>, op: str, why: str) -> verify.BreakVerdict {
+    verify.breaks(mutant, proof, op: Option.Some(op.clone()), kind: Option.Some(verify.FailureKind.Custom(why.clone())))
+}
+
+// ---- 1. Cancellable park (target v2) ----
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ParkPc { ReadSeq, Publish, Recheck, Link, Park, Asleep, Roused, Woken, Cancelled, TimedOut }
+/// A notifier or a canceller: raise the condition, look for a waiter, then bump the word and wake.
+@derive(Eq, Ord, Hash, Copy)
+priv enum RaisePc { Raise, Look, Bump, Wake, Done }
+@derive(Eq, Copy)
+priv enum ParkBug { None, LinkBeforeReadSeq, SkipRecheck, WakeEqSeqTimeout, UntimedWrapReturnsTimeout }
+@derive(Eq, Ord, Hash, Copy)
+priv enum ParkAct { Waiter, Notifier, Canceller, Spurious, Slice, Idle }
+@derive(Eq, Ord, Hash, Copy)
+priv enum ParkLaw { Waiter, Notifier, Canceller }
+@derive(Eq, Ord, Hash, Copy)
+priv enum Settled { Done }
+
+/// `slice_ended` tells a kernel slice running out from a wake. The wait itself has no timeout.
+@derive(Eq, Ord, Hash, Copy)
+priv struct ParkState {
+    priv waiter: ParkPc, priv notifier: RaisePc, priv canceller: RaisePc,
+    priv ready: bool, priv cancelled: bool, priv interest: bool, priv linked: bool,
+    priv seq: u8, priv obs: u8, priv slice_ended: bool, priv spurious: u8, priv slices: u8,
+}
+
+@derive(Copy)
+priv struct ParkModel { priv bug: ParkBug }
+
+priv fn park_round(m: ParkModel) -> ParkPc { if m.bug is .LinkBeforeReadSeq { .Publish } else { .ReadSeq } }
+
+priv fn step_park_waiter(m: ParkModel, s: ParkState) -> Option<ParkState> {
+    let n = s
+    match s.waiter {
+        .ReadSeq => { n.obs = s.seq; n.waiter = if m.bug is .LinkBeforeReadSeq { .Park } else { .Publish } },
+        .Publish => { n.interest = true; n.waiter = .Recheck },
+        .Recheck => { n.waiter = if m.bug is .SkipRecheck { .Link } else if s.ready { .Woken } else if s.cancelled { .Cancelled } else { .Link } },
+        // The cancel list refuses a node once its scope is cancelled.
+        .Link => if s.cancelled { n.waiter = .Cancelled } else { n.linked = true; n.waiter = if m.bug is .LinkBeforeReadSeq { .ReadSeq } else { .Park } },
+        .Park => { n.waiter = if s.seq == s.obs { .Asleep } else { park_round(m) } },
+        .Roused => {
+            let phantom = (m.bug is .WakeEqSeqTimeout && s.seq == s.obs) || (m.bug is .UntimedWrapReturnsTimeout && s.slice_ended)
+            n.waiter = if phantom { .TimedOut } else { park_round(m) }
+            n.slice_ended = false
+        },
+        .Asleep | .Woken | .Cancelled | .TimedOut => return .None,
+    }
+    if n.waiter is .Woken | .Cancelled { n.interest = false; n.linked = false }
+    .Some(n)
+}
+
+/// The step after `pc` for a raiser that sees a waiter or not.
+priv fn raise_next(pc: RaisePc, seen: bool) -> RaisePc {
+    match pc { .Raise => .Look, .Look => if seen { .Bump } else { .Done }, .Bump => .Wake, .Wake | .Done => .Done }
+}
+
+priv fn step_raiser(s: ParkState, cancel: bool) -> Option<ParkState> {
+    let n = s
+    let pc = if cancel { s.canceller } else { s.notifier }
+    match pc {
+        .Raise => if cancel { n.cancelled = true } else { n.ready = true },
+        .Look => (),
+        .Bump => { n.seq += 1 },
+        .Wake => if s.waiter is .Asleep { n.waiter = .Roused },
+        .Done => return .None,
+    }
+    if cancel { n.canceller = raise_next(pc, s.linked) } else { n.notifier = raise_next(pc, s.interest) }
+    .Some(n)
+}
+
+priv fn park_done(s: ParkState) -> bool { (s.waiter is .Woken | .Cancelled) && s.notifier is .Done && s.canceller is .Done }
+
+priv fn step_park(m: ParkModel, s: ParkState, a: ParkAct) -> Option<ParkState> {
+    let n = s
+    match a {
+        .Waiter => step_park_waiter(m, s),
+        .Notifier => step_raiser(s, false),
+        .Canceller => step_raiser(s, true),
+        .Spurious => if s.waiter is .Asleep && s.spurious > 0 { n.spurious -= 1; n.waiter = .Roused; .Some(n) } else { .None },
+        .Slice => if s.waiter is .Asleep && s.slices > 0 { n.slices -= 1; n.slice_ended = true; n.waiter = .Roused; .Some(n) } else { .None },
+        .Idle => if park_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<ParkState, ParkAct> for ParkModel {
+    fn init(m: Self, mut out: Vec<ParkState>) {
+        let base = ParkState {
+            waiter: park_round(m), notifier: .Raise, canceller: .Raise, ready: false, cancelled: false, interest: false, linked: false,
+            seq: 0, obs: 0, slice_ended: false, spurious: 1, slices: 1,
+        }
+        out.push(base)
+        out.push(ParkState { notifier: .Done, ..base })
+        out.push(ParkState { canceller: .Done, ..base })
+    }
+    fn actions(m: Self, s: ParkState, mut out: Vec<ParkAct>) {
+        let all: [ParkAct; 6] = [.Waiter, .Notifier, .Canceller, .Spurious, .Slice, .Idle]
+        for i in 0..6 { if step_park(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: ParkState, a: ParkAct) -> Option<ParkState> { step_park(m, s, a) }
+    fn check(_m: Self, s: ParkState, mut broken: Vec<verify.FailureId>) {
+        if s.waiter is .TimedOut { broken.push(broke("park", "phantom-timeout")) }
+        if (s.waiter is .Woken && !s.ready) || (s.waiter is .Cancelled && !s.cancelled) { broken.push(broke("park", "false-return")) }
+    }
+}
+
+impl verify.Temporal<ParkState, ParkAct, Settled, ParkLaw> for ParkModel {
+    fn holds(_m: Self, p: Settled, s: ParkState) -> bool { match p { .Done => park_done(s) } }
+    fn law(_m: Self, a: ParkAct) -> Option<ParkLaw> {
+        match a { .Waiter => .Some(.Waiter), .Notifier => .Some(.Notifier), .Canceller => .Some(.Canceller), .Spurious | .Slice | .Idle => .None }
+    }
+    fn law_bit(_m: Self, law: ParkLaw) -> u8 { match law { .Waiter => 0, .Notifier => 1, .Canceller => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Settled>>, mut fair: Vec<verify.Fairness<ParkLaw>>) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Waiter }); fair.push(.Weak { law: .Notifier }); fair.push(.Weak { law: .Canceller })
+    }
+}
+
+priv fn run_park(bug: ParkBug) -> verify.Proof<ParkAct> { verify.spec<ParkModel, ParkState, ParkAct>(ParkModel { bug }).try_explore(bfs("park-cancel")).verdict }
+
+test "spec (target v2): a cancellable park never loses a wake and always finishes" {
+    let spec = verify.spec<ParkModel, ParkState, ParkAct>(ParkModel { bug: .None })
+    let found = spec.try_explore(bfs("park-cancel"))
+    assert found.verdict is .Proved { .. }
+    assert spec.try_liveness(found.space, .{ name: "park-cancel" }) is .Proved { .. }
+}
+
+test "spec (target v2): catches cancellable park mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        strands("link_before_read_seq", run_park(.LinkBeforeReadSeq)),
+        strands("skip_recheck", run_park(.SkipRecheck)),
+        trips("wake_eq_seq_timeout", run_park(.WakeEqSeqTimeout), "park", "phantom-timeout"),
+        trips("untimed_wrap_returns_timeout", run_park(.UntimedWrapReturnsTimeout), "park", "phantom-timeout"),
+    ]
+    assert verify.all_break(checks) == Result.Ok(4)
+}
+
+// ---- 2. WaitFlag and Latch (matches dev) ----
+
+priv const STATE_SET: u8 = 1
+priv const STATE_HAS_WAKE: u8 = 2
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum FlagPc { ReadWake, Announce, ReadState, Link, Park, Asleep, Set, Cancelled }
+@derive(Eq, Copy)
+priv enum FlagBug { None, WakeNonZeroSentinel }
+@derive(Eq, Ord, Hash, Copy)
+priv enum FlagAct { Free, Scoped, Notifier, Canceller, Idle }
+
+/// Two cancellable waiters share one flag; only the scope of `scoped` is ever cancelled. A round runs
+/// in the order of `wait_flag_wake_seq` and `park_armed`: read `wake`, set `STATE_HAS_WAKE`, read
+/// `state`, link, park. `wake` is two bits wide, so a couple of bumps carry it through `0`.
+@derive(Eq, Ord, Hash, Copy)
+priv struct FlagState {
+    priv free: FlagPc, priv scoped: FlagPc, priv free_obs: u8, priv scoped_obs: u8,
+    priv notifier: RaisePc, priv canceller: RaisePc, priv state: u8, priv wake: u8, priv cancelled: bool, priv linked: bool,
+}
+
+@derive(Copy)
+priv struct FlagModel { priv bug: FlagBug }
+
+priv fn step_flag_waiter(m: FlagModel, s: FlagState, scoped: bool) -> Option<FlagState> {
+    let n = s
+    let sentinel = m.bug is .WakeNonZeroSentinel
+    let set = (s.state & STATE_SET) != 0
+    let obs = if scoped { s.scoped_obs } else { s.free_obs }
+    let pc: FlagPc = match if scoped { s.scoped } else { s.free } {
+        .ReadWake => {
+            // The sentinel form marks its interest by moving `wake` off `0`.
+            if sentinel && s.wake == 0 { n.wake = 1 }
+            if scoped { n.scoped_obs = n.wake } else { n.free_obs = n.wake }
+            .Announce
+        },
+        .Announce => { if !sentinel { n.state = s.state | STATE_HAS_WAKE }; .ReadState },
+        .ReadState => if set { .Set } else { .Link },
+        .Link => if !scoped { .Park } else if s.cancelled { .Cancelled } else { n.linked = true; .Park },
+        .Park => if s.wake == obs { .Asleep } else { .ReadWake },
+        .Asleep | .Set | .Cancelled => return .None,
+    }
+    if scoped { n.scoped = pc } else { n.free = pc }
+    // Every round links a fresh node.
+    if scoped && (pc is .Announce | .Set | .Cancelled) { n.linked = false }
+    .Some(n)
+}
+
+/// The notifier and the canceller both end in `Bump` then `Wake` on the shared word.
+priv fn step_flag_raiser(m: FlagModel, s: FlagState, cancel: bool) -> Option<FlagState> {
+    let n = s
+    let next: RaisePc = match if cancel { s.canceller } else { s.notifier } {
+        .Raise => if cancel { n.cancelled = true; if s.linked { .Bump } else { .Done } } else {
+            n.state = s.state | STATE_SET
+            if m.bug is .WakeNonZeroSentinel { .Look } else if (s.state & STATE_HAS_WAKE) != 0 { .Bump } else { .Done }
+        },
+        .Look => if s.wake != 0 { .Bump } else { .Done },
+        .Bump => { n.wake = (s.wake + 1) % 4; .Wake },
+        .Wake => {
+            if s.free is .Asleep { n.free = .ReadWake }
+            if s.scoped is .Asleep { n.scoped = .ReadWake }
+            .Done
+        },
+        .Done => return .None,
+    }
+    if cancel { n.canceller = next } else { n.notifier = next }
+    .Some(n)
+}
+
+priv fn flag_done(s: FlagState) -> bool {
+    s.free is .Set && (s.scoped is .Set | .Cancelled) && s.notifier is .Done && s.canceller is .Done
+}
+
+priv fn step_flag(m: FlagModel, s: FlagState, a: FlagAct) -> Option<FlagState> {
+    match a {
+        .Free => step_flag_waiter(m, s, false),
+        .Scoped => step_flag_waiter(m, s, true),
+        .Notifier => step_flag_raiser(m, s, false),
+        .Canceller => step_flag_raiser(m, s, true),
+        .Idle => if flag_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<FlagState, FlagAct> for FlagModel {
+    fn init(_m: Self, mut out: Vec<FlagState>) {
+        let fresh = FlagState {
+            free: .ReadWake, scoped: .ReadWake, free_obs: 0, scoped_obs: 0, notifier: .Raise, canceller: .Raise,
+            state: 0, wake: 0, cancelled: false, linked: false,
+        }
+        out.push(fresh)
+        out.push(FlagState { wake: 3, ..fresh })
+    }
+    fn actions(m: Self, s: FlagState, mut out: Vec<FlagAct>) {
+        let all: [FlagAct; 5] = [.Free, .Scoped, .Notifier, .Canceller, .Idle]
+        for i in 0..5 { if step_flag(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: FlagState, a: FlagAct) -> Option<FlagState> { step_flag(m, s, a) }
+    fn check(_m: Self, s: FlagState, mut broken: Vec<verify.FailureId>) {
+        // `notify_all` owes the wake itself: once it returns, no waiter may still count on a canceller.
+        if s.notifier is .Done && (s.free is .Asleep || s.scoped is .Asleep) { broken.push(broke("flag", "stranded")) }
+        if (s.free is .Set || s.scoped is .Set) && (s.state & STATE_SET) == 0 { broken.push(broke("flag", "false-set")) }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum LatchPc { Load, Check, Reload, Park, Asleep, Passed, Trapped }
+@derive(Eq, Ord, Hash, Copy)
+priv enum CloserPc { PublishZero, WakeState, WakeSeq, PoisonState, PoisonSeq, Done }
+@derive(Eq, Copy)
+priv enum LatchBug { None, LatchWakeStateOnly, LatchEvenBumpSkipPoison }
+@derive(Eq, Ord, Hash, Copy)
+priv enum LatchAct { Closer, Trap, Plain, Scoped, Idle }
+
+/// The last `count_down` inside an `@export` frame, which may trap anywhere before `notify_all` is
+/// through. `notify_all` sets `STATE_SET` in `state`, and the unwind adds `1` to it: a trap after the
+/// set moves the word `1 -> 2`, which clears the bit again.
+///
+/// `plain` is `Latch.wait` or `Latch.wait_timeout`: it parks on `done.state` while that still reads
+/// `seen`. `scoped` parks on `done.wake` while that reads `obs`. No latch wait on `dev` does so yet; it
+/// is the cancellable one that `wake_b` is there for.
+@derive(Eq, Ord, Hash, Copy)
+priv struct LatchState {
+    priv closer: CloserPc, priv plain: LatchPc, priv scoped: LatchPc,
+    priv zero: bool, priv poison: bool, priv state: u8, priv seen: u8, priv wake: u8, priv obs: u8,
+}
+
+@derive(Copy)
+priv struct LatchModel { priv bug: LatchBug }
+
+/// Where `plain` goes on after a park: a fresh load and poison check. The mutant only loads the word.
+priv fn plain_again(m: LatchModel) -> LatchPc { if m.bug is .LatchEvenBumpSkipPoison { .Reload } else { .Load } }
+
+priv fn latch_rouse(pc: LatchPc, next: LatchPc) -> LatchPc { if pc is .Asleep { next } else { pc } }
+
+priv fn step_closer(m: LatchModel, s: LatchState) -> Option<LatchState> {
+    let n = s
+    match s.closer {
+        .PublishZero => { n.zero = true; n.closer = .WakeState },
+        .WakeState => { n.state = s.state | STATE_SET; n.plain = latch_rouse(s.plain, plain_again(m)); n.closer = .WakeSeq },
+        .WakeSeq => { n.wake += 1; n.scoped = latch_rouse(s.scoped, .Load); n.closer = .Done },
+        // The unwind list wakes the words it was given; the mutant only registered `done.state`.
+        .PoisonState => {
+            n.state += 1
+            n.plain = latch_rouse(s.plain, plain_again(m))
+            n.closer = if m.bug is .LatchWakeStateOnly { .Done } else { .PoisonSeq }
+        },
+        .PoisonSeq => { n.wake += 1; n.scoped = latch_rouse(s.scoped, .Load); n.closer = .Done },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_latch_waiter(m: LatchModel, s: LatchState, scoped: bool) -> Option<LatchState> {
+    let n = s
+    let word = if scoped { s.state } else { s.seen }
+    let pc: LatchPc = match if scoped { s.scoped } else { s.plain } {
+        .Load => { if scoped { n.obs = s.wake } else { n.seen = s.state }; .Check },
+        .Check => if s.poison { .Trapped } else if (word & STATE_SET) != 0 { .Passed } else { .Park },
+        .Reload => { n.seen = s.state; if (s.state & STATE_SET) != 0 { .Passed } else { .Park } },
+        .Park => if scoped { if s.wake == s.obs { .Asleep } else { .Load } } else if s.state == s.seen { .Asleep } else { plain_again(m) },
+        .Asleep | .Passed | .Trapped => return .None,
+    }
+    if scoped { n.scoped = pc } else { n.plain = pc }
+    .Some(n)
+}
+
+priv fn latch_done(s: LatchState) -> bool { s.closer is .Done && (s.plain is .Passed | .Trapped) && (s.scoped is .Passed | .Trapped) }
+
+priv fn step_latch(m: LatchModel, s: LatchState, a: LatchAct) -> Option<LatchState> {
+    match a {
+        .Closer => step_closer(m, s),
+        .Trap => if s.closer is .WakeState | .WakeSeq { let n = s; n.poison = true; n.closer = .PoisonState; .Some(n) } else { .None },
+        .Plain => step_latch_waiter(m, s, false),
+        .Scoped => step_latch_waiter(m, s, true),
+        .Idle => if latch_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<LatchState, LatchAct> for LatchModel {
+    fn init(_m: Self, mut out: Vec<LatchState>) {
+        out.push(LatchState { closer: .PublishZero, plain: .Load, scoped: .Load, zero: false, poison: false, state: 0, seen: 0, wake: 0, obs: 0 })
+    }
+    fn actions(m: Self, s: LatchState, mut out: Vec<LatchAct>) {
+        let all: [LatchAct; 5] = [.Closer, .Trap, .Plain, .Scoped, .Idle]
+        for i in 0..5 { if step_latch(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: LatchState, a: LatchAct) -> Option<LatchState> { step_latch(m, s, a) }
+    fn check(_m: Self, s: LatchState, mut broken: Vec<verify.FailureId>) {
+        if (s.plain is .Passed || s.scoped is .Passed) && !s.zero { broken.push(broke("latch", "passed-early")) }
+        if (s.plain is .Trapped || s.scoped is .Trapped) && !s.poison { broken.push(broke("latch", "false-trap")) }
+    }
+}
+
+priv fn run_flag(bug: FlagBug) -> verify.Proof<FlagAct> { verify.spec<FlagModel, FlagState, FlagAct>(FlagModel { bug }).try_explore(bfs("wait-flag")).verdict }
+priv fn run_latch(bug: LatchBug) -> verify.Proof<LatchAct> { verify.spec<LatchModel, LatchState, LatchAct>(LatchModel { bug }).try_explore(bfs("latch")).verdict }
+
+test "model (matches dev): WaitFlag wakes every waiter across a wrap of its word, and Latch across a trap" {
+    assert run_flag(.None) is .Proved { .. }
+    assert run_latch(.None) is .Proved { .. }
+}
+
+test "model (matches dev): catches WaitFlag and Latch mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        trips("wake_non_zero_sentinel", run_flag(.WakeNonZeroSentinel), "flag", "stranded"),
+        strands("latch_wake_state_only", run_latch(.LatchWakeStateOnly)),
+        strands("latch_even_bump_skip_poison", run_latch(.LatchEvenBumpSkipPoison)),
+    ]
+    assert verify.all_break(checks) == Result.Ok(3)
+}
+
+// ---- 3. Channel (target v2) ----
+
+priv const CHAN_CAP: u8 = 1
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RecvPc { Take, CheckAfter, Flag, Recheck, Sleep, Asleep, Got, Cancelled }
+@derive(Eq, Ord, Hash, Copy)
+priv enum SendPc { Send, Full, Wake, Sent, Returned }
+@derive(Eq, Copy)
+priv enum ChanBug { None, CheckCancelAfterPop, DropItemOnSendCancel, ClearParkedFlagOnCancel }
+@derive(Eq, Ord, Hash, Copy)
+priv enum ChanAct { Scoped, Plain, Sender, CancelRecv, CancelSend, Idle }
+
+/// One bounded queue, one sender with one item, and two receivers that want one each. `parked` is
+/// the shared hint that lets a sender skip the wake, and `seq` the word receivers park on.
+/// `cancel_recv` cancels `scoped`; `cancel_send` says whether the sender's cancel is still to come.
+@derive(Eq, Ord, Hash, Copy)
+priv struct ChanState {
+    priv scoped: RecvPc, priv plain: RecvPc, priv scoped_obs: u8, priv plain_obs: u8, priv sender: SendPc,
+    priv cancel_recv: RaisePc, priv recv_cancelled: bool, priv cancel_send: bool, priv send_cancelled: bool,
+    priv queue: u8, priv parked: bool, priv seq: u8, priv created: u8, priv delivered: u8, priv returned: u8,
+}
+
+@derive(Copy)
+priv struct ChanModel { priv bug: ChanBug }
+
+/// Bumps the word and wakes every parked receiver.
+priv fn wake_receivers(s: ChanState) -> ChanState {
+    ChanState {
+        seq: s.seq + 1, scoped: if s.scoped is .Asleep { .Take } else { s.scoped },
+        plain: if s.plain is .Asleep { .Take } else { s.plain }, ..s
+    }
+}
+
+priv fn step_receiver(m: ChanModel, s: ChanState, scoped: bool) -> Option<ChanState> {
+    let n = s
+    let cancelled = scoped && s.recv_cancelled
+    let obs = if scoped { s.scoped_obs } else { s.plain_obs }
+    let pc: RecvPc = match if scoped { s.scoped } else { s.plain } {
+        .Take => if cancelled && !(m.bug is .CheckCancelAfterPop) { .Cancelled }
+            else if s.queue == 0 { if cancelled { .Cancelled } else { .Flag } }
+            else {
+                n.queue -= 1
+                if scoped && m.bug is .CheckCancelAfterPop { .CheckAfter } else { n.delivered += 1; .Got }
+            },
+        .CheckAfter => if cancelled { .Cancelled } else { n.delivered += 1; .Got },
+        .Flag => {
+            n.parked = true
+            if scoped { n.scoped_obs = s.seq } else { n.plain_obs = s.seq }
+            .Recheck
+        },
+        .Recheck => if s.queue > 0 || cancelled { .Take } else { .Sleep },
+        .Sleep => if s.seq == obs { .Asleep } else { .Take },
+        .Asleep | .Got | .Cancelled => return .None,
+    }
+    if pc is .Cancelled && m.bug is .ClearParkedFlagOnCancel { n.parked = false }
+    if scoped { n.scoped = pc } else { n.plain = pc }
+    .Some(n)
+}
+
+priv fn step_sender(m: ChanModel, s: ChanState) -> Option<ChanState> {
+    let n = s
+    match s.sender {
+        .Send => if s.queue < CHAN_CAP { n.queue += 1; n.sender = .Wake } else { n.sender = .Full },
+        .Full => if s.queue < CHAN_CAP { n.queue += 1; n.sender = .Wake }
+            else if s.send_cancelled {
+                if !(m.bug is .DropItemOnSendCancel) { n.returned += 1 }
+                n.sender = .Returned
+            } else { return .None },
+        .Wake => {
+            if s.parked { n = wake_receivers(s); n.parked = false }
+            n.sender = .Sent
+        },
+        .Sent | .Returned => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_recv_cancel(s: ChanState) -> Option<ChanState> {
+    match s.cancel_recv {
+        .Raise => .Some(ChanState { recv_cancelled: true, cancel_recv: .Wake, ..s }),
+        .Wake => {
+            let woken = wake_receivers(s)
+            .Some(ChanState { cancel_recv: .Done, ..woken })
+        },
+        .Look | .Bump | .Done => .None,
+    }
+}
+
+/// A receiver may wait forever only on an empty queue.
+priv fn recv_settled(s: ChanState, pc: RecvPc) -> bool { (pc is .Got | .Cancelled) || (pc is .Asleep && s.queue == 0) }
+
+priv fn chan_done(s: ChanState) -> bool {
+    (s.sender is .Sent | .Returned) && s.cancel_recv is .Done && !s.cancel_send && recv_settled(s, s.scoped) && recv_settled(s, s.plain)
+}
+
+priv fn step_chan(m: ChanModel, s: ChanState, a: ChanAct) -> Option<ChanState> {
+    match a {
+        .Scoped => step_receiver(m, s, true),
+        .Plain => step_receiver(m, s, false),
+        .Sender => step_sender(m, s),
+        .CancelRecv => step_recv_cancel(s),
+        .CancelSend => if s.cancel_send { .Some(ChanState { cancel_send: false, send_cancelled: true, ..s }) } else { .None },
+        .Idle => if chan_done(s) { .Some(s) } else { .None },
+    }
+}
+
+/// Files `held` items against `created`: every item must be somewhere, and only once.
+priv fn conserve(held: u8, created: u8, mut broken: Vec<verify.FailureId>) {
+    if held < created { broken.push(broke("item", "dropped")) }
+    if held > created { broken.push(broke("item", "duplicated")) }
+}
+
+impl verify.Model<ChanState, ChanAct> for ChanModel {
+    fn init(_m: Self, mut out: Vec<ChanState>) {
+        let empty = ChanState {
+            scoped: .Take, plain: .Take, scoped_obs: 0, plain_obs: 0, sender: .Send, cancel_recv: .Raise, recv_cancelled: false,
+            cancel_send: false, send_cancelled: false, queue: 0, parked: false, seq: 0, created: 1, delivered: 0, returned: 0,
+        }
+        out.push(empty)
+        out.push(ChanState { queue: 1, created: 2, cancel_send: true, ..empty })
+    }
+    fn actions(m: Self, s: ChanState, mut out: Vec<ChanAct>) {
+        let all: [ChanAct; 6] = [.Scoped, .Plain, .Sender, .CancelRecv, .CancelSend, .Idle]
+        for i in 0..6 { if step_chan(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: ChanState, a: ChanAct) -> Option<ChanState> { step_chan(m, s, a) }
+    fn check(_m: Self, s: ChanState, mut broken: Vec<verify.FailureId>) {
+        let sending: u8 = if s.sender is .Send | .Full { 1 } else { 0 }
+        let popped: u8 = if s.scoped is .CheckAfter { 1 } else { 0 }
+        conserve(s.delivered + s.returned + s.queue + sending + popped, s.created, mut broken)
+        if s.queue > CHAN_CAP { broken.push(broke("chan", "over-cap")) }
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum WaitPc { Link, Read, Park, Asleep, Unlink, Drain, Got, GaveUp, Phantom }
+@derive(Eq, Ord, Hash, Copy)
+priv enum FirePc { Offer, Wake, Unpin, Done }
+@derive(Eq, Copy)
+priv enum HandoffBug { None, ReuseClaimWordAsWake, DropChanWaitItemOnCancel, WithTimeoutTimerBeatsFilledSlot }
+@derive(Eq, Ord, Hash, Copy)
+priv enum HandoffAct { Waiter, Sender, Stop, Idle }
+
+/// A `ChanWait` direct hand-off racing the end of the wait. The sender claims the linked node and
+/// fills its slot under the lock, wakes it after, and only then drops its `firing` pin. `stop` is a
+/// cancelled scope, or the timer of `with_timeout` when `timed`.
+@derive(Eq, Ord, Hash, Copy)
+priv struct HandoffState {
+    priv waiter: WaitPc, priv sender: FirePc, priv stop: RaisePc, priv timed: bool, priv stopped: bool, priv linked: bool,
+    priv claim: u8, priv slot: u8, priv firing: bool, priv wake: u8, priv obs: u8, priv queue: u8, priv delivered: u8,
+}
+
+@derive(Copy)
+priv struct HandoffModel { priv bug: HandoffBug }
+
+/// The wait of a cancelled scope, before anyone has moved.
+priv fn handoff_start() -> HandoffState {
+    HandoffState {
+        waiter: .Link, sender: .Offer, stop: .Raise, timed: false, stopped: false, linked: false,
+        claim: 0, slot: 0, firing: false, wake: 0, obs: 0, queue: 0, delivered: 0,
+    }
+}
+
+/// Whether the waiter's node is on the hub that cancels it, from `Link` until `Unlink`. A sender's
+/// claim ends only `linked`, the node's place on the channel.
+priv fn waiter_linked(s: HandoffState) -> bool { s.waiter is .Read | .Park | .Asleep | .Unlink }
+
+/// Whether the mutant gives up at once when stopped, without looking at the claim.
+priv fn abandons(m: HandoffModel, s: HandoffState) -> bool {
+    s.stopped && if s.timed { m.bug is .WithTimeoutTimerBeatsFilledSlot } else { m.bug is .DropChanWaitItemOnCancel }
+}
+
+priv fn step_handoff_waiter(m: HandoffModel, s: HandoffState) -> Option<HandoffState> {
+    let n = s
+    match s.waiter {
+        .Link => if s.queue > 0 { n.queue -= 1; n.delivered += 1; n.waiter = .Got } else { n.linked = true; n.waiter = .Read },
+        .Read => { n.obs = s.wake; n.waiter = if s.claim != 0 || s.stopped { .Unlink } else { .Park } },
+        .Park => { n.waiter = if s.wake == s.obs && !(m.bug is .ReuseClaimWordAsWake && s.claim != 0) { .Asleep } else { .Read } },
+        // Under the lock a claim is final: a claimed node holds an item, whatever ended the wait.
+        .Unlink => { n.linked = false; n.waiter = if s.claim == 0 || abandons(m, s) { .GaveUp } else { .Drain } },
+        .Drain => if s.firing { return .None } else if s.slot == 0 { n.waiter = .Phantom } else { n.slot = 0; n.delivered += 1; n.waiter = .Got },
+        .Asleep | .Got | .GaveUp | .Phantom => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_handoff_sender(s: HandoffState) -> Option<HandoffState> {
+    let n = s
+    match s.sender {
+        .Offer => if s.linked && s.claim == 0 { n.claim = 1; n.slot = 1; n.firing = true; n.linked = false; n.sender = .Wake }
+            else { n.queue += 1; n.sender = .Done },
+        .Wake => { n.wake += 1; if s.waiter is .Asleep { n.waiter = .Read }; n.sender = .Unpin },
+        .Unpin => { n.firing = false; n.sender = .Done },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_handoff_stop(m: HandoffModel, s: HandoffState) -> Option<HandoffState> {
+    let n = s
+    match s.stop {
+        .Raise => { n.stopped = true; n.stop = .Wake },
+        // The hub only knows the word of a linked waiter; a later one sees `stopped` before it parks.
+        .Wake => {
+            if waiter_linked(s) { if m.bug is .ReuseClaimWordAsWake { n.claim += 1 } else { n.wake += 1 } }
+            if s.waiter is .Asleep { n.waiter = .Read }
+            n.stop = .Done
+        },
+        .Look | .Bump | .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_handoff(m: HandoffModel, s: HandoffState, a: HandoffAct) -> Option<HandoffState> {
+    match a {
+        .Waiter => step_handoff_waiter(m, s),
+        .Sender => step_handoff_sender(s),
+        .Stop => step_handoff_stop(m, s),
+        .Idle => if (s.waiter is .Got | .GaveUp) && s.sender is .Done && s.stop is .Done { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<HandoffState, HandoffAct> for HandoffModel {
+    fn init(_m: Self, mut out: Vec<HandoffState>) {
+        let cancelled = handoff_start()
+        out.push(cancelled)
+        out.push(HandoffState { timed: true, ..cancelled })
+        out.push(HandoffState { stop: .Done, ..cancelled })
+    }
+    fn actions(m: Self, s: HandoffState, mut out: Vec<HandoffAct>) {
+        let all: [HandoffAct; 4] = [.Waiter, .Sender, .Stop, .Idle]
+        for i in 0..4 { if step_handoff(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: HandoffState, a: HandoffAct) -> Option<HandoffState> { step_handoff(m, s, a) }
+    fn check(_m: Self, s: HandoffState, mut broken: Vec<verify.FailureId>) {
+        let over = s.waiter is .Got | .GaveUp
+        let offered: u8 = if s.sender is .Offer { 1 } else { 0 }
+        // The slot lives in the waiter's frame, so an item left there is gone once the wait returns.
+        if s.waiter is .Phantom { broken.push(broke("handoff", "phantom-item")) }
+        conserve(s.delivered + s.queue + offered + if over { 0 } else { s.slot }, 1, mut broken)
+        if over && s.firing { broken.push(broke("handoff", "freed-while-firing")) }
+    }
+}
+
+priv fn run_chan(bug: ChanBug) -> verify.Proof<ChanAct> { verify.spec<ChanModel, ChanState, ChanAct>(ChanModel { bug }).try_explore(bfs("channel")).verdict }
+priv fn run_handoff(bug: HandoffBug) -> verify.Proof<HandoffAct> { verify.spec<HandoffModel, HandoffState, HandoffAct>(HandoffModel { bug }).try_explore(bfs("chan-wait")).verdict }
+
+test "spec (target v2): a channel keeps every item exactly once through cancels, hand-offs and timeouts" {
+    assert run_chan(.None) is .Proved { .. }
+    assert run_handoff(.None) is .Proved { .. }
+}
+
+/// The state `acts` lead to from [[handoff_start]], or `None` when one of them cannot run.
+priv fn replay_handoff(bug: HandoffBug, acts: Vec<HandoffAct>) -> Option<HandoffState> {
+    let s = handoff_start()
+    for a in acts {
+        let .Some(next) = step_handoff(HandoffModel { bug }, s, a) else { return .None }
+        s = next
+    }
+    .Some(s)
+}
+
+test "spec (target v2): a cancel bumps the word of a linked waiter only" {
+    // Link, Raise, Wake, Read, Unlink: on a reused word the cancel looks like a claim, so the waiter
+    // goes on to drain a slot nobody filled.
+    let linked: Vec<HandoffAct> = [.Waiter, .Stop, .Stop, .Waiter, .Waiter]
+    if replay_handoff(.None, linked) is .Some(right) && replay_handoff(.ReuseClaimWordAsWake, linked) is .Some(wrong) {
+        assert right.waiter is .GaveUp && right.wake == 1 && right.claim == 0
+        assert wrong.waiter is .Drain && wrong.claim == 1 && wrong.slot == 0
+    } else { assert false }
+    // Raise, Wake, Link, Read, Unlink: there was no word to bump yet, so even the mutant gives up.
+    let early: Vec<HandoffAct> = [.Stop, .Stop, .Waiter, .Waiter, .Waiter]
+    if replay_handoff(.None, early) is .Some(right) && replay_handoff(.ReuseClaimWordAsWake, early) is .Some(wrong) {
+        assert right.waiter is .GaveUp && right.wake == 0
+        assert wrong.waiter is .GaveUp && wrong.claim == 0
+    } else { assert false }
+}
+
+test "spec (target v2): catches channel and hand-off mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        trips("check_cancel_after_pop", run_chan(.CheckCancelAfterPop), "item", "dropped"),
+        trips("drop_item_on_send_cancel", run_chan(.DropItemOnSendCancel), "item", "dropped"),
+        strands("clear_parked_flag_on_cancel", run_chan(.ClearParkedFlagOnCancel)),
+        trips("reuse_claim_word_as_wake", run_handoff(.ReuseClaimWordAsWake), "handoff", "phantom-item"),
+        trips("drop_chan_wait_item_on_cancel", run_handoff(.DropChanWaitItemOnCancel), "item", "dropped"),
+        trips("with_timeout_timer_beats_filled_slot", run_handoff(.WithTimeoutTimerBeatsFilledSlot), "item", "dropped"),
+    ]
+    assert verify.all_break(checks) == Result.Ok(6)
+}
+
+// ---- 4. Waiting for a max_concurrency slot (target v2) ----
+
+/// Children of a scope with `max_concurrency` 2, as bits of the masks in [[PoolState]]. `LONG` may
+/// need `PENDING`, which cannot be forked before `SHORT` or `LONG` gives its slot back.
+priv const SHORT: u8 = 1
+priv const LONG: u8 = 2
+priv const PENDING: u8 = 4
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum OwnerPc { Acquire, Classify, Mark, Recheck, Park, Asleep, Help { child: u8 }, Join, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum Carrier { Absent, Parked, Seek, Run { child: u8 }, Freed, Starving, Foreign }
+@derive(Eq, Copy)
+priv enum PoolBug { None, UseNotCarriersFull, HelpLongChildInline, ConditionalExtWake, SkipPostFenceRecheck }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PoolAct { Owner, First, Second, TakeForeign, Idle }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PoolLaw { Owner, First, Second }
+
+/// The owner of a full scope waits to fork `PENDING` while two carriers run its children.
+///
+/// - `needs_pending`: `LONG` finishes only after `PENDING` has.
+/// - `foreign`: a job from outside the scope that never ends within the model.
+/// - `eagain`: starting another carrier fails.
+/// - `tagged`: another waiter holds the scope's wake tag, so the owner parks on the shared external
+///   word instead of its own.
+/// - `deep`: the owner's published deep-park mark; notifiers skip the bump of `seq` without it.
+@derive(Eq, Ord, Hash, Copy)
+priv struct PoolState {
+    priv owner: OwnerPc, priv first: Carrier, priv second: Carrier, priv width: u8,
+    priv queued: u8, priv running: u8, priv finished: u8, priv foreign: u8,
+    priv needs_pending: bool, priv eagain: bool, priv tagged: bool, priv deep: bool, priv seq: u8, priv obs: u8,
+}
+
+@derive(Copy)
+priv struct PoolModel { priv bug: PoolBug }
+
+priv fn slots_used(s: PoolState) -> u8 { let held = s.queued | s.running; (held & 1) + ((held >> 1) & 1) + ((held >> 2) & 1) }
+priv fn spawned(s: PoolState) -> u8 { (if s.first is .Absent { 0 } else { 1 }) + (if s.second is .Absent { 0 } else { 1 }) }
+priv fn available(c: Carrier) -> bool { c is .Parked | .Seek | .Freed }
+priv fn newest(mask: u8) -> u8 { if (mask & PENDING) != 0 { PENDING } else if (mask & LONG) != 0 { LONG } else { SHORT } }
+priv fn oldest(mask: u8) -> u8 { if (mask & SHORT) != 0 { SHORT } else if (mask & LONG) != 0 { LONG } else { PENDING } }
+priv fn can_finish(s: PoolState, child: u8) -> bool { child != LONG || !s.needs_pending || (s.finished & PENDING) != 0 }
+
+priv fn any_available(s: PoolState) -> bool { available(s.first) || available(s.second) }
+
+/// `pool_slot_delegatable`: some carrier will look at the queue, or another one can still start.
+/// Counting only the second kind calls a warm pool full while its carriers sit idle.
+priv fn delegatable(m: PoolModel, s: PoolState) -> bool {
+    spawned(s) < s.width || (any_available(s) && !(m.bug is .UseNotCarriersFull))
+}
+
+/// `pool_slot_unserved`: queued work that no live carrier will look at. Room to start another one
+/// does not count, because only the owner would start it.
+priv fn unserved(s: PoolState) -> bool { s.queued != 0 && !any_available(s) }
+
+priv fn wake_carrier(s: PoolState) -> PoolState {
+    if s.first is .Parked { PoolState { first: .Seek, ..s } } else if s.second is .Parked { PoolState { second: .Seek, ..s } } else { s }
+}
+
+priv fn help(s: PoolState, child: u8) -> PoolState {
+    PoolState { queued: s.queued ^ child, running: s.running | child, owner: .Help { child }, ..s }
+}
+
+priv fn finish(s: PoolState, child: u8) -> PoolState { PoolState { running: s.running ^ child, finished: s.finished | child, ..s } }
+
+/// Bumps the owner's word and wakes it, when its mark says it may be parked. The mutant skips the
+/// external word whenever the scope's tag names some other waiter.
+priv fn notify_owner(m: PoolModel, s: PoolState) -> PoolState {
+    if !s.deep || (m.bug is .ConditionalExtWake && s.tagged) { return s }
+    let n = s
+    n.seq += 1
+    if s.owner is .Asleep { n.owner = .Acquire; n.deep = false }
+    n
+}
+
+priv fn step_owner(m: PoolModel, s: PoolState) -> Option<PoolState> {
+    let n = s
+    match s.owner {
+        .Acquire => if slots_used(s) < 2 { n = wake_carrier(s); n.queued = s.queued | PENDING; n.owner = .Join }
+            else { n.obs = s.seq; n.owner = .Classify },
+        .Classify => if s.queued == 0 { n.owner = .Mark }
+            else if m.bug is .HelpLongChildInline || !delegatable(m, s) { n = help(s, newest(s.queued)) }
+            else if any_available(s) { n = wake_carrier(s); n.owner = .Mark }
+            else if s.eagain { n.width = spawned(s); n.owner = .Acquire }
+            else if s.first is .Absent { n.first = .Seek; n.owner = .Mark }
+            else { n.second = .Seek; n.owner = .Mark },
+        .Mark => { n.deep = true; n.owner = .Recheck },
+        .Recheck => if !(m.bug is .SkipPostFenceRecheck) && (slots_used(s) < 2 || unserved(s)) { n.deep = false; n.owner = .Acquire }
+            else { n.owner = .Park },
+        .Park => if s.seq == s.obs { n.owner = .Asleep } else { n.deep = false; n.owner = .Acquire },
+        .Help { child } => {
+            if !can_finish(s, child) { return .None }
+            n = finish(s, child)
+            n.owner = if ((s.queued | s.running | s.finished) & PENDING) != 0 { .Join } else { .Acquire }
+        },
+        .Join => if s.finished == (SHORT | LONG | PENDING) { n.owner = .Done }
+            else if s.queued != 0 { n = help(s, newest(s.queued)) }
+            else { return .None },
+        .Asleep | .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_carrier(m: PoolModel, s: PoolState, second: bool) -> Option<PoolState> {
+    let n = s
+    let next: Carrier = match if second { s.second } else { s.first } {
+        .Seek => if s.queued == 0 { .Parked } else {
+            let child = oldest(s.queued)
+            n.queued = s.queued ^ child
+            n.running = s.running | child
+            .Run { child }
+        },
+        .Run { child } => { if !can_finish(s, child) { return .None }; n = finish(s, child); .Freed },
+        .Freed => { n = notify_owner(m, s); .Seek },
+        // `POOL_STARVE_EPOCH`: the last carrier to turn away tells a parked owner it is on its own.
+        .Starving => { if unserved(s) { n = notify_owner(m, s) }; .Foreign },
+        .Absent | .Parked | .Foreign => return .None,
+    }
+    if second { n.second = next } else { n.first = next }
+    .Some(n)
+}
+
+priv fn step_pool(m: PoolModel, s: PoolState, a: PoolAct) -> Option<PoolState> {
+    match a {
+        .Owner => step_owner(m, s),
+        .First => step_carrier(m, s, false),
+        .Second => step_carrier(m, s, true),
+        .TakeForeign => {
+            if s.foreign == 0 || !(s.first is .Parked | .Seek) { return .None }
+            .Some(PoolState { foreign: s.foreign - 1, first: .Starving, ..s })
+        },
+        .Idle => if s.owner is .Done { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<PoolState, PoolAct> for PoolModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) {
+        let warm = PoolState {
+            owner: .Acquire, first: .Seek, second: .Seek, width: 2, queued: SHORT | LONG, running: 0, finished: 0, foreign: 0,
+            needs_pending: true, eagain: false, tagged: false, deep: false, seq: 0, obs: 0,
+        }
+        out.push(warm)
+        out.push(PoolState { tagged: true, ..warm })
+        out.push(PoolState { needs_pending: false, ..warm })
+        // `BLOOD_THREADS=1`, a failed first spawn, and carriers lost to a job from outside.
+        let alone = PoolState { first: .Absent, second: .Absent, needs_pending: false, ..warm }
+        out.push(PoolState { width: 0, ..alone })
+        out.push(PoolState { eagain: true, ..alone })
+        out.push(PoolState { first: .Seek, width: 1, foreign: 1, ..alone })
+        out.push(PoolState { first: .Seek, foreign: 1, ..alone })
+        out.push(PoolState { first: .Seek, foreign: 1, eagain: true, tagged: true, ..alone })
+    }
+    fn actions(m: Self, s: PoolState, mut out: Vec<PoolAct>) {
+        let all: [PoolAct; 5] = [.Owner, .First, .Second, .TakeForeign, .Idle]
+        for i in 0..5 { if step_pool(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: PoolState, a: PoolAct) -> Option<PoolState> { step_pool(m, s, a) }
+    fn check(_m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        if slots_used(s) > 2 { broken.push(broke("slot", "over-cap")) }
+        if (s.queued & s.running) != 0 || ((s.queued | s.running) & s.finished) != 0 { broken.push(broke("slot", "child-twice")) }
+    }
+}
+
+impl verify.Temporal<PoolState, PoolAct, Settled, PoolLaw> for PoolModel {
+    fn holds(_m: Self, p: Settled, s: PoolState) -> bool { match p { .Done => s.owner is .Done } }
+    fn law(_m: Self, a: PoolAct) -> Option<PoolLaw> {
+        match a { .Owner => .Some(.Owner), .First => .Some(.First), .Second => .Some(.Second), .TakeForeign | .Idle => .None }
+    }
+    fn law_bit(_m: Self, law: PoolLaw) -> u8 { match law { .Owner => 0, .First => 1, .Second => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Settled>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Owner }); fair.push(.Weak { law: .First }); fair.push(.Weak { law: .Second })
+    }
+}
+
+priv fn run_pool(bug: PoolBug) -> verify.Proof<PoolAct> { verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug }).try_explore(bfs("pool-wait-slot")).verdict }
+
+// On a warm pool `LONG` cannot end before `PENDING` has run, so finishing at all means `PENDING`
+// started on the slot `SHORT` gave back.
+test "spec (target v2): a full scope forks its next child as soon as one finishes, with or without carriers" {
+    let spec = verify.spec<PoolModel, PoolState, PoolAct>(PoolModel { bug: .None })
+    let found = spec.try_explore(bfs("pool-wait-slot"))
+    assert found.verdict is .Proved { .. }
+    assert spec.try_liveness(found.space, .{ name: "pool-wait-slot" }) is .Proved { .. }
+}
+
+test "spec (target v2): catches slot wait mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        strands("use_not_carriers_full", run_pool(.UseNotCarriersFull)),
+        strands("help_long_child_inline", run_pool(.HelpLongChildInline)),
+        strands("conditional_ext_wake", run_pool(.ConditionalExtWake)),
+        strands("skip_post_fence_recheck", run_pool(.SkipPostFenceRecheck)),
+    ]
+    assert verify.all_break(checks) == Result.Ok(4)
+}
+
+// ---- 5. Reactor lease and connection ids (target v2) ----
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Lease { Free, Bound, Draining }
+@derive(Eq, Copy)
+priv enum LeaseBug { None, OmitLeaseGen }
+@derive(Eq, Ord, Hash, Copy)
+priv enum LeaseAct { Bind { by: u8 }, Drain { by: u8 }, Release { by: u8 }, Late, Idle }
+
+/// Reactors `1` and `2` take turns owning one listener. `using` is the truth: the reactors that
+/// still touch it. `late` is a duplicate of an old release, still in flight with its generation.
+@derive(Eq, Ord, Hash, Copy)
+priv struct LeaseState {
+    priv lease: Lease, priv owner: u8, priv gen: u8, priv first_gen: u8, priv second_gen: u8,
+    priv using: u8, priv late: u8, priv late_by: u8,
+}
+
+@derive(Copy)
+priv struct LeaseModel { priv bug: LeaseBug }
+
+priv const MAX_BINDS: u8 = 4
+
+priv fn step_lease(m: LeaseModel, s: LeaseState, a: LeaseAct) -> Option<LeaseState> {
+    let n = s
+    match a {
+        .Bind { by } => {
+            if !(s.lease is .Free) || (s.using & by) != 0 || s.gen == MAX_BINDS { return .None }
+            n.lease = .Bound
+            n.owner = by
+            n.gen += 1
+            n.using = s.using | by
+            if by == 1 { n.first_gen = n.gen } else { n.second_gen = n.gen }
+        },
+        .Drain { by } => {
+            if !(s.lease is .Bound) || !holds_lease(s, by) { return .None }
+            n.lease = .Draining
+        },
+        .Release { by } => {
+            if !(s.lease is .Draining) || !holds_lease(s, by) { return .None }
+            n.lease = .Free
+            n.using = s.using ^ by
+            if s.late == 0 { n.late = s.gen; n.late_by = by }
+        },
+        .Late => {
+            if s.late == 0 { return .None }
+            if s.lease is .Draining && s.owner == s.late_by && (m.bug is .OmitLeaseGen || s.gen == s.late) { n.lease = .Free }
+            n.late = 0
+            n.late_by = 0
+        },
+        .Idle => if !(s.lease is .Free) || s.gen < MAX_BINDS || s.late != 0 { return .None },
+    }
+    .Some(n)
+}
+
+priv fn holds_lease(s: LeaseState, by: u8) -> bool { s.owner == by && s.gen == if by == 1 { s.first_gen } else { s.second_gen } }
+
+impl verify.Model<LeaseState, LeaseAct> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) {
+        out.push(LeaseState { lease: .Free, owner: 0, gen: 0, first_gen: 0, second_gen: 0, using: 0, late: 0, late_by: 0 })
+    }
+    fn actions(m: Self, s: LeaseState, mut out: Vec<LeaseAct>) {
+        let all: [LeaseAct; 8] = [
+            .Bind { by: 1 }, .Bind { by: 2 }, .Drain { by: 1 }, .Drain { by: 2 }, .Release { by: 1 }, .Release { by: 2 }, .Late, .Idle,
+        ]
+        for i in 0..8 { if step_lease(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> { step_lease(m, s, a) }
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.using == 3 { broken.push(broke("lease", "two-reactors")) }
+        if !(s.lease is .Free) && s.using != s.owner { broken.push(broke("lease", "wrong-owner")) }
+    }
+}
+
+/// A connection as the hub knows it. Slots and generations are counted per reactor, so two reactors
+/// hand out equal pairs all the time. Generation `0` marks a vacant hub entry.
+@derive(Eq, Ord, Hash, Copy)
+priv struct ConnId { priv reactor: u8, priv slot: u8, priv gen: u8 }
+
+priv const VACANT: ConnId = ConnId { reactor: 0, slot: 0, gen: 0 }
+
+@derive(Eq, Copy)
+priv enum HubBug { None, OmitReactorId }
+@derive(Eq, Ord, Hash, Copy)
+priv enum HubAct { Open { on: u8 }, Subscribe { on: u8 }, Close { on: u8 }, Idle }
+
+/// Reactors `1` and `2` each serve one connection slot and share one `SseHub` topic with two
+/// entries. `live` and `wanted` are masks of the reactors whose connection is open and subscribed.
+@derive(Eq, Ord, Hash, Copy)
+priv struct HubState {
+    priv first_gen: u8, priv second_gen: u8, priv live: u8, priv wanted: u8, priv entry_a: ConnId, priv entry_b: ConnId,
+}
+
+@derive(Copy)
+priv struct HubModel { priv bug: HubBug }
+
+priv fn conn_of(s: HubState, on: u8) -> ConnId { ConnId { reactor: on, slot: 0, gen: if on == 1 { s.first_gen } else { s.second_gen } } }
+
+/// The hub's own key comparison.
+priv fn same_conn(m: HubModel, a: ConnId, b: ConnId) -> bool { a.slot == b.slot && a.gen == b.gen && (m.bug is .OmitReactorId || a.reactor == b.reactor) }
+
+priv fn step_hub(m: HubModel, s: HubState, a: HubAct) -> Option<HubState> {
+    let n = s
+    match a {
+        .Open { on } => {
+            if (s.live & on) != 0 || conn_of(s, on).gen == 2 { return .None }
+            n.live = s.live | on
+            if on == 1 { n.first_gen += 1 } else { n.second_gen += 1 }
+        },
+        .Subscribe { on } => {
+            if (s.live & on) == 0 || (s.wanted & on) != 0 { return .None }
+            let id = conn_of(s, on)
+            n.wanted = s.wanted | on
+            let known = same_conn(m, s.entry_a, id) || same_conn(m, s.entry_b, id)
+            if !known { if s.entry_a == VACANT { n.entry_a = id } else { n.entry_b = id } }
+        },
+        .Close { on } => {
+            if (s.live & on) == 0 { return .None }
+            let id = conn_of(s, on)
+            n.live = s.live ^ on
+            n.wanted = (s.wanted | on) ^ on
+            if same_conn(m, s.entry_a, id) { n.entry_a = VACANT }
+            if same_conn(m, s.entry_b, id) { n.entry_b = VACANT }
+        },
+        .Idle => if s.live != 0 || s.first_gen < 2 || s.second_gen < 2 { return .None },
+    }
+    .Some(n)
+}
+
+impl verify.Model<HubState, HubAct> for HubModel {
+    fn init(_m: Self, mut out: Vec<HubState>) {
+        out.push(HubState { first_gen: 0, second_gen: 0, live: 0, wanted: 0, entry_a: VACANT, entry_b: VACANT })
+    }
+    fn actions(m: Self, s: HubState, mut out: Vec<HubAct>) {
+        let all: [HubAct; 7] = [
+            .Open { on: 1 }, .Open { on: 2 }, .Subscribe { on: 1 }, .Subscribe { on: 2 }, .Close { on: 1 }, .Close { on: 2 }, .Idle,
+        ]
+        for i in 0..7 { if step_hub(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+    }
+    fn step(m: Self, s: HubState, a: HubAct) -> Option<HubState> { step_hub(m, s, a) }
+    fn check(_m: Self, s: HubState, mut broken: Vec<verify.FailureId>) {
+        for on: u8 in 1..3 {
+            let id = conn_of(s, on)
+            let listed = s.entry_a == id || s.entry_b == id
+            let wanted = (s.wanted & on) != 0
+            if wanted && !listed { broken.push(broke("hub", "lost-subscriber")) }
+            if listed && !wanted && id.gen != 0 { broken.push(broke("hub", "stale-subscriber")) }
+        }
+    }
+}
+
+priv fn run_lease(bug: LeaseBug) -> verify.Proof<LeaseAct> { verify.spec<LeaseModel, LeaseState, LeaseAct>(LeaseModel { bug }).try_explore(bfs("reactor-lease")).verdict }
+priv fn run_hub(bug: HubBug) -> verify.Proof<HubAct> { verify.spec<HubModel, HubState, HubAct>(HubModel { bug }).try_explore(bfs("sse-hub")).verdict }
+
+test "spec (target v2): one reactor owns a lease at a time, and the hub tells their connections apart" {
+    assert run_lease(.None) is .Proved { .. }
+    assert run_hub(.None) is .Proved { .. }
+}
+
+test "spec (target v2): catches lease and connection id mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        trips("omit_lease_gen", run_lease(.OmitLeaseGen), "lease", "two-reactors"),
+        trips("omit_reactor_id", run_hub(.OmitReactorId), "hub", "lost-subscriber"),
+    ]
+    assert verify.all_break(checks) == Result.Ok(2)
+}

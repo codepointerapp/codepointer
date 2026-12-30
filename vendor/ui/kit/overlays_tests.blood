@@ -1,0 +1,512 @@
+namespace ui.kit.overlays_tests
+
+@derive(Eq, Show, Copy)
+enum Msg {
+    BgClick
+    ClosePopover
+    CloseMenu
+    PickMenu { index: u32 }
+    DismissToast { id: u64 }
+}
+
+struct OverlayApp {
+    theme: ui.tokens.Theme = .Dark
+    popover_open: bool = false
+    popover_cfg: ui.kit.PopoverConfig = ui.kit.PopoverConfig {}
+    tip_visible: bool = false
+    tip_text: str = "Save the current workspace changes now"
+    tip_cfg: ui.kit.TooltipConfig = ui.kit.TooltipConfig {}
+    menu: ui.kit.MenuState = ui.kit.MenuState {}
+    menu_cfg: ui.kit.MenuConfig = ui.kit.MenuConfig {}
+    menu_entries: Vec<ui.kit.MenuEntry> = []
+    toasts: ui.kit.ToastQueue = ui.kit.ToastQueue.new()
+    bg_clicks: u64 = 0
+    popover_closes: u64 = 0
+    menu_closes: u64 = 0
+    last_menu: Option<u32> = .None
+    last_dismissed_toast: Option<u64> = .None
+}
+
+priv fn overlay_app_draw(s: OverlayApp, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box.fill(), |mut v| {
+        v.col("main", ui.Box.fill(), |mut v| {
+            v.button_box("bg", "Background", .Fixed { pt: 120.0 }, .Fixed { pt: 36.0 }, ui.StyleId.none(), .BgClick)
+        })
+        ui.kit.popover(mut v, "pop", s.popover_open, s.theme, s.popover_cfg, .ClosePopover, |mut v| {
+            v.text("body", "Popover content with a heap-backed string", ui.StyleId.none())
+        })
+        ui.kit.tooltip_with(mut v, "tip", s.tip_visible, s.tip_text, s.theme, s.tip_cfg)
+        ui.kit.menu_with(mut v, "menu", s.menu, s.menu_entries.view_of(), s.theme, s.menu_cfg, .CloseMenu, |ix| .PickMenu { index: ix })
+        ui.kit.toast_stack(mut v, "toasts", s.toasts.items(), s.theme, |id| .DismissToast { id })
+    })
+}
+
+priv fn overlay_app_on(mut s: OverlayApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        Msg.BgClick => s.bg_clicks += 1
+        Msg.ClosePopover => {
+            s.popover_open = false
+            s.popover_closes += 1
+        }
+        Msg.CloseMenu => {
+            s.menu.close()
+            s.menu_closes += 1
+        }
+        Msg.PickMenu { index } => {
+            s.last_menu = .Some(index)
+            s.menu.close()
+        }
+        Msg.DismissToast { id } => {
+            s.last_dismissed_toast = .Some(id)
+            let _ = s.toasts.dismiss(id)
+        }
+    }
+    cmds
+}
+
+priv fn sample_entries() -> Vec<ui.kit.MenuEntry> {
+    [
+        ui.kit.MenuEntry.SectionHeader { label: "File" },
+        ui.kit.MenuEntry.Action { id: "new", label: "New File", shortcut: "Cmd+N" },
+        ui.kit.MenuEntry.Action { id: "disabled", label: "Disabled Action", disabled: true },
+        ui.kit.MenuEntry.Separator,
+        ui.kit.MenuEntry.Action { id: "dup", label: "Duplicate", shortcut: "Cmd+D" },
+        ui.kit.MenuEntry.Action { id: "del", label: "Delete Permanently (cannot undo)", shortcut: "Del", destructive: true },
+    ]
+}
+
+test "copy overlay types fit within 64 bytes" {
+    assert std.mem.size_of<ui.kit.PopoverAlign>() <= 64u64
+    assert std.mem.size_of<ui.kit.PopoverSide>() <= 64u64
+    assert std.mem.size_of<ui.kit.PopoverState>() <= 64u64
+    assert std.mem.size_of<ui.kit.PopoverConfig>() <= 64u64
+    assert std.mem.size_of<ui.kit.TooltipState>() <= 64u64
+    assert std.mem.size_of<ui.kit.TooltipConfig>() <= 64u64
+    assert std.mem.size_of<ui.kit.MenuConfig>() <= 64u64
+    assert std.mem.size_of<ui.kit.MenuState>() <= 64u64
+    assert std.mem.size_of<ui.kit.ToastTone>() <= 64u64
+}
+
+test "popover state helpers open, close, toggle" {
+    let s0 = ui.kit.PopoverState.new()
+    assert !s0.open
+    let s = ui.kit.popover_state()
+    assert !s.open
+    ui.kit.popover_open(mut s)
+    assert s.open
+    ui.kit.popover_close(mut s)
+    assert !s.open
+    ui.kit.popover_toggle(mut s)
+    assert s.open
+    s.toggle()
+    assert !s.open
+    s.set_open(true)
+    assert s.open
+    s.close()
+    assert !s.open
+}
+
+test "closed overlays emit zero nodes across themes and open overlays emit themed nodes" {
+    let themes = [ui.tokens.Theme.Dark, .Light]
+    let root = ui.key("root")
+    for ti in 0..2u64 {
+        let th = themes[ti]
+        let w = ui.Scene.open<Msg>(256, 640.0, 480.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(th)
+        let text = ui.OutlineText {}
+        let app = OverlayApp { theme: th, menu_entries: sample_entries() }
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        // Baseline: root, main, bg only (3 nodes).
+        let base_nodes = w.slab.v.decl.len()
+        assert base_nodes == 3u64
+        assert w.slab.v.decl.find(root.child("pop")) is .None
+        assert w.slab.v.decl.find(root.child("tip")) is .None
+        assert w.slab.v.decl.find(root.child("menu")) is .None
+        assert w.slab.v.decl.find(root.child("toasts")) is .None
+
+        // Open tooltip only with empty text -> still 0 extra nodes.
+        app.tip_visible = true
+        app.tip_text = ""
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert w.slab.v.decl.len() == base_nodes
+
+        // Open tooltip with text -> non-blocking high-contrast overlay + a11y description.
+        let tip_msg = "Save the current workspace changes now"
+        app.tip_text = tip_msg
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        let tip_id = root.child("tip")
+        let .Some(tip_ix) = w.slab.shown.find(tip_id) else { assert false; return }
+        let pal = ui.kit.kit_theme(th)
+        assert w.slab.shown.style[tip_ix].overlay && !w.slab.shown.style[tip_ix].blocks_input
+        assert w.slab.shown.style[tip_ix].bg == .Some(pal.text)
+        let .Some(tip_sem) = w.a11y.node(tip_id) else { assert false; return }
+        assert tip_sem.value_len == app.tip_text.len().to_u32()
+
+        // Tooltip is click-through over the background control.
+        let bg_id = root.child("main").child("bg")
+        assert w.pick(.Control, 20.0, 20.0) == w.control(bg_id)
+
+        // Open popover -> scrim + themed panel + Escape dismissal.
+        app.tip_visible = false
+        app.popover_open = true
+        app.popover_cfg = ui.kit.PopoverConfig { side: .Bottom, align: .End, width: 240.0, radius: 10.0, pad: 12.0 }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        let pop_id = root.child("pop")
+        let panel_id = pop_id.child("frame").child("middle").child("panel")
+        let .Some(panel_ix) = w.slab.shown.find(panel_id) else { assert false; return }
+        assert w.slab.shown.style[panel_ix].overlay && w.slab.shown.style[panel_ix].blocks_input
+        assert w.slab.shown.style[panel_ix].bg == .Some(pal.surface)
+        assert w.slab.shown.style[panel_ix].radius == 10.0
+        assert w.slab.shown.presented[panel_ix].w == 240.0
+        // Backdrop blocks background control while dismiss_on_outside is true.
+        assert w.pick(.Control, 20.0, 20.0) != w.control(bg_id)
+        // Bottom/End places panel toward bottom-right of viewport.
+        assert w.slab.shown.presented[panel_ix].x > 200.0 && w.slab.shown.presented[panel_ix].y > 200.0
+        // Escape closes popover.
+        w.input_with(mut app, .Key { key: .Escape }, overlay_app_draw, overlay_app_on)
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert !app.popover_open && app.popover_closes == 1u64
+        assert w.slab.v.decl.len() == base_nodes
+
+        // Popover with dismiss_on_outside = false leaves scrim unblocked and omits backdrop.
+        app.popover_open = true
+        app.popover_cfg = ui.kit.PopoverConfig { side: .Bottom, align: .End, width: 200.0, dismiss_on_outside: false, dismiss_on_escape: false }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert w.slab.v.decl.find(pop_id.child("backdrop")) is .None
+        let .Some(pop_ix) = w.slab.shown.find(pop_id) else { assert false; return }
+        assert w.slab.shown.style[pop_ix].overlay && !w.slab.shown.style[pop_ix].blocks_input
+        assert w.pick(.Control, 20.0, 20.0) == w.control(bg_id)
+        // Escape does not dismiss when disabled.
+        w.input_with(mut app, .Key { key: .Escape }, overlay_app_draw, overlay_app_on)
+        assert app.popover_open && app.popover_closes == 1u64
+
+        // Non-finite cfg values sanitize without panicking.
+        app.popover_cfg = ui.kit.PopoverConfig { width: -5.0, max_height: 0.0 / 0.0, radius: -2.0, pad: -1.0 }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        let .Some(panel_ix2) = w.slab.shown.find(panel_id) else { assert false; return }
+        assert w.slab.shown.style[panel_ix2].radius == 0.0
+        app.popover_open = false
+
+        // Open menu -> enabled rows activate, disabled row has no item button, destructive uses danger tint.
+        app.menu.set_open(true)
+        let _ = app.menu.move_first(app.menu_entries.view_of())
+        app.menu_cfg = ui.kit.MenuConfig { dismiss_on_outside: true, dismiss_on_escape: true }
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        let mpanel = root.child("menu").child("frame").child("middle").child("panel")
+        assert w.slab.v.decl.find(mpanel.index(0).child("heading")) is .Some(_)
+        let item1 = mpanel.index(1).child("box").child("item")
+        assert w.slab.v.decl.find(item1) is .Some(_)
+        let .Some(item1_sem) = w.a11y.node(item1) else { assert false; return }
+        assert item1_sem.flags == (ui.SELECTABLE | ui.SELECTED) && item1_sem.value_len == 5u32
+        assert w.slab.v.decl.find(mpanel.index(2).child("box").child("item")) is .None
+        let .Some(dis_sem) = w.a11y.node(mpanel.index(2)) else { assert false; return }
+        assert (dis_sem.flags & ui.DISABLED) != 0u8
+        let del_item = mpanel.index(5).child("box").child("item")
+        let .Some(del_ix) = w.slab.shown.find(del_item) else { assert false; return }
+        assert w.slab.shown.style[del_ix].color == .Some(ui.kit.kit_status_color(th, .Danger))
+        w.input_with(mut app, .Activate { id: item1 }, overlay_app_draw, overlay_app_on)
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert app.last_menu == .Some(1u32) && !app.menu.open
+        assert w.slab.v.decl.len() == base_nodes
+
+        // Open menu with Escape closes cleanly; open menu with empty entries emits 0 nodes.
+        app.menu.set_open(true)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        w.input_with(mut app, .Key { key: .Escape }, overlay_app_draw, overlay_app_on)
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert !app.menu.open && app.menu_closes == 1u64
+        app.menu_entries = []
+        app.menu.set_open(true)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert w.slab.v.decl.len() == base_nodes
+        app.menu.close()
+
+        // Toast stack renders all four tones and dismisses by ID.
+        let t1 = app.toasts.push(.Info, "Sync started", "Uploading changed files to remote store", 4000u32, true)
+        let t2 = app.toasts.push(.Success, "Saved", "", 4000u32, false)
+        let _t3 = app.toasts.push(.Warning, "Slow network", "Retrying in 5s", 0u32, true)
+        let _t4 = app.toasts.push(.Error, "Build failed", "See diagnostics", 0u32, true)
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        let tstack = root.child("toasts")
+        assert w.slab.v.decl.find(tstack.index(t1).child("dismiss")) is .Some(_)
+        assert w.slab.v.decl.find(tstack.index(t2).child("dismiss")) is .None
+        let .Some(tstack_ix) = w.slab.shown.find(tstack) else { assert false; return }
+        assert w.slab.shown.style[tstack_ix].overlay && !w.slab.shown.style[tstack_ix].blocks_input
+        w.input_with(mut app, .Activate { id: tstack.index(t1).child("dismiss") }, overlay_app_draw, overlay_app_on)
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert app.last_dismissed_toast == .Some(t1)
+        assert app.toasts.len() == 3u64
+        app.toasts.dismiss_all()
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+        assert w.slab.v.decl.len() == base_nodes
+    }
+}
+
+test "popover backdrop click dismisses when dismiss_on_outside is true" {
+    let w = ui.Scene.open<Msg>(128, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let app = OverlayApp { popover_open: true }
+    let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+    let backdrop = ui.key("root").child("pop").child("backdrop")
+    w.input_with(mut app, .Activate { id: backdrop }, overlay_app_draw, overlay_app_on)
+    let _ = w.step_with(app, mut sh, text, overlay_app_draw)
+    assert !app.popover_open && app.popover_closes == 1u64
+}
+
+test "TooltipState handles delay, cooldown instant reopen, cancel, and u32.MAX overflow" {
+    let cfg = ui.kit.TooltipConfig { open_delay_ms: 400u32, cooldown_ms: 250u32 }
+    let s = ui.kit.TooltipState.new()
+    assert s == .Hidden && !s.is_visible()
+
+    // Enter starts delay; partial ticks stay in HoverDelay.
+    s.on_enter(cfg)
+    assert s == .HoverDelay { elapsed_ms: 0u32 }
+    assert !s.tick(150u32, cfg)
+    assert s == .HoverDelay { elapsed_ms: 150u32 } && !s.is_visible()
+
+    // Leave during delay cancels directly to Hidden (no cooldown).
+    s.on_leave(cfg)
+    assert s == .Hidden
+    s.on_enter(cfg)
+    assert s == .HoverDelay { elapsed_ms: 0u32 }
+
+    // Pointer down during delay cancels directly to Hidden.
+    s.on_pointer_down()
+    assert s == .Hidden
+
+    // Full delay opens tooltip.
+    s.on_enter(cfg)
+    assert !s.tick(399u32, cfg)
+    assert s.tick(1u32, cfg)
+    assert s == .Visible && s.is_visible()
+
+    // Tick while visible is a no-op.
+    assert !s.tick(1000u32, cfg)
+    assert s == .Visible
+
+    // Leave while visible enters cooldown; re-enter during cooldown opens instantly.
+    s.on_leave(cfg)
+    assert s == .Cooldown { elapsed_ms: 0u32 } && !s.is_visible()
+    assert !s.tick(100u32, cfg)
+    assert s == .Cooldown { elapsed_ms: 100u32 }
+    s.on_enter(cfg)
+    assert s == .Visible && s.is_visible()
+
+    // Cooldown expires back to Hidden; next enter waits full delay again.
+    s.on_leave(cfg)
+    assert s.tick(250u32, cfg)
+    assert s == .Hidden
+    s.on_enter(cfg)
+    assert s == .HoverDelay { elapsed_ms: 0u32 }
+
+    // Pointer down while visible skips cooldown.
+    let _ = s.tick(400u32, cfg)
+    assert s == .Visible
+    s.on_pointer_down()
+    assert s == .Hidden
+
+    // Zero delay / zero cooldown transition immediately.
+    let instant = ui.kit.TooltipConfig { open_delay_ms: 0u32, cooldown_ms: 0u32 }
+    s.on_enter(instant)
+    assert s == .Visible
+    s.on_leave(instant)
+    assert s == .Hidden
+
+    // u32.MAX overflow safety in HoverDelay and Cooldown.
+    let max_cfg = ui.kit.TooltipConfig { open_delay_ms: std.u32.MAX, cooldown_ms: std.u32.MAX }
+    let s2 = ui.kit.TooltipState.HoverDelay { elapsed_ms: std.u32.MAX - 5u32 }
+    assert s2.tick(100u32, max_cfg)
+    assert s2 == .Visible
+    let s3 = ui.kit.TooltipState.Cooldown { elapsed_ms: std.u32.MAX - 2u32 }
+    assert s3.tick(std.u32.MAX, max_cfg)
+    assert s3 == .Hidden
+    s3.reset()
+    assert s3 == .Hidden
+}
+
+test "MenuState navigates skipping non-selectable rows, wraps, typeaheads, and never loops" {
+    let entries = sample_entries()
+    let slice = entries.view_of()
+    let m = ui.kit.MenuState.new()
+    assert !m.open && m.highlighted is .None
+
+    // Closed menu never confirms a selection even when highlighted.
+    assert m.move_first(slice)
+    assert m.highlighted == .Some(1u32)
+    assert m.select_highlighted(slice) is .None
+
+    m.set_open(true)
+    assert m.select_highlighted(slice) == .Some(1u32)
+
+    // move_next skips disabled (2) and separator (3) -> lands on 4, then 5, then wraps to 1.
+    assert m.move_next(slice) && m.highlighted == .Some(4u32)
+    assert m.move_next(slice) && m.highlighted == .Some(5u32)
+    assert m.move_next(slice) && m.highlighted == .Some(1u32)
+
+    // move_prev wraps backwards 1 -> 5 -> 4 -> 1.
+    assert m.move_prev(slice) && m.highlighted == .Some(5u32)
+    assert m.move_prev(slice) && m.highlighted == .Some(4u32)
+    assert m.move_prev(slice) && m.highlighted == .Some(1u32)
+
+    // move_last lands on 5; move_first lands on 1.
+    assert m.move_last(slice) && m.highlighted == .Some(5u32)
+    assert m.move_first(slice) && m.highlighted == .Some(1u32)
+
+    // Confirming a disabled/separator/header/out-of-bounds index returns .None.
+    m.highlighted = .Some(2u32)
+    assert m.select_highlighted(slice) is .None
+    m.highlighted = .Some(3u32)
+    assert m.select_highlighted(slice) is .None
+    m.highlighted = .Some(0u32)
+    assert m.select_highlighted(slice) is .None
+    m.highlighted = .Some(99u32)
+    assert m.select_highlighted(slice) is .None
+    m.clamp(slice)
+    assert m.highlighted is .None
+
+    // Typeahead single-char cycles across "Duplicate" (4) and "Delete..." (5), skipping "Disabled Action" (2).
+    assert !m.typeahead(slice, "")
+    assert m.typeahead(slice, "d") && m.highlighted == .Some(4u32)
+    assert m.typeahead(slice, "D") && m.highlighted == .Some(5u32)
+    assert m.typeahead(slice, "d") && m.highlighted == .Some(4u32)
+    // Multi-char stays on current match or jumps to matching prefix.
+    assert m.typeahead(slice, "du") && m.highlighted == .Some(4u32)
+    assert m.typeahead(slice, "del") && m.highlighted == .Some(5u32)
+    assert !m.typeahead(slice, "zzz") && m.highlighted == .Some(5u32)
+
+    // Reset clears open and highlight.
+    m.reset()
+    assert !m.open && m.highlighted is .None
+
+    // All-disabled / non-selectable menu terminates and clears highlight.
+    let disabled_only: [ui.kit.MenuEntry; 3] = [
+        .SectionHeader { label: "Only" },
+        .Action { id: "a", label: "Alpha", disabled: true },
+        .Separator,
+    ]
+    m.set_open(true)
+    assert !m.move_first(disabled_only) && m.highlighted is .None
+    assert !m.move_last(disabled_only) && m.highlighted is .None
+    assert !m.move_next(disabled_only) && m.highlighted is .None
+    assert !m.move_prev(disabled_only) && m.highlighted is .None
+    assert !m.typeahead(disabled_only, "a") && m.highlighted is .None
+
+    // Empty menu terminates and clears highlight.
+    let empty: Vec<ui.kit.MenuEntry> = []
+    let empty_slice = empty.view_of()
+    assert !m.move_first(empty_slice) && m.highlighted is .None
+    assert !m.move_last(empty_slice) && m.highlighted is .None
+    assert !m.move_next(empty_slice) && m.highlighted is .None
+    assert !m.move_prev(empty_slice) && m.highlighted is .None
+    assert !m.typeahead(empty_slice, "a")
+}
+
+test "ToastQueue enforces cap eviction, expiration, sticky TTL, pause/resume, and dismiss" {
+    let q = ui.kit.ToastQueue.new()
+    assert q.is_empty() && q.len() == 0u64 && q.max_items() == ui.kit.MAX_TOASTS && !q.is_paused()
+
+    // Zero-cap queue rejects pushes with ID 0.
+    let zero_q = ui.kit.ToastQueue.with_max(0u64)
+    assert zero_q.push(.Info, "Nope", "", 1000u32, true) == 0u64
+    assert zero_q.is_empty()
+
+    // Push past cap 3 evicts oldest and preserves monotonic IDs.
+    let capped = ui.kit.ToastQueue.with_max(3u64)
+    let id1 = capped.push(.Info, "One", "", 1000u32, true)
+    let id2 = capped.push(.Success, "Two", "", 2000u32, true)
+    let id3 = capped.push(.Warning, "Three", "", 0u32, false)
+    let id4 = capped.push(.Error, "Four", "Detail text", 3000u32, true)
+    assert id1 == 1u64 && id2 == 2u64 && id3 == 3u64 && id4 == 4u64
+    assert capped.len() == 3u64
+    assert capped.items()[0].id == id2
+    assert capped.items()[1].id == id3
+    assert capped.items()[2].id == id4
+    assert !capped.dismiss(id1)
+
+    // Pause blocks expiration and elapsed time accrual.
+    capped.pause()
+    assert capped.is_paused()
+    assert capped.tick(10000u32) == 0u64
+    assert capped.len() == 3u64 && capped.items()[0].elapsed_ms == 0u32
+    capped.resume()
+    assert !capped.is_paused()
+
+    // Tick advances elapsed and expires only non-sticky toasts whose TTL is reached.
+    assert capped.tick(1500u32) == 0u64
+    assert capped.items()[0].elapsed_ms == 1500u32
+    assert capped.items()[1].elapsed_ms == 0u32 && capped.items()[1].is_sticky() && !capped.items()[1].is_expired()
+    assert capped.tick(500u32) == 1u64
+    assert capped.len() == 2u64
+    assert capped.items()[0].id == id3 && capped.items()[1].id == id4
+
+    // Huge dt_ms (u32.MAX) expires remaining non-sticky toast without overflow; sticky stays forever.
+    assert capped.tick(std.u32.MAX) == 1u64
+    assert capped.len() == 1u64
+    assert capped.items()[0].id == id3
+    assert capped.tick(std.u32.MAX) == 0u64
+    assert capped.len() == 1u64
+
+    // Dismiss by ID and dismiss_all; IDs stay monotonic afterward.
+    assert capped.dismiss(id3)
+    assert capped.is_empty()
+    assert !capped.dismiss(id3)
+    let id5 = capped.push(.Info, "Five", "", 0u32, true)
+    assert id5 == 5u64
+    capped.dismiss_all()
+    assert capped.is_empty()
+    let id6 = capped.push(.Info, "Six", "", 0u32, true)
+    assert id6 == 6u64
+}
+
+priv fn dialog_width_draw(sub_w: f32, mut v: ui.View<u64>) {
+    let host_box = if sub_w > 0.0 {
+        ui.Box { w: .Fixed(sub_w), h: .Fill }
+    } else {
+        ui.Box.fill()
+    }
+    v.row("root", ui.Box.fill()) { mut v =>
+        v.stack("host", host_box) { mut v =>
+            ui.kit.dialog(mut v, "dlg", true, "Confirm", .Dark, 1) { mut v =>
+                v.text("body", "Short body text inside the dialog panel.", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+test "dialog shrinks to fit narrow viewports and stays capped at 420 pt" {
+    let dlg = ui.key("root").child("host").child("dlg")
+    let panel = dlg.child("center").child("middle").child("panel")
+    let cases = [
+        (320.0f32, 0.0f32, 0.0f32, 320.0f32),
+        (390.0, 0.0, 0.0, 390.0),
+        (420.0, 0.0, 0.0, 420.0),
+        (600.0, 0.0, 90.0, 420.0),
+        (600.0, 280.0, 0.0, 280.0),
+    ]
+    for (vw, sub_w, want_x, want_w) in cases {
+        let w = ui.Scene.open<u64>(64, vw, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(sub_w, mut sh, ui.OutlineText {}, dialog_width_draw)
+        let .Some(ix) = w.slab.shown.find(panel) else {
+            assert false
+            return
+        }
+        let pr = w.slab.shown.presented[ix]
+        assert pr.w == want_w
+        assert std.f32.abs(pr.x - want_x) < 0.01
+    }
+}

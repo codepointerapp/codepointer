@@ -1,0 +1,964 @@
+/// Public `Terminal` emulator entry point and `Config` / `Event` contract.
+namespace vt
+
+/// Scrollback retention policy for the primary screen buffer.
+@derive(Copy, Eq, Hash, Show)
+pub enum Scrollback {
+    Disabled,
+    Lines(u64),
+    Bytes(u64),
+}
+
+/// Terminal viewport dimensions in cells.
+@derive(Copy, Eq, Hash, Show)
+pub struct GridSize {
+    pub rows: u64,
+    pub cols: u64,
+}
+
+@inline(always)
+pub fn GridSize.new(rows: u64, cols: u64) -> GridSize {
+    GridSize { rows, cols }
+}
+
+/// Terminal viewport dimensions in physical or logical pixels (for `CSI ? 2048` / `CSI 14 t`).
+@derive(Copy, Eq, Hash, Show)
+pub struct PixelSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+@inline(always)
+pub fn PixelSize.new(width: u32, height: u32) -> PixelSize {
+    PixelSize { width, height }
+}
+
+/// Viewport scroll command applied to the primary screen (`Delta` > 0 scrolls up into history).
+@derive(Copy, Eq, Hash, Show)
+pub enum ScrollTarget {
+    Delta(i64),
+    Top,
+    Bottom,
+    PageUp,
+    PageDown,
+}
+
+/// Terminal creation parameters (defaults to 24 rows x 80 cols, `Scrollback.Lines(default_scrollback_lines())`, and `ColorScheme.Dark`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Config {
+    pub size: GridSize = GridSize { rows: 24u64, cols: 80u64 },
+    pub scrollback: Scrollback = .Lines(default_scrollback_lines()),
+    pub color_scheme: ColorScheme = .Dark,
+}
+
+pub fn Config.new(rows: u64, cols: u64) -> Config {
+    Config { size: GridSize { rows, cols } }
+}
+
+/// Outbound events produced while feeding VT bytes or updating host state.
+pub enum Event {
+    Bell,
+    Title(str),
+    IconTitle(str),
+    Cwd(str),
+    Reply(std.bytes.Bytes),
+    PromptMark(PromptEvent),
+    PaletteChanged { target: ColorTarget, color: Option<Rgb> },
+    OscExt(OscExtEvent),
+    TmuxControl(TmuxCcEvent),
+}
+
+priv fn show_tuple_variant<T: std.Show>(label: str, value: T, mut s: str) {
+    s.push(label)
+    s.push("(")
+    std.Show.show(value, mut s)
+    s.push(")")
+}
+
+priv fn show_pair_variant<A: std.Show, B: std.Show>(
+    label: str,
+    first_name: str,
+    first: A,
+    second_name: str,
+    second: B,
+    mut s: str,
+) {
+    s.push(label)
+    s.push(" { ")
+    s.push(first_name)
+    s.push(": ")
+    std.Show.show(first, mut s)
+    s.push(", ")
+    s.push(second_name)
+    s.push(": ")
+    std.Show.show(second, mut s)
+    s.push(" }")
+}
+
+impl std.Eq for Event {
+    fn eq(a: Event, b: Event) -> bool {
+        match a {
+            .Bell => b is .Bell,
+            .Title(sa) => if b is .Title(sb) { sa == sb } else { false },
+            .IconTitle(sa) => if b is .IconTitle(sb) { sa == sb } else { false },
+            .Cwd(sa) => if b is .Cwd(sb) { sa == sb } else { false },
+            .Reply(ba) => if b is .Reply(bb) { std.bytes.eq(ba.view_of(), bb.view_of()) } else { false },
+            .PromptMark(pa) => if b is .PromptMark(pb) { pa == pb } else { false },
+            .PaletteChanged { target: ta, color: ca } => {
+                if b is .PaletteChanged { target: tb, color: cb } { ta == tb && ca == cb } else { false }
+            },
+            .OscExt(oa) => if b is .OscExt(ob) { oa == ob } else { false },
+            .TmuxControl(ta) => if b is .TmuxControl(tb) { ta == tb } else { false },
+        }
+    }
+}
+
+impl std.Show for Event {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Bell => { s.push("Bell") },
+            .Title(t) => show_tuple_variant("Title", t, mut s),
+            .IconTitle(t) => show_tuple_variant("IconTitle", t, mut s),
+            .Cwd(t) => show_tuple_variant("Cwd", t, mut s),
+            .Reply(b) => { s.push("Reply(len="); std.Show.show(b.len(), mut s); s.push(")") },
+            .PromptMark(p) => show_tuple_variant("PromptMark", p, mut s),
+            .PaletteChanged { target, color } => show_pair_variant("PaletteChanged", "target", target, "color", color, mut s),
+            .OscExt(o) => show_tuple_variant("OscExt", o, mut s),
+            .TmuxControl(tc) => show_tuple_variant("TmuxControl", tc, mut s),
+        }
+    }
+}
+
+pub const MAX_QUEUED_EVENTS: u64 = 1024u64
+pub const MAX_QUEUED_REPLIES: u64 = 256u64
+pub const MAX_QUEUED_TMUX: u64 = 65_536u64
+/// Aggregate payload-byte budget for undrained `Event.Reply` entries (1 MiB), keeping coalesced
+/// variable-length replies bounded well below a 4 MiB host outbound queue before `drain_events`.
+priv const MAX_QUEUED_REPLY_BYTES: u64 = 1_048_576u64
+priv const MAX_QUEUED_OTHER: u64 = MAX_QUEUED_EVENTS - MAX_QUEUED_REPLIES
+
+/// Control transfer requested by an active-screen sequence (screen swap or hard reset).
+@derive(Copy, Eq, Hash, Show)
+pub enum ScreenAction {
+    None,
+    EnterAlt { save_cursor: bool, clear_alt: bool },
+    LeaveAlt { restore_cursor: bool, clear_alt: bool },
+    HardReset,
+    ResetInactiveMargins { include_vertical: bool },
+    PauseForKittyTransfer,
+}
+
+/// Shared non-screen terminal state passed alongside the active `Screen` during `feed`.
+pub struct TermSink {
+    pub title_str: str,
+    pub icon_str: str,
+    pub cwd_str: str,
+    pub events: Vec<Event>,
+    pub reply_count: u64,
+    pub other_count: u64,
+    pub tmux_count: u64,
+    pub kitty_last_pruned: u64,
+    pub action: ScreenAction,
+    /// Trailing DEC private mode params deferred until `action` swaps screens.
+    pub pending_dec: [u16; 32],
+    pub pending_dec_len: u8,
+    pub pending_dec_on: bool,
+    priv reply_bytes: u64,
+    priv has_progress: bool,
+    priv has_pointer_shape: bool,
+    priv kitty_allow_external_pause: bool,
+    priv kitty_pending_transfer: Option<KgPendingTransfer>,
+    priv kitty_pending_request: Option<KittyTransferRequest>,
+    pub kitty: KittyGraphicsStore,
+    pub glyphs: GlyphGlossary,
+}
+
+pub fn TermSink.new() -> TermSink {
+    TermSink {
+        title_str: "",
+        icon_str: "",
+        cwd_str: "",
+        events: Vec.new<Event>(),
+        reply_count: 0u64,
+        other_count: 0u64,
+        tmux_count: 0u64,
+        kitty_last_pruned: 0u64,
+        action: .None,
+        pending_dec: [0u16; 32],
+        pending_dec_len: 0u8,
+        pending_dec_on: false,
+        reply_bytes: 0u64,
+        has_progress: false,
+        has_pointer_shape: false,
+        kitty_allow_external_pause: false,
+        kitty_pending_transfer: .None,
+        kitty_pending_request: .None,
+        kitty: KittyGraphicsStore.new(),
+        glyphs: GlyphGlossary.new(),
+    }
+}
+
+priv fn term_clear_kitty_pending(mut sink: TermSink) {
+    sink.kitty_pending_transfer = .None
+    sink.kitty_pending_request = .None
+}
+
+/// Queue an event with reserved capacity for `Reply` and `TmuxControl` so bursts of bells
+/// or titles cannot crowd out protocol responses (`CPR`, `DA`, `DECRQM`, `XTVERSION`) or
+/// `tmux -CC` control-mode frames (`Enter`/`Exit` lifecycle events are never dropped).
+/// Queued `Reply` events are capped at `MAX_QUEUED_REPLIES` and 1 MiB of payload bytes.
+pub fn TermSink.push_event(mut sink: TermSink, move ev: Event) {
+    if ev is .TmuxControl(_) {
+        let is_lifecycle: bool = (ev is .TmuxControl(.Enter)) || (ev is .TmuxControl(.Exit(_)))
+        if is_lifecycle || sink.tmux_count < MAX_QUEUED_TMUX {
+            sink.tmux_count += 1u64
+            sink.events.push(move ev)
+        }
+    } else if ev is .Reply(bytes) {
+        let len = bytes.len()
+        if sink.reply_count < MAX_QUEUED_REPLIES && len <= MAX_QUEUED_REPLY_BYTES.saturating_sub(sink.reply_bytes) {
+            sink.reply_count += 1u64
+            sink.reply_bytes += len
+            sink.events.push(move ev)
+        }
+    } else if sink.other_count < MAX_QUEUED_OTHER {
+        match ev {
+            .OscExt(.Progress { state, .. }) => { sink.has_progress = !(state is .Hidden) }
+            .OscExt(.PointerShape(.Some)) => { sink.has_pointer_shape = true }
+            .OscExt(.PointerShape(.None)) => { sink.has_pointer_shape = false }
+            _ => {}
+        }
+        sink.other_count += 1
+        sink.events.push(move ev)
+    }
+}
+
+priv fn term_next_instance_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+/// Pure-Blood VT500/xterm terminal emulator.
+pub struct Terminal {
+    pub primary: Screen,
+    pub alt: Screen,
+    pub modes: Modes,
+    pub parser: Parser,
+    pub sink: TermSink,
+    pub palette: Palette,
+    pub pixel_size: Option<PixelSize>,
+    pub scrollback_bytes: u64,
+    pub generation: u64,
+    priv instance_id: u64,
+}
+
+pub fn Terminal.new(rows: u64, cols: u64) -> Terminal {
+    Terminal.with_config(Config.new(rows, cols))
+}
+
+pub fn Terminal.with_config(config: Config) -> Terminal {
+    let r: u64 = clamp_dim(config.size.rows, MIN_DIM, MAX_ROWS)
+    let c: u64 = clamp_dim(config.size.cols, MIN_DIM, MAX_COLS)
+    let max_b: u64 = match config.scrollback {
+        .Disabled => 0u64,
+        .Lines(lines) => if lines == 0u64 { 0u64 } else { default_scrollback_bytes(r, c, lines) },
+        .Bytes(bytes) => if bytes > MAX_SCROLLBACK_BYTES { MAX_SCROLLBACK_BYTES } else { bytes },
+    }
+    let modes: Modes = Modes { color_scheme: config.color_scheme, ..Modes.default() }
+    Terminal {
+        primary: Screen.new(r, c, max_b, max_b > 0u64, 1u64),
+        alt: Screen.new(r, c, 0u64, false, 2u64),
+        modes,
+        parser: Parser.new(),
+        sink: TermSink.new(),
+        palette: Palette.default_dark(),
+        pixel_size: .None,
+        scrollback_bytes: max_b,
+        generation: 1u64,
+        instance_id: term_next_instance_id(),
+    }
+}
+
+/// Replace the terminal's active palette (both base theme and any dynamic overrides).
+pub fn Terminal.set_palette(mut t: Terminal, move palette: Palette) {
+    t.palette = move palette
+}
+
+pub fn Terminal.palette_color(t: Terminal, target: ColorTarget) -> Rgb {
+    t.palette.get(target)
+}
+
+/// Update the host color scheme; queues a `CSI ? 997` reply when mode `?2031` is enabled.
+pub fn Terminal.set_color_scheme(mut t: Terminal, scheme: ColorScheme) {
+    if t.modes.color_scheme == scheme { return }
+    t.modes.color_scheme = scheme
+    if t.modes.color_scheme_reports {
+        let rep: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_color_scheme_report_into(scheme, mut rep)
+        if rep.len() > 0u64 {
+            t.sink.push_event(.Reply(move rep))
+        }
+    }
+}
+
+pub fn Terminal.feed(mut t: Terminal, data: [u8]) {
+    term_feed(mut t, data)
+}
+
+/// Feed `data` like `Terminal.feed`, pausing immediately after the terminator of the first
+/// non-direct Kitty transmission command (`t=f`, `t=t`, or `t=s`) so a local host can safely load
+/// the referenced bytes and call `Terminal.complete_kitty_transfer` before resuming from `consumed`.
+pub fn Terminal.feed_until_kitty_transfer(mut t: Terminal, data: [u8]) -> KittyFeedStep {
+    term_feed_until_kitty_transfer(mut t, data)
+}
+
+/// Complete the paused external Kitty transfer returned by `Terminal.feed_until_kitty_transfer`.
+pub fn Terminal.complete_kitty_transfer(mut t: Terminal, move payload: Result<Vec<u8>, KittyTransferError>) {
+    term_complete_kitty_transfer(mut t, move payload)
+}
+
+pub fn Terminal.feed_str(mut t: Terminal, s: str) {
+    term_feed(mut t, s[0u64..s.len()])
+}
+
+pub fn Terminal.resize(mut t: Terminal, rows: u64, cols: u64) {
+    let px: Option<PixelSize> = t.pixel_size
+    t.resize_with_pixels(GridSize { rows, cols }, px)
+}
+
+@cold
+priv fn term_remap_alt_kitty(
+    mut kitty: KittyGraphicsStore,
+    alt: Screen,
+    src_start: u64,
+    new_rows: u64,
+    new_cols: u32,
+) {
+    let anchors: Vec<(u64, u64, u32)> = kitty.collect_absolute_anchors(true)
+    let n: u64 = anchors.len()
+    if n == 0u64 { return }
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rows: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rids: Vec<RowId> = Vec.with_capacity<RowId>(n)
+    let cols: Vec<u32> = Vec.with_capacity<u32>(n)
+    let alive: Vec<bool> = Vec.with_capacity<bool>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let (pidx, old_abs, col): (u64, u64, u32) = anchors[i]
+        idxs.push(pidx)
+        if old_abs >= src_start && old_abs - src_start < new_rows && col < new_cols {
+            let new_abs: u64 = old_abs - src_start
+            rows.push(new_abs)
+            rids.push(alt.row_meta(alt.live_abs_row(new_abs)).row_id())
+            cols.push(col)
+            alive.push(true)
+        } else {
+            rows.push(0u64)
+            rids.push(RowId.new(0u64))
+            cols.push(0u32)
+            alive.push(false)
+        }
+        i += 1u64
+    }
+    kitty.apply_remapped_anchors(
+        true,
+        idxs.view_of(),
+        rows.view_of(),
+        rids.view_of(),
+        cols.view_of(),
+        alive.view_of(),
+    )
+}
+
+/// Resize the terminal grid (reflowing `primary`, cropping/padding `alt`) and update `pixel_size`.
+/// Queues an in-band resize report (`CSI 48 ; ... t`) when mode `?2048` is enabled.
+pub fn Terminal.resize_with_pixels(mut t: Terminal, size: GridSize, pixel_size: Option<PixelSize>) {
+    let r: u64 = clamp_dim(size.rows, MIN_DIM, MAX_ROWS)
+    let c: u64 = clamp_dim(size.cols, MIN_DIM, MAX_COLS)
+    let grid_changed: bool = r != t.primary.rows || c != t.primary.cols
+    let px_changed: bool = pixel_size != t.pixel_size
+    if !grid_changed && !px_changed {
+        return
+    }
+    term_clear_kitty_pending(mut t.sink)
+    t.pixel_size = pixel_size
+    if grid_changed {
+        let none_saved: Option<SavedCursor> = .None
+        screen_reflow_resize_with_kitty(mut t.primary, r, c, t.modes, mut none_saved, mut t.sink.kitty)
+        t.sink.kitty_last_pruned = t.primary.evicted_rows
+        let alt_map: ResizeMap = screen_resize(mut t.alt, r, c, t.modes)
+        if t.sink.kitty.placement_count() > 0u64 {
+            term_remap_alt_kitty(mut t.sink.kitty, t.alt, alt_map.src_start, r, c.to_u32())
+        }
+        t.alt.selection = .None
+        t.alt.marks.clear()
+        t.generation = wrap_add_u64(t.generation, 1u64)
+    }
+    if t.modes.in_band_resize {
+        let rep: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_resize_report_into(GridSize { rows: r, cols: c }, pixel_size, mut rep)
+        if rep.len() > 0u64 {
+            t.sink.push_event(.Reply(move rep))
+        }
+    }
+}
+
+pub fn Terminal.reset(mut t: Terminal) {
+    term_hard_reset(mut t)
+}
+
+pub fn Terminal.clear_scrollback(mut t: Terminal) {
+    let sb_before: u64 = t.primary.scrollback_len()
+    t.primary.pages.drop_oldest(t.primary.rows)
+    if sb_before > 0u64 {
+        t.primary.evicted_rows = wrap_add_u64(t.primary.evicted_rows, sb_before)
+        if t.primary.marks.len() > 0u64 {
+            t.primary.marks.evict_before(sb_before)
+        }
+        if t.primary.selection is .Some(sel) {
+            t.primary.selection = selection_evict_before(sel, sb_before)
+        }
+        if t.sink.kitty.placement_count() > 0u64 {
+            t.sink.kitty.prune_before_abs_row(t.primary.evicted_rows)
+            t.sink.kitty_last_pruned = t.primary.evicted_rows
+        }
+    }
+    t.primary.scroll_offset = 0u64
+    t.primary.invalidate_row_cache()
+    t.primary.all_dirty = false
+    t.primary.mark_all_dirty()
+    t.generation = wrap_add_u64(t.generation, 1u64)
+}
+
+/// Process-unique nonzero identifier for this `Terminal` instance (preserved across `RIS`).
+@inline(always)
+pub fn Terminal.instance_id(t: Terminal) -> u64 {
+    t.instance_id
+}
+
+@inline(always)
+pub fn Terminal.size(t: Terminal) -> GridSize {
+    GridSize { rows: t.primary.rows, cols: t.primary.cols }
+}
+
+@inline(always)
+pub fn Terminal.pixel_size(t: Terminal) -> Option<PixelSize> {
+    t.pixel_size
+}
+
+@inline(always)
+pub fn Terminal.rows(t: Terminal) -> u64 {
+    t.primary.rows
+}
+
+@inline(always)
+pub fn Terminal.cols(t: Terminal) -> u64 {
+    t.primary.cols
+}
+
+@inline(always)
+pub fn Terminal.is_alt_screen(t: Terminal) -> bool {
+    t.modes.screen is .Alternate
+}
+
+@inline(always)
+pub fn Terminal.modes(t: Terminal) -> Modes {
+    t.modes
+}
+
+@inline(always)
+priv fn active_screen(t: Terminal) -> view Screen from { t } {
+    match t.modes.screen {
+        .Primary => t.primary,
+        .Alternate => t.alt,
+    }
+}
+
+@inline(always)
+pub fn Terminal.kitty_flags(t: Terminal) -> KittyFlags {
+    active_screen(t).kitty.current()
+}
+
+@inline(always)
+pub fn Terminal.width_method(t: Terminal) -> ui.tokens.WidthMethod {
+    t.modes.width_method()
+}
+
+@inline(always)
+pub fn Terminal.cursor(t: Terminal) -> Cursor {
+    active_screen(t).cursor
+}
+
+pub fn Terminal.title(t: Terminal) -> str {
+    t.sink.title_str.clone()
+}
+
+pub fn Terminal.icon_title(t: Terminal) -> str {
+    t.sink.icon_str.clone()
+}
+
+pub fn Terminal.cwd(t: Terminal) -> str {
+    t.sink.cwd_str.clone()
+}
+
+pub fn Terminal.drain_events(mut t: Terminal, mut out: Vec<Event>) {
+    out.clear()
+    let old: Vec<Event> = std.mem.replace(mut t.sink.events, Vec.new<Event>())
+    t.sink.reply_count = 0u64
+    t.sink.reply_bytes = 0u64
+    t.sink.other_count = 0u64
+    t.sink.tmux_count = 0u64
+    for ev in move old {
+        out.push(move ev)
+    }
+}
+
+pub fn Terminal.scrollback_len(t: Terminal) -> u64 {
+    match t.modes.screen {
+        .Primary => t.primary.scrollback_len(),
+        .Alternate => 0u64,
+    }
+}
+
+pub fn Terminal.total_rows(t: Terminal) -> u64 {
+    active_screen(t).pages.total_rows
+}
+
+pub fn Terminal.viewport_offset(t: Terminal) -> u64 {
+    match t.modes.screen {
+        .Primary => t.primary.scroll_offset,
+        .Alternate => 0u64,
+    }
+}
+
+/// Adjust the primary viewport scroll offset (no-op on the alternate screen).
+pub fn Terminal.scroll(mut t: Terminal, target: ScrollTarget) {
+    if t.modes.screen is .Alternate { return }
+    let sb: u64 = t.primary.scrollback_len()
+    let cur: u64 = t.primary.scroll_offset
+    let page: u64 = t.primary.rows
+    let clamped: u64 = match target {
+        .Top => sb,
+        .Bottom => 0,
+        .PageUp => std.num.min(sb, cur.saturating_add(page)),
+        .PageDown => cur.saturating_sub(page),
+        .Delta(delta) => if delta >= 0 {
+            std.num.min(sb, cur.saturating_add(delta.to_u64()))
+        } else {
+            cur.saturating_sub(delta.unsigned_abs())
+        },
+    }
+    if clamped != cur {
+        t.primary.scroll_offset = clamped
+        t.primary.all_dirty = false
+        t.primary.mark_all_dirty()
+        t.generation = wrap_add_u64(t.generation, 1u64)
+    }
+    if t.primary.pages.cold_count > 0u64 {
+        t.primary.materialize_viewport()
+    }
+}
+
+priv fn screen_cell(s: Screen, abs_row: u64, col: u64) -> Cell {
+    if abs_row >= s.pages.total_rows || col >= s.cols {
+        return Cell.empty()
+    }
+    let loc: RowLoc = s.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
+        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
+        return Cell.from_raw(std.buf.get<u64>(tmp.cells, loc.cell_off + col))
+    }
+    Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col))
+}
+
+priv fn screen_style_page(p: Page, off: u64) -> Style {
+    let c: Cell = Cell.from_raw(std.buf.get<u64>(p.cells, off))
+    resolve_cell_style(c, p.styles.get(c.style_id()))
+}
+
+priv fn screen_style(s: Screen, abs_row: u64, col: u64) -> Style {
+    if abs_row >= s.pages.total_rows || col >= s.cols {
+        return Style.default()
+    }
+    let loc: RowLoc = s.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    let off: u64 = loc.cell_off + col
+    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() {
+        let tmp: Page = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
+        return screen_style_page(tmp, off)
+    }
+    screen_style_page(s.pages.pages[pid], off)
+}
+
+/// Run `read(page, cell_off)` on the page backing `abs_row`, decoding a cold page into a temporary.
+/// Kept off `screen_cell` and `screen_style` because multi-site stack closures cannot be
+/// `@inline(always)` and staging `Option<Page>` adds stack overhead on live-page reads.
+priv fn with_screen_row_page<R>(s: Screen, abs_row: u64, read: (Page, u64) -> R) -> R {
+    let loc = s.pages.locate(abs_row)
+    let pid = loc.page_id.to_u64()
+    if s.pages.cold_count > 0 && s.pages.pages[pid].is_cold() {
+        let tmp = cm_decode_page_or_blank(s.pages.pages[pid], s.pages.rows_cap, s.pages.cols)
+        return read(tmp, loc.cell_off)
+    }
+    read(s.pages.pages[pid], loc.cell_off)
+}
+
+priv fn screen_hyperlink(s: Screen, abs_row: u64, col: u64) -> Option<Hyperlink> {
+    if abs_row >= s.pages.total_rows || col >= s.cols { return .None }
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let off = cell_off + col
+        let raw = std.buf.get<u64>(p.cells, off)
+        if (raw & CELL_HYPERLINK_BIT) == 0 { .None } else { p.links.get_for_cell(off.to_u32()) }
+    })
+}
+
+priv fn screen_grapheme_str(s: Screen, abs_row: u64, col: u64) -> str {
+    if abs_row >= s.pages.total_rows || col >= s.cols { return "" }
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let c = Cell.from_raw(std.buf.get<u64>(p.cells, cell_off + col))
+        if c.tag_bits() != TAG_GRAPHEME {
+            ""
+        } else {
+            let sc = p.graphemes.get(c.grapheme_index())
+            let out = std.bytes.Bytes.new()
+            for scalar in sc {
+                let _ = out.push_scalar(scalar)
+            }
+            out.to_str() ?? ""
+        }
+    })
+}
+
+priv fn screen_row_text(s: Screen, abs_row: u64) -> str {
+    if abs_row >= s.pages.total_rows {
+        return ""
+    }
+    let cols = s.cols
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        let out = std.bytes.Bytes.new()
+        fm_plain_row_page(p, cell_off, cols, cols, false, mut out)
+        out.to_str() ?? ""
+    })
+}
+
+priv fn active_viewport_meta(t: Terminal, row: u64) -> RowMeta {
+    let s = active_screen(t)
+    s.row_meta(s.viewport_abs_row(row))
+}
+
+pub fn Terminal.cell(t: Terminal, row: u64, col: u64) -> Cell {
+    let s = active_screen(t)
+    screen_cell(s, s.viewport_abs_row(row), col)
+}
+
+/// Read one scrollback cell; on a cold page this decodes the page per call, so scan large cold ranges with `format_terminal_plain`/`format_terminal_vt`/`search_step` or call `decompress_all_scrollback` first.
+pub fn Terminal.scrollback_cell(t: Terminal, sb_row: u64, col: u64) -> Cell {
+    if sb_row >= t.primary.scrollback_len() {
+        return Cell.empty()
+    }
+    screen_cell(t.primary, sb_row, col)
+}
+
+pub fn Terminal.style_at(t: Terminal, row: u64, col: u64) -> Style {
+    let s = active_screen(t)
+    screen_style(s, s.viewport_abs_row(row), col)
+}
+
+pub fn Terminal.hyperlink_at(t: Terminal, row: u64, col: u64) -> Option<Hyperlink> {
+    let s = active_screen(t)
+    screen_hyperlink(s, s.viewport_abs_row(row), col)
+}
+
+pub fn Terminal.grapheme_at(t: Terminal, row: u64, col: u64) -> str {
+    let s = active_screen(t)
+    screen_grapheme_str(s, s.viewport_abs_row(row), col)
+}
+
+pub fn Terminal.row_text(t: Terminal, row: u64) -> str {
+    let s = active_screen(t)
+    screen_row_text(s, s.viewport_abs_row(row))
+}
+
+/// Read one trimmed scrollback row; on a cold page this decodes the page per call, so scan large cold ranges with `format_terminal_plain`/`format_terminal_vt`/`search_step` or call `decompress_all_scrollback` first.
+pub fn Terminal.scrollback_row_text(t: Terminal, sb_row: u64) -> str {
+    if sb_row >= t.primary.scrollback_len() {
+        return ""
+    }
+    screen_row_text(t.primary, sb_row)
+}
+
+pub fn Terminal.row_id(t: Terminal, row: u64) -> RowId {
+    active_viewport_meta(t, row).row_id()
+}
+
+pub fn Terminal.row_gen(t: Terminal, row: u64) -> RowGen {
+    active_viewport_meta(t, row).row_gen()
+}
+
+pub fn Terminal.row_key(t: Terminal, row: u64) -> RowKey {
+    active_viewport_meta(t, row).key()
+}
+
+pub fn Terminal.row_wrapped(t: Terminal, row: u64) -> bool {
+    active_viewport_meta(t, row).is_wrapped()
+}
+
+pub fn Terminal.is_dirty(t: Terminal, row: u64) -> bool {
+    active_screen(t).is_dirty(row)
+}
+
+pub fn Terminal.has_dirty(t: Terminal) -> bool {
+    active_screen(t).dirty_any
+}
+
+pub fn Terminal.clear_dirty(mut t: Terminal) {
+    match t.modes.screen {
+        .Primary => { t.primary.clear_dirty() },
+        .Alternate => { t.alt.clear_dirty() },
+    }
+}
+
+pub fn Terminal.dirty_words(t: Terminal) -> [u64] {
+    let s = active_screen(t)
+    s.dirty[0..s.dirty.len()]
+}
+
+pub fn Terminal.generation(t: Terminal) -> u64 {
+    t.generation
+}
+
+pub fn Terminal.page_count(t: Terminal) -> u64 {
+    t.primary.pages.pages.len() + t.alt.pages.pages.len()
+}
+
+priv fn page_list_cell_bytes(pl: PageList) -> u64 {
+    let total: u64 = 0
+    for i in 0..pl.pages.len() {
+        total += pl.pages[i].cells.len() * 8
+    }
+    total
+}
+
+pub fn Terminal.allocated_cell_bytes(t: Terminal) -> u64 {
+    page_list_cell_bytes(t.primary.pages) + page_list_cell_bytes(t.alt.pages)
+}
+
+pub fn Terminal.max_pages(t: Terminal) -> u64 {
+    t.primary.pages.max_pages
+}
+
+/// Incrementally compress up to `max_pages` oldest eligible cold scrollback pages on the
+/// primary screen (leaving the alternate screen, live viewport, visible viewport, and their
+/// immediate guard pages hot). Pass `max_pages == 0` to query `has_more` (including excess resident free-list pages beyond 2) without modifying state.
+pub fn Terminal.compress_cold_scrollback(mut t: Terminal, max_pages: u64) -> CompressReport {
+    t.primary.compress_cold_scrollback(max_pages)
+}
+
+/// Materialize every cold primary-screen scrollback page back into uncompressed `Live` storage.
+pub fn Terminal.decompress_all_scrollback(mut t: Terminal) {
+    t.primary.pages.materialize_all()
+}
+
+/// Return active primary-screen page counts and cold-scrollback compression byte totals.
+pub fn Terminal.scrollback_stats(t: Terminal) -> ScrollbackStats {
+    t.primary.scrollback_stats()
+}
+
+pub fn Terminal.encode_key(t: Terminal, ev: KeyEvent, option_as_alt: OptionAsAlt) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cfg: KeyEncodeConfig = KeyEncodeConfig {
+        modes: t.modes,
+        kitty: t.kitty_flags(),
+        option_as_alt,
+    }
+    encode_key_into(ev, cfg, mut out)
+    out
+}
+
+pub fn Terminal.encode_mouse(t: Terminal, ev: MouseEvent) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mouse_into(ev, t.modes, mut out)
+    out
+}
+
+pub fn Terminal.encode_paste(t: Terminal, text: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_paste_into(text, t.modes.bracketed_paste, mut out)
+    out
+}
+
+pub fn Terminal.encode_focus(t: Terminal, focused: bool) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_focus_into(focused, t.modes, mut out)
+    out
+}
+
+pub fn Terminal.check_paste(t: Terminal, text: str) -> PasteCheck {
+    let _ = t.modes
+    vt.check_paste(text)
+}
+
+pub fn Terminal.encode_resize_report(t: Terminal) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_resize_report_into(t.size(), t.pixel_size, mut out)
+    out
+}
+
+pub fn Terminal.encode_color_scheme_report(t: Terminal) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_color_scheme_report_into(t.modes.color_scheme, mut out)
+    out
+}
+
+pub fn Terminal.set_selection(mut t: Terminal, sel: Selection) {
+    match t.modes.screen {
+        .Primary => { t.primary.selection = .Some(sel) },
+        .Alternate => { t.alt.selection = .Some(sel) },
+    }
+}
+
+pub fn Terminal.clear_selection(mut t: Terminal) {
+    match t.modes.screen {
+        .Primary => { t.primary.selection = .None },
+        .Alternate => { t.alt.selection = .None },
+    }
+}
+
+pub fn Terminal.selection(t: Terminal) -> Option<Selection> {
+    active_screen(t).selection
+}
+
+pub fn Terminal.selected_text(t: Terminal) -> str {
+    let s = active_screen(t)
+    if s.selection is .Some(sel) { selection_extract_text(s, sel) } else { "" }
+}
+
+pub fn Terminal.selected_html(t: Terminal) -> str {
+    let s = active_screen(t)
+    if s.selection is .Some(sel) { selection_extract_html(s, sel, t.palette) } else { "" }
+}
+
+pub fn Terminal.find_all(t: Terminal, needle: str) -> Vec<SearchMatch> {
+    search_find_all(active_screen(t), needle)
+}
+
+pub fn Terminal.search_start(t: Terminal, needle: str) -> SearchState {
+    vt.search_start(active_screen(t), needle)
+}
+
+pub fn Terminal.search_step(t: Terminal, mut state: SearchState, max_rows: u64, mut out: Vec<SearchMatch>) -> SearchStep {
+    vt.search_step(active_screen(t), mut state, max_rows, mut out)
+}
+
+pub fn Terminal.format_vt(t: Terminal, max_scrollback_rows: u64) -> str {
+    format_terminal_vt(t, max_scrollback_rows)
+}
+
+pub fn Terminal.format_plain(t: Terminal, max_scrollback_rows: u64) -> str {
+    format_terminal_plain(t, max_scrollback_rows)
+}
+
+/// Borrow the active screen's OSC 133 prompt marks in sorted `(abs_row, col, seq)` order.
+pub fn Terminal.prompt_marks(t: Terminal) -> view PromptMarks from { t } {
+    active_screen(t).marks
+}
+
+pub fn Terminal.prompt_marks_len(t: Terminal) -> u64 {
+    active_screen(t).marks.len()
+}
+
+pub fn Terminal.prompt_mark_at(t: Terminal, idx: u64) -> Option<PromptMark> {
+    active_screen(t).marks.get(idx)
+}
+
+pub fn Terminal.prev_prompt_row(t: Terminal, abs_row: u64) -> Option<u64> {
+    active_screen(t).marks.prev_prompt(abs_row)
+}
+
+pub fn Terminal.next_prompt_row(t: Terminal, abs_row: u64) -> Option<u64> {
+    active_screen(t).marks.next_prompt(abs_row)
+}
+
+pub fn Terminal.snapshot(t: Terminal) -> Snapshot {
+    let out: Snapshot = Snapshot.empty()
+    build_snapshot_into(t, mut out)
+    out
+}
+
+pub fn Terminal.snapshot_into(t: Terminal, mut out: Snapshot) {
+    build_snapshot_into(t, mut out)
+}
+
+/// Return the monotonic Kitty graphics revision counter (bumped on image/placement/frame mutations).
+@inline(always)
+pub fn Terminal.kitty_revision(t: Terminal) -> u64 {
+    t.sink.kitty.revision()
+}
+
+/// Returns `true` while an incomplete multi-chunk (`m=1`) Kitty graphics upload is pending.
+pub fn Terminal.kitty_has_pending(t: Terminal) -> bool {
+    t.sink.kitty.has_pending_transmission()
+}
+
+/// Return the number of stored Kitty graphics images across primary and alternate screens.
+@inline(always)
+pub fn Terminal.kitty_image_count(t: Terminal) -> u64 {
+    t.sink.kitty.image_count()
+}
+
+/// Return the number of active Kitty graphics placements across primary and alternate screens.
+@inline(always)
+pub fn Terminal.kitty_placement_count(t: Terminal) -> u64 {
+    t.sink.kitty.placement_count()
+}
+
+/// Return total retained payload bytes across all Kitty graphics images and animation frames.
+@inline(always)
+pub fn Terminal.kitty_used_bytes(t: Terminal) -> u64 {
+    t.sink.kitty.used_bytes()
+}
+
+/// Return all Kitty graphics placements on `alt_screen` sorted by `(z_index, image_id, placement_id)`.
+/// Primary-screen `.Absolute.abs_row` anchors record the monotonic lifetime row (`evicted_rows + live_abs_row`).
+pub fn Terminal.kitty_placements_sorted(t: Terminal, alt_screen: bool) -> Vec<KittyPlacement> {
+    t.sink.kitty.placements_sorted(alt_screen)
+}
+
+/// Advance the active animation frame for Kitty `image_id`, returning the new 1-based frame number if changed.
+pub fn Terminal.kitty_advance_frame(mut t: Terminal, image_id: u32) -> Option<u32> {
+    t.sink.kitty.advance_frame(image_id)
+}
+
+/// Scan the active viewport for coalesced Kitty Unicode placeholder (`U+10EEEE`) runs.
+pub fn Terminal.kitty_viewport_placeholders(t: Terminal) -> Vec<KittyVirtualRun> {
+    kitty_scan_viewport_placeholders(t)
+}
+
+/// Return the monotonic custom-glyph glossary revision counter.
+@inline(always)
+pub fn Terminal.glyph_revision(t: Terminal) -> u64 {
+    t.sink.glyphs.revision()
+}
+
+/// Return the number of custom glyphs currently registered in the terminal's glossary.
+@inline(always)
+pub fn Terminal.glyph_count(t: Terminal) -> u64 {
+    t.sink.glyphs.len()
+}
+
+/// Return `true` when PUA scalar `cp` has a registered custom glyph in the terminal's glossary.
+pub fn Terminal.glyph_contains(t: Terminal, cp: u32) -> bool {
+    t.sink.glyphs.contains(cp)
+}
+
+/// Return the registered cell-width override (`1` or `2`) for PUA scalar `cp`, or `.None` if absent.
+pub fn Terminal.glyph_width_override(t: Terminal, cp: u32) -> Option<u8> {
+    t.sink.glyphs.width_override(cp)
+}
+
+/// Return `true` when the active screen may contain double-width or double-height rows.
+@inline(always)
+pub fn Terminal.has_double_width(t: Terminal) -> bool {
+    active_screen(t).has_double_width
+}

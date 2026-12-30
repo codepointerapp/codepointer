@@ -1,0 +1,749 @@
+namespace ui.memo_rev_tests
+
+priv struct NonStampThing { n: u64 }
+
+@derive(Copy)
+priv struct RevEpochErr {}
+
+priv fn push_then_fail(mut xs: Vec<i64>, should_fail: bool) -> u64 fails { RevEpochErr } {
+    xs.push(5i64)
+    if should_fail { fail RevEpochErr {} }
+    xs.len()
+}
+
+priv fn assert_all_distinct(stamps: [u64]) {
+    for i in 0..stamps.len() {
+        for j in i + 1..stamps.len() {
+            assert stamps[i] != stamps[j]
+        }
+    }
+}
+
+test "Rev lifecycle, size, zero-copy reads, and invalidation stamps" {
+    assert std.mem.size_of<ui.Rev<u64>>() == 16u64
+
+    let a = ui.Rev.new(42u64)
+    let b = ui.Rev.new(42u64)
+    assert a.stamp() != 0u64 && b.stamp() != 0u64 && a.stamp() != b.stamp()
+    assert a.get() == 42u64 && b.get() == 42u64
+
+    let xs = Vec.new<i64>()
+    xs.push(3i64)
+    xs.push(-4i64)
+    let r = ui.Rev.new(move xs)
+    let before = std.perf.heap_allocs()
+    let viewed = r.get()
+    assert viewed.len() == 2u64 && viewed[0] == 3i64 && viewed[1] == -4i64
+    assert std.perf.heap_allocs() == before
+    let copy = r.get_cloned()
+    assert copy.len() == 2u64 && copy[0] == 3i64 && copy[1] == -4i64
+    copy.push(5i64)
+    assert r.get().len() == 2u64 && copy.len() == 3u64
+    let inner = r.into_inner()
+    assert inner.len() == 2u64 && inner[0] == 3i64 && inner[1] == -4i64
+
+    let counter = ui.Rev.new(Vec.new<i64>())
+    let s0 = counter.stamp()
+    let len = counter.edit(|mut xs: Vec<i64>| -> u64 { xs.push(9i64); xs.len() })
+    assert len == 1u64 && counter.get().len() == 1u64
+    let s1 = counter.stamp()
+    assert s1 != s0
+    counter.edit(|mut _xs: Vec<i64>| -> () {})
+    let s2 = counter.stamp()
+    assert s2 != s1
+    let failed = false
+    try {
+        let _ = counter.edit(|mut xs: Vec<i64>| -> u64 {
+            let _ = push_then_fail(mut xs, true)?
+            xs.len()
+        })?
+    } catch {
+        RevEpochErr {} => { failed = true }
+    }
+    assert failed
+    assert counter.stamp() != s2
+    assert counter.get().len() == 2u64
+
+    let r2 = ui.Rev.new(10u64)
+    let t0 = r2.stamp()
+    r2.set(11u64)
+    let t1 = r2.stamp()
+    assert t1 != t0 && r2.get() == 11u64
+    let old = r2.replace(12u64)
+    assert old == 11u64 && r2.get() == 12u64 && r2.stamp() != t1
+    let t2 = r2.stamp()
+    assert !r2.set_if_changed(12u64)
+    assert r2.stamp() == t2
+    assert r2.set_if_changed(13u64)
+    assert r2.stamp() != t2 && r2.get() == 13u64
+
+    let base_r = ui.Rev.new(Vec.new<i64>())
+    base_r.edit(|mut xs: Vec<i64>| -> () { xs.push(1i64) })
+    let clone_r = base_r.clone()
+    assert clone_r.stamp() == base_r.stamp()
+    assert clone_r.get().len() == 1u64 && clone_r.get()[0] == 1i64
+    let base_stamp = base_r.stamp()
+    clone_r.edit(|mut xs: Vec<i64>| -> () { xs.push(2i64) })
+    assert clone_r.stamp() != base_stamp && base_r.stamp() == base_stamp
+    assert base_r.get().len() == 1u64 && clone_r.get().len() == 2u64
+    let clone_stamp = clone_r.stamp()
+    base_r.edit(|mut xs: Vec<i64>| -> () { xs.push(3i64) })
+    assert base_r.stamp() != clone_stamp && base_r.stamp() != base_stamp && clone_r.stamp() == clone_stamp
+
+    let d1: ui.Rev<u64> = std.Default.default()
+    let d2: ui.Rev<u64> = std.Default.default()
+    assert d1.get() == 0u64 && d1.stamp() != 0u64 && d2.stamp() != 0u64 && d1.stamp() != d2.stamp()
+    assert std.Hash.hash(d1) == d1.stamp()
+}
+
+test "Stamp semantics, domain separation, and O(1) Rev stamping" {
+    assert ui.stamp_mix(0u64, 0u64) != 0u64
+    assert ui.stamp_mix(1u64, 2u64) != ui.stamp_mix(2u64, 1u64)
+    assert ui.Stamp.stamp(0u64) == 0u64
+    assert ui.Stamp.stamp(123u64) == 123u64
+
+    let p32: f32 = 0.0
+    let n32: f32 = -0.0
+    assert ui.Stamp.stamp(p32) != ui.Stamp.stamp(n32)
+    let nan_a: f32 = std.f32.from_bits(0x7fc0_0000u32)
+    let nan_b: f32 = std.f32.from_bits(0x7fc0_0001u32)
+    assert ui.Stamp.stamp(nan_a) != ui.Stamp.stamp(nan_b)
+    let p64: f64 = 0.0
+    let n64: f64 = -0.0
+    assert ui.Stamp.stamp(p64) != ui.Stamp.stamp(n64)
+
+    let none: Option<u64> = .None
+    let some0: Option<u64> = .Some(0u64)
+    let some1: Option<u64> = .Some(1u64)
+    assert ui.Stamp.stamp(none) != ui.Stamp.stamp(some0)
+    assert ui.Stamp.stamp(some0) != ui.Stamp.stamp(some1)
+    assert ui.Stamp.stamp(none) != ui.Stamp.stamp(some1)
+
+    let t2a: (u64, u64) = (1u64, 2u64)
+    let t2b: (u64, u64) = (2u64, 1u64)
+    assert ui.Stamp.stamp(t2a) != ui.Stamp.stamp(t2b)
+    let t3a: (u64, u64, u64) = (1u64, 2u64, 3u64)
+    let t3b: (u64, u64, u64) = (1u64, 3u64, 2u64)
+    assert ui.Stamp.stamp(t3a) != ui.Stamp.stamp(t3b)
+    let t4a: (u64, u64, u64, u64) = (1u64, 2u64, 3u64, 4u64)
+    let t4b: (u64, u64, u64, u64) = (1u64, 2u64, 4u64, 3u64)
+    assert ui.Stamp.stamp(t4a) != ui.Stamp.stamp(t4b)
+
+    let empty_s: str = ""
+    let a_s: str = "a"
+    let ab_s: str = "ab"
+    let b_s: str = "b"
+    assert ui.Stamp.stamp(empty_s) != ui.Stamp.stamp(a_s)
+    assert ui.Stamp.stamp(a_s) != ui.Stamp.stamp(ab_s)
+    assert ui.Stamp.stamp(a_s) != ui.Stamp.stamp(b_s)
+    let empty_b: [u8] = b""
+    let a_b: [u8] = b"a"
+    let ab_b: [u8] = b"ab"
+    assert ui.Stamp.stamp(empty_b) != ui.Stamp.stamp(a_b)
+    assert ui.Stamp.stamp(a_b) != ui.Stamp.stamp(ab_b)
+
+    assert ui.Stamp.stamp(ui.Insets.unset()) != ui.Stamp.stamp(ui.Insets.zero())
+    assert ui.Stamp.stamp(ui.Sizing.fixed(0.0)) != ui.Stamp.stamp(ui.Sizing.fill())
+    assert ui.Stamp.stamp(ui.Sizing.fill()) != ui.Stamp.stamp(ui.Sizing.hug())
+    assert ui.Stamp.stamp(ui.Sizing.fixed(0.0)) != ui.Stamp.stamp(ui.Sizing.hug())
+    assert ui.Stamp.stamp(ui.Theme.dark()) != ui.Stamp.stamp(ui.Theme.light())
+    assert ui.Stamp.stamp(ui.tokens.Theme.Dark) != ui.Stamp.stamp(ui.tokens.Theme.Light)
+
+    let c1 = ui.Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 }
+    let c2 = ui.Color { r: 0.25, g: 0.5, b: 0.75, a: 0.5 }
+    let c3 = ui.Color { r: 0.5, g: 0.5, b: 0.75, a: 1.0 }
+    assert ui.Stamp.stamp(c1) != ui.Stamp.stamp(c2)
+    assert ui.Stamp.stamp(c1) != ui.Stamp.stamp(c3)
+
+    let sz1 = ui.Size { w: 10.0, h: 20.0 }
+    let sz2 = ui.Size { w: 11.0, h: 20.0 }
+    let sz3 = ui.Size { w: 10.0, h: 21.0 }
+    assert ui.Stamp.stamp(sz1) != ui.Stamp.stamp(sz2)
+    assert ui.Stamp.stamp(sz1) != ui.Stamp.stamp(sz3)
+
+    let r1 = ui.Rect.new(0.0, 0.0, 10.0, 10.0)
+    let r2 = ui.Rect.new(1.0, 0.0, 10.0, 10.0)
+    let r3 = ui.Rect.new(0.0, 1.0, 10.0, 10.0)
+    let r4 = ui.Rect.new(0.0, 0.0, 11.0, 10.0)
+    let r5 = ui.Rect.new(0.0, 0.0, 10.0, 11.0)
+    let rect_stamps: [u64; 5] = [
+        ui.Stamp.stamp(r1), ui.Stamp.stamp(r2), ui.Stamp.stamp(r3),
+        ui.Stamp.stamp(r4), ui.Stamp.stamp(r5),
+    ]
+    assert_all_distinct(rect_stamps)
+
+    let id1 = ui.key("memo_a")
+    let id2 = ui.key("memo_b")
+    assert id1 != id2
+    assert ui.Stamp.stamp(id1) != ui.Stamp.stamp(id2)
+
+    assert ui.Stamp.stamp(ui.Font.body()) != ui.Stamp.stamp(ui.Font.sized(11.0, 0))
+    assert ui.Stamp.stamp(ui.Font.sized(11.0, 0)) != ui.Stamp.stamp(ui.Font.sized(12.0, 0))
+    assert ui.Stamp.stamp(ui.Font.sized(11.0, 0)) != ui.Stamp.stamp(ui.Font.sized(11.0, 1))
+    assert ui.Stamp.stamp(ui.Font.sized(11.0, 0)) != ui.Stamp.stamp(ui.Font.aligned(11.0, 0, .Center))
+
+    let aligns: [u64; 4] = [
+        ui.Stamp.stamp(ui.Align.Start),
+        ui.Stamp.stamp(ui.Align.Center),
+        ui.Stamp.stamp(ui.Align.End),
+        ui.Stamp.stamp(ui.Align.Baseline),
+    ]
+    assert_all_distinct(aligns)
+    let justifies: [u64; 6] = [
+        ui.Stamp.stamp(ui.Justify.Start),
+        ui.Stamp.stamp(ui.Justify.Center),
+        ui.Stamp.stamp(ui.Justify.End),
+        ui.Stamp.stamp(ui.Justify.SpaceBetween),
+        ui.Stamp.stamp(ui.Justify.SpaceAround),
+        ui.Stamp.stamp(ui.Justify.SpaceEvenly),
+    ]
+    assert_all_distinct(justifies)
+    let text_aligns: [u64; 3] = [
+        ui.Stamp.stamp(ui.TextAlign.Left),
+        ui.Stamp.stamp(ui.TextAlign.Center),
+        ui.Stamp.stamp(ui.TextAlign.Right),
+    ]
+    assert_all_distinct(text_aligns)
+    let motion_prefs: [u64; 3] = [
+        ui.Stamp.stamp(ui.MotionPref.Full),
+        ui.Stamp.stamp(ui.MotionPref.Reduced),
+        ui.Stamp.stamp(ui.MotionPref.Instant),
+    ]
+    assert_all_distinct(motion_prefs)
+
+    let opaque = ui.Rev.new(NonStampThing { n: 7u64 })
+    let before = std.perf.heap_allocs()
+    let s = ui.Stamp.stamp(opaque)
+    assert std.perf.heap_allocs() == before
+    assert s == opaque.stamp() && s != 0u64
+}
+
+priv fn memo_rev_body(mut v: ui.View<u64>, deps: ui.Rev<Vec<str>>) {
+    let names = deps.get()
+    v.text("first", names[0], ui.StyleId.none())
+    v.text("second", names[1], ui.StyleId.none())
+}
+
+priv fn assert_memo_rev_hit(mut _v: ui.View<u64>, _deps: ui.Rev<Vec<str>>) {
+    assert false
+}
+
+priv fn memo2_body(mut v: ui.View<u64>, theme: ui.Theme, deps: ui.Rev<Vec<str>>) {
+    let names = deps.get()
+    v.text("label", names[0], ui.StyleId.none())
+    v.text("theme", if theme == ui.Theme.dark() { "dark" } else { "light" }, ui.StyleId.none())
+}
+
+priv fn assert_memo2_hit(mut _v: ui.View<u64>, _theme: ui.Theme, _deps: ui.Rev<Vec<str>>) {
+    assert false
+}
+
+priv fn memo3_body(mut v: ui.View<u64>, mode: ui.tokens.Theme, deps: ui.Rev<Vec<str>>, n: u64) {
+    let names = deps.get()
+    let mode_text: str = match mode {
+        .Dark => "dark"
+        .Light => "light"
+    }
+    v.text("label", names[0], ui.StyleId.none())
+    v.text("mode", mode_text, ui.StyleId.none())
+    v.button("go", "Go", n)
+}
+
+priv fn assert_memo3_hit(mut _v: ui.View<u64>, _mode: ui.tokens.Theme, _deps: ui.Rev<Vec<str>>, _n: u64) {
+    assert false
+}
+
+priv fn prefixed_row_body(mut v: ui.View<u64>, deps: ui.Rev<Vec<str>>) {
+    let xs = deps.get()
+    v.text(xs[0], xs[1], ui.StyleId.none())
+}
+
+priv fn rev_pair(move a: str, move b: str) -> ui.Rev<Vec<str>> {
+    let xs = Vec.new<str>()
+    xs.push(move a)
+    xs.push(move b)
+    ui.Rev.new(move xs)
+}
+
+priv fn shared_key_body(mut v: ui.View<u64>, deps: u64) {
+    v.button("shared", "Shared", deps)
+}
+
+priv fn bytes_key_body(mut v: ui.View<u64>, deps: u64) {
+    v.button("bytes", "Bytes", deps)
+}
+
+priv fn assert_u64_hit(mut _v: ui.View<u64>, _d: u64) {
+    assert false
+}
+
+test "checked View.memo replays Rev<Vec<str>> with zero warm allocations and invalidates on edit" {
+    let deps = rev_pair("Alpha", "Beta")
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    for first_len in [5u32, 7u32] {
+        if first_len == 7u32 { deps.edit({ mut xs: Vec<str> => xs[0] = "Updated" }) }
+        v.begin()
+        v.memo("rev_labels", deps, memo_rev_body)
+        assert v.decl.len() == 2 && v.decl.text_len[0] == first_len && v.decl.text_len[1] == 4
+        assert v.memo.entries.len() == 1
+        v.finish_build()
+
+        v.begin()
+        let warm = std.perf.heap_allocs()
+        v.memo("rev_labels", deps, assert_memo_rev_hit)
+        assert std.perf.heap_allocs() == warm
+        assert v.decl.len() == 2 && v.decl.text_len[0] == first_len && v.decl.text_len[1] == 4
+        assert v.memo.entries.len() == 1
+        v.finish_build()
+    }
+}
+
+test "View.memo2 and View.memo3 track non-Copy borrowed deps and arguments" {
+    let deps = rev_pair("A", "B")
+    let themes = [(ui.Theme.dark(), 4u32), (ui.Theme.light(), 5u32)]
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    for i in 0..themes.len() {
+        let theme_len = themes[i].1
+        v.begin()
+        v.memo2("pair", themes[i].0, deps, memo2_body)
+        assert v.decl.len() == 2 && v.decl.text_len[0] == 1 && v.decl.text_len[1] == theme_len
+        assert v.memo.entries.len() == 1
+        v.finish_build()
+
+        v.begin()
+        let warm = std.perf.heap_allocs()
+        v.memo2("pair", themes[i].0, deps, assert_memo2_hit)
+        assert std.perf.heap_allocs() == warm
+        assert v.decl.text_len[0] == 1 && v.decl.text_len[1] == theme_len
+        v.finish_build()
+    }
+
+    deps.edit(|mut xs: Vec<str>| -> () { xs[0] = "ABCD" })
+    v.begin()
+    v.memo2("pair", themes[1].0, deps, memo2_body)
+    assert v.decl.text_len[0] == 4 && v.decl.text_len[1] == 5
+    assert v.memo.entries.len() == 1
+    v.finish_build()
+
+    let v3 = ui.View.new<u64>(16, 300.0, 200.0)
+    for n in [1u64, 2u64] {
+        v3.begin()
+        v3.memo3("triple", ui.tokens.Theme.Dark, deps, n, memo3_body)
+        assert v3.decl.len() == 3 && v3.msgs.len() == 1 && v3.msgs[0] == n
+        assert v3.decl.text_len[0] == 4 && v3.decl.text_len[1] == 4
+        assert v3.memo.entries.len() == 1
+        v3.finish_build()
+
+        v3.begin()
+        let warm3 = std.perf.heap_allocs()
+        v3.memo3("triple", ui.tokens.Theme.Dark, deps, n, assert_memo3_hit)
+        assert std.perf.heap_allocs() == warm3
+        assert v3.decl.len() == 3 && v3.msgs[0] == n && v3.decl.text_len[1] == 4
+        v3.finish_build()
+    }
+}
+
+test "View.memo_prefixed invalidates only the edited Rev row" {
+    let row0 = rev_pair("r0", "A")
+    let row1 = rev_pair("r1", "BB")
+    let row2 = rev_pair("r2", "CCC")
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    v.begin()
+    v.memo_prefixed("row", 0u64, row0, prefixed_row_body)
+    v.memo_prefixed("row", 1u64, row1, prefixed_row_body)
+    v.memo_prefixed("row", 2u64, row2, prefixed_row_body)
+    assert v.decl.len() == 3 && v.decl.text_len[0] == 1 && v.decl.text_len[1] == 2 && v.decl.text_len[2] == 3
+    assert v.memo.entries.len() == 3
+    v.finish_build()
+
+    v.begin()
+    let warm = std.perf.heap_allocs()
+    v.memo_prefixed("row", 0u64, row0, assert_memo_rev_hit)
+    v.memo_prefixed("row", 1u64, row1, assert_memo_rev_hit)
+    v.memo_prefixed("row", 2u64, row2, assert_memo_rev_hit)
+    assert std.perf.heap_allocs() == warm
+    assert v.decl.len() == 3
+    v.finish_build()
+
+    row1.edit(|mut xs: Vec<str>| -> () { xs[1] = "BBBBBB" })
+    v.begin()
+    v.memo_prefixed("row", 0u64, row0, assert_memo_rev_hit)
+    v.memo_prefixed("row", 1u64, row1, prefixed_row_body)
+    v.memo_prefixed("row", 2u64, row2, assert_memo_rev_hit)
+    assert v.decl.len() == 3 && v.decl.text_len[0] == 1 && v.decl.text_len[1] == 6 && v.decl.text_len[2] == 3
+    assert v.memo.entries.len() == 3
+    v.finish_build()
+
+    v.begin()
+    let warm2 = std.perf.heap_allocs()
+    v.memo_prefixed("row", 0u64, row0, assert_memo_rev_hit)
+    v.memo_prefixed("row", 1u64, row1, assert_memo_rev_hit)
+    v.memo_prefixed("row", 2u64, row2, assert_memo_rev_hit)
+    assert std.perf.heap_allocs() == warm2
+    assert v.decl.text_len[0] == 1 && v.decl.text_len[1] == 6 && v.decl.text_len[2] == 3
+}
+
+test "View.memo_bytes shares entries with View.memo for identical UTF-8 keys and stamps" {
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    v.begin()
+    v.memo("shared.key", 7u64, shared_key_body)
+    assert v.decl.len() == 1 && v.decl.text_len[0] == 6 && v.msgs[0] == 7u64
+    assert v.memo.entries.len() == 1
+    v.finish_build()
+
+    let key_bytes: [u8] = b"shared.key"
+    v.begin()
+    let warm = std.perf.heap_allocs()
+    v.memo_bytes(key_bytes, 7u64, assert_u64_hit)
+    assert std.perf.heap_allocs() == warm
+    assert v.decl.len() == 1 && v.decl.text_len[0] == 6 && v.msgs[0] == 7u64
+    assert v.memo.entries.len() == 1
+    v.finish_build()
+
+    let w = ui.View.new<u64>(16, 300.0, 200.0)
+    let other_bytes: [u8] = b"bytes.key"
+    w.begin()
+    w.memo_bytes(other_bytes, 9u64, bytes_key_body)
+    assert w.decl.len() == 1 && w.decl.text_len[0] == 5 && w.msgs[0] == 9u64
+    assert w.memo.entries.len() == 1
+    w.finish_build()
+
+    w.begin()
+    let warm_bytes = std.perf.heap_allocs()
+    w.memo("bytes.key", 9u64, assert_u64_hit)
+    assert std.perf.heap_allocs() == warm_bytes
+    assert w.decl.len() == 1 && w.decl.text_len[0] == 5 && w.msgs[0] == 9u64
+    assert w.memo.entries.len() == 1
+}
+
+priv linear struct RevLinearTok { priv n: u64 }
+
+priv fn memo2_absorbing_body(mut v: ui.View<u64>, rev: ui.Rev<u64>, b: u64) {
+    let n: u64 = rev.get().to_owned()
+    v.button("absorbing_go", "Go", n + b)
+}
+
+priv fn assert_memo2_absorbing_hit(mut _v: ui.View<u64>, _rev: ui.Rev<u64>, _b: u64) {
+    assert false
+}
+
+priv fn memo2_swap_body(mut v: ui.View<u64>, a: u64, b: u64) {
+    v.button("swap_go", "Go", a * 10u64 + b)
+}
+
+priv fn assert_memo2_swap_hit(mut _v: ui.View<u64>, _a: u64, _b: u64) {
+    assert false
+}
+
+priv fn assert_memo2_swap_round(
+    mut v: ui.View<u64>, key: str, pair: (u64, u64), want: u64,
+) needs { std.test.Asserts } {
+    v.begin()
+    v.memo2(key, pair.0, pair.1, memo2_swap_body)
+    std.test.assert_msg(v.decl.len() == 1 && v.msgs[0] == want, "memo2 miss $key want=$want")
+    assert v.memo.entries.len() == 1
+    v.finish_build()
+
+    v.begin()
+    let warm = std.perf.heap_allocs()
+    v.memo2(key, pair.0, pair.1, assert_memo2_swap_hit)
+    assert std.perf.heap_allocs() == warm
+    std.test.assert_msg(v.msgs[0] == want, "memo2 hit $key want=$want")
+    v.finish_build()
+}
+
+priv fn memo_tuple_body(mut v: ui.View<u64>, deps: (u64, u64)) {
+    v.button("tuple_go", "Tuple", deps.0 * 100u64 + deps.1)
+}
+
+priv fn memo3_triple_body(mut v: ui.View<u64>, mode: ui.tokens.Theme, rev: ui.Rev<u64>, n: u64) {
+    let mode_text: str = match mode {
+        .Dark => "dark"
+        .Light => "light"
+    }
+    let count: u64 = rev.get().to_owned()
+    v.text("triple_mode", mode_text, ui.StyleId.none())
+    v.button("triple_go", "Go", n + count)
+}
+
+priv fn assert_memo3_triple_hit(mut _v: ui.View<u64>, _mode: ui.tokens.Theme, _rev: ui.Rev<u64>, _n: u64) {
+    assert false
+}
+
+priv fn theme_with_slot(slot: u8) -> ui.Theme {
+    let base = ui.Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 }
+    let changed = ui.Color { r: 0.4, g: 0.5, b: 0.6, a: 1.0 }
+    ui.Theme {
+        bg: if slot == 1u8 { changed } else { base },
+        surface: if slot == 2u8 { changed } else { base },
+        border: if slot == 3u8 { changed } else { base },
+        text: if slot == 4u8 { changed } else { base },
+        muted: if slot == 5u8 { changed } else { base },
+        subtle: if slot == 6u8 { changed } else { base },
+        accent: if slot == 7u8 { changed } else { base },
+    }
+}
+
+test "stamp_mix avoids absorbing operands and keeps memo2 invalidation on Rev edits" {
+    let b_bad = 0x6b2f_b644_ecce_ee15u64
+    assert ui.stamp_mix(0u64, b_bad) != ui.stamp_mix(1u64, b_bad)
+    assert ui.stamp_mix(0u64, 0u64) != ui.stamp_mix(0u64, 1u64)
+    assert ui.stamp_mix(b_bad, 0u64) != ui.stamp_mix(b_bad, 1u64)
+    assert ui.stamp_mix(0x61c8_8646_80b5_83ebu64, 0u64) != ui.stamp_mix(0x2120_cdb3_9d9a_69a4u64, 1u64)
+
+    let pos_one_f: f64 = 1.0
+    let neg_one_f: f64 = -1.0
+    let pos_one = pos_one_f.to_bits()
+    let neg_one = neg_one_f.to_bits()
+    assert ui.stamp_mix(pos_one, neg_one) != ui.stamp_mix(neg_one, pos_one)
+    let pos_zero_f: f64 = 0.0
+    let neg_zero_f: f64 = -0.0
+    let pos_z = pos_zero_f.to_bits()
+    let neg_z = neg_zero_f.to_bits()
+    assert ui.stamp_mix(pos_z, neg_z) != ui.stamp_mix(neg_z, pos_z)
+    assert ui.stamp_mix(0u64, 1u64 << 61u64) != ui.stamp_mix(1u64 << 61u64, 0u64)
+    assert ui.stamp_mix(0u64, 1u64 << 62u64) != ui.stamp_mix(1u64 << 62u64, 0u64)
+    assert ui.stamp_mix(0u64, 1u64 << 63u64) != ui.stamp_mix(1u64 << 63u64, 0u64)
+
+    let rev = ui.Rev.new(1u64)
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    for expected in [1u64, 2u64] {
+        if expected == 2u64 { rev.edit({ mut n: u64 => n = 2u64 }) }
+        v.begin()
+        v.memo2("k", rev, b_bad, memo2_absorbing_body)
+        assert v.decl.len() == 1 && v.msgs[0] == expected + b_bad
+        assert v.memo.entries.len() == 1
+        v.finish_build()
+
+        v.begin()
+        let warm = std.perf.heap_allocs()
+        v.memo2("k", rev, b_bad, assert_memo2_absorbing_hit)
+        assert std.perf.heap_allocs() == warm
+        assert v.msgs[0] == expected + b_bad
+        v.finish_build()
+    }
+}
+
+test "Stamp byte hashing rejects absorbing buffers and separates str from bytes" {
+    let empty_s: str = ""
+    let a_s: str = "a"
+    let empty_u8: [u8] = []
+    let a_u8: [u8] = [0x61u8]
+    assert ui.Stamp.stamp(empty_u8) != ui.Stamp.stamp(empty_s)
+    assert ui.Stamp.stamp(a_u8) != ui.Stamp.stamp(a_s)
+
+    let fnv_a: [u8] = [
+        0xdbu8, 0x28u8, 0xb4u8, 0xa0u8, 0xd1u8, 0x7eu8, 0x03u8, 0xe7u8,
+        1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let fnv_b: [u8] = [
+        0xdbu8, 0x28u8, 0xb4u8, 0xa0u8, 0xd1u8, 0x7eu8, 0x03u8, 0xe7u8,
+        2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert ui.Stamp.stamp(fnv_a) != ui.Stamp.stamp(fnv_b)
+}
+
+test "View.memo3 invalidates independently on theme, Rev, and scalar dependencies" {
+    let rev = ui.Rev.new(1u64)
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    let cases: [(ui.tokens.Theme, u64, u64, u32, u64); 4] = [
+        (.Dark, 1u64, 10u64, 4u32, 11u64),
+        (.Light, 1u64, 10u64, 5u32, 11u64),
+        (.Light, 2u64, 10u64, 5u32, 12u64),
+        (.Light, 2u64, 20u64, 5u32, 22u64),
+    ]
+    for (mode, rev_val, n, want_len, want_msg) in cases {
+        if rev.get() != rev_val { rev.edit({ mut x: u64 => x = rev_val }) }
+        v.begin()
+        v.memo3("triple_deps", mode, rev, n, memo3_triple_body)
+        std.test.assert_msg(
+            v.decl.len() == 2 && v.decl.text_len[0] == want_len && v.msgs[0] == want_msg,
+            "memo3 miss rev=$rev_val n=$n want_len=$want_len want_msg=$want_msg",
+        )
+        assert v.memo.entries.len() == 1
+        v.finish_build()
+
+        v.begin()
+        let warm = std.perf.heap_allocs()
+        v.memo3("triple_deps", mode, rev, n, assert_memo3_triple_hit)
+        assert std.perf.heap_allocs() == warm
+        std.test.assert_msg(
+            v.decl.text_len[0] == want_len && v.msgs[0] == want_msg,
+            "memo3 hit rev=$rev_val n=$n want_len=$want_len want_msg=$want_msg",
+        )
+        v.finish_build()
+    }
+}
+
+test "View.memo2 is asymmetric and domain-separated from memo 2-tuples" {
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    assert_memo2_swap_round(mut v, "swap", (1u64, 2u64), 12u64)
+    assert_memo2_swap_round(mut v, "swap", (2u64, 1u64), 21u64)
+
+    let w = ui.View.new<u64>(16, 300.0, 200.0)
+    w.begin()
+    w.memo("tuple_key", (1u64, 2u64), memo_tuple_body)
+    assert w.decl.len() == 1 && w.msgs[0] == 102u64
+    assert w.memo.entries.len() == 1
+    w.finish_build()
+
+    assert_memo2_swap_round(mut w, "tuple_key", (1u64, 2u64), 12u64)
+
+    let w2 = ui.View.new<u64>(16, 300.0, 200.0)
+    w2.begin()
+    w2.memo2("tuple_key", 1u64, 2u64, memo2_swap_body)
+    assert w2.msgs[0] == 12u64
+    w2.finish_build()
+
+    w2.begin()
+    w2.memo("tuple_key", (1u64, 2u64), memo_tuple_body)
+    assert w2.msgs[0] == 102u64
+}
+
+test "Stamp isolates scalar, color, inset, font, and theme components" {
+    let unit_v: () = ()
+    let b_false: bool = false
+    let b_true: bool = true
+    assert ui.Stamp.stamp(unit_v) != ui.Stamp.stamp(b_false)
+    assert ui.Stamp.stamp(unit_v) != ui.Stamp.stamp(0u64)
+    assert ui.Stamp.stamp(b_false) != ui.Stamp.stamp(b_true)
+
+    let a8: u8 = 0u8
+    let b8: u8 = 1u8
+    assert ui.Stamp.stamp(a8) != ui.Stamp.stamp(b8)
+    let a16: u16 = 0u16
+    let b16: u16 = 1u16
+    assert ui.Stamp.stamp(a16) != ui.Stamp.stamp(b16)
+    let a32: u32 = 0u32
+    let b32: u32 = 1u32
+    assert ui.Stamp.stamp(a32) != ui.Stamp.stamp(b32)
+
+    let n8: i8 = -1i8
+    let p8: i8 = 1i8
+    assert ui.Stamp.stamp(n8) != ui.Stamp.stamp(p8)
+    let n16: i16 = -1i16
+    let p16: i16 = 1i16
+    assert ui.Stamp.stamp(n16) != ui.Stamp.stamp(p16)
+    let n32: i32 = -1i32
+    let p32: i32 = 1i32
+    assert ui.Stamp.stamp(n32) != ui.Stamp.stamp(p32)
+    let n64: i64 = -1i64
+    let p64: i64 = 1i64
+    assert ui.Stamp.stamp(n64) != ui.Stamp.stamp(p64)
+
+    let nan64_a: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let nan64_b: f64 = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+    assert ui.Stamp.stamp(nan64_a) != ui.Stamp.stamp(nan64_b)
+
+    let c1 = ui.Color { r: 0.25, g: 0.5, b: 0.75, a: 1.0 }
+    let cg = ui.Color { r: 0.25, g: 0.75, b: 0.75, a: 1.0 }
+    let cb = ui.Color { r: 0.25, g: 0.5, b: 0.25, a: 1.0 }
+    assert ui.Stamp.stamp(c1) != ui.Stamp.stamp(cg)
+    assert ui.Stamp.stamp(c1) != ui.Stamp.stamp(cb)
+
+    let i_base = ui.Insets { left: 1.0, top: 2.0, right: 3.0, bottom: 4.0 }
+    let i_left = ui.Insets { left: 9.0, top: 2.0, right: 3.0, bottom: 4.0 }
+    let i_top = ui.Insets { left: 1.0, top: 9.0, right: 3.0, bottom: 4.0 }
+    let i_right = ui.Insets { left: 1.0, top: 2.0, right: 9.0, bottom: 4.0 }
+    let i_bottom = ui.Insets { left: 1.0, top: 2.0, right: 3.0, bottom: 9.0 }
+    let inset_stamps: [u64; 5] = [
+        ui.Stamp.stamp(i_base),
+        ui.Stamp.stamp(i_left),
+        ui.Stamp.stamp(i_top),
+        ui.Stamp.stamp(i_right),
+        ui.Stamp.stamp(i_bottom),
+    ]
+    assert_all_distinct(inset_stamps)
+
+    let f_base = ui.Font { scale: 1.0, face: 0u8, size_pt: 0.0, align: ui.TextAlign.Left, explicit_face: false }
+    let f_scale = ui.Font { scale: 1.5, face: 0u8, size_pt: 0.0, align: ui.TextAlign.Left, explicit_face: false }
+    let f_explicit = ui.Font { scale: 1.0, face: 0u8, size_pt: 0.0, align: ui.TextAlign.Left, explicit_face: true }
+    let font_stamps: [u64; 3] = [
+        ui.Stamp.stamp(f_base),
+        ui.Stamp.stamp(f_scale),
+        ui.Stamp.stamp(f_explicit),
+    ]
+    assert_all_distinct(font_stamps)
+
+    let theme_stamps: [u64; 8] = [
+        ui.Stamp.stamp(theme_with_slot(0u8)),
+        ui.Stamp.stamp(theme_with_slot(1u8)),
+        ui.Stamp.stamp(theme_with_slot(2u8)),
+        ui.Stamp.stamp(theme_with_slot(3u8)),
+        ui.Stamp.stamp(theme_with_slot(4u8)),
+        ui.Stamp.stamp(theme_with_slot(5u8)),
+        ui.Stamp.stamp(theme_with_slot(6u8)),
+        ui.Stamp.stamp(theme_with_slot(7u8)),
+    ]
+    assert_all_distinct(theme_stamps)
+}
+
+test "Rev.edit returns a linear value with R bound" {
+    let rev = ui.Rev.new(4u64)
+    let before = rev.stamp()
+    let tok: RevLinearTok = rev.edit(|mut n: u64| -> RevLinearTok {
+        n = n + 3u64;
+        RevLinearTok { n }
+    })
+    assert rev.stamp() != before && rev.get() == 7u64
+    let RevLinearTok { n } = move tok
+    assert n == 7u64
+}
+
+priv fn memo_font_body(mut v: ui.View<u64>, font: ui.Font) {
+    let label = if font.letter_spacing > 6.0 { "wider" } else { "base" }
+    v.text("font_label", label, ui.StyleId.none())
+}
+
+test "Stamp for Font hashes raw typography fields and invalidates View.memo past quantization" {
+    let base = ui.Font { size_pt: 16.0 }
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+    // At 16 pt, both 5.0 and 10.0 pt exceed Font.feature_bits's 1021/4096 em clamp.
+    let wide_a = ui.Font { letter_spacing: 5.0, ..base }
+    let wide_b = ui.Font { letter_spacing: 10.0, ..base }
+    let stamps = [
+        ui.Stamp.stamp(base),
+        ui.Stamp.stamp(ui.Font { trim_line_height: false, ..base }),
+        ui.Stamp.stamp(ui.Font { tabular_digits: true, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: negative_zero, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 0.01, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 0.01, trim_line_height: false, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 0.02, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 16.0, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 16.01, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 300.0, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: 400.0, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: std.f32.INFINITY, ..base }),
+        ui.Stamp.stamp(ui.Font { line_height: std.f32.NAN, ..base }),
+        ui.Stamp.stamp(ui.Font { letter_spacing: negative_zero, ..base }),
+        ui.Stamp.stamp(ui.Font { letter_spacing: 0.001, ..base }),
+        ui.Stamp.stamp(ui.Font { letter_spacing: 0.0015, ..base }),
+        ui.Stamp.stamp(wide_a),
+        ui.Stamp.stamp(wide_b),
+        ui.Stamp.stamp(ui.Font { letter_spacing: -5.0, ..base }),
+        ui.Stamp.stamp(ui.Font { letter_spacing: std.f32.INFINITY, ..base }),
+        ui.Stamp.stamp(ui.Font { letter_spacing: std.f32.NAN, ..base }),
+    ]
+    assert_all_distinct(stamps)
+
+    // Font.feature_bits drops letter_spacing when effective_pt() == 0; raw stamps still differ.
+    let zero_pt = ui.Font { scale: 0.0 }
+    assert ui.Stamp.stamp(ui.Font { letter_spacing: 1.0, ..zero_pt })
+        != ui.Stamp.stamp(ui.Font { letter_spacing: 2.0, ..zero_pt })
+
+    let v = ui.View.new<u64>(16, 300.0, 200.0)
+    v.begin()
+    v.memo("font", wide_a, memo_font_body)
+    assert v.decl.text_len[0] == 4
+    v.finish_build()
+
+    v.begin()
+    assert v.begin_memo("font", ui.Stamp.stamp(wide_a)) is .None
+    assert v.decl.text_len[0] == 4
+    v.finish_build()
+
+    v.begin()
+    v.memo("font", wide_b, memo_font_body)
+    assert v.decl.text_len[0] == 5
+    v.finish_build()
+}

@@ -1,0 +1,212 @@
+/// Tests for `motion.Odometer`, `Odometer.Wheel`, and `Odometer.Faces`.
+namespace motion
+
+priv fn must_odo(move opt: Option<Odometer>) -> Odometer {
+    match opt {
+        .Some(o) => o
+        .None => {
+            assert false
+            Odometer {
+                wheels: Vec.new<Odometer.Wheel>(), target: 0, label: "", duration: 0.1
+                spring: Spring { duration: 0.1, bounce: 0.0 }
+            }
+        }
+    }
+}
+
+test "Odometer.new and with_spring return None outside valid bounds" {
+    let nan: f32 = 0.0 / 0.0
+    let inf: f32 = 1.0 / 0.0
+    assert Odometer.new(0, 0, 0.5) is .None
+    assert Odometer.new(0, 21, 0.5) is .None
+    assert Odometer.new(10, 1, 0.5) is .None
+    assert Odometer.new(1000, 3, 0.5) is .None
+    let bad_durs: [f32; 6] = [0.009, 10.001, -1.0, nan, inf, -inf]
+    for d in bad_durs {
+        assert Odometer.new(0, 2, d) is .None
+        assert Odometer.with_spring(0, 2, Spring { duration: d, bounce: 0.0 }) is .None
+    }
+    assert Odometer.with_spring(100, 2, Spring { duration: 0.3, bounce: 0.0 }) is .None
+    assert Odometer.with_spring(0, 0, Spring { duration: 0.3, bounce: 0.0 }) is .None
+    assert Odometer.with_spring(0, 21, Spring { duration: 0.3, bounce: 0.0 }) is .None
+
+    let lo = must_odo(Odometer.new(9, 1, 0.01))
+    assert lo.target() == 9 && lo.label() == "9" && lo.wheels().len() == 1
+    let hi = must_odo(Odometer.with_spring(std.u64.MAX, 20, Spring { duration: 10.0, bounce: 0.0 }))
+    assert hi.target() == std.u64.MAX && hi.label() == "18446744073709551615" && hi.wheels().len() == 20
+}
+
+test "Odometer.is_moving matches advance across delay, active brake, and settle" {
+    let o = must_odo(Odometer.new(9, 2, 0.5))
+    assert !o.is_moving()
+    assert o.set(10, false)
+    assert o.is_moving() && o.wheels()[1].delay > 0.0
+    assert o.advance(0.02) && o.is_moving()
+    o.finish(0.2)
+    assert o.is_moving()
+    assert !o.advance(0.5) && !o.is_moving()
+
+    // Even when a Hermite brake sits at x == to and v == 0 before span ends,
+    // advance and is_moving agree and stay true until the brake clears.
+    let b = must_odo(Odometer.new(5, 1, 0.5))
+    let w = b.wheels[0]
+    w.brake = .Some(Brake { from: 5.0, speed: 0.0, elapsed: 0.0, span: 0.2 })
+    b.wheels[0] = w
+    assert b.is_moving()
+    assert b.advance(0.1) && b.is_moving()
+    assert !b.advance(0.1) && !b.is_moving()
+
+    assert o.set(42, false) && o.is_moving()
+    assert o.set(42, true) && !o.is_moving()
+}
+
+test "a decimal carry moves three faces together; the next place enters only when needed" {
+    let o = must_odo(Odometer.new(199, 4, 0.5))
+    assert o.set(200, false)
+    let ws = o.wheels()
+    assert ws[0].phase.to == 10.0 && ws[1].phase.to == 10.0 && ws[2].phase.to == 2.0
+    assert o.advance(1.0 / 60.0)
+    let first = o.wheels()[0].faces()
+    assert first.first == 9 && first.second == 0 && first.fraction > 0.0
+    assert (o.wheels()[2].faces().fraction - first.fraction).abs() < 0.00001
+    assert o.wheels()[3].faces().reveal == 0.0
+    assert o.set(999, true) && o.set(1000, false)
+    assert o.advance(0.06) && o.wheels()[3].faces().reveal == 0.0
+    assert o.advance(0.02) && o.wheels()[3].faces().reveal > 0.0
+    assert !o.advance(1.0) && o.wheels()[3].faces().first == 1
+    assert !o.set(10000, false) && o.label() == "1000"
+    assert o.set(46, true) && !o.advance(0.016)
+    assert o.wheels()[2].faces().reveal == 0.0 && o.label() == "46"
+}
+
+test "a reversal holds both the last painted position and its velocity and crosses zero backwards" {
+    let o = must_odo(Odometer.new(10, 2, 0.5))
+    assert o.set(19, false) && o.advance(0.012)
+    let before = o.wheels()[0].phase
+    assert before.v > 0.0
+    assert o.set(18, false)
+    let after = o.wheels()[0].phase
+    assert before.v == after.v && before.x == after.x && after.to == -2.0
+    assert o.advance(0.1)
+    let both = o.wheels()[0].faces()
+    assert both.first == 8 || both.first == 9
+    assert both.second == (both.first + 1) % 10
+    assert !o.advance(1.0) && o.wheels()[0].faces().first == 8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn odo_ramp(mut o: Odometer) {
+    for i: u64 in 0..88 {
+        let x = i.to_f32() / 87.0
+        let n = (4812.0 * x * x * (3.0 - 2.0 * x)).to_u64()
+        let more = o.advance(1.0 / 60.0)
+        assert more == o.is_moving()
+        assert o.set(n, false)
+        assert o.target() == n && !o.label().is_empty()
+        for w in o.wheels() {
+            let f = w.faces()
+            assert (w.phase.to - w.phase.x).abs() < 15.0
+            assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+            assert w.phase.v >= -0.005 && w.phase.v < 75.0
+        }
+    }
+    o.finish(0.26)
+    for _ in 0..16 { let _ = o.advance(1.0 / 60.0) }
+}
+
+test "the 87-interval ramp burst never blanks, adds laps, allocates, or creeps after settling at 4812" {
+    let o = must_odo(Odometer.new(0, 4, 0.5))
+    let a = std.perf.heap_allocs()
+    odo_ramp(mut o)
+    assert std.perf.heap_allocs() == a
+    assert o.label() == "4812" && !o.advance(0.016) && !o.is_moving()
+    let expected: [u64; 4] = [2, 1, 8, 4]
+    for i in 0..4 {
+        let w = o.wheels()[i]
+        let f = w.faces()
+        assert f == Odometer.Faces { first: expected[i], second: (expected[i] + 1) % 10, fraction: 0.0, reveal: 1.0 }
+        assert w.phase.v == 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn odo_steady_update(mut o: Odometer, value: u64) -> bool {
+    o.update(value, 1.0 / 60.0, false)
+}
+
+test "Odometer.update advances with zero allocations when steady and snaps under reduced motion" {
+    let o = must_odo(Odometer.new(42, 4, 0.5))
+    let allocs = std.perf.heap_allocs()
+    assert !odo_steady_update(mut o, 42)
+    assert std.perf.heap_allocs() == allocs
+    assert o.label() == "42"
+
+    assert o.update(123, 1.0 / 60.0, false)
+    assert o.label() == "123" && o.target() == 123
+    assert o.wheels()[0].faces().fraction > 0.0
+
+    // Reduced motion snaps immediately and stops animating.
+    assert !o.update(7, 1.0 / 60.0, true)
+    assert o.label() == "7" && o.target() == 7
+    assert o.wheels()[0].faces().first == 7 && o.wheels()[0].faces().fraction == 0.0 && o.wheels()[0].phase.v == 0.0
+    assert o.wheels()[1].faces().reveal == 0.0 && o.wheels()[2].faces().reveal == 0.0
+
+    // Overflowing the configured column count preserves the prior target and label.
+    assert !o.update(10000, 1.0 / 60.0, true)
+    assert o.label() == "7" && o.target() == 7
+}
+
+test "Odometer.with_spring advances on the exact spring without legacy duration scaling" {
+    let spring = Spring { duration: 0.30, bounce: 0.0 }
+    let o = must_odo(Odometer.with_spring(0, 2, spring))
+    let ref = rest(0.0)
+    retarget(mut ref, 1.0)
+    let _ = o.set(1, false)
+    assert o.advance(1.0 / 60.0)
+    let _ = advance(mut ref, spring, 1.0 / 60.0, 0.0005)
+    assert o.wheels()[0].phase.x == ref.x && o.wheels()[0].phase.v == ref.v
+
+    let legacy = must_odo(Odometer.new(0, 2, 0.30))
+    let _ = legacy.set(1, false)
+    assert legacy.advance(1.0 / 60.0)
+    assert (legacy.wheels()[0].phase.x - ref.x).abs() > 0.001
+
+    let bouncy = Spring { duration: 0.30, bounce: 0.5 }
+    let bo = must_odo(Odometer.with_spring(0, 2, bouncy))
+    let bref = rest(0.0)
+    retarget(mut bref, 1.0)
+    let _ = bo.set(1, false)
+    assert bo.advance(1.0 / 60.0)
+    let _ = advance(mut bref, bouncy, 1.0 / 60.0, 0.0005)
+    assert bo.wheels()[0].phase.x == bref.x && bo.wheels()[0].phase.v == bref.v
+    assert bo.wheels()[0].phase.x != ref.x
+}
+
+test "Odometer.with_spring retargets bursts and keeps NaN or out-of-range bounce finite" {
+    let o = must_odo(Odometer.with_spring(0, 4, Spring { duration: 0.30, bounce: 0.0 }))
+    let burst: [u64; 5] = [1200u64, 4567u64, 89u64, 9001u64, 23u64]
+    for v in burst {
+        let _ = o.set(v, false)
+        let _ = o.advance(1.0 / 60.0)
+        for w in o.wheels() {
+            assert std.f32.is_finite(w.phase.x) && std.f32.is_finite(w.phase.v) && std.f32.is_finite(w.phase.to)
+            let f = w.faces()
+            assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+        }
+    }
+    let nan: f32 = 0.0 / 0.0
+    let bounces: [f32; 3] = [nan, 5.0, -5.0]
+    for bounce in bounces {
+        let b = must_odo(Odometer.with_spring(0, 4, Spring { duration: 0.30, bounce }))
+        let values: [u64; 3] = [9876u64, 321u64, 6543u64]
+        for v in values {
+            let _ = b.set(v, false)
+            let _ = b.advance(1.0 / 30.0)
+            for w in b.wheels() {
+                assert std.f32.is_finite(w.phase.x) && std.f32.is_finite(w.phase.v) && std.f32.is_finite(w.phase.to)
+                let f = w.faces()
+                assert f.fraction >= 0.0 && f.fraction < 1.0 && f.first < 10 && f.second < 10
+            }
+        }
+    }
+}

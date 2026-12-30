@@ -1,0 +1,1357 @@
+/// Real-code linearizability, exhaustive conformance, differential property, and
+/// negative-control (`verify.breaks`) tests for `std.sync` primitives.
+///
+/// Concurrent histories are stamped with a shared `Atomic<u64>` `SeqCst` counter
+/// around each call so every `return_t < invoke_t` reflects a true `SeqCst`
+/// happens-before edge, then checked offline with `verify.Spec.linearizable`
+/// (Wing-and-Gong search with Lowe memoization).
+namespace verify.sync_linear_tests
+
+// ---------------------------------------------------------------------------
+// Shared harness helpers
+// ---------------------------------------------------------------------------
+
+priv const WORKERS: u64 = 4u64
+
+/// Caps `WORKERS` to the pool's reported carrier limit so the `Barrier` start
+/// gate does not ask for more concurrent carriers than exist (for example under
+/// tight `pids.max` or on Wasm). A later OS thread-spawn failure can still
+/// lower the ceiling; `@timeout` bounds each test.
+priv fn worker_count() -> u64 needs { std.tasks.Tasks } {
+    std.num.max(1u64, std.num.min(WORKERS, std.tasks.Tasks.carrier_limit()))
+}
+
+/// Stamps one strictly monotonic `SeqCst` logical timestamp.
+@inline
+priv fn tick(clock: std.sync.Atomic<u64>) -> u64 {
+    clock.fetch_add(1u64, .SeqCst)
+}
+
+/// Builds a deterministic per-worker `std.rand.Rng` with a mixed initial state
+/// so distinct suites, rounds, and clients do not share shifted SplitMix64 streams.
+priv fn worker_rng(suite: u64, round: u64, client: u16) -> std.rand.Rng {
+    let tag: u64 = (suite << 32u64) ^ (round << 8u64) ^ client.to_u64()
+    std.rand.seeded(std.rand.splitmix_mix(tag))
+}
+
+/// Concatenates per-worker call logs in index order without cloning elements.
+priv fn flatten_calls<A>(move parts: Vec<Vec<verify.Call<A>>>) -> Vec<verify.Call<A>> {
+    let out: Vec<verify.Call<A>> = []
+    for part in move parts {
+        out.append_move(move part)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Channel<u64> (bounded cap 1, 2, 4 and unbounded cap 0)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SendOut {
+    Ok,
+    Full,
+    Closed,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum RecvOut {
+    Item(u64),
+    Empty,
+    Closed,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum ChanOp {
+    TrySend { v: u64, out: SendOut },
+    TryRecv(RecvOut),
+    Close,
+}
+
+@derive(Eq, Hash)
+priv struct ChanState {
+    priv items: Vec<u64>,
+    priv closed: bool,
+}
+
+/// Sequential FIFO channel model. `cap == 0` models an unbounded channel.
+@derive(Copy)
+priv struct ChanModel {
+    priv cap: u64,
+}
+
+priv fn chan_model_send(cap: u64, s: ChanState, v: u64) -> (SendOut, ChanState) {
+    if s.closed {
+        (.Closed, ChanState { items: s.items.clone(), closed: true })
+    } else if cap > 0u64 && s.items.len() >= cap {
+        (.Full, ChanState { items: s.items.clone(), closed: false })
+    } else {
+        let next: Vec<u64> = s.items.clone()
+        next.push(v)
+        (.Ok, ChanState { items: next, closed: false })
+    }
+}
+
+priv fn chan_model_recv(s: ChanState) -> (RecvOut, ChanState) {
+    if s.items.len() > 0u64 {
+        let head: u64 = s.items[0u64]
+        let rest = s.items.slice(1u64, s.items.len())
+        (.Item(head), ChanState { items: rest, closed: s.closed })
+    } else if s.closed {
+        (.Closed, ChanState { items: [], closed: true })
+    } else {
+        (.Empty, ChanState { items: [], closed: false })
+    }
+}
+
+impl verify.Model<ChanState, ChanOp> for ChanModel {
+    fn init(_m: Self, mut out: Vec<ChanState>) {
+        out.push(ChanState { items: [], closed: false })
+    }
+
+    fn actions(_m: Self, s: ChanState, mut out: Vec<ChanOp>) {
+        let (rout, _) = chan_model_recv(s)
+        out.push(.TryRecv(rout))
+        out.push(.Close)
+    }
+
+    fn step(m: Self, s: ChanState, a: ChanOp) -> Option<ChanState> {
+        match a {
+            .TrySend { v, out } => {
+                let (want, ns) = chan_model_send(m.cap, s, v)
+                if want == out { .Some(ns) } else { .None }
+            },
+            .TryRecv(out) => {
+                let (want, ns) = chan_model_recv(s)
+                if want == out { .Some(ns) } else { .None }
+            },
+            .Close => .Some(ChanState { items: s.items.clone(), closed: true }),
+        }
+    }
+}
+
+impl verify.Named<ChanOp> for ChanModel {
+    fn action_name(_m: Self, a: ChanOp) -> str {
+        match a {
+            .TrySend { v, out } => match out {
+                .Ok => "try_send(${v})->ok",
+                .Full => "try_send(${v})->full",
+                .Closed => "try_send(${v})->closed",
+            },
+            .TryRecv(out) => match out {
+                .Item(v) => "try_recv->${v}",
+                .Empty => "try_recv->empty",
+                .Closed => "try_recv->closed",
+            },
+            .Close => "close",
+        }
+    }
+}
+
+@derive(Copy)
+priv enum CloseRole {
+    KeepOpen,
+    CloseLate,
+}
+
+priv fn chan_worker(
+    client: u16,
+    ch: std.sync.Channel<u64>,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    suite: u64,
+    round: u64,
+    role: CloseRole,
+) -> Vec<verify.Call<ChanOp>> {
+    let log = Vec.with_capacity<verify.Call<ChanOp>>(iters)
+    let rng: std.rand.Rng = worker_rng(suite, round, client)
+    let _ = gate.wait()
+    for i: u64 in 0u64..iters {
+        let do_close: bool = (role is .CloseLate) && i == iters - 2u64
+        let pick: u64 = rng.below(10u64)
+        if do_close {
+            let inv: u64 = tick(clock)
+            ch.close()
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<ChanOp>(client, inv, ret, 0u64, .Close))
+        } else if pick < 5u64 {
+            // Distinct values prevent duplicate masking and keep FIFO search tight.
+            let v: u64 = (client.to_u64() + 1u64) * 1000u64 + i + 1u64
+            let inv: u64 = tick(clock)
+            let res = ch.try_send(v)
+            let ret: u64 = tick(clock)
+            let out: SendOut = match res {
+                .Ok(_) => .Ok,
+                .Err(.Full { item }) => {
+                    assert item == v
+                    .Full
+                },
+                .Err(.Closed { item }) => {
+                    assert item == v
+                    .Closed
+                },
+            }
+            log.push(verify.Call.completed<ChanOp>(client, inv, ret, 0u64, .TrySend { v, out }))
+        } else {
+            let inv: u64 = tick(clock)
+            let res = ch.try_recv()
+            let ret: u64 = tick(clock)
+            let out: RecvOut = match res {
+                .Ok(v) => .Item(v),
+                .Err(.Empty) => .Empty,
+                .Err(.Closed) => .Closed,
+            }
+            log.push(verify.Call.completed<ChanOp>(client, inv, ret, 0u64, .TryRecv(out)))
+        }
+    }
+    log
+}
+
+priv fn check_channel_linear(cap: u64, rounds: u64, iters: u64) needs { std.tasks.Tasks, std.test.Asserts } {
+    let label: str = if cap == 0u64 { "sync_channel_unbounded" } else { "sync_channel_cap${cap}" }
+    let suite: u64 = 0x10u64 + cap
+    for round: u64 in 0u64..rounds {
+        let ch = if cap == 0u64 {
+            std.sync.Channel.unbounded<u64>()
+        } else {
+            std.sync.Channel.new<u64>(cap)
+        }
+        let clock = std.sync.Atomic.new<u64>(1u64)
+        let workers = worker_count()
+        let gate = std.sync.Barrier.new(workers)
+        let calls = flatten_calls(std.tasks.run_workers(workers) { w =>
+            let role: CloseRole = if w == 0u64 || (w == 3u64 && round % 2u64 == 0u64) {
+                .CloseLate
+            } else {
+                .KeepOpen
+            }
+            chan_worker(w.to_u16(), ch, clock, gate, iters, suite, round, role)
+        })
+        std.sync.Channel.release<u64>(move ch)
+        let sp = verify.spec<ChanModel, ChanState, ChanOp>(ChanModel { cap })
+        sp.linearizable(calls, .{ name: label.clone(), max_configs: 250_000u64 })
+    }
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: bounded Channel<u64> (cap 1, 2, 4) under PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_channel_linear(1u64, 6u64, 6u64)
+        check_channel_linear(2u64, 6u64, 6u64)
+        check_channel_linear(4u64, 6u64, 6u64)
+    }
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: unbounded Channel<u64> (cap 0) under PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_channel_linear(0u64, 8u64, 6u64)
+    }
+}
+
+@trials(100)
+@seed(20261223)
+prop "sync property: Channel<u64> matches sequential FIFO model across caps 0, 1, 2, 4" {
+    let caps: Vec<u64> = [0u64, 1u64, 2u64, 4u64]
+    let cap: u64 = caps[Gen.below(4u64)]
+    let ch = if cap == 0u64 {
+        std.sync.Channel.unbounded<u64>()
+    } else {
+        std.sync.Channel.new<u64>(cap)
+    }
+    let st = ChanState { items: [], closed: false }
+    let steps: u64 = Gen.range(8u64, 32u64)
+    let ok: bool = true
+    for step: u64 in 0u64..steps {
+        let op: u64 = Gen.below(10u64)
+        if op < 5u64 {
+            let v: u64 = step + 1u64
+            let (want, ns) = chan_model_send(cap, st, v)
+            let got: SendOut = match ch.try_send(v) {
+                .Ok(_) => .Ok,
+                .Err(.Full { item }) => {
+                    if item != v { ok = false }
+                    .Full
+                },
+                .Err(.Closed { item }) => {
+                    if item != v { ok = false }
+                    .Closed
+                },
+            }
+            if got != want { ok = false }
+            st = ns
+        } else if op < 9u64 {
+            let (want, ns) = chan_model_recv(st)
+            let got: RecvOut = match ch.try_recv() {
+                .Ok(v) => .Item(v),
+                .Err(.Empty) => .Empty,
+                .Err(.Closed) => .Closed,
+            }
+            if got != want { ok = false }
+            st = ns
+        } else {
+            ch.close()
+            st = ChanState { items: st.items, closed: true }
+        }
+        if ch.len() != st.items.len() || ch.is_closed() != st.closed {
+            ok = false
+        }
+        if !ok { break }
+    }
+    std.sync.Channel.release<u64>(move ch)
+    assert ok
+}
+
+// ---------------------------------------------------------------------------
+// 2. Atomic<u64> (load, store, fetch_add, compare_exchange)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum AtomicOp {
+    Load(u64),
+    Store(u64),
+    FetchAdd { delta: u64, prev: u64 },
+    Cas { expected: u64, desired: u64, found: u64, swapped: bool },
+}
+
+@derive(Copy)
+priv struct AtomicModel {}
+
+impl verify.Model<u64, AtomicOp> for AtomicModel {
+    fn init(_m: Self, mut out: Vec<u64>) {
+        out.push(0u64)
+    }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<AtomicOp>) {
+        out.push(.Load(s))
+        out.push(.Store(0u64))
+        out.push(.FetchAdd { delta: 1u64, prev: s })
+    }
+
+    fn step(_m: Self, s: u64, a: AtomicOp) -> Option<u64> {
+        match a {
+            .Load(got) => if got == s { .Some(s) } else { .None },
+            .Store(v) => .Some(v),
+            .FetchAdd { delta, prev } => if prev == s { .Some(s + delta) } else { .None },
+            .Cas { expected, desired, found, swapped } => {
+                if found != s {
+                    .None
+                } else if s == expected {
+                    if swapped { .Some(desired) } else { .None }
+                } else {
+                    if !swapped { .Some(s) } else { .None }
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<AtomicOp> for AtomicModel {
+    fn action_name(_m: Self, a: AtomicOp) -> str {
+        match a {
+            .Load(got) => "load->${got}",
+            .Store(v) => "store(${v})",
+            .FetchAdd { delta, prev } => "fetch_add(${delta})->${prev}",
+            .Cas { expected, desired, found, swapped } => "cas(${expected},${desired})->(${found},${swapped})",
+        }
+    }
+}
+
+priv fn atomic_worker(
+    client: u16,
+    cell: std.sync.Atomic<u64>,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    round: u64,
+) -> Vec<verify.Call<AtomicOp>> {
+    let log = Vec.with_capacity<verify.Call<AtomicOp>>(iters)
+    let rng: std.rand.Rng = worker_rng(0x20u64, round, client)
+    let last_seen: u64 = 0u64
+    let _ = gate.wait()
+    for i: u64 in 0u64..iters {
+        let pick: u64 = rng.below(4u64)
+        if pick == 0u64 {
+            let inv: u64 = tick(clock)
+            let got: u64 = cell.load(.SeqCst)
+            let ret: u64 = tick(clock)
+            last_seen = got
+            log.push(verify.Call.completed<AtomicOp>(client, inv, ret, 0u64, .Load(got)))
+        } else if pick == 1u64 {
+            let v: u64 = (client.to_u64() + 1u64) * 100u64 + i
+            let inv: u64 = tick(clock)
+            cell.store(v, .SeqCst)
+            let ret: u64 = tick(clock)
+            last_seen = v
+            log.push(verify.Call.completed<AtomicOp>(client, inv, ret, 0u64, .Store(v)))
+        } else if pick == 2u64 {
+            let delta: u64 = rng.below(3u64) + 1u64
+            let inv: u64 = tick(clock)
+            let prev: u64 = cell.fetch_add(delta, .SeqCst)
+            let ret: u64 = tick(clock)
+            last_seen = prev + delta
+            log.push(verify.Call.completed<AtomicOp>(client, inv, ret, 0u64, .FetchAdd { delta, prev }))
+        } else {
+            let expected: u64 = last_seen
+            let desired: u64 = (client.to_u64() + 1u64) * 100u64 + i + 50u64
+            let inv: u64 = tick(clock)
+            let (found, swapped) = cell.compare_exchange(expected, desired, .SeqCst, .SeqCst)
+            let ret: u64 = tick(clock)
+            last_seen = if swapped { desired } else { found }
+            log.push(verify.Call.completed<AtomicOp>(client, inv, ret, 0u64, .Cas { expected, desired, found, swapped }))
+        }
+    }
+    log
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: Atomic<u64> (load, store, fetch_add, compare_exchange) under PoolTasks" {
+    for round: u64 in 0u64..8u64 {
+        let cell = std.sync.Atomic.new<u64>(0u64)
+        let clock = std.sync.Atomic.new<u64>(1u64)
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let workers = worker_count()
+            let gate = std.sync.Barrier.new(workers)
+            flatten_calls(std.tasks.run_workers(workers) { w =>
+                atomic_worker(w.to_u16(), cell, clock, gate, 8u64, round)
+            })
+        }
+        let sp = verify.spec<AtomicModel, u64, AtomicOp>(AtomicModel {})
+        sp.linearizable(calls, .{ name: "sync_atomic_u64", max_configs: 250_000u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Mutex<u64> (with RMW, failing body write-back + unlock, try_with)
+// ---------------------------------------------------------------------------
+
+/// Observations captured inside one held `Mutex` critical section, shared as
+/// both the normal return value and the `fails` payload of failing bodies.
+@derive(Copy)
+priv struct MutexSection {
+    priv body_start: u64,
+    priv seen: u64,
+    priv body_end: u64,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct MutexState {
+    priv val: u64,
+    priv held: Option<u16>,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum MutexOp {
+    Acquire { client: u16, seen: u64 },
+    Release { client: u16, delta: u64 },
+    TryBusy,
+}
+
+/// Lock-occupancy model for `Mutex<u64>`. `Mutex.with` writes back the lent
+/// value and releases the lock on both normal return and `fail` (it does not
+/// roll back caller mutations on `fail`). Each successful critical section is
+/// split into `Acquire` over `[inv, body_start]` and `Release` over
+/// `[body_end, ret]`, so the model directly rejects overlapping holders and
+/// requires an active holder for every `TryBusy`.
+@derive(Copy)
+priv struct MutexModel {}
+
+impl verify.Model<MutexState, MutexOp> for MutexModel {
+    fn init(_m: Self, mut out: Vec<MutexState>) {
+        out.push(MutexState { val: 0u64, held: .None })
+    }
+
+    fn actions(_m: Self, s: MutexState, mut out: Vec<MutexOp>) {
+        match s.held {
+            .None => out.push(.Acquire { client: 0u16, seen: s.val }),
+            .Some(client) => {
+                out.push(.Release { client, delta: 1u64 })
+                out.push(.TryBusy)
+            },
+        }
+    }
+
+    fn step(_m: Self, s: MutexState, a: MutexOp) -> Option<MutexState> {
+        match a {
+            .Acquire { client, seen } => {
+                if (s.held is .None) && s.val == seen {
+                    .Some(MutexState { val: s.val, held: .Some(client) })
+                } else {
+                    .None
+                }
+            },
+            .Release { client, delta } => {
+                if s.held == .Some(client) {
+                    .Some(MutexState { val: s.val + delta, held: .None })
+                } else {
+                    .None
+                }
+            },
+            .TryBusy => {
+                if s.held is .Some(_) { .Some(s) } else { .None }
+            },
+        }
+    }
+}
+
+impl verify.Named<MutexOp> for MutexModel {
+    fn action_name(_m: Self, a: MutexOp) -> str {
+        match a {
+            .Acquire { client, seen } => "acquire(c${client})->${seen}",
+            .Release { client, delta } => "release(c${client},+${delta})",
+            .TryBusy => "try_with->busy",
+        }
+    }
+}
+
+priv fn mutex_fail_after_add(
+    m: std.sync.Mutex<u64>,
+    clock: std.sync.Atomic<u64>,
+    delta: u64,
+) -> u64 fails { MutexSection } {
+    m.with { mut v =>
+        let body_start: u64 = tick(clock)
+        let seen: u64 = v
+        v = v + delta
+        let body_end: u64 = tick(clock)
+        fail MutexSection { body_start, seen, body_end }
+    }
+}
+
+priv fn mutex_fail_revert(
+    m: std.sync.Mutex<u64>,
+    clock: std.sync.Atomic<u64>,
+) -> u64 fails { MutexSection } {
+    m.with { mut v =>
+        let body_start: u64 = tick(clock)
+        let seen: u64 = v
+        v = v + 99u64
+        v = seen
+        let body_end: u64 = tick(clock)
+        fail MutexSection { body_start, seen, body_end }
+    }
+}
+
+priv fn push_mutex_section(
+    mut log: Vec<verify.Call<MutexOp>>,
+    client: u16,
+    inv: u64,
+    section: MutexSection,
+    ret: u64,
+    delta: u64,
+) {
+    log.push(verify.Call.completed<MutexOp>(client, inv, section.body_start, 0u64, .Acquire { client, seen: section.seen }))
+    log.push(verify.Call.completed<MutexOp>(client, section.body_end, ret, 0u64, .Release { client, delta }))
+}
+
+priv fn mutex_worker(
+    client: u16,
+    m: std.sync.Mutex<u64>,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    round: u64,
+) -> Vec<verify.Call<MutexOp>> {
+    let log = Vec.with_capacity<verify.Call<MutexOp>>(iters * 2u64)
+    let rng: std.rand.Rng = worker_rng(0x30u64, round, client)
+    let _ = gate.wait()
+    for _i: u64 in 0u64..iters {
+        let pick: u64 = rng.below(4u64)
+        let delta: u64 = rng.below(3u64) + 1u64
+        if pick == 0u64 {
+            let inv: u64 = tick(clock)
+            let section = m.with { mut v =>
+                let body_start: u64 = tick(clock)
+                let seen: u64 = v
+                v = v + delta
+                let body_end: u64 = tick(clock)
+                MutexSection { body_start, seen, body_end }
+            }
+            let ret: u64 = tick(clock)
+            push_mutex_section(mut log, client, inv, section, ret, delta)
+        } else if pick == 1u64 {
+            let inv: u64 = tick(clock)
+            let section: MutexSection = match (try mutex_fail_after_add(m, clock, delta)) {
+                .Err(s) => s,
+                .Ok(_) => {
+                    assert false
+                    MutexSection { body_start: 0u64, seen: 0u64, body_end: 0u64 }
+                },
+            }
+            let ret: u64 = tick(clock)
+            push_mutex_section(mut log, client, inv, section, ret, delta)
+        } else if pick == 2u64 {
+            let inv: u64 = tick(clock)
+            let section: MutexSection = match (try mutex_fail_revert(m, clock)) {
+                .Err(s) => s,
+                .Ok(_) => {
+                    assert false
+                    MutexSection { body_start: 0u64, seen: 0u64, body_end: 0u64 }
+                },
+            }
+            let ret: u64 = tick(clock)
+            push_mutex_section(mut log, client, inv, section, ret, 0u64)
+        } else {
+            let inv: u64 = tick(clock)
+            let got: Option<MutexSection> = m.try_with { mut v =>
+                let body_start: u64 = tick(clock)
+                let seen: u64 = v
+                v = v + delta
+                let body_end: u64 = tick(clock)
+                MutexSection { body_start, seen, body_end }
+            }
+            let ret: u64 = tick(clock)
+            match got {
+                .Some(section) => {
+                    push_mutex_section(mut log, client, inv, section, ret, delta)
+                },
+                .None => {
+                    log.push(verify.Call.completed<MutexOp>(client, inv, ret, 0u64, .TryBusy))
+                },
+            }
+        }
+    }
+    log
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: Mutex<u64> (with, failing body write-back/unlock, try_with) under PoolTasks" {
+    for round: u64 in 0u64..8u64 {
+        let m = std.sync.Mutex.new<u64>(0u64)
+        let clock = std.sync.Atomic.new<u64>(1u64)
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let workers = worker_count()
+            let gate = std.sync.Barrier.new(workers)
+            flatten_calls(std.tasks.run_workers(workers) { w =>
+                mutex_worker(w.to_u16(), m, clock, gate, 6u64, round)
+            })
+        }
+        assert !m.is_locked() && !m.is_poisoned()
+        let final_val: u64 = std.sync.Mutex.into_inner<u64>(move m)
+        let expected_sum: u64 = 0u64
+        for c in calls {
+            match c.op {
+                .Release { delta, .. } => { expected_sum = expected_sum + delta },
+                _ => {},
+            }
+        }
+        assert final_val == expected_sum
+        let sp = verify.spec<MutexModel, MutexState, MutexOp>(MutexModel {})
+        sp.linearizable(calls, .{ name: "sync_mutex_u64", max_configs: 250_000u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Semaphore (try_acquire, release, available_permits, bounded permits)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum SemOp {
+    TryAcquire { n: u64, ok: bool },
+    Release(u64),
+    Available(u64),
+}
+
+@derive(Copy)
+priv struct SemModel {
+    priv init_permits: u64,
+    priv max_permits: u64,
+}
+
+impl verify.Model<u64, SemOp> for SemModel {
+    fn init(m: Self, mut out: Vec<u64>) {
+        out.push(m.init_permits)
+    }
+
+    fn actions(m: Self, s: u64, mut out: Vec<SemOp>) {
+        out.push(.Available(s))
+        for n: u64 in 0u64..3u64 {
+            out.push(.TryAcquire { n, ok: s >= n })
+        }
+        for n: u64 in 0u64..3u64 {
+            if s + n <= m.max_permits {
+                out.push(.Release(n))
+            }
+        }
+    }
+
+    fn step(m: Self, s: u64, a: SemOp) -> Option<u64> {
+        match a {
+            .TryAcquire { n, ok } => {
+                if ok {
+                    if s >= n { .Some(s - n) } else { .None }
+                } else {
+                    if s < n { .Some(s) } else { .None }
+                }
+            },
+            .Release(n) => {
+                if s + n <= m.max_permits { .Some(s + n) } else { .None }
+            },
+            .Available(got) => if got == s { .Some(s) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<SemOp> for SemModel {
+    fn action_name(_m: Self, a: SemOp) -> str {
+        match a {
+            .TryAcquire { n, ok } => "try_acquire(${n})->${ok}",
+            .Release(n) => "release(${n})",
+            .Available(got) => "available->${got}",
+        }
+    }
+}
+
+priv struct SemSut {
+    priv init_permits: u64,
+    priv sem: std.sync.Semaphore,
+}
+
+impl verify.Sut<u64, SemOp> for SemSut {
+    fn reset(mut sut: Self) {
+        sut.sem = std.sync.Semaphore.new(sut.init_permits)
+    }
+
+    fn apply(mut sut: Self, a: SemOp) fails { verify.Refused } {
+        match a {
+            .TryAcquire { n, ok } => {
+                if sut.sem.try_acquire(n) != ok {
+                    fail verify.Refused {}
+                }
+            },
+            .Release(n) => {
+                sut.sem.release(n)
+            },
+            .Available(got) => {
+                if sut.sem.available_permits() != got {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> u64 {
+        sut.sem.available_permits()
+    }
+}
+
+test "sync conformance: Semaphore matches exhaustive bounded-permit model" {
+    let m = SemModel { init_permits: 2u64, max_permits: 3u64 }
+    let sp = verify.spec<SemModel, u64, SemOp>(m)
+    let space = sp.explore(.{ name: "sync_sem_explore", deadlock: false })
+    let sut = SemSut { init_permits: 2u64, sem: std.sync.Semaphore.new(2u64) }
+    sp.conform(space, mut sut, .{ name: "sync_sem_conform" })
+}
+
+priv fn sem_worker(
+    client: u16,
+    sem: std.sync.Semaphore,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    suite: u64,
+    round: u64,
+) -> Vec<verify.Call<SemOp>> {
+    let log = Vec.with_capacity<verify.Call<SemOp>>(iters + 1u64)
+    let rng: std.rand.Rng = worker_rng(suite, round, client)
+    let held: u64 = 0u64
+    let _ = gate.wait()
+    for _i: u64 in 0u64..iters {
+        let pick: u64 = rng.below(5u64)
+        if pick < 2u64 {
+            let n: u64 = rng.below(2u64) + 1u64
+            let inv: u64 = tick(clock)
+            let ok: bool = sem.try_acquire(n)
+            let ret: u64 = tick(clock)
+            if ok { held = held + n }
+            log.push(verify.Call.completed<SemOp>(client, inv, ret, 0u64, .TryAcquire { n, ok }))
+        } else if pick < 4u64 && held > 0u64 {
+            let n: u64 = if held >= 2u64 && rng.below(2u64) == 0u64 { 2u64 } else { 1u64 }
+            let inv: u64 = tick(clock)
+            sem.release(n)
+            let ret: u64 = tick(clock)
+            held = held - n
+            log.push(verify.Call.completed<SemOp>(client, inv, ret, 0u64, .Release(n)))
+        } else {
+            let inv: u64 = tick(clock)
+            let got: u64 = sem.available_permits()
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<SemOp>(client, inv, ret, 0u64, .Available(got)))
+        }
+    }
+    if held > 0u64 {
+        let inv: u64 = tick(clock)
+        sem.release(held)
+        let ret: u64 = tick(clock)
+        log.push(verify.Call.completed<SemOp>(client, inv, ret, 0u64, .Release(held)))
+    }
+    log
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: Semaphore (weighted try_acquire, release, available_permits) under PoolTasks" {
+    for cap in [2u64, 3u64] {
+        for round: u64 in 0u64..5u64 {
+            let sem = std.sync.Semaphore.new(cap)
+            let clock = std.sync.Atomic.new<u64>(1u64)
+            let suite: u64 = 0x40u64 + cap
+            let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                let workers = worker_count()
+                let gate = std.sync.Barrier.new(workers)
+                flatten_calls(std.tasks.run_workers(workers) { w =>
+                    sem_worker(w.to_u16(), sem, clock, gate, 7u64, suite, round)
+                })
+            }
+            assert sem.available_permits() == cap
+            let sp = verify.spec<SemModel, u64, SemOp>(SemModel { init_permits: cap, max_permits: cap })
+            sp.linearizable(calls, .{ name: "sync_semaphore", max_configs: 250_000u64 })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Latch (count_down, count_down_by, count, try_wait, wait_timeout(0))
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum LatchOp {
+    CountDown,
+    CountDownBy(u64),
+    Count(u64),
+    TryWait(bool),
+    WaitTimeoutZero(bool),
+}
+
+@derive(Copy)
+priv struct LatchModel {
+    priv init_count: u64,
+}
+
+impl verify.Model<u64, LatchOp> for LatchModel {
+    fn init(m: Self, mut out: Vec<u64>) {
+        out.push(m.init_count)
+    }
+
+    fn actions(_m: Self, s: u64, mut out: Vec<LatchOp>) {
+        out.push(.CountDown)
+        out.push(.CountDownBy(0u64))
+        out.push(.CountDownBy(2u64))
+        out.push(.CountDownBy(5u64))
+        out.push(.Count(s))
+        out.push(.TryWait(s == 0u64))
+        out.push(.WaitTimeoutZero(s == 0u64))
+    }
+
+    fn step(_m: Self, s: u64, a: LatchOp) -> Option<u64> {
+        match a {
+            .CountDown => .Some(std.u64.saturating_sub(s, 1u64)),
+            .CountDownBy(n) => .Some(std.u64.saturating_sub(s, n)),
+            .Count(got) => if got == s { .Some(s) } else { .None },
+            .TryWait(ok) => if ok == (s == 0u64) { .Some(s) } else { .None },
+            .WaitTimeoutZero(ok) => if ok == (s == 0u64) { .Some(s) } else { .None },
+        }
+    }
+}
+
+impl verify.Named<LatchOp> for LatchModel {
+    fn action_name(_m: Self, a: LatchOp) -> str {
+        match a {
+            .CountDown => "count_down",
+            .CountDownBy(n) => "count_down_by(${n})",
+            .Count(got) => "count->${got}",
+            .TryWait(ok) => "try_wait->${ok}",
+            .WaitTimeoutZero(ok) => "wait_timeout(0)->${ok}",
+        }
+    }
+}
+
+priv struct LatchSut {
+    priv init_count: u64,
+    priv latch: std.sync.Latch,
+}
+
+impl verify.Sut<u64, LatchOp> for LatchSut {
+    fn reset(mut sut: Self) {
+        sut.latch = std.sync.Latch.new(sut.init_count)
+    }
+
+    fn apply(mut sut: Self, a: LatchOp) fails { verify.Refused } {
+        match a {
+            .CountDown => sut.latch.count_down(),
+            .CountDownBy(n) => sut.latch.count_down_by(n),
+            .Count(got) => {
+                if sut.latch.count() != got { fail verify.Refused {} }
+            },
+            .TryWait(ok) => {
+                if sut.latch.try_wait() != ok { fail verify.Refused {} }
+            },
+            .WaitTimeoutZero(ok) => {
+                if sut.latch.wait_timeout(std.time.millis(0)) != ok { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> u64 {
+        sut.latch.count()
+    }
+}
+
+test "sync conformance: Latch matches exhaustive saturating-countdown model" {
+    let m = LatchModel { init_count: 3u64 }
+    let sp = verify.spec<LatchModel, u64, LatchOp>(m)
+    let space = sp.explore(.{ name: "sync_latch_explore", deadlock: false })
+    let sut = LatchSut { init_count: 3u64, latch: std.sync.Latch.new(3u64) }
+    sp.conform(space, mut sut, .{ name: "sync_latch_conform" })
+}
+
+priv fn latch_worker(
+    client: u16,
+    latch: std.sync.Latch,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    round: u64,
+) -> Vec<verify.Call<LatchOp>> {
+    let log = Vec.with_capacity<verify.Call<LatchOp>>(iters)
+    let rng: std.rand.Rng = worker_rng(0x50u64, round, client)
+    let _ = gate.wait()
+    for _i: u64 in 0u64..iters {
+        let pick: u64 = rng.below(5u64)
+        if pick == 0u64 {
+            let inv: u64 = tick(clock)
+            latch.count_down()
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<LatchOp>(client, inv, ret, 0u64, .CountDown))
+        } else if pick == 1u64 {
+            let n: u64 = rng.below(3u64)
+            let inv: u64 = tick(clock)
+            latch.count_down_by(n)
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<LatchOp>(client, inv, ret, 0u64, .CountDownBy(n)))
+        } else if pick == 2u64 {
+            let inv: u64 = tick(clock)
+            let got: u64 = latch.count()
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<LatchOp>(client, inv, ret, 0u64, .Count(got)))
+        } else if pick == 3u64 {
+            let inv: u64 = tick(clock)
+            let ok: bool = latch.try_wait()
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<LatchOp>(client, inv, ret, 0u64, .TryWait(ok)))
+        } else {
+            let inv: u64 = tick(clock)
+            let ok: bool = latch.wait_timeout(std.time.millis(0))
+            let ret: u64 = tick(clock)
+            log.push(verify.Call.completed<LatchOp>(client, inv, ret, 0u64, .WaitTimeoutZero(ok)))
+        }
+    }
+    log
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: Latch (count_down, count_down_by, count, try_wait, wait_timeout(0)) under PoolTasks" {
+    for round: u64 in 0u64..8u64 {
+        let init_count: u64 = if round % 2u64 == 0u64 { 4u64 } else { 7u64 }
+        let latch = std.sync.Latch.new(init_count)
+        let clock = std.sync.Atomic.new<u64>(1u64)
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let workers = worker_count()
+            let gate = std.sync.Barrier.new(workers)
+            flatten_calls(std.tasks.run_workers(workers) { w =>
+                latch_worker(w.to_u16(), latch, clock, gate, 7u64, round)
+            })
+        }
+        let sp = verify.spec<LatchModel, u64, LatchOp>(LatchModel { init_count })
+        sp.linearizable(calls, .{ name: "sync_latch", max_configs: 250_000u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. SingleFlight<u64, u64, u64> (per-key coalescing, no overlap, no stale reuse)
+// ---------------------------------------------------------------------------
+
+/// Per-key state: `active == 0` when idle, else the currently executing run id;
+/// `last_id` is the highest globally unique run id started on this key so far.
+@derive(Eq, Ord, Hash, Copy)
+priv struct FlightState {
+    priv active: u64,
+    priv last_id: u64,
+}
+
+/// Leader calls emit `Start` over `[inv, work_start]` (claiming the key) and
+/// `Finish` over `[work_end, ret]` (retiring the key and publishing its
+/// outcome). Followers emit `Join` over `[inv, ret]`, which must linearize while
+/// that exact run is active. An already-joined follower may return arbitrarily
+/// late. Together with `joins_respect_flight_bounds`, this rejects overlapping
+/// leaders for the same key, cross-key results, followers returning before the
+/// leader's work ends, and fresh invocations starting after observable
+/// retirement (the earliest of the leader's return, any matching follower's
+/// return, or the next same-key leader's `work_start`).
+@derive(Eq, Ord, Hash, Copy)
+priv enum FlightOp {
+    Start(u64),
+    Join(Result<u64, u64>),
+    Finish(Result<u64, u64>),
+}
+
+@derive(Copy)
+priv struct FlightModel {}
+
+/// Single owner for the every-third-run failure rule used by both leaders and
+/// `FlightModel`.
+priv fn flight_result(id: u64) -> Result<u64, u64> {
+    if id % 3u64 == 0u64 { .Err(id) } else { .Ok(id) }
+}
+
+/// Checks the two follower interval edges that a single-step `Join` over
+/// `[inv, ret]` cannot express alone:
+/// 1. Each `Join` matches a same-key `Finish` with the same outcome and returns
+///    strictly after the leader's `work_end` (`finish.invoke_t`).
+/// 2. Because `SingleFlight` unlists a flight before publishing its outcome and
+///    waking waiters, any matching leader or follower return proves retirement;
+///    each `Join` must therefore be invoked strictly before every other
+///    matching `Finish` or `Join` returns.
+priv fn joins_respect_flight_bounds(calls: Vec<verify.Call<FlightOp>>) -> bool {
+    for i: u64 in 0u64..calls.len() {
+        let ci = calls[i]
+        match ci.op {
+            .Join(out) => {
+                let join_ret: u64 = match ci.return_t {
+                    .Some(rt) => rt,
+                    .None => { return false },
+                }
+                let matched_finish: bool = false
+                for j: u64 in 0u64..calls.len() {
+                    let cj = calls[j]
+                    if cj.key != ci.key { continue }
+                    let is_finish: bool = cj.op == .Finish(out)
+                    if is_finish && join_ret > cj.invoke_t {
+                        matched_finish = true
+                    }
+                    if j != i && (is_finish || cj.op == .Join(out)) {
+                        if cj.return_t is .Some(other_ret) && ci.invoke_t >= other_ret {
+                            return false
+                        }
+                    }
+                }
+                if !matched_finish {
+                    return false
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+impl verify.Model<FlightState, FlightOp> for FlightModel {
+    fn init(_m: Self, mut out: Vec<FlightState>) {
+        out.push(FlightState { active: 0u64, last_id: 0u64 })
+    }
+
+    fn actions(_m: Self, s: FlightState, mut out: Vec<FlightOp>) {
+        if s.active == 0u64 {
+            out.push(.Start(s.last_id + 1u64))
+        } else {
+            let out_res = flight_result(s.active)
+            out.push(.Join(out_res))
+            out.push(.Finish(out_res))
+        }
+    }
+
+    fn step(_m: Self, s: FlightState, a: FlightOp) -> Option<FlightState> {
+        match a {
+            .Start(id) => {
+                if s.active == 0u64 && id > s.last_id {
+                    .Some(FlightState { active: id, last_id: id })
+                } else {
+                    .None
+                }
+            },
+            .Join(got) => {
+                if s.active != 0u64 && got == flight_result(s.active) {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+            .Finish(got) => {
+                if s.active != 0u64 && got == flight_result(s.active) {
+                    .Some(FlightState { active: 0u64, last_id: s.last_id })
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<FlightOp> for FlightModel {
+    fn action_name(_m: Self, a: FlightOp) -> str {
+        match a {
+            .Start(id) => "start(${id})",
+            .Join(out) => match out {
+                .Ok(id) => "join->ok(${id})",
+                .Err(id) => "join->err(${id})",
+            },
+            .Finish(out) => match out {
+                .Ok(id) => "finish->ok(${id})",
+                .Err(id) => "finish->err(${id})",
+            },
+        }
+    }
+}
+
+priv fn flight_worker(
+    client: u16,
+    sf: std.sync.SingleFlight<u64, u64, u64>,
+    next_id: std.sync.Atomic<u64>,
+    clock: std.sync.Atomic<u64>,
+    gate: std.sync.Barrier,
+    iters: u64,
+    round: u64,
+) -> Vec<verify.Call<FlightOp>> {
+    let log = Vec.with_capacity<verify.Call<FlightOp>>(iters * 2u64)
+    let rng: std.rand.Rng = worker_rng(0x60u64, round, client)
+    let _ = gate.wait()
+    for _i: u64 in 0u64..iters {
+        let key: u64 = rng.below(2u64)
+        let led: bool = false
+        let led_id: u64 = 0u64
+        let work_start: u64 = 0u64
+        let work_end: u64 = 0u64
+        let inv: u64 = tick(clock)
+        let res: Result<u64, u64> = try {
+            sf.run_cloned(key) {
+                work_start = tick(clock)
+                let id: u64 = next_id.fetch_add(1u64, .SeqCst)
+                // Brief bounded spin so sibling workers have a window to coalesce.
+                for _w: u64 in 0u64..256u64 {
+                    let _ = clock.load(.Acquire)
+                }
+                led = true
+                led_id = id
+                work_end = tick(clock)
+                flight_result(id)
+            }?
+        } catch {
+            std.tasks.Cancelled {} => {
+                assert false
+                .Err(0u64)
+            },
+        }
+        let ret: u64 = tick(clock)
+        if led {
+            log.push(verify.Call.completed<FlightOp>(client, inv, work_start, key, .Start(led_id)))
+            log.push(verify.Call.completed<FlightOp>(client, work_end, ret, key, .Finish(res)))
+        } else {
+            log.push(verify.Call.completed<FlightOp>(client, inv, ret, key, .Join(res)))
+        }
+    }
+    log
+}
+
+@timeout(ms: 10000)
+test "sync linearizability: SingleFlight<u64, u64, u64> multi-key coalescing under PoolTasks" {
+    for round: u64 in 0u64..6u64 {
+        let sf = std.sync.SingleFlight.new<u64, u64, u64>()
+        let next_id = std.sync.Atomic.new<u64>(1u64)
+        let clock = std.sync.Atomic.new<u64>(1u64)
+        let calls = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let workers = worker_count()
+            let gate = std.sync.Barrier.new(workers)
+            flatten_calls(std.tasks.run_workers(workers) { w =>
+                flight_worker(w.to_u16(), sf, next_id, clock, gate, 5u64, round)
+            })
+        }
+        assert sf.in_flight() == 0u64
+        sf.release()
+        assert joins_respect_flight_bounds(calls)
+        let sp = verify.spec<FlightModel, FlightState, FlightOp>(FlightModel {})
+        sp.linearizable(calls, .{ name: "sync_singleflight", max_configs: 250_000u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Negative controls (`verify.breaks`): prove every model catches real bugs
+// ---------------------------------------------------------------------------
+
+/// Records a real history against a buggy LIFO stack masquerading as a FIFO
+/// `Channel<u64>` using the same `tick` clock helper.
+priv fn record_buggy_lifo_history() -> Vec<verify.Call<ChanOp>> {
+    let stack: Vec<u64> = []
+    let clock = std.sync.Atomic.new<u64>(1u64)
+    let log: Vec<verify.Call<ChanOp>> = []
+    for v in [1u64, 2u64] {
+        let inv: u64 = tick(clock)
+        stack.push(v)
+        let ret: u64 = tick(clock)
+        log.push(verify.Call.completed<ChanOp>(0u16, inv, ret, 0u64, .TrySend { v, out: .Ok }))
+    }
+    let inv: u64 = tick(clock)
+    let out: RecvOut = match (try stack.pop()) {
+        .Ok(v) => .Item(v),
+        .Err(_) => .Empty,
+    }
+    let ret: u64 = tick(clock)
+    log.push(verify.Call.completed<ChanOp>(1u16, inv, ret, 0u64, .TryRecv(out)))
+    log
+}
+
+/// Records a real history against a buggy counter that returns a cached stale
+/// value instead of the latest stored value.
+priv fn record_buggy_stale_atomic_history() -> Vec<verify.Call<AtomicOp>> {
+    let cell = std.sync.Atomic.new<u64>(0u64)
+    let cached: u64 = cell.load(.SeqCst)
+    let clock = std.sync.Atomic.new<u64>(1u64)
+    let log: Vec<verify.Call<AtomicOp>> = []
+
+    let inv0: u64 = tick(clock)
+    cell.store(7u64, .SeqCst)
+    let ret0: u64 = tick(clock)
+    log.push(verify.Call.completed<AtomicOp>(0u16, inv0, ret0, 0u64, .Store(7u64)))
+
+    // Bug: returns `cached` (0) instead of reading `cell` after store returned.
+    let inv1: u64 = tick(clock)
+    let got: u64 = cached
+    let ret1: u64 = tick(clock)
+    log.push(verify.Call.completed<AtomicOp>(1u16, inv1, ret1, 0u64, .Load(got)))
+    log
+}
+
+test "sync negative controls: verify.breaks catches broken histories on every model" {
+    let checks: Vec<verify.BreakVerdict> = []
+
+    let lifo_proof = verify.spec<ChanModel, ChanState, ChanOp>(ChanModel { cap: 4u64 })
+        .try_linearizable(record_buggy_lifo_history(), .{ name: "mutant_chan_lifo" })
+    checks.push(verify.breaks("chan_lifo", lifo_proof, .{ kind: .Some(.Linearizability) }))
+
+    let drop_calls: Vec<verify.Call<ChanOp>> = [
+        verify.Call.completed<ChanOp>(0u16, 1u64, 2u64, 0u64, .TrySend { v: 10u64, out: .Ok }),
+        verify.Call.completed<ChanOp>(0u16, 3u64, 4u64, 0u64, .Close),
+        verify.Call.completed<ChanOp>(1u16, 5u64, 6u64, 0u64, .TryRecv(.Closed)),
+    ]
+    let drop_proof = verify.spec<ChanModel, ChanState, ChanOp>(ChanModel { cap: 2u64 })
+        .try_linearizable(drop_calls, .{ name: "mutant_chan_drop_on_close" })
+    checks.push(verify.breaks("chan_drop_on_close", drop_proof, .{ kind: .Some(.Linearizability) }))
+
+    let stale_proof = verify.spec<AtomicModel, u64, AtomicOp>(AtomicModel {})
+        .try_linearizable(record_buggy_stale_atomic_history(), .{ name: "mutant_atomic_stale" })
+    checks.push(verify.breaks("atomic_stale_read", stale_proof, .{ kind: .Some(.Linearizability) }))
+
+    let lost_calls: Vec<verify.Call<AtomicOp>> = [
+        verify.Call.completed<AtomicOp>(0u16, 1u64, 4u64, 0u64, .FetchAdd { delta: 1u64, prev: 0u64 }),
+        verify.Call.completed<AtomicOp>(1u16, 2u64, 3u64, 0u64, .FetchAdd { delta: 1u64, prev: 0u64 }),
+    ]
+    let lost_proof = verify.spec<AtomicModel, u64, AtomicOp>(AtomicModel {})
+        .try_linearizable(lost_calls, .{ name: "mutant_atomic_lost_update" })
+    checks.push(verify.breaks("atomic_lost_update", lost_proof, .{ kind: .Some(.Linearizability) }))
+
+    let mtx_calls: Vec<verify.Call<MutexOp>> = [
+        verify.Call.completed<MutexOp>(0u16, 1u64, 2u64, 0u64, .Acquire { client: 0u16, seen: 0u64 }),
+        verify.Call.completed<MutexOp>(0u16, 3u64, 4u64, 0u64, .Release { client: 0u16, delta: 3u64 }),
+        verify.Call.completed<MutexOp>(1u16, 5u64, 6u64, 0u64, .Acquire { client: 1u16, seen: 0u64 }),
+        verify.Call.completed<MutexOp>(1u16, 7u64, 8u64, 0u64, .Release { client: 1u16, delta: 1u64 }),
+    ]
+    let mtx_proof = verify.spec<MutexModel, MutexState, MutexOp>(MutexModel {})
+        .try_linearizable(mtx_calls, .{ name: "mutant_mutex_lost_writeback" })
+    checks.push(verify.breaks("mutex_lost_writeback", mtx_proof, .{ kind: .Some(.Linearizability) }))
+
+    let mtx_busy: Vec<verify.Call<MutexOp>> = [
+        verify.Call.completed<MutexOp>(0u16, 1u64, 4u64, 0u64, .TryBusy),
+        verify.Call.completed<MutexOp>(1u16, 2u64, 3u64, 0u64, .TryBusy),
+    ]
+    let mtx_busy_proof = verify.spec<MutexModel, MutexState, MutexOp>(MutexModel {})
+        .try_linearizable(mtx_busy, .{ name: "mutant_mutex_spurious_busy" })
+    checks.push(verify.breaks("mutex_spurious_busy", mtx_busy_proof, .{ kind: .Some(.Linearizability) }))
+
+    let mtx_overlap: Vec<verify.Call<MutexOp>> = [
+        verify.Call.completed<MutexOp>(0u16, 1u64, 2u64, 0u64, .Acquire { client: 0u16, seen: 0u64 }),
+        verify.Call.completed<MutexOp>(1u16, 3u64, 4u64, 0u64, .Acquire { client: 1u16, seen: 0u64 }),
+        verify.Call.completed<MutexOp>(0u16, 5u64, 6u64, 0u64, .Release { client: 0u16, delta: 1u64 }),
+        verify.Call.completed<MutexOp>(1u16, 7u64, 8u64, 0u64, .Release { client: 1u16, delta: 1u64 }),
+    ]
+    let mtx_overlap_proof = verify.spec<MutexModel, MutexState, MutexOp>(MutexModel {})
+        .try_linearizable(mtx_overlap, .{ name: "mutant_mutex_overlapping_holders" })
+    checks.push(verify.breaks("mutex_overlapping_holders", mtx_overlap_proof, .{ kind: .Some(.Linearizability) }))
+
+    let sem_calls: Vec<verify.Call<SemOp>> = [
+        verify.Call.completed<SemOp>(0u16, 1u64, 4u64, 0u64, .TryAcquire { n: 1u64, ok: true }),
+        verify.Call.completed<SemOp>(1u16, 2u64, 3u64, 0u64, .TryAcquire { n: 1u64, ok: true }),
+    ]
+    let sem_proof = verify.spec<SemModel, u64, SemOp>(SemModel { init_permits: 1u64, max_permits: 1u64 })
+        .try_linearizable(sem_calls, .{ name: "mutant_sem_overissue" })
+    checks.push(verify.breaks("sem_overissue", sem_proof, .{ kind: .Some(.Linearizability) }))
+
+    let latch_calls: Vec<verify.Call<LatchOp>> = [
+        verify.Call.completed<LatchOp>(0u16, 1u64, 2u64, 0u64, .CountDown),
+        verify.Call.completed<LatchOp>(1u16, 3u64, 4u64, 0u64, .TryWait(true)),
+        verify.Call.completed<LatchOp>(2u16, 5u64, 6u64, 0u64, .WaitTimeoutZero(false)),
+    ]
+    let latch_proof = verify.spec<LatchModel, u64, LatchOp>(LatchModel { init_count: 1u64 })
+        .try_linearizable(latch_calls, .{ name: "mutant_latch_regress" })
+    checks.push(verify.breaks("latch_regress", latch_proof, .{ kind: .Some(.Linearizability) }))
+
+    let sf_stale: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(0u16, 3u64, 4u64, 0u64, .Finish(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(1u16, 5u64, 6u64, 0u64, .Join(.Ok(1u64))),
+    ]
+    let sf_stale_proof = verify.spec<FlightModel, FlightState, FlightOp>(FlightModel {})
+        .try_linearizable(sf_stale, .{ name: "mutant_flight_stale" })
+    checks.push(verify.breaks("flight_stale_join", sf_stale_proof, .{ kind: .Some(.Linearizability) }))
+
+    let sf_overlap: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(1u16, 3u64, 4u64, 0u64, .Start(2u64)),
+        verify.Call.completed<FlightOp>(0u16, 5u64, 6u64, 0u64, .Finish(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(1u16, 7u64, 8u64, 0u64, .Finish(.Ok(2u64))),
+    ]
+    let sf_overlap_proof = verify.spec<FlightModel, FlightState, FlightOp>(FlightModel {})
+        .try_linearizable(sf_overlap, .{ name: "mutant_flight_overlap" })
+    checks.push(verify.breaks("flight_overlapping_leaders", sf_overlap_proof, .{ kind: .Some(.Linearizability) }))
+
+    let sf_cross_key: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(1u16, 3u64, 4u64, 1u64, .Start(2u64)),
+        verify.Call.completed<FlightOp>(2u16, 5u64, 11u64, 1u64, .Join(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(0u16, 7u64, 8u64, 0u64, .Finish(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(1u16, 9u64, 10u64, 1u64, .Finish(.Ok(2u64))),
+    ]
+    let sf_cross_key_proof = verify.spec<FlightModel, FlightState, FlightOp>(FlightModel {})
+        .try_linearizable(sf_cross_key, .{ name: "mutant_flight_cross_key" })
+    checks.push(verify.breaks("flight_cross_key", sf_cross_key_proof, .{ kind: .Some(.Linearizability) }))
+
+    // `Join` is observed only at `[inv, ret]`, so `joins_respect_flight_bounds`
+    // rejects both returning before `work_end` and joining after an earlier
+    // follower already returned (proving retirement before the leader exits),
+    // while still allowing an overlapping follower to return arbitrarily late.
+    let sf_early: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(1u16, 3u64, 4u64, 0u64, .Join(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(0u16, 5u64, 6u64, 0u64, .Finish(.Ok(1u64))),
+    ]
+    assert !joins_respect_flight_bounds(sf_early)
+
+    let sf_stale_after_follower: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(1u16, 3u64, 5u64, 0u64, .Join(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(0u16, 4u64, 10u64, 0u64, .Finish(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(2u16, 6u64, 7u64, 0u64, .Join(.Ok(1u64))),
+    ]
+    assert !joins_respect_flight_bounds(sf_stale_after_follower)
+
+    let sf_late_follower: Vec<verify.Call<FlightOp>> = [
+        verify.Call.completed<FlightOp>(0u16, 1u64, 2u64, 0u64, .Start(1u64)),
+        verify.Call.completed<FlightOp>(1u16, 3u64, 6u64, 0u64, .Join(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(0u16, 4u64, 10u64, 0u64, .Finish(.Ok(1u64))),
+        verify.Call.completed<FlightOp>(2u16, 5u64, 20u64, 0u64, .Join(.Ok(1u64))),
+    ]
+    assert joins_respect_flight_bounds(sf_late_follower)
+    verify.spec<FlightModel, FlightState, FlightOp>(FlightModel {})
+        .linearizable(sf_late_follower, .{ name: "valid_flight_late_follower" })
+
+    assert checks.len() == 12u64
+    verify.assert_all_break(checks)
+}

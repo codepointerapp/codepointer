@@ -1,0 +1,1262 @@
+/// Unit tests for soft-wrap resize reflow (`pkg/vt/screen/reflow.blood`).
+namespace vt
+
+priv fn rft_no_sb_term(rows: u64, cols: u64) -> Terminal {
+    Terminal.with_config(Config {
+        size: GridSize.new(rows, cols),
+        scrollback: .Disabled,
+        color_scheme: .Dark,
+    })
+}
+
+priv fn rft_bytes_term(rows: u64, cols: u64, max_bytes: u64) -> Terminal {
+    Terminal.with_config(Config {
+        size: GridSize.new(rows, cols),
+        scrollback: .Bytes(max_bytes),
+        color_scheme: .Dark,
+    })
+}
+
+priv fn rft_record_mark(mut t: Terminal, abs_row: u64, col: u64, phase: PromptPhase) {
+    let rid: RowId = t.primary.row_meta(abs_row).row_id()
+    t.primary.marks.record(PromptMark {
+        row_id: rid,
+        abs_row,
+        col,
+        phase,
+    })
+}
+
+priv fn rft_saved_cursor(row: u64, col: u64, pending_wrap: bool) -> SavedCursor {
+    SavedCursor {
+        row,
+        col,
+        style: Style.default(),
+        protected: false,
+        origin: false,
+        pending_wrap,
+        g0: .Ascii,
+        g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
+        active_charset: .G0,
+        single_shift: .None,
+    }
+}
+
+priv fn rft_assert_no_wide_cells(t: Terminal) {
+    let total: u64 = t.total_rows()
+    let cols: u64 = t.cols()
+    let r: u64 = 0u64
+    while r < total {
+        let loc: RowLoc = t.primary.pages.locate(r)
+        let pid: u64 = loc.page_id.to_u64()
+        let c: u64 = 0u64
+        while c < cols {
+            let cell: Cell = Cell.from_raw(std.buf.get<u64>(t.primary.pages.pages[pid].cells, loc.cell_off + c))
+            let wb: u64 = cell.width_bits()
+            assert wb == WIDE_NARROW
+            c += 1u64
+        }
+        r += 1u64
+    }
+}
+
+test "reflow joins ROW_WRAP lines, keeps hard newlines, and round-trips through scrollback" {
+    let t: Terminal = Terminal.new(4u64, 5u64)
+    t.feed_str("abcdefghij")
+    assert t.row_text(0u64) == "abcde" && t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "fghij" && !t.row_wrapped(1u64)
+    assert t.cursor().row == 1u64 && t.cursor().col == 4u64 && t.cursor().pending_wrap
+
+    // Widen to exact line length.
+    t.resize(4u64, 10u64)
+    assert t.row_text(0u64) == "abcdefghij" && !t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "" && t.scrollback_len() == 0u64
+    assert t.cursor().row == 0u64 && t.cursor().col == 9u64 && t.cursor().pending_wrap
+
+    // Widen past line length clears pending_wrap and advances cursor to column 10.
+    t.resize(4u64, 12u64)
+    assert t.row_text(0u64) == "abcdefghij" && !t.row_wrapped(0u64)
+    assert t.cursor().row == 0u64 && t.cursor().col == 10u64 && !t.cursor().pending_wrap
+
+    // Narrow to 3 columns (4 wrapped rows, fits in viewport without pushing to scrollback).
+    t.resize(4u64, 3u64)
+    assert t.scrollback_len() == 0u64
+    assert t.row_text(0u64) == "abc" && t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "def" && t.row_wrapped(1u64)
+    assert t.row_text(2u64) == "ghi" && t.row_wrapped(2u64)
+    assert t.row_text(3u64) == "j" && !t.row_wrapped(3u64)
+    assert t.cursor().row == 3u64 && t.cursor().col == 1u64 && !t.cursor().pending_wrap
+
+    // Narrow to 2 columns with live cursor at logical offset 10 (!pending_wrap):
+    // opens a wrapped continuation row at (row 5, col 0), pushing "ab" and "cd" to scrollback.
+    t.resize(4u64, 2u64)
+    assert t.scrollback_len() == 2u64
+    assert t.scrollback_row_text(0u64) == "ab"
+    assert t.scrollback_row_text(1u64) == "cd"
+    assert t.row_text(0u64) == "ef" && t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "gh" && t.row_wrapped(1u64)
+    assert t.row_text(2u64) == "ij" && t.row_wrapped(2u64)
+    assert t.row_text(3u64) == "" && !t.row_wrapped(3u64)
+    assert t.cursor().row == 3u64 && t.cursor().col == 0u64 && !t.cursor().pending_wrap
+
+    // Widen back to 12 pulls the wrapped row out of scrollback and restores one logical line.
+    t.resize(4u64, 12u64)
+    assert t.scrollback_len() == 0u64
+    assert t.row_text(0u64) == "abcdefghij" && !t.row_wrapped(0u64)
+    assert t.cursor().row == 0u64 && t.cursor().col == 10u64 && !t.cursor().pending_wrap
+
+    // Hard newlines must not join when widening.
+    let hard: Terminal = Terminal.new(4u64, 5u64)
+    hard.feed_str("abc\r\ndef")
+    hard.resize(4u64, 10u64)
+    assert hard.row_text(0u64) == "abc" && !hard.row_wrapped(0u64)
+    assert hard.row_text(1u64) == "def" && !hard.row_wrapped(1u64)
+    assert hard.cursor().row == 1u64 && hard.cursor().col == 3u64
+}
+
+test "reflow pending_wrap cursor semantics for subsequent typing and DECAWM off" {
+    let w: Terminal = Terminal.new(4u64, 4u64)
+    w.feed_str("abcd")
+    assert w.cursor().col == 3u64 && w.cursor().pending_wrap
+    w.resize(4u64, 6u64)
+    assert w.cursor().row == 0u64 && w.cursor().col == 4u64 && !w.cursor().pending_wrap
+    w.feed_str("e")
+    assert w.row_text(0u64) == "abcde"
+
+    let n: Terminal = Terminal.new(4u64, 6u64)
+    n.feed_str("abcd")
+    assert n.cursor().col == 4u64 && !n.cursor().pending_wrap
+    n.resize(4u64, 4u64)
+    assert n.cursor().row == 1u64 && n.cursor().col == 0u64 && !n.cursor().pending_wrap && n.row_wrapped(0u64)
+    n.feed_str("e")
+    assert n.row_text(0u64) == "abcd" && n.row_wrapped(0u64) && n.row_text(1u64) == "e"
+
+    let n2: Terminal = Terminal.new(4u64, 4u64)
+    n2.feed_str("abcd")
+    n2.resize(4u64, 2u64)
+    assert n2.cursor().row == 1u64 && n2.cursor().col == 1u64 && n2.cursor().pending_wrap
+    n2.feed_str("e")
+    assert n2.row_text(0u64) == "ab" && n2.row_text(1u64) == "cd" && n2.row_text(2u64) == "e"
+
+    // DECAWM off disables reflow on resize and still advances a pending_wrap cursor when widening.
+    let noawm: Terminal = Terminal.new(3u64, 4u64)
+    noawm.feed_str("\x1b[?7labcd")
+    noawm.resize(3u64, 6u64)
+    assert noawm.cursor().row == 0u64 && noawm.cursor().col == 4u64 && !noawm.cursor().pending_wrap
+}
+
+test "reflow strips and reinserts WideHead spacers and handles wide pending_wrap" {
+    let t: Terminal = Terminal.new(4u64, 4u64)
+    t.feed_str("a中b")
+    assert t.cursor().row == 0u64 && t.cursor().col == 3u64 && t.cursor().pending_wrap
+
+    t.resize(4u64, 2u64)
+    assert t.cell(0u64, 0u64).codepoint() == 0x61u32
+    assert t.cell(0u64, 1u64).width() == CellWidth.WideHead
+    let m0: RowMeta = t.primary.row_meta(0u64)
+    assert (m0.flags & (ROW_WRAP | ROW_HAS_WIDE)) == (ROW_WRAP | ROW_HAS_WIDE)
+    assert t.cell(1u64, 0u64).width() == CellWidth.Wide && t.cell(1u64, 1u64).width() == CellWidth.WideTail
+    assert t.row_wrapped(1u64)
+    assert t.cell(2u64, 0u64).codepoint() == 0x62u32 && !t.row_wrapped(2u64)
+    assert t.cursor().row == 2u64 && t.cursor().col == 1u64 && !t.cursor().pending_wrap
+
+    // Widen back to 4 strips the WideHead spacer cleanly; cursor was at (2, 1, !pending_wrap)
+    // (logical offset 4), so it opens a wrapped continuation row at (1, 0).
+    t.resize(4u64, 4u64)
+    assert t.row_text(0u64) == "a中b" && t.row_wrapped(0u64)
+    assert t.cell(0u64, 1u64).width() == CellWidth.Wide && t.cell(0u64, 2u64).width() == CellWidth.WideTail
+    assert t.cell(0u64, 3u64).codepoint() == 0x62u32
+    assert t.cursor().row == 1u64 && t.cursor().col == 0u64 && !t.cursor().pending_wrap
+
+    // Wide char at final column of 3-col row, then widen to 6.
+    let w: Terminal = Terminal.new(4u64, 4u64)
+    w.feed_str("ab中")
+    w.resize(4u64, 3u64)
+    assert w.row_text(0u64) == "ab" && w.cell(0u64, 2u64).width() == CellWidth.WideHead && w.row_wrapped(0u64)
+    assert w.row_text(1u64) == "中" && !w.row_wrapped(1u64)
+    assert w.cursor().row == 1u64 && w.cursor().col == 2u64 && !w.cursor().pending_wrap
+    w.resize(4u64, 6u64)
+    assert w.row_text(0u64) == "ab中" && !w.row_wrapped(0u64)
+    assert w.cursor().row == 0u64 && w.cursor().col == 4u64 && !w.cursor().pending_wrap
+
+    // Preserve interior empty cells before a wrapped wide char.
+    let lead: Terminal = Terminal.new(3u64, 4u64)
+    lead.feed_str("\x1b[1;4H中")
+    assert lead.cell(0u64, 3u64).width() == CellWidth.WideHead && lead.row_wrapped(0u64)
+    lead.resize(3u64, 6u64)
+    assert !lead.row_wrapped(0u64)
+    assert lead.cell(0u64, 0u64).is_empty() && lead.cell(0u64, 2u64).is_empty()
+    assert lead.cell(0u64, 3u64).width() == CellWidth.Wide && lead.cell(0u64, 4u64).width() == CellWidth.WideTail
+}
+
+test "reflow to 1 column emits no orphaned WideTail and drops wide hyperlinks cleanly" {
+    let t: Terminal = Terminal.new(4u64, 4u64)
+    t.feed_str("a中b")
+    t.resize(4u64, 1u64)
+    rft_assert_no_wide_cells(t)
+    assert t.row_text(0u64) == "a" && t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "" && t.row_wrapped(1u64) && t.cell(1u64, 0u64).raw() == 0u64
+    assert t.row_text(2u64) == "b" && !t.row_wrapped(2u64)
+    assert t.cursor().row == 2u64 && t.cursor().col == 0u64 && t.cursor().pending_wrap
+
+    let hl: Terminal = Terminal.new(2u64, 2u64)
+    hl.feed_str("\x1b]8;;https://example.com\x07中\x1b]8;;\x07")
+    hl.resize(2u64, 1u64)
+    rft_assert_no_wide_cells(hl)
+    assert hl.hyperlink_at(0u64, 0u64) is .None
+    let loc: RowLoc = hl.primary.pages.locate(0u64)
+    assert hl.primary.pages.pages[loc.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+    assert hl.primary.pages.pages[loc.page_id.to_u64()].links.live_links == 0u64
+
+    // Direct width-1 feed and width-2/3 -> width-1 resize agree with zero leaked link refs.
+    let d1: Terminal = rft_no_sb_term(2u64, 1u64)
+    d1.feed_str("中A")
+    let r1: Terminal = rft_no_sb_term(2u64, 3u64)
+    r1.feed_str("中A")
+    r1.resize(2u64, 1u64)
+    assert d1.row_text(0u64) == "" && d1.row_wrapped(0u64) && d1.row_text(1u64) == "A" && !d1.row_wrapped(1u64)
+    assert d1.cursor().row == 1u64 && d1.cursor().col == 0u64 && d1.cursor().pending_wrap
+    assert r1.row_text(0u64) == "" && r1.row_wrapped(0u64) && r1.row_text(1u64) == "A" && !r1.row_wrapped(1u64)
+    assert r1.cursor().row == 1u64 && r1.cursor().col == 0u64 && r1.cursor().pending_wrap
+
+    let d2: Terminal = rft_no_sb_term(2u64, 1u64)
+    d2.feed_str("\x1b]8;;https://example.com\x07中\x1b]8;;\x07")
+    let r2: Terminal = rft_no_sb_term(2u64, 2u64)
+    r2.feed_str("\x1b]8;;https://example.com\x07中\x1b]8;;\x07")
+    r2.resize(2u64, 1u64)
+    rft_assert_no_wide_cells(d2)
+    rft_assert_no_wide_cells(r2)
+    assert d2.row_text(0u64) == "" && !d2.row_wrapped(0u64) && d2.cursor().pending_wrap
+    assert r2.row_text(0u64) == "" && !r2.row_wrapped(0u64) && r2.cursor().pending_wrap
+    assert d2.hyperlink_at(0u64, 0u64) is .None && r2.hyperlink_at(0u64, 0u64) is .None
+    let d2loc: RowLoc = d2.primary.pages.locate(0u64)
+    let r2loc: RowLoc = r2.primary.pages.locate(0u64)
+    assert d2.primary.pages.pages[d2loc.page_id.to_u64()].links.live_links == 0u64
+    assert r2.primary.pages.pages[r2loc.page_id.to_u64()].links.live_links == 0u64
+}
+
+test "reflow preserves trailing BCE cells and trims trailing default-empty cells" {
+    let bce: Terminal = Terminal.new(4u64, 6u64)
+    bce.feed_str("hi\x1b[41m\x1b[K\x1b[0m")
+    bce.resize(4u64, 4u64)
+    assert bce.row_text(0u64) == "hi" && bce.row_wrapped(0u64)
+    assert bce.cell(0u64, 2u64).tag() == ContentTag.BgPalette
+    assert bce.cell(0u64, 3u64).tag() == ContentTag.BgPalette
+    assert bce.cell(1u64, 0u64).tag() == ContentTag.BgPalette
+    assert bce.cell(1u64, 1u64).tag() == ContentTag.BgPalette
+    assert bce.cell(1u64, 2u64).raw() == 0u64
+    assert (bce.primary.row_meta(1u64).flags & ROW_STYLED) != 0u16
+
+    // RGB BCE preserved across narrow and widen.
+    let rgb: Terminal = Terminal.new(3u64, 4u64)
+    rgb.feed_str("x\x1b[48;2;10;20;30m\x1b[K\x1b[0m")
+    rgb.resize(3u64, 2u64)
+    assert rgb.row_wrapped(0u64) && rgb.cell(1u64, 1u64).tag() == ContentTag.BgRgb
+    rgb.resize(3u64, 5u64)
+    assert !rgb.row_wrapped(0u64)
+    assert rgb.cell(0u64, 3u64).tag() == ContentTag.BgRgb && rgb.cell(0u64, 4u64).raw() == 0u64
+
+    // Live cursor on a trailing empty cell wraps with the logical line (matching libghostty-vt),
+    // while trailing default-empty cells past the cursor remain blank.
+    let plain: Terminal = Terminal.new(4u64, 6u64)
+    plain.feed_str("hi\x1b[1;6H")
+    plain.resize(4u64, 4u64)
+    assert plain.row_text(0u64) == "hi" && plain.row_wrapped(0u64)
+    assert plain.cursor().row == 1u64 && plain.cursor().col == 1u64 && !plain.cursor().pending_wrap
+}
+
+test "reflow reinterns styles, graphemes, and OSC 8 hyperlinks across pages" {
+    let t: Terminal = Terminal.new(4u64, 8u64)
+    t.feed_str("\x1b[1;3;4:3;38;2;1;2;3mAB\x1b[0m")
+    t.feed([0x65u8, 0xCCu8, 0x81u8])
+    t.feed_str("\x1b]8;id=k1;https://example.test\x07中Z\x1b]8;;\x07")
+    t.resize(4u64, 3u64)
+
+    // Row 0: A, B, e-acute; Row 1: Wide, WideTail, Z.
+    assert t.row_wrapped(0u64)
+    let st_b: Style = t.style_at(0u64, 1u64)
+    assert st_b.has_attr(ATTR_BOLD) && st_b.has_attr(ATTR_ITALIC)
+    assert st_b.underline() == Underline.Curly
+    assert st_b.fg() == Color.Rgb { r: 1u8, g: 2u8, b: 3u8 }
+    assert t.cell(0u64, 2u64).tag() == ContentTag.Grapheme
+    assert t.grapheme_at(0u64, 2u64) == "é"
+    assert t.cell(1u64, 0u64).width() == CellWidth.Wide && t.cell(1u64, 2u64).codepoint() == 0x5Au32
+    if t.hyperlink_at(1u64, 0u64) is .Some(hl0) {
+        assert hl0.id == "k1" && hl0.uri == "https://example.test"
+    } else {
+        assert false
+    }
+    if t.hyperlink_at(1u64, 2u64) is .Some(hl1) {
+        assert hl1.id == "k1" && hl1.uri == "https://example.test"
+    } else {
+        assert false
+    }
+
+    // Multi-page reflow: cols=4096 has rows_cap=8, so 10 rows span 2 pages; resize to 2048 and back.
+    let mp: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(10u64, 4096u64),
+        scrollback: .Lines(16u64),
+        color_scheme: .Dark,
+    })
+    mp.feed_str("\x1b[1;31mP0\x1b[0m\x1b[10;1H\x1b]8;id=p1;https://p1.example\x07")
+    mp.feed([0x65u8, 0xCCu8, 0x81u8])
+    mp.feed_str("\x1b]8;;\x07")
+    mp.resize(10u64, 2048u64)
+    mp.resize(10u64, 4096u64)
+    assert mp.style_at(0u64, 0u64).fg() == Color.Indexed(1u8) && mp.style_at(0u64, 0u64).has_attr(ATTR_BOLD)
+    assert mp.grapheme_at(9u64, 0u64) == "é"
+    if mp.hyperlink_at(9u64, 0u64) is .Some(hlp) {
+        assert hlp.id == "p1" && hlp.uri == "https://p1.example"
+    } else {
+        assert false
+    }
+}
+
+test "reflow remaps DECSC saved cursor, alt-screen saved_ext, and direct saved_ext" {
+    let t: Terminal = Terminal.new(4u64, 8u64)
+    t.feed_str("abcde\x1b7fgh")
+    // Saved cursor at (0, 5), live cursor at (0, 7, pending_wrap).
+    t.resize(4u64, 4u64)
+    assert t.row_text(0u64) == "abcd" && t.row_text(1u64) == "efgh"
+    assert t.cursor().row == 1u64 && t.cursor().col == 3u64 && t.cursor().pending_wrap
+    t.feed_str("\x1b8")
+    assert t.cursor().row == 1u64 && t.cursor().col == 1u64 && !t.cursor().pending_wrap
+
+    // Alt-screen entry saves primary cursor into primary.saved; a trailing saved cursor past
+    // content stays on its source row's start destination clamped to `new_cols - 1`.
+    let alt: Terminal = Terminal.new(4u64, 8u64)
+    alt.feed_str("123456\x1b[?1049hALT")
+    alt.resize(4u64, 4u64)
+    alt.feed_str("\x1b[?1049l")
+    assert alt.row_text(0u64) == "1234" && alt.row_text(1u64) == "56"
+    assert alt.cursor().row == 0u64 && alt.cursor().col == 3u64 && !alt.cursor().pending_wrap
+
+    // Direct screen_reflow_resize with saved_ext on a trimmed blank row below cursor clamps cleanly.
+    let s: Screen = Screen.new(4u64, 6u64, 65536u64, true, 1u64)
+    let saved: Option<SavedCursor> = .Some(rft_saved_cursor(3u64, 5u64, false))
+    screen_reflow_resize(mut s, 2u64, 3u64, Modes.default(), mut saved)
+    if saved is .Some(sc) {
+        assert sc.row == 1u64 && sc.col == 2u64 && !sc.pending_wrap
+    } else {
+        assert false
+    }
+}
+
+test "reflow remaps PromptMarks and Selection across reflow, eviction, and height-only resize" {
+    let t: Terminal = Terminal.new(5u64, 8u64)
+    t.feed_str("abcdefgh\r\nxy")
+    // Row 0: "abcdefgh" (abs 0), Row 1: "xy" (abs 1).
+    rft_record_mark(mut t, 0u64, 0u64, .Prompt)
+    rft_record_mark(mut t, 0u64, 5u64, .Input)
+    rft_record_mark(mut t, 1u64, 1u64, .Output { exit_code: .Some(7i32) })
+    t.set_selection(Selection {
+        anchor: AbsPoint.new(0u64, 2u64),
+        focus: AbsPoint.new(0u64, 6u64),
+        kind: .Char,
+    })
+
+    t.resize(5u64, 4u64)
+    // abs 0: "abcd", abs 1: "efgh", abs 2: "xy".
+    assert t.prompt_marks_len() == 3u64
+    if t.prompt_mark_at(0u64) is .Some(mk0) {
+        assert mk0.abs_row == 0u64 && mk0.col == 0u64
+        assert mk0.row_id == t.primary.row_meta(0u64).row_id()
+        assert mk0.phase == PromptPhase.Prompt
+    } else {
+        assert false
+    }
+    if t.prompt_mark_at(1u64) is .Some(mk1) {
+        assert mk1.abs_row == 1u64 && mk1.col == 1u64
+        assert mk1.row_id == t.primary.row_meta(1u64).row_id()
+        assert mk1.phase == PromptPhase.Input
+    } else {
+        assert false
+    }
+    if t.prompt_mark_at(2u64) is .Some(mk2) {
+        assert mk2.abs_row == 2u64 && mk2.col == 1u64
+        assert mk2.row_id == t.primary.row_meta(2u64).row_id()
+        assert mk2.phase == PromptPhase.Output { exit_code: .Some(7i32) }
+    } else {
+        assert false
+    }
+    if t.selection() is .Some(sel) {
+        assert sel.anchor == AbsPoint.new(0u64, 2u64)
+        assert sel.focus == AbsPoint.new(1u64, 2u64)
+        assert sel.kind == SelectionKind.Char
+    } else {
+        assert false
+    }
+
+    // Widen back to 8 restores original mark and selection coordinates.
+    t.resize(5u64, 8u64)
+    if t.prompt_mark_at(1u64) is .Some(mk1b) {
+        assert mk1b.abs_row == 0u64 && mk1b.col == 5u64
+        assert mk1b.row_id == t.primary.row_meta(0u64).row_id()
+    } else {
+        assert false
+    }
+    if t.selection() is .Some(selb) {
+        assert selb.anchor == AbsPoint.new(0u64, 2u64) && selb.focus == AbsPoint.new(0u64, 6u64)
+    } else {
+        assert false
+    }
+
+    // Selection across a wide char tracks both lead and WideTail across a wrap spacer.
+    let ws: Terminal = Terminal.new(4u64, 4u64)
+    ws.feed_str("ab中")
+    ws.set_selection(Selection {
+        anchor: AbsPoint.new(0u64, 2u64),
+        focus: AbsPoint.new(0u64, 3u64),
+        kind: .Char,
+    })
+    ws.resize(4u64, 3u64)
+    if ws.selection() is .Some(selw) {
+        assert selw.anchor == AbsPoint.new(1u64, 0u64) && selw.focus == AbsPoint.new(1u64, 1u64)
+    } else {
+        assert false
+    }
+
+    // Eviction under tiny byte cap drops evicted oldest mark and invalidates partially evicted selection.
+    let ev: Terminal = rft_bytes_term(2u64, 6u64, 1u64)
+    ev.feed_str("ABCDEF\r\n12")
+    rft_record_mark(mut ev, 0u64, 0u64, .Prompt)
+    rft_record_mark(mut ev, 1u64, 1u64, .Input)
+    ev.set_selection(Selection {
+        anchor: AbsPoint.new(0u64, 0u64),
+        focus: AbsPoint.new(1u64, 1u64),
+        kind: .Char,
+    })
+    ev.resize(2u64, 3u64)
+    assert ev.scrollback_len() == 0u64
+    assert ev.row_text(0u64) == "DEF" && ev.row_text(1u64) == "12"
+    assert ev.selection() is .None
+    assert ev.prompt_marks_len() == 1u64
+    if ev.prompt_mark_at(0u64) is .Some(mke) {
+        assert mke.abs_row == 1u64 && mke.col == 1u64 && mke.phase == PromptPhase.Input
+    } else {
+        assert false
+    }
+
+    // Height-only resize drops evicted marks/selection and keeps survivors shifted accurately.
+    let ho: Terminal = rft_no_sb_term(4u64, 4u64)
+    ho.feed_str("A\r\nB\r\nC\r\nD")
+    rft_record_mark(mut ho, 1u64, 0u64, .Prompt)
+    rft_record_mark(mut ho, 3u64, 0u64, .Input)
+    ho.set_selection(Selection {
+        anchor: AbsPoint.new(1u64, 0u64),
+        focus: AbsPoint.new(2u64, 0u64),
+        kind: .Line,
+    })
+    ho.resize(2u64, 4u64)
+    assert ho.prompt_marks_len() == 1u64
+    if ho.prompt_mark_at(0u64) is .Some(mkh) {
+        assert mkh.abs_row == 1u64 && mkh.col == 0u64 && mkh.phase == PromptPhase.Input
+    } else {
+        assert false
+    }
+    assert ho.selection() is .None
+}
+
+test "reflow anchors scroll_offset, pulls scrollback down on grow, and trims blank rows below cursor" {
+    let t: Terminal = Terminal.new(2u64, 6u64)
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5")
+    // total=6, sb=4, live=["L4","L5"]. Scroll back 3 -> top visible is abs 1 ("L1").
+    t.scroll(.Delta(3i64))
+    assert t.row_text(0u64) == "L1" && t.viewport_offset() == 3u64
+
+    // Height-only grow keeps "L1" anchored at the top of the viewport.
+    t.resize(4u64, 6u64)
+    assert t.scrollback_len() == 2u64
+    assert t.row_text(0u64) == "L1" && t.viewport_offset() == 1u64
+
+    // Height-only shrink back to 2 keeps "L1" anchored at the top.
+    t.resize(2u64, 6u64)
+    assert t.scrollback_len() == 4u64
+    assert t.row_text(0u64) == "L1" && t.viewport_offset() == 3u64
+
+    // Height-only grow covering all scrollback resets scroll_offset to 0.
+    t.resize(6u64, 6u64)
+    assert t.scrollback_len() == 0u64 && t.viewport_offset() == 0u64 && t.row_text(0u64) == "L0"
+
+    // Width-changing reflow keeps scrolled viewport anchored to the same content row.
+    let w: Terminal = Terminal.new(2u64, 6u64)
+    w.feed_str("AAAAAA\r\nBBBBBB\r\nCCCCCC\r\nDDDDDD")
+    // total=4, sb=2, live=["CCCCCC","DDDDDD"]. Scroll back 1 -> top is "BBBBBB".
+    w.scroll(.Delta(1i64))
+    assert w.row_text(0u64) == "BBBBBB"
+    w.resize(2u64, 3u64)
+    // Each line splits into 2 rows -> total=8, sb=6, "BBB" (start of BBBBBB) is at abs 2 -> offset=4.
+    assert w.scrollback_len() == 6u64
+    assert w.row_text(0u64) == "BBB" && w.viewport_offset() == 4u64
+    w.resize(2u64, 6u64)
+    assert w.row_text(0u64) == "BBBBBB" && w.viewport_offset() == 1u64
+
+    // Blank lines below cursor absorb newly wrapped rows instead of pushing to scrollback.
+    let tr: Terminal = Terminal.new(4u64, 8u64)
+    tr.feed_str("S0\r\nS1\r\nS2\r\nS3\r\nS4\x1b[2J\x1b[Habcdefgh")
+    assert tr.scrollback_len() == 1u64
+    tr.resize(4u64, 4u64)
+    assert tr.scrollback_len() == 1u64
+    assert tr.row_text(0u64) == "abcd" && tr.row_text(1u64) == "efgh"
+
+    // Reverse selection keeps anchor/focus orientation and out-of-bounds selection clears to None.
+    let rev: Terminal = Terminal.new(4u64, 8u64)
+    rev.feed_str("abcdefgh")
+    rev.set_selection(Selection {
+        anchor: AbsPoint.new(0u64, 6u64),
+        focus: AbsPoint.new(0u64, 1u64),
+        kind: .Char,
+    })
+    rev.resize(4u64, 4u64)
+    if rev.selection() is .Some(rsel) {
+        assert rsel.anchor == AbsPoint.new(1u64, 2u64) && rsel.focus == AbsPoint.new(0u64, 1u64)
+    } else {
+        assert false
+    }
+    rev.set_selection(Selection {
+        anchor: AbsPoint.new(0u64, 0u64),
+        focus: AbsPoint.new(99u64, 0u64),
+        kind: .Char,
+    })
+    rev.resize(4u64, 6u64)
+    assert rev.selection() is .None
+
+    // Height-only front eviction shifts surviving marks and drops evicted oldest marks.
+    let hf: Terminal = rft_bytes_term(4u64, 4u64, 1u64)
+    hf.feed_str("A\r\nB\r\nC\r\nD")
+    rft_record_mark(mut hf, 0u64, 0u64, .Prompt)
+    rft_record_mark(mut hf, 3u64, 0u64, .Input)
+    hf.set_selection(Selection {
+        anchor: AbsPoint.new(2u64, 0u64),
+        focus: AbsPoint.new(3u64, 0u64),
+        kind: .Char,
+    })
+    hf.resize(2u64, 4u64)
+    assert hf.prompt_marks_len() == 1u64
+    if hf.prompt_mark_at(0u64) is .Some(mkf) {
+        assert mkf.abs_row == 1u64 && mkf.col == 0u64 && mkf.phase == PromptPhase.Input
+    } else {
+        assert false
+    }
+    if hf.selection() is .Some(selh) {
+        assert selh.anchor == AbsPoint.new(0u64, 0u64) && selh.focus == AbsPoint.new(1u64, 0u64)
+    } else {
+        assert false
+    }
+}
+
+test "reflow resets margins, updates tabs and dirty bits, clamps dims, and handles no-scrollback" {
+    let t: Terminal = Terminal.new(6u64, 10u64)
+    t.feed_str("\x1b[2;5r\x1b[3g\x1b[1;4H\x1bH")
+    t.primary.scroll_left = 1u64
+    t.primary.scroll_right = 8u64
+    t.clear_dirty()
+    assert !t.has_dirty()
+
+    t.resize(4u64, 20u64)
+    assert t.primary.scroll_top == 0u64 && t.primary.scroll_bottom == 3u64
+    assert t.primary.scroll_left == 0u64 && t.primary.scroll_right == 19u64
+    assert t.primary.has_tab(3u64) && !t.primary.has_tab(8u64) && t.primary.has_tab(16u64)
+    assert t.has_dirty() && t.primary.dirty_state() is .Full
+    assert t.is_dirty(0u64) && t.is_dirty(3u64)
+
+    // First physical row of a logical line preserves RowId and bumps RowGen.
+    let id0: RowId = t.row_id(0u64)
+    let gen0: RowGen = t.row_gen(0u64)
+    t.feed_str("\x1b[H12345678")
+    let gen1: RowGen = t.row_gen(0u64)
+    assert gen1 != gen0
+    t.resize(4u64, 4u64)
+    assert t.row_id(0u64) == id0 && t.row_gen(0u64) != gen1
+    assert t.row_id(1u64) != id0
+
+    // Scrollback.Disabled keeps the newest rows and clears dangling ROW_WRAP on the final row.
+    let ns: Terminal = rft_no_sb_term(1u64, 4u64)
+    ns.feed_str("ab中")
+    ns.resize(1u64, 3u64)
+    assert ns.scrollback_len() == 0u64
+    assert ns.row_text(0u64) == "中" && !ns.row_wrapped(0u64)
+    assert ns.cell(0u64, 0u64).width() == CellWidth.Wide && ns.cell(0u64, 1u64).width() == CellWidth.WideTail
+    assert ns.cell(0u64, 2u64).width() == CellWidth.Narrow && ns.cell(0u64, 2u64).raw() == 0u64
+    assert ns.cursor().row == 0u64 && ns.cursor().col == 2u64 && !ns.cursor().pending_wrap
+
+    // Direct zero dimensions clamp to (1, 1); no-op resize leaves generation unchanged.
+    let sc: Screen = Screen.new(2u64, 3u64, 0u64, false, 1u64)
+    let none_saved: Option<SavedCursor> = .None
+    screen_reflow_resize(mut sc, 0u64, 0u64, Modes.default(), mut none_saved)
+    assert sc.rows == 1u64 && sc.cols == 1u64
+    let g_same: u64 = sc.generation
+    screen_reflow_resize(mut sc, 1u64, 1u64, Modes.default(), mut none_saved)
+    assert sc.generation == g_same
+}
+
+test "oracle parity: exact-multiple reflow cursor, trailing saved cursor, alt resize, and DECAWM off" {
+    // Non-pending-wrap cursor past an exact multiple of new_cols opens a wrapped continuation row.
+    let cjk: Terminal = Terminal.new(6u64, 6u64)
+    cjk.feed_str("A漢字B")
+    cjk.resize(6u64, 5u64)
+    cjk.resize(6u64, 4u64)
+    cjk.resize(6u64, 3u64)
+    assert cjk.row_text(0u64) == "A漢" && cjk.row_wrapped(0u64)
+    assert cjk.row_text(1u64) == "字B" && cjk.row_wrapped(1u64)
+    assert cjk.row_text(2u64) == "" && !cjk.row_wrapped(2u64)
+    assert cjk.cursor().row == 2u64 && cjk.cursor().col == 0u64 && !cjk.cursor().pending_wrap
+
+    // Alt-screen shrink preserves ROW_WRAP, drops top rows after trailing blanks, and trailing
+    // saved primary cursor stays on its source row start clamped to new_cols - 1.
+    let alt: Terminal = Terminal.new(4u64, 8u64)
+    alt.feed_str("PRIMARY_LONG_LINE_1234\x1b[?1049hALT_LONG_LINE_5678")
+    alt.resize(4u64, 5u64)
+    assert alt.row_wrapped(1u64) && alt.row_wrapped(2u64) && alt.row_text(2u64) == "T_LON"
+    alt.feed_str("\x1b[?1049l")
+    assert alt.cursor().row == 2u64 && alt.cursor().col == 4u64
+
+    // Alt-screen height shrink trims trailing blanks then drops top rows; width grow clears wrap
+    // and advances a pending_wrap cursor (including saved cursor under DECAWM off).
+    let ah: Terminal = Terminal.new(8u64, 4u64)
+    ah.feed_str("\x1b[?1049h\x1b[4;1H   T")
+    ah.resize(3u64, 12u64)
+    assert ah.row_text(2u64) == "   T" && ah.cursor().row == 2u64 && ah.cursor().col == 4u64 && !ah.cursor().pending_wrap
+
+    let aw: Terminal = Terminal.new(4u64, 3u64)
+    aw.feed_str("S5raJ\x1b[1;3H\x1b[?7l")
+    aw.resize(9u64, 6u64)
+    assert aw.row_text(0u64) == "S5r" && !aw.row_wrapped(0u64) && aw.row_text(1u64) == "aJ"
+
+    let sv: Terminal = Terminal.new(6u64, 5u64)
+    sv.feed_str("\x1b[?7lKm;D:\x1b[?1049h")
+    sv.resize(3u64, 7u64)
+    sv.feed_str("\x1b[?1049l")
+    assert sv.cursor().row == 0u64 && sv.cursor().col == 5u64 && !sv.cursor().pending_wrap
+
+    // Growing height when cursor is above the bottom row pads at the bottom instead of pulling scrollback.
+    let np: Terminal = Terminal.new(4u64, 6u64)
+    np.feed_str("S0\r\nS1\r\nL0\r\nL1\r\nL2\r\nL3\x1b[2;1H")
+    assert np.scrollback_len() == 2u64
+    np.resize(6u64, 8u64)
+    assert np.scrollback_len() == 2u64 && np.cursor().row == 1u64 && np.row_text(0u64) == "L0" && np.row_text(5u64) == ""
+}
+
+test "round 1: Scrollback.Disabled reflow keeps newest rows and alternating link cache" {
+    let t: Terminal = rft_no_sb_term(4u64, 10u64)
+    t.feed_str("000000000011111111112222222222333$ ")
+    rft_record_mark(mut t, 0u64, 0u64, .Prompt)
+    rft_record_mark(mut t, 2u64, 0u64, .Input)
+    t.set_selection(Selection {
+        anchor: AbsPoint.new(2u64, 0u64),
+        focus: AbsPoint.new(3u64, 2u64),
+        kind: .Char,
+    })
+    t.resize(4u64, 5u64)
+    assert t.scrollback_len() == 0u64 && t.total_rows() == 4u64
+    assert t.row_text(0u64) == "22222" && t.row_wrapped(0u64)
+    assert t.row_text(1u64) == "22222" && t.row_wrapped(1u64)
+    assert t.row_text(2u64) == "333$" && t.row_wrapped(2u64)
+    assert t.row_text(3u64) == "" && !t.row_wrapped(3u64)
+    assert t.cursor().row == 3u64 && t.cursor().col == 0u64 && !t.cursor().pending_wrap
+    assert t.prompt_marks_len() == 1u64
+    if t.prompt_mark_at(0u64) is .Some(mk) {
+        assert mk.abs_row == 0u64 && mk.col == 0u64 && mk.row_id == t.row_id(0u64)
+    } else {
+        assert false
+    }
+    if t.selection() is .Some(sel) {
+        assert sel.anchor == AbsPoint.new(0u64, 0u64) && sel.focus == AbsPoint.new(2u64, 2u64)
+    } else {
+        assert false
+    }
+
+    // Trailing blank rows below cursor are trimmed before keeping the newest dst_rows.
+    let mid: Terminal = rft_no_sb_term(4u64, 10u64)
+    mid.feed_str("AAAAABBBBB\r\nCCCCCDDDDD")
+    mid.resize(2u64, 5u64)
+    assert mid.scrollback_len() == 0u64 && mid.total_rows() == 2u64
+    assert mid.row_text(0u64) == "CCCCC" && mid.row_wrapped(0u64)
+    assert mid.row_text(1u64) == "DDDDD" && !mid.row_wrapped(1u64)
+    assert mid.cursor().row == 1u64 && mid.cursor().col == 4u64 && mid.cursor().pending_wrap
+
+    // 1-column shrink combined with height shrink under Scrollback.Disabled.
+    let c1: Terminal = rft_no_sb_term(4u64, 4u64)
+    c1.feed_str("ABCDEFGH")
+    c1.resize(2u64, 1u64)
+    assert c1.scrollback_len() == 0u64 && c1.total_rows() == 2u64
+    assert c1.row_text(0u64) == "G" && c1.row_wrapped(0u64)
+    assert c1.row_text(1u64) == "H" && !c1.row_wrapped(1u64)
+    assert c1.cursor().row == 1u64 && c1.cursor().col == 0u64 && c1.cursor().pending_wrap
+
+    // Alternating hyperlinks re-intern accurately via the per-page remap cache with 0 duplicates.
+    let al: Terminal = Terminal.new(4u64, 20u64)
+    let ab: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ai: u64 = 0u64
+    while ai < 10u64 {
+        ab.push_str("\x1b]8;id=a;https://a.test\x07a\x1b]8;id=b;https://b.test\x07b")
+        ai += 1u64
+    }
+    ab.push_str("\x1b]8;;\x07")
+    al.feed(ab.view_of())
+    al.resize(8u64, 5u64)
+    let ar: u64 = 0u64
+    while ar < 4u64 {
+        let ac: u64 = 0u64
+        while ac < 5u64 {
+            let want_uri: str = if ((ar * 5u64 + ac) & 1u64) == 0u64 { "https://a.test" } else { "https://b.test" }
+            if al.hyperlink_at(ar, ac) is .Some(ahl) {
+                assert ahl.uri == want_uri
+            } else {
+                assert false
+            }
+            ac += 1u64
+        }
+        ar += 1u64
+    }
+    let aloc: RowLoc = al.primary.pages.locate(0u64)
+    assert al.primary.pages.pages[aloc.page_id.to_u64()].links.live_links == 2u64
+}
+
+test "reflow Scrollback.Disabled skips dropped rows without thrashing long OSC 8 links" {
+    let t: Terminal = rft_no_sb_term(20u64, 40u64)
+    let uri_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4120u64)
+    uri_b.push_str("https://example.test/")
+    uri_b.push_str(std.text.repeat("x", 4096u64))
+    let long_uri: str = uri_b.to_str() ?? ""
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5000u64)
+    stream.push_str("\x1b]8;id=long;")
+    stream.push_str(long_uri)
+    stream.push_byte(0x07u8)
+    stream.push_str(std.text.repeat("a", 799u64))
+    stream.push_byte('Z')
+    stream.push_str("\x1b]8;;\x07")
+    t.feed(stream.view_of())
+    t.resize(1u64, 1u64)
+    assert t.scrollback_len() == 0u64 && t.total_rows() == 1u64
+    assert t.row_text(0u64) == "Z" && !t.row_wrapped(0u64)
+    assert t.cursor().row == 0u64 && t.cursor().col == 0u64 && t.cursor().pending_wrap
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "long" && hl.uri == long_uri
+    } else {
+        assert false
+    }
+    let loc: RowLoc = t.primary.pages.locate(0u64)
+    let pid: u64 = loc.page_id.to_u64()
+    assert t.primary.pages.pages[pid].links.live_links == 1u64
+    assert t.primary.pages.pages[pid].links.epoch == 1u64
+}
+
+test "reflow height-shrink trims trailing BCE-only rows down to max(new_rows, cursor+1)" {
+    let t: Terminal = Terminal.new(6u64, 10u64)
+    t.feed_str("\x1b[41m\x1b[2JA")
+    t.resize(3u64, 5u64)
+    // Rows 3..5 trimmed before reflowing width; rows 0..2 each wrap 10 -> 5 = 6 total rows (sb=3).
+    assert t.scrollback_len() == 3u64 && t.total_rows() == 6u64
+
+    // Explicit space cells are text and are NOT trimmed.
+    let sp: Terminal = Terminal.new(6u64, 10u64)
+    sp.feed_str("\x1b[5;1H   \x1b[1;1HA")
+    sp.resize(3u64, 5u64)
+    assert sp.scrollback_len() == 2u64 && sp.total_rows() == 5u64
+
+    // Growing height does not trim BCE-only rows.
+    let gr: Terminal = Terminal.new(6u64, 10u64)
+    gr.feed_str("\x1b[41m\x1b[2JA")
+    gr.resize(8u64, 5u64)
+    assert gr.scrollback_len() == 4u64 && gr.total_rows() == 12u64
+}
+
+test "reflow height-grow plus width-shrink and height-only BCE parity with libghostty-vt 1.1.0" {
+    // 5x15 -> 15x14 with 3 wrapped scrollback continuation rows in the trailing window (sb=11, tot=26, cur=7,0).
+    let ef2: Terminal = Terminal.new(5u64, 15u64)
+    ef2.feed_str(
+        "S0\r\nS1\r\nS2\r\nS3\r\n0123456789abcde\r\nS5\r\nabcdefghijklmno\r\nS7\r\nS8\r\nABCDEFGHIJKLMNO\r\nS10\r\nL0_456789abcdef\r\nL1\r\nL2\r\nL3\r\nL4\x1b[4;1H"
+    )
+    ef2.resize(15u64, 14u64)
+    assert ef2.scrollback_len() == 11u64 && ef2.total_rows() == 26u64
+    assert ef2.cursor().row == 7u64 && ef2.cursor().col == 0u64
+
+    // 4x10 -> 10x8, 6x12 -> 12x10, 3x8 -> 8x6 with wrapped scrollback and cursor above bottom.
+    let a: Terminal = Terminal.new(4u64, 10u64)
+    a.feed_str(std.text.repeat("0123456789\r\n", 8u64))
+    a.feed_str("A\r\nB\r\nC\r\nD\x1b[2;1H")
+    a.resize(10u64, 8u64)
+    assert a.scrollback_len() == 13u64 && a.cursor().row == 4u64 && a.cursor().col == 0u64
+
+    let b: Terminal = Terminal.new(6u64, 12u64)
+    b.feed_str(std.text.repeat("0123456789ab\r\n", 8u64))
+    b.feed_str("A\r\nB\r\nC\r\nD\r\nE\r\nF\x1b[3;1H")
+    b.resize(12u64, 10u64)
+    assert b.scrollback_len() == 13u64 && b.cursor().row == 5u64 && b.cursor().col == 0u64
+
+    let c: Terminal = Terminal.new(3u64, 8u64)
+    c.feed_str(std.text.repeat("01234567\r\n", 8u64))
+    c.feed_str("A\r\nB\r\nC\x1b[2;1H")
+    c.resize(8u64, 6u64)
+    assert c.scrollback_len() == 13u64 && c.cursor().row == 4u64 && c.cursor().col == 0u64
+
+    // Pure height grow 5x10 -> 12x10 (cursor at bottom pulls scrollback; cursor above bottom pads).
+    let gb: Terminal = Terminal.new(5u64, 10u64)
+    gb.feed_str("S0\r\nS1\r\nS2\r\nS3\r\nS4\r\nS5\r\nS6\r\nS7\r\nA\r\nB\r\nC\r\nD\r\nE")
+    gb.resize(12u64, 10u64)
+    assert gb.scrollback_len() == 1u64 && gb.cursor().row == 11u64 && gb.cursor().col == 1u64
+
+    let gm: Terminal = Terminal.new(5u64, 10u64)
+    gm.feed_str("S0\r\nS1\r\nS2\r\nS3\r\nS4\r\nS5\r\nS6\r\nS7\r\nA\r\nB\r\nC\r\nD\r\nE\x1b[2;1H")
+    gm.resize(12u64, 10u64)
+    assert gm.scrollback_len() == 8u64 && gm.cursor().row == 1u64 && gm.cursor().col == 0u64
+
+    // Pure height shrink 10x10 -> 4x10 trims trailing BCE-only blank rows down to max(new_rows, last_text+1).
+    let sb1: Terminal = Terminal.new(10u64, 10u64)
+    sb1.feed_str("S0\r\nS1\r\n\x1b[41m\x1b[2J\x1b[HA\r\nB")
+    sb1.resize(4u64, 10u64)
+    assert sb1.scrollback_len() == 0u64 && sb1.cursor().row == 1u64 && sb1.cursor().col == 1u64
+
+    let sb2: Terminal = Terminal.new(10u64, 10u64)
+    sb2.feed_str("\x1b[41m\x1b[2J\x1b[1;1HA\x1b[6;1HB\x1b[2;1H")
+    sb2.resize(4u64, 10u64)
+    assert sb2.scrollback_len() == 2u64 && sb2.cursor().row == 0u64 && sb2.cursor().col == 0u64
+
+    // Width-grow runs before height-grow (5x10 -> 15x14) and trims blanks against wrap continuations on pure width-grow (15x10 -> 15x12).
+    let gw: Terminal = Terminal.new(5u64, 10u64)
+    gw.feed_str(std.text.repeat("012345678901234567890123456789\r\n", 6u64))
+    gw.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\x1b[2;1H")
+    gw.resize(15u64, 14u64)
+    assert gw.scrollback_len() == 18u64 && gw.cursor().row == 1u64 && gw.cursor().col == 0u64
+
+    let pgw: Terminal = Terminal.new(15u64, 10u64)
+    pgw.feed_str(std.text.repeat("012345678901234567890123456789\r\n", 8u64))
+    pgw.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\x1b[1;1H")
+    pgw.resize(15u64, 12u64)
+    assert pgw.scrollback_len() == 17u64 && pgw.cursor().row == 7u64 && pgw.cursor().col == 0u64
+}
+
+test "reflow widening scrollback/cursor, post-reflow BCE trim, and top-clamp parity" {
+    // Widening anchors cursor at old_cur_row, capped by sb_end minus wrap continuations in [sb_end - need1, sb_end).
+    let c1: Terminal = Terminal.new(5u64, 4u64)
+    c1.feed_str("01234567\r\nS\r\n012345\r\nabcdef\r\n\x1b[3;1H")
+    c1.resize(4u64, 6u64)
+    assert c1.scrollback_len() == 2u64 && c1.cursor().row == 2u64 && c1.cursor().col == 0u64
+
+    let c2: Terminal = Terminal.new(5u64, 4u64)
+    c2.feed_str("01234567\r\n012345\r\nabcdef\r\nX\x1b[3;1H")
+    c2.resize(5u64, 6u64)
+    assert c2.scrollback_len() == 1u64 && c2.cursor().row == 2u64 && c2.cursor().col == 0u64
+
+    // old_sb splits a wrapped line mid-row (sb_end = emitted_sb + 1).
+    let c3: Terminal = Terminal.new(4u64, 3u64)
+    c3.feed_str("abcdefghijklmnopqrstuvwxyz\r\n0123456789\r\nA\x1b[1;1H")
+    c3.resize(4u64, 12u64)
+    assert c3.scrollback_len() == 2u64 && c3.cursor().row == 1u64 && c3.cursor().col == 3u64
+
+    // Cursor on unwrapped continuation row pulls scrollback to preserve old_cur_row even when live blanks exist.
+    let c4: Terminal = Terminal.new(3u64, 8u64)
+    c4.feed_str("a\r\nb\r\nc\r\nd\r\nzzzzzzzzzzzzzz\r\n\x1b[2;1H")
+    c4.resize(3u64, 12u64)
+    assert c4.scrollback_len() == 3u64 && c4.cursor().row == 1u64 && c4.cursor().col == 8u64
+
+    // Widening while shrinking height keeps BCE-only rows through width reflow, then trims excess tails.
+    let b1: Terminal = Terminal.new(6u64, 10u64)
+    b1.feed_str("S0\r\nS1\r\nS2\r\nS3\r\nS4\r\nS5\r\nS6\r\nS7\r\n\x1b[41m\x1b[2J\x1b[1;1H0123456789abcdefghij\x1b[1;1H")
+    b1.resize(3u64, 20u64)
+    assert b1.scrollback_len() == 3u64 && b1.cursor().row == 0u64 && b1.cursor().col == 0u64
+    assert b1.cell(1u64, 0u64).tag() == ContentTag.BgPalette && b1.cell(2u64, 0u64).tag() == ContentTag.BgPalette
+    assert b1.cell(1u64, 10u64).raw() == 0u64 && b1.cell(2u64, 10u64).raw() == 0u64
+
+    // Same with old_sb == 0.
+    let b0: Terminal = Terminal.new(6u64, 10u64)
+    b0.feed_str("\x1b[41m\x1b[2J\x1b[1;1H0123456789abcdefghij\x1b[1;1H")
+    b0.resize(3u64, 20u64)
+    assert b0.scrollback_len() == 0u64 && b0.total_rows() == 3u64
+    assert b0.row_text(0u64) == "0123456789abcdefghij"
+    assert b0.cell(1u64, 0u64).tag() == ContentTag.BgPalette && b0.cell(2u64, 0u64).tag() == ContentTag.BgPalette
+
+    // Scrollback.Disabled widening + height-shrink must not evict live row 0 before trimming trailing BCE rows.
+    let bns: Terminal = rft_no_sb_term(6u64, 10u64)
+    bns.feed_str("\x1b[41m\x1b[2J\x1b[1;1H0123456789abcdefghij\x1b[1;1H")
+    bns.resize(3u64, 20u64)
+    assert bns.scrollback_len() == 0u64 && bns.total_rows() == 3u64
+    assert bns.row_text(0u64) == "0123456789abcdefghij"
+    assert bns.cell(1u64, 0u64).tag() == ContentTag.BgPalette && bns.cell(2u64, 0u64).tag() == ContentTag.BgPalette
+
+    // Wrapped BCE-only tail trims cleanly on both shrink-shrink and shrink-grow without dangling ROW_WRAP.
+    let wb: Terminal = Terminal.new(6u64, 10u64)
+    wb.feed_str("A\r\n\x1b[42m\x1b[K\x1b[1;1H")
+    wb.resize(10u64, 4u64)
+    wb.resize(2u64, 8u64)
+    assert wb.scrollback_len() == 0u64 && wb.row_text(0u64) == "A" && !wb.row_wrapped(1u64)
+
+    let wbs: Terminal = Terminal.new(3u64, 10u64)
+    wbs.feed_str("\x1b[41m0123456789X\x1b[2;1H\x1b[K\x1b[1;1H")
+    wbs.resize(1u64, 5u64)
+    assert wbs.scrollback_len() == 1u64 && !wbs.row_wrapped(0u64)
+
+    // Cursor clamped above viewport resets to col 0 (or advances 1 on live pending_wrap, staying (0, 0, pw) at 1 col).
+    let op: Terminal = Terminal.new(6u64, 10u64)
+    op.feed_str(std.text.repeat("012345678901234\r\n", 6u64))
+    op.feed_str("A\r\nB\x1b[2;1H")
+    op.resize(3u64, 14u64)
+    assert op.scrollback_len() == 11u64 && op.cursor().row == 0u64 && op.cursor().col == 0u64 && !op.cursor().pending_wrap
+
+    let pw_g: Terminal = Terminal.new(6u64, 10u64)
+    pw_g.feed_str(std.text.repeat("012345678901234\r\n", 6u64))
+    pw_g.feed_str("A\r\nB\x1b[1;10H!")
+    pw_g.resize(3u64, 14u64)
+    assert pw_g.scrollback_len() == 11u64 && pw_g.cursor().row == 0u64 && pw_g.cursor().col == 1u64 && !pw_g.cursor().pending_wrap
+
+    let pw_1: Terminal = Terminal.new(6u64, 5u64)
+    pw_1.feed_str("12345\r\nB\r\nC\r\nD\r\nE\r\nF\x1b[1;5H!")
+    pw_1.resize(3u64, 1u64)
+    assert pw_1.cursor().row == 0u64 && pw_1.cursor().col == 0u64 && pw_1.cursor().pending_wrap
+
+    // Height-only shrink clamps cursor above viewport and resets saved cursor to (0, 0, false).
+    let ho: Terminal = Terminal.new(6u64, 5u64)
+    ho.feed_str("12345\r\nB\r\nC\r\nD\r\nE\r\nF\x1b[1;5H!\x1b7")
+    ho.resize(3u64, 5u64)
+    assert ho.scrollback_len() == 3u64 && ho.cursor().row == 0u64 && ho.cursor().col == 1u64 && !ho.cursor().pending_wrap
+    ho.feed_str("\x1b8")
+    assert ho.cursor().row == 0u64 && ho.cursor().col == 0u64 && !ho.cursor().pending_wrap
+}
+
+test "non-reflow height shrink resets evicted live and saved cursors" {
+    // Alt-screen shrink dropping row 0 after a wide glyph with no saved cursor.
+    let wide: Terminal = Terminal.new(6, 10)
+    wide.feed_str("\x1b[?2027h\x1b[5;11H\x1b[?1049hx y\x1b8\u{1F44D}")
+    wide.resize(5, 7)
+    assert wide.cursor().row == 0 && wide.cursor().col == 0 && !wide.cursor().pending_wrap
+    assert wide.alt.saved is .None && wide.row_text(4) == " y"
+
+    // (has_sb, input, dst_rows, dst_cols, after, want_col, want_pw) on a 4x6 grid; all land on row 0.
+    let cases: [(bool, str, u64, u64, str, u64, bool); 19] = [
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;3H", 3, 6, "", 0, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX", 3, 6, "", 1, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX", 3, 5, "", 1, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX", 3, 1, "", 0, true),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX", 1, 6, "", 1, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX", 1, 1, "", 0, true),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;3H\x1b7\x1b[4;1H", 3, 6, "\x1b8", 0, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[4;1H", 3, 6, "\x1b8", 1, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[4;1H", 3, 8, "\x1b8", 1, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[4;1H", 3, 1, "\x1b8", 0, true),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[2;3H", 3, 6, "", 2, false),
+        (true, "\x1b[?1049h\x1b[4;1HBOT\x1b[2;6HX\x1b7\x1b[4;1H", 3, 8, "\x1b8", 6, false),
+        (true, "\x1b[4;1HBOT\x1b[1;3H\x1b[?7l", 3, 5, "", 0, false),
+        (true, "\x1b[4;1HBOT\x1b[1;6HX\x1b[?7l", 3, 5, "", 1, false),
+        (true, "\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[?7l\x1b[4;1H", 3, 5, "\x1b8", 0, false),
+        (false, "\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[?7l\x1b[4;1H", 3, 5, "\x1b8", 1, false),
+        (false, "\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[?7l\x1b[4;1H", 3, 1, "\x1b8", 0, true),
+        (true, "\x1b[?1049h\x1b[2;1H\x1b#6\x1b[4;1HBOT\x1b[1;6HX", 3, 2, "", 0, true),
+        (true, "\x1b[?1049h\x1b[2;1H\x1b#6\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[4;1H", 3, 2, "\x1b8", 0, true),
+    ]
+    for c in cases {
+        let t: Terminal = if c.0 { Terminal.new(4, 6) } else { rft_no_sb_term(4, 6) }
+        t.feed_str(c.1)
+        t.resize(c.2, c.3)
+        t.feed_str(c.4)
+        assert t.cursor().row == 0
+        assert t.cursor().col == c.5
+        assert t.cursor().pending_wrap == c.6
+    }
+
+    // Bounded scrollback retaining 1 row keeps a front-evicted saved cursor at (0, 0, false).
+    let bnd: Terminal = rft_bytes_term(4, 6, row_budget_bytes(6))
+    bnd.feed_str("\x1b[4;1HBOT\x1b[1;6HX\x1b7\x1b[4;1H")
+    bnd.resize(2, 6)
+    assert bnd.scrollback_len() == 1 && bnd.primary.evicted_rows == 1
+    bnd.feed_str("\x1b8")
+    assert bnd.cursor().row == 0 && bnd.cursor().col == 0 && !bnd.cursor().pending_wrap
+
+    // Direct saved_ext matches s.saved when evicted with no scrollback.
+    let ext_t: Terminal = rft_no_sb_term(4, 6)
+    ext_t.feed_str("\x1b[4;1HBOT")
+    let ext: Option<SavedCursor> = .Some(rft_saved_cursor(0, 5, true))
+    screen_reflow_resize(mut ext_t.primary, 3, 6, ext_t.modes(), mut ext)
+    let .Some(sc) = ext else { assert false; return }
+    assert sc.row == 0 && sc.col == 1 && !sc.pending_wrap
+}
+test "reflow widen plus height-shrink under bounded scrollback does not evict live rows for trimmed BCE tails" {
+    // 1. Scrollback.Bytes(1) (max_total_rows == 3) and Bytes(176) (max_total_rows == 4):
+    // 6x10 -> 3x20 with wrapped text on rows 0..1 and 4 BCE-only rows below; excess BCE rows must
+    // not be materialized before trimming, so row 0 keeps the text and rows 1..2 keep BCE bg.
+    let caps: [u64; 2] = [1u64, 176u64]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let t: Terminal = rft_bytes_term(6u64, 10u64, caps[ci])
+        t.feed_str("\x1b[41m\x1b[2J\x1b[1;1H0123456789abcdefghij\x1b[1;1H")
+        t.resize(3u64, 20u64)
+        assert t.scrollback_len() == 0u64 && t.total_rows() == 3u64
+        assert t.cursor().row == 0u64 && t.cursor().col == 0u64
+        assert t.row_text(0u64) == "0123456789abcdefghij"
+        assert t.style_at(1u64, 0u64).bg == ui.tokens.PackedColor.indexed(1u8)
+        assert t.style_at(2u64, 0u64).bg == ui.tokens.PackedColor.indexed(1u8)
+        ci += 1u64
+    }
+
+    // 2. Wrapped BCE continuation trimmed under Scrollback.Bytes(1) must not evict row 0 or leave
+    // a dangling ROW_WRAP pointing into a blank row.
+    let wb: Terminal = rft_bytes_term(12u64, 16u64, 1u64)
+    wb.feed_str("A\r\n\x1b[42m\x1b[K\x1b[1;1H")
+    wb.resize(12u64, 4u64)
+    wb.resize(3u64, 6u64)
+    assert wb.scrollback_len() == 0u64 && wb.total_rows() == 3u64
+    assert wb.row_text(0u64) == "A"
+    assert wb.cursor().row == 0u64 && wb.cursor().col == 0u64
+    assert !wb.row_wrapped(2u64)
+    assert wb.style_at(2u64, 0u64).bg == ui.tokens.PackedColor.indexed(2u8)
+
+    // 3. Saturated page-ring cap (max_total_rows == 0, default max_pages): 1 text row + 999 BCE
+    // rows on 1000x4000 -> 1x4096 must keep row 0 instead of recycling pages for the 999 trimmed rows.
+    let big: Terminal = Terminal.new(1000u64, 4000u64)
+    big.feed_str("\x1b[44m\x1b[2J\x1b[1;1HKEEP\x1b[1;1H")
+    big.resize(1u64, 4096u64)
+    assert big.scrollback_len() == 0u64 && big.total_rows() == 1u64
+    assert big.row_text(0u64) == "KEEP"
+    assert big.cursor().row == 0u64 && big.cursor().col == 0u64
+
+    // 4. Non-empty wrapped scrollback under tight byte cap (352 B -> max 2 scrollback rows at 20 cols)
+    // where 4 trailing BCE rows would otherwise exceed headroom and evict scrollback rows before trim.
+    let sb_t: Terminal = rft_bytes_term(6u64, 10u64, 352u64)
+    sb_t.feed_str("S0\r\nS1\r\nS2\r\nS3\r\nS4\r\nS0123456789\r\nS6\r\n\x1b[43m\x1b[2J\x1b[1;1H0123456789abcdefghij\x1b[1;1H")
+    assert sb_t.scrollback_len() > 0u64
+    sb_t.resize(3u64, 20u64)
+    assert sb_t.scrollback_len() == 2u64 && sb_t.total_rows() == 5u64
+    assert sb_t.row_text(0u64) == "0123456789abcdefghij"
+    assert sb_t.style_at(1u64, 0u64).bg == ui.tokens.PackedColor.indexed(3u8)
+    assert sb_t.style_at(2u64, 0u64).bg == ui.tokens.PackedColor.indexed(3u8)
+    assert sb_t.cursor().row == 0u64 && sb_t.cursor().col == 0u64
+}
+
+priv fn rft_resident_pages(pl: PageList) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pl.pages.len() {
+        if pl.pages[i].cells.len() == PAGE_CELLS {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn rft_row_expect(prefix: str, tag: str, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_str(tag)
+    b.push_u64(idx)
+    b.to_str() ?? ""
+}
+
+test "reflow recycles source pages across equal-rows-cap and multi-page resizes" {
+    // 1. Equal rows_cap (32768 / 200 == 32768 / 201 == 163), distinct cols:
+    //    donated 256 KiB slabs must clear full destination rows rather than trusting old-stride meta.
+    assert PAGE_CELLS / 200u64 == PAGE_CELLS / 201u64
+    let eq: Terminal = rft_bytes_term(24u64, 200u64, 8u64 * 1024u64 * 1024u64)
+    let filler: str = "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij"
+    let i: u64 = 0u64
+    while i < 420u64 {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str("\x1b[41m")
+        line.push_str(filler)
+        line.push_str("\x1b[0mR")
+        line.push_u64(i)
+        if i + 1u64 < 420u64 {
+            line.push_str("\r\n")
+        }
+        eq.feed(line.view_of())
+        i += 1u64
+    }
+    assert eq.primary.pages.ring_count >= 3u64
+    eq.resize(24u64, 201u64)
+    assert eq.primary.pages.free.len() <= 1u64
+    assert eq.primary.pages.pages.len() <= eq.primary.pages.max_pages
+    assert eq.scrollback_row_text(0u64) == rft_row_expect(filler, "R", 0u64)
+    assert eq.scrollback_row_text(162u64) == rft_row_expect(filler, "R", 162u64)
+    assert eq.scrollback_row_text(163u64) == rft_row_expect(filler, "R", 163u64)
+    assert eq.scrollback_row_text(350u64) == rft_row_expect(filler, "R", 350u64)
+    assert eq.row_text(23u64) == rft_row_expect(filler, "R", 419u64)
+    // Cells past used content on recycled pages must be default-blank, never stale old-stride bytes.
+    assert eq.cell(23u64, 150u64).raw() == 0u64
+    assert eq.style_at(23u64, 0u64).bg == ui.tokens.PackedColor.indexed(1u8)
+    assert eq.style_at(23u64, 150u64).bg == ui.tokens.PackedColor.default()
+    eq.resize(24u64, 200u64)
+    assert eq.primary.pages.free.len() <= 1u64
+    assert eq.scrollback_row_text(163u64) == rft_row_expect(filler, "R", 163u64)
+    assert eq.row_text(23u64) == rft_row_expect(filler, "R", 419u64)
+    assert eq.cell(23u64, 150u64).raw() == 0u64
+
+    // 2. Multi-page widen + shrink with evicted scrollback, hyperlinks, CJK, and graphemes.
+    let mp: Terminal = rft_bytes_term(20u64, 80u64, 4u64 * PAGE_CELL_BYTES)
+    let k: u64 = 0u64
+    while k < 1800u64 {
+        if k == 1790u64 {
+            mp.feed_str("\x1b]8;;https://example.test/r\x07\x1b[32mLINK-\u{4E2D}\u{6587}-e\u{0301}\x1b[0m\x1b]8;;\x07\r\n")
+        } else {
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            line.push_str("line-")
+            line.push_u64(k)
+            line.push_str("-abcdef0123456789\r\n")
+            mp.feed(line.view_of())
+        }
+        k += 1u64
+    }
+    assert mp.primary.pages.ring_count >= 3u64
+    let sb_before: u64 = mp.scrollback_len()
+    let last_before: str = mp.row_text(18u64)
+    let link_row_before: str = mp.row_text(9u64)
+    assert sb_before > 0u64
+    mp.resize(20u64, 200u64)
+    assert mp.primary.pages.free.len() <= 1u64
+    assert mp.primary.pages.pages.len() <= mp.primary.pages.max_pages
+    assert mp.row_text(18u64) == last_before
+    assert mp.row_text(9u64) == link_row_before
+    let hl_ok: bool = if mp.hyperlink_at(9u64, 0u64) is .Some(hl) { hl.uri == "https://example.test/r" } else { false }
+    assert hl_ok
+    mp.resize(20u64, 80u64)
+    assert mp.primary.pages.free.len() <= 1u64
+    assert mp.row_text(18u64) == last_before
+    let hl_ok2: bool = if mp.hyperlink_at(9u64, 0u64) is .Some(hl) { hl.uri == "https://example.test/r" } else { false }
+    assert hl_ok2
+
+    // 3. Double-width lines and Scrollback.Disabled measure-then-write resize.
+    let dw: Terminal = rft_no_sb_term(10u64, 40u64)
+    let d: u64 = 0u64
+    while d < 20u64 {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str("\x1b#6DW")
+        line.push_u64(d)
+        if d + 1u64 < 20u64 {
+            line.push_str("\r\n")
+        }
+        dw.feed(line.view_of())
+        d += 1u64
+    }
+    dw.resize(10u64, 60u64)
+    assert dw.primary.pages.free.len() <= 1u64
+    assert dw.row_text(9u64) == "DW19"
+
+    // 4. Cold-compressed scrollback materializes and recycles cleanly across width change.
+    let ct: Terminal = rft_bytes_term(10u64, 80u64, 4u64 * 1024u64 * 1024u64)
+    let c: u64 = 0u64
+    while c < 1200u64 {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str("cold-")
+        line.push_u64(c)
+        line.push_str("\r\n")
+        ct.feed(line.view_of())
+        c += 1u64
+    }
+    let ct_rep: CompressReport = ct.compress_cold_scrollback(16u64)
+    assert ct_rep.pages_compressed > 0u64 && ct.primary.pages.cold_count > 0u64
+    ct.resize(10u64, 160u64)
+    assert ct.primary.pages.free.len() <= 1u64
+    assert ct.scrollback_row_text(0u64) == "cold-0"
+    assert ct.row_text(8u64) == "cold-1199"
+}
+
+test "rf_reflow_into hollows source pages and drains free list only when recycle_src is true" {
+    let t: Terminal = rft_bytes_term(10u64, 200u64, 8u64 * 1024u64 * 1024u64)
+    let i: u64 = 0u64
+    while i < 700u64 {
+        let line: std.bytes.Bytes = std.bytes.Bytes.new()
+        line.push_str("row-")
+        line.push_u64(i)
+        line.push_str("\r\n")
+        t.feed(line.view_of())
+        i += 1u64
+    }
+    // Create at least one free page on src via drop_oldest and leave >= 3 ring pages (rows_cap = 163).
+    t.primary.pages.drop_oldest(500u64)
+    let res_before: u64 = rft_resident_pages(t.primary.pages)
+    let free_before: u64 = t.primary.pages.free.len()
+    assert t.primary.pages.ring_count >= 3u64
+    assert free_before >= 1u64
+    assert res_before >= 4u64
+
+    // Measure pass (recycle_src = false) must leave src pages and free list untouched.
+    let dummy_dst: PageList = PageList.new(10u64, 80u64, 8u64 * 1024u64 * 1024u64, true, t.primary.pages.next_row_id)
+    let empty_pins: Vec<RfPin> = Vec.new<RfPin>()
+    let results: Vec<RfMapped> = Vec.filled<RfMapped>(
+        RF_TAG_MARKS_BASE,
+        rf_mapped_invalid(),
+    )
+    let measure: RfWriter = rf_writer_new(10u64, true, RF_MEASURE_KEEP_FROM, RF_MEASURE_KEEP_FROM, true)
+    rf_reflow_into(
+        mut measure,
+        mut dummy_dst,
+        mut t.primary.pages,
+        10u64,
+        200u64,
+        10u64,
+        80u64,
+        490u64,
+        500u64,
+        500u64,
+        true,
+        false,
+        9u64,
+        empty_pins[0u64..0u64],
+        mut results,
+        false,
+    )
+    assert rft_resident_pages(t.primary.pages) == res_before
+    assert t.primary.pages.free.len() == free_before
+
+    // Write pass (recycle_src = true) drains src.free, hollows consumed src ring pages, and caps dst.free <= 1.
+    let fresh: PageList = PageList.new(10u64, 80u64, 8u64 * 1024u64 * 1024u64, true, t.primary.pages.next_row_id)
+    let writer: RfWriter = rf_writer_new(10u64, true, 0u64, RF_MEASURE_KEEP_FROM, false)
+    rf_reflow_into(
+        mut writer,
+        mut fresh,
+        mut t.primary.pages,
+        10u64,
+        200u64,
+        10u64,
+        80u64,
+        490u64,
+        500u64,
+        500u64,
+        true,
+        false,
+        9u64,
+        empty_pins[0u64..0u64],
+        mut results,
+        true,
+    )
+    assert t.primary.pages.free.len() == 0u64
+    // At most the single trailing partial ring page remains resident in src, and the final
+    // donated slab (after source row boundary 451) stays resident on fresh.free.
+    assert rft_resident_pages(t.primary.pages) <= 1u64
+    assert fresh.free.len() == 1u64
+    assert fresh.pages[fresh.free[0u64].to_u64()].cells.len() == PAGE_CELLS
+    assert fresh.pages.len() <= fresh.max_pages
+
+    // When trailing padding rows are needed (pad > 0, e.g. old_sb > 0, narrowing + growing taller
+    // with cursor above the bottom row), the final partial source page is also drained.
+    let tp: Terminal = rft_bytes_term(10u64, 80u64, 4u64 * PAGE_CELL_BYTES)
+    tp.feed_str("l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\nl9\r\nl10\r\nl11")
+    let pad_dst: PageList = PageList.new(25u64, 40u64, 4u64 * PAGE_CELL_BYTES, true, tp.primary.pages.next_row_id)
+    let pad_w: RfWriter = rf_writer_new(25u64, true, 0u64, RF_MEASURE_KEEP_FROM, false)
+    let pad_res: Vec<RfMapped> = Vec.filled<RfMapped>(
+        RF_TAG_MARKS_BASE,
+        rf_mapped_invalid(),
+    )
+    rf_reflow_into(
+        mut pad_w,
+        mut pad_dst,
+        mut tp.primary.pages,
+        10u64,
+        80u64,
+        25u64,
+        40u64,
+        2u64,
+        12u64,
+        12u64,
+        true,
+        false,
+        1u64,
+        empty_pins[0u64..0u64],
+        mut pad_res,
+        true,
+    )
+    assert pad_w.emitted_rows > 12u64
+    assert rft_resident_pages(tp.primary.pages) == 0u64
+    assert pad_dst.free.len() == 1u64
+}

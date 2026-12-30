@@ -1,0 +1,575 @@
+/// Unit tests for full-screen and scrollback HTML formatting in `pkg/vt/format/html.blood`.
+namespace vt
+
+priv const FH_T_LINE_STYLE_DARK: str = "style=\"font-family:monospace;white-space:pre;min-height:1lh;color:#e5e5e5;background-color:#000000\""
+priv const FH_T_SCREEN_DARK: str = "<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre;color:#e5e5e5;background-color:#000000\">"
+priv const FH_T_SCREEN_NOSTYLE: str = "<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre\">"
+priv const FH_T_LINE_DARK: str = "<div class=\"vt-line\" style=\"font-family:monospace;white-space:pre;min-height:1lh;color:#e5e5e5;background-color:#000000\">"
+priv const FH_T_LINE_NOSTYLE: str = "<div class=\"vt-line\" style=\"font-family:monospace;white-space:pre;min-height:1lh\">"
+priv const FH_T_LINE_EMPTY: str = "<div class=\"vt-line\" style=\"min-height:1lh\"></div>"
+
+priv fn fh_t_cat2(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.into_str() ?? ""
+}
+
+priv fn fh_t_cat3(a: str, b: str, c: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    buf.push_str(c)
+    buf.into_str() ?? ""
+}
+
+priv fn fh_t_screen_dark(inner: str) -> str {
+    fh_t_cat3(FH_T_SCREEN_DARK, inner, "</div>")
+}
+
+priv fn fh_t_line_dark(inner: str) -> str {
+    fh_t_cat3(FH_T_LINE_DARK, inner, "</div>")
+}
+
+priv fn fh_t_with_byte(prefix: str, b: u8, suffix: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(prefix)
+    buf.push_byte(b)
+    buf.push_str(suffix)
+    buf.into_str() ?? ""
+}
+
+priv fn fh_t_line_size_tag(ls: LineSize) -> u64 {
+    match ls {
+        .Single => 0u64,
+        .DoubleWidth => 1u64,
+        .DoubleHeightTop => 2u64,
+        .DoubleHeightBottom => 3u64,
+    }
+}
+
+priv fn fh_t_find_line_size_flags(want_tag: u64) -> Option<u16> {
+    let i: u64 = 1u64
+    while i < 2048u64 {
+        let f: u16 = (i << 5u64).to_u16()
+        let m: RowMeta = RowMeta { id: 0u64, gen: 1u32, flags: f, used_cols: 0u16 }
+        if fh_t_line_size_tag(m.line_size()) == want_tag {
+            return .Some(f)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fh_t_set_row_flags(mut t: Terminal, abs_row: u64, extra_flags: u16) {
+    let loc: RowLoc = t.primary.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(t.primary.pages.pages[pid].meta, rip)
+    std.buf.set<RowMeta>(mut t.primary.pages.pages[pid].meta, rip, RowMeta {
+        id: m.id,
+        gen: m.gen,
+        flags: m.flags | extra_flags,
+        used_cols: m.used_cols,
+    })
+}
+
+priv fn fh_t_set_raw_cell(mut t: Terminal, row: u64, col: u64, raw: u64) {
+    let loc: RowLoc = t.primary.pages.locate(row)
+    let pid: u64 = loc.page_id.to_u64()
+    std.buf.set<u64>(mut t.primary.pages.pages[pid].cells, loc.cell_off + col, raw)
+}
+
+priv fn fh_t_bind_cell_link(mut t: Terminal, row: u64, col: u64, uri: str) -> bool {
+    let loc: RowLoc = t.primary.pages.locate(row)
+    let pid: u64 = loc.page_id.to_u64()
+    let off: u64 = loc.cell_off + col
+    let raw: u64 = std.buf.get<u64>(t.primary.pages.pages[pid].cells, off)
+    let ok: bool = t.primary.pages.pages[pid].links.intern_and_bind(off.to_u32(), "", uri) is .Some(_)
+    if ok {
+        std.buf.set<u64>(mut t.primary.pages.pages[pid].cells, off, raw | CELL_HYPERLINK_BIT)
+    }
+    ok
+}
+
+priv fn fh_t_set_grapheme_quad(mut t: Terminal, row: u64, col: u64, s0: u32, s1: u32, s2: u32, s3: u32) -> bool {
+    let sc: Vec<u32> = Vec.new<u32>()
+    sc.push(s0)
+    sc.push(s1)
+    sc.push(s2)
+    sc.push(s3)
+    let loc: RowLoc = t.primary.pages.locate(row)
+    let pid: u64 = loc.page_id.to_u64()
+    let off: u64 = loc.cell_off + col
+    if t.primary.pages.pages[pid].graphemes.push_slice(sc.view_of()) is .Some(gidx) {
+        let raw: u64 = gidx.to_u64() | (TAG_GRAPHEME << CELL_TAG_SHIFT)
+        std.buf.set<u64>(mut t.primary.pages.pages[pid].cells, off, raw)
+        return true
+    }
+    false
+}
+
+priv fn fh_t_check_uri_case(uri: str, want_open: str) -> bool {
+    let t: Terminal = Terminal.new(1u64, 20u64)
+    let seq: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uri.len() + 24u64)
+    seq.push_str("\x1b]8;;")
+    seq.push_str(uri)
+    seq.push_str("\x1b\\link\x1b]8;;\x1b\\ normal")
+    t.feed(seq.view_of())
+    let out: str = t.format_html_with(HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) })
+    out == fh_t_line_dark(fh_t_cat2(want_open, "link</a> normal"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fh_t_idle_zero_alloc() -> bool {
+    let opts: HtmlFormatOptions = HtmlFormatOptions.default(100u64)
+    let ok_opts: bool = opts.max_scrollback == 100u64
+        && !opts.include_palette_css
+        && opts.inline_styles
+        && opts.wrap_screen
+        && opts.trim_trailing_spaces
+        && !opts.reverse_video
+    ok_opts
+        && fh_is_safe_uri("https://a.co/b")
+        && !fh_is_safe_uri("/rel/path:ok")
+        && !fh_is_safe_uri("//example.com/a")
+        && !fh_is_safe_uri("javascript:alert(1)")
+        && !fh_is_safe_uri("")
+}
+
+test "format_html plain text escapes HTML specials and handles empty screens" {
+    assert fh_t_idle_zero_alloc()
+    let empty: Terminal = Terminal.new(2u64, 6u64)
+    assert empty.format_html(0u64) == fh_t_screen_dark(fh_t_cat2(FH_T_LINE_EMPTY, FH_T_LINE_EMPTY))
+    assert format_terminal_html(empty, 0u64) == empty.format_html(0u64)
+
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    assert empty.format_html_with(nowrap) == fh_t_cat2(fh_t_line_dark(""), fh_t_line_dark(""))
+
+    let t: Terminal = Terminal.new(1u64, 30u64)
+    t.feed_str("<script>&\"'ok</script>")
+    let expected: str = fh_t_screen_dark("<div class=\"vt-line\">&lt;script&gt;&amp;&quot;&#39;ok&lt;/script&gt;</div>")
+    assert t.format_html(0u64) == expected
+
+    assert t.format_html_with(nowrap) == fh_t_line_dark("&lt;script&gt;&amp;&quot;&#39;ok&lt;/script&gt;")
+    assert format_terminal_html_with(t, nowrap) == t.format_html_with(nowrap)
+}
+
+test "format_html trims trailing default spaces and preserves styled, untrimmed, and blank rows" {
+    let t: Terminal = Terminal.new(1u64, 6u64)
+    t.feed_str("  hi  ")
+    assert t.format_html(0u64) == fh_t_screen_dark("<div class=\"vt-line\">  hi</div>")
+
+    let keep: HtmlFormatOptions = HtmlFormatOptions { trim_trailing_spaces: false, ..HtmlFormatOptions.default(0u64) }
+    assert t.format_html_with(keep) == fh_t_screen_dark("<div class=\"vt-line\">  hi  </div>")
+
+    let empty_keep: Terminal = Terminal.new(1u64, 4u64)
+    assert empty_keep.format_html_with(keep) == fh_t_screen_dark("<div class=\"vt-line\">    </div>")
+
+    // Trailing space with non-default style is kept.
+    let styled_sp: Terminal = Terminal.new(1u64, 6u64)
+    styled_sp.feed_str("A\x1b[4m  \x1b[0m")
+    assert styled_sp.format_html(0u64)
+        == fh_t_screen_dark("<div class=\"vt-line\">A<span style=\"text-decoration-line:underline;text-decoration-style:solid\">  </span></div>")
+
+    // Trailing BCE inline bg-only cells are kept and merged with matching styled spaces.
+    let bce: Terminal = Terminal.new(1u64, 5u64)
+    bce.feed_str("A\x1b[44m X\x1b[K")
+    assert bce.format_html(0u64)
+        == fh_t_screen_dark("<div class=\"vt-line\">A<span style=\"background-color:#0000ee\"> X  </span></div>")
+
+    let bce_rgb: Terminal = Terminal.new(1u64, 3u64)
+    bce_rgb.feed_str("\x1b[48;2;10;20;30m\x1b[K")
+    assert bce_rgb.format_html(0u64)
+        == fh_t_screen_dark("<div class=\"vt-line\"><span style=\"background-color:#0a141e\">   </span></div>")
+
+    // Blank row between text rows keeps one line of height.
+    let gap: Terminal = Terminal.new(3u64, 10u64)
+    gap.feed_str("top\r\n\r\nbottom")
+    assert gap.format_html(0u64)
+        == fh_t_screen_dark(fh_t_cat3("<div class=\"vt-line\">top</div>", FH_T_LINE_EMPTY, "<div class=\"vt-line\">bottom</div>"))
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    assert gap.format_html_with(nowrap)
+        == fh_t_cat3(fh_t_line_dark("top"), fh_t_line_dark(""), fh_t_line_dark("bottom"))
+}
+
+test "format_html emits SGR attributes, underline variants, colors, and merges runs" {
+    let t: Terminal = Terminal.new(1u64, 40u64)
+    t.feed_str("\x1b[1;2;3mABC\x1b[0m")
+    t.feed_str("\x1b[4:2mD\x1b[4:3;58;2;255;0;128mE\x1b[0m")
+    t.feed_str("\x1b[4:4;58;5;42mF\x1b[4:5;59mG\x1b[0m")
+    t.feed_str("\x1b[9;53mH\x1b[0m\x1b[5mI\x1b[0m\x1b[8mJ\x1b[0m")
+    let out: str = t.format_html(0u64)
+    assert std.text.contains(out, "<span style=\"font-weight:bold;opacity:0.6;font-style:italic\">ABC</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:underline;text-decoration-style:double\">D</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:underline;text-decoration-style:wavy;text-decoration-color:#ff0080\">E</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:underline;text-decoration-style:dotted;text-decoration-color:#00d787\">F</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:underline;text-decoration-style:dashed\">G</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:line-through overline\">H</span>")
+    assert std.text.contains(out, "<span style=\"text-decoration-line:blink\">I</span>")
+    assert std.text.contains(out, "<span style=\"visibility:hidden\">J</span>")
+
+    // Reverse video swaps fg/bg using Palette defaults when unset.
+    let pal: Palette = Palette.default_dark()
+    pal.set(.Foreground, Rgb.new(0x11u8, 0x22u8, 0x33u8))
+    pal.set(.Background, Rgb.new(0x44u8, 0x55u8, 0x66u8))
+    pal.set(.Palette(1u8), Rgb.new(0x12u8, 0x34u8, 0x56u8))
+    let rv: Terminal = Terminal.new(1u64, 10u64)
+    rv.feed_str("\x1b[7mR\x1b[0m\x1b[7;31mF\x1b[0m\x1b[38;5;1;48;2;10;20;30mZ\x1b[0m")
+    let rv_out: str = format_screen_html(rv.primary, pal, HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) })
+    let rv_exp: str = "<div class=\"vt-line\" style=\"font-family:monospace;white-space:pre;min-height:1lh;color:#112233;background-color:#445566\"><span style=\"color:#445566;background-color:#112233\">R</span><span style=\"color:#445566;background-color:#123456\">F</span><span style=\"color:#123456;background-color:#0a141e\">Z</span></div>"
+    assert rv_out == rv_exp
+
+    // inline_styles: false omits <span> wrappers and default color styles while keeping whitespace layout.
+    let no_css: HtmlFormatOptions = HtmlFormatOptions { inline_styles: false, wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    assert rv.format_html_with(no_css) == fh_t_cat3(FH_T_LINE_NOSTYLE, "RFZ", "</div>")
+    let no_css_wrap: HtmlFormatOptions = HtmlFormatOptions { inline_styles: false, ..HtmlFormatOptions.default(0u64) }
+    assert rv.format_html_with(no_css_wrap) == fh_t_cat3(FH_T_SCREEN_NOSTYLE, "<div class=\"vt-line\">RFZ</div>", "</div>")
+    let blank_nc: Terminal = Terminal.new(1u64, 4u64)
+    assert blank_nc.format_html_with(no_css_wrap) == fh_t_cat3(FH_T_SCREEN_NOSTYLE, FH_T_LINE_EMPTY, "</div>")
+}
+
+test "format_html applies default palette colors and DECSCNM reverse video" {
+    let pal: Palette = Palette.default_dark()
+    pal.set(.Foreground, Rgb.new(0x11u8, 0x22u8, 0x33u8))
+    pal.set(.Background, Rgb.new(0x44u8, 0x55u8, 0x66u8))
+    pal.set(.Palette(1u8), Rgb.new(0x12u8, 0x34u8, 0x56u8))
+    pal.set(.Palette(2u8), Rgb.new(0xABu8, 0xCDu8, 0xEFu8))
+    let t: Terminal = Terminal.new(1u64, 10u64)
+    t.set_palette(move pal)
+    t.feed_str("N\x1b[7mR\x1b[0m\x1b[7;31mF\x1b[0m\x1b[31mC\x1b[0m\x1b[31;42mZ\x1b[0m")
+
+    let norm_body: str = "N<span style=\"color:#445566;background-color:#112233\">R</span><span style=\"color:#445566;background-color:#123456\">F</span><span style=\"color:#123456\">C</span><span style=\"color:#123456;background-color:#abcdef\">Z</span>"
+    let rev_body: str = "N<span style=\"color:#112233;background-color:#445566\">R</span><span style=\"color:#112233;background-color:#123456\">F</span><span style=\"color:#123456\">C</span><span style=\"color:#123456;background-color:#abcdef\">Z</span>"
+    let norm_screen: str = "<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre;color:#112233;background-color:#445566\">"
+    let rev_screen: str = "<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre;color:#445566;background-color:#112233\">"
+    let norm_line: str = "<div class=\"vt-line\" style=\"font-family:monospace;white-space:pre;min-height:1lh;color:#112233;background-color:#445566\">"
+    let rev_line: str = "<div class=\"vt-line\" style=\"font-family:monospace;white-space:pre;min-height:1lh;color:#445566;background-color:#112233\">"
+
+    let want_norm: str = fh_t_cat3(norm_screen, fh_t_cat3("<div class=\"vt-line\">", norm_body, "</div>"), "</div>")
+    let want_rev: str = fh_t_cat3(rev_screen, fh_t_cat3("<div class=\"vt-line\">", rev_body, "</div>"), "</div>")
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    let opt_rev: HtmlFormatOptions = HtmlFormatOptions { reverse_video: true, ..HtmlFormatOptions.default(0u64) }
+
+    assert !t.modes().reverse_video
+    assert t.format_html(0u64) == want_norm
+    assert t.format_html_with(nowrap) == fh_t_cat3(norm_line, norm_body, "</div>")
+    assert t.format_html_with(opt_rev) == want_rev
+
+    // Enabling DECSCNM (CSI ? 5 h) swaps default fg/bg and cancels ATTR_REVERSE on default cells.
+    t.feed_str("\x1b[?5h")
+    assert t.modes().reverse_video
+    assert t.format_html(0u64) == want_rev
+    assert t.format_html_with(nowrap) == fh_t_cat3(rev_line, rev_body, "</div>")
+    // Explicit options.reverse_video XORs with t.modes.reverse_video.
+    assert t.format_html_with(opt_rev) == want_norm
+
+    // Disabling DECSCNM (CSI ? 5 l) restores normal palette defaults.
+    t.feed_str("\x1b[?5l")
+    assert !t.modes().reverse_video
+    assert t.format_html(0u64) == want_norm
+
+    // Changing default palette updates plain-text markup.
+    let pal2: Palette = Palette.default_dark()
+    pal2.set(.Foreground, Rgb.new(0x01u8, 0x02u8, 0x03u8))
+    pal2.set(.Background, Rgb.new(0xFEu8, 0xFDu8, 0xFCu8))
+    let plain: Terminal = Terminal.new(1u64, 4u64)
+    plain.set_palette(move pal2)
+    plain.feed_str("ok")
+    assert plain.format_html(0u64)
+        == "<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre;color:#010203;background-color:#fefdfc\"><div class=\"vt-line\">ok</div></div>"
+}
+
+test "format_html include_palette_css emits root variables and references them" {
+    let pal: Palette = Palette.default_dark()
+    pal.set(.Palette(1u8), Rgb.new(0xAAu8, 0xBBu8, 0xCCu8))
+    let t: Terminal = Terminal.new(1u64, 12u64)
+    t.set_palette(move pal)
+    t.feed_str("\x1b[31;42mP\x1b[0m\x1b[38;2;1;2;3mT\x1b[0m")
+    let opts: HtmlFormatOptions = HtmlFormatOptions { include_palette_css: true, ..HtmlFormatOptions.default(0u64) }
+    let out: str = t.format_html_with(opts)
+    assert std.text.starts_with(out, "<style>:root{--vt-palette-0:#000000;--vt-palette-1:#aabbcc;")
+    assert std.text.contains(out, fh_t_cat2("--vt-palette-255:#eeeeee;}</style>", FH_T_SCREEN_DARK))
+    assert std.text.contains(out, "<span style=\"color:var(--vt-palette-1);background-color:var(--vt-palette-2)\">P</span>")
+    assert std.text.contains(out, "<span style=\"color:#010203\">T</span>")
+}
+
+test "fh_is_safe_uri matches libghostty-vt allowlist and rejects relative or unknown schemes" {
+    assert fh_is_safe_uri("http://example.com")
+    assert fh_is_safe_uri("HTTP://EXAMPLE.COM/a")
+    assert fh_is_safe_uri("https://example.com/p?x=1&y=2#h")
+    assert fh_is_safe_uri("HTTPS://example.com")
+    assert fh_is_safe_uri("mailto:a@example.com")
+    assert fh_is_safe_uri("MailTo:user@example.com")
+    assert fh_is_safe_uri("file:///home/user/a.txt")
+    assert fh_is_safe_uri("file://localhost/home/user/a.txt")
+    assert fh_is_safe_uri("file://myhost/home/user/a.txt")
+    assert fh_is_safe_uri("FILE:///C:/Users/a.txt")
+
+    // Control bytes after an allowed scheme are percent-encoded inside href (matching formatter.zig).
+    assert fh_is_safe_uri(fh_t_with_byte("https://example.com/", 0x00u8, "x"))
+    assert fh_is_safe_uri(fh_t_with_byte("https://example.com/", 0x0Au8, "x"))
+    assert fh_is_safe_uri(fh_t_with_byte("https://example.com/", 0x1Fu8, "x"))
+    assert fh_is_safe_uri(fh_t_with_byte("https://example.com/", 0x7Fu8, "x"))
+
+    assert !fh_is_safe_uri("")
+    assert !fh_is_safe_uri("javascript:alert(1)")
+    assert !fh_is_safe_uri("JaVaScRiPt:alert(1)")
+    assert !fh_is_safe_uri("javascript://%0aalert(1)")
+    assert !fh_is_safe_uri("vbscript:msgbox(1)")
+    assert !fh_is_safe_uri("data:text/html,<script>alert(1)</script>")
+    assert !fh_is_safe_uri("blob:https://example.com/1")
+    assert !fh_is_safe_uri(" javascript:alert(1)")
+    assert !fh_is_safe_uri(" https://example.com")
+    assert !fh_is_safe_uri("ssh://example.com")
+    assert !fh_is_safe_uri("x-custom://example.com")
+    assert !fh_is_safe_uri("//example.com/a")
+    assert !fh_is_safe_uri("/etc/passwd")
+    assert !fh_is_safe_uri("./rel")
+    assert !fh_is_safe_uri("../rel")
+    assert !fh_is_safe_uri("?q=1")
+    assert !fh_is_safe_uri("#sec")
+    assert !fh_is_safe_uri("example.com")
+    assert !fh_is_safe_uri("https:example.com")
+    assert !fh_is_safe_uri("http:no-slashes")
+    assert !fh_is_safe_uri("file:/home/user/a.txt")
+    assert !fh_is_safe_uri("file:home/user/a.txt")
+    assert !fh_is_safe_uri("http")
+    assert !fh_is_safe_uri(":leading")
+    assert !fh_is_safe_uri(fh_t_with_byte("java", 0x09u8, "script:1"))
+    assert !fh_is_safe_uri(fh_t_with_byte("", 0x09u8, "https://example.com"))
+    assert !fh_is_safe_uri(fh_t_with_byte("", 0x0Au8, "https://example.com"))
+    assert !fh_is_safe_uri(fh_t_with_byte("", 0x00u8, "https://example.com"))
+    assert !fh_is_safe_uri(fh_t_with_byte("", 0x7Fu8, "https://example.com"))
+}
+
+test "format_html wraps OSC 8 hyperlinks, matches libghostty-vt table, and emits hash for refused links" {
+    // Upstream libghostty-vt formatter.zig allowlist/refusal table.
+    assert fh_t_check_uri_case("http://example.com", "<a href=\"http://example.com\">")
+    assert fh_t_check_uri_case("https://example.com", "<a href=\"https://example.com\">")
+    assert fh_t_check_uri_case("HTTPS://example.com", "<a href=\"HTTPS://example.com\">")
+    assert fh_t_check_uri_case("mailto:a@example.com", "<a href=\"mailto:a@example.com\">")
+    assert fh_t_check_uri_case("javascript:alert(1)", "<a href=\"#\">")
+    assert fh_t_check_uri_case("JaVaScRiPt:alert(1)", "<a href=\"#\">")
+    assert fh_t_check_uri_case("vbscript:msgbox(1)", "<a href=\"#\">")
+    assert fh_t_check_uri_case("data:text/html,<script>alert(1)</script>", "<a href=\"#\">")
+    assert fh_t_check_uri_case("blob:https://example.com/1", "<a href=\"#\">")
+    assert fh_t_check_uri_case(" javascript:alert(1)", "<a href=\"#\">")
+    assert fh_t_check_uri_case(" https://example.com", "<a href=\"#\">")
+    assert fh_t_check_uri_case("file:///home/user/a.txt", "<a href=\"file:///home/user/a.txt\">")
+    assert fh_t_check_uri_case("file://localhost/home/user/a.txt", "<a href=\"file://localhost/home/user/a.txt\">")
+    assert fh_t_check_uri_case("file://myhost/home/user/a.txt", "<a href=\"file://myhost/home/user/a.txt\">")
+    assert fh_t_check_uri_case("FILE:///C:/Users/a.txt", "<a href=\"FILE:///C:/Users/a.txt\">")
+    assert fh_t_check_uri_case("ssh://example.com", "<a href=\"#\">")
+    assert fh_t_check_uri_case("x-custom://example.com", "<a href=\"#\">")
+    assert fh_t_check_uri_case("//example.com/a", "<a href=\"#\">")
+    assert fh_t_check_uri_case("/etc/passwd", "<a href=\"#\">")
+    assert fh_t_check_uri_case("example.com", "<a href=\"#\">")
+    assert fh_t_check_uri_case("https:example.com", "<a href=\"#\">")
+    assert fh_t_check_uri_case("file:/home/user/a.txt", "<a href=\"#\">")
+    assert fh_t_check_uri_case("file:home/user/a.txt", "<a href=\"#\">")
+    assert fh_t_check_uri_case("http", "<a href=\"#\">")
+
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    let t: Terminal = Terminal.new(1u64, 60u64)
+    t.feed_str("\x1b]8;;https://example.com/?a=1&b=\"q\"&c='s'&d=<t>\x1b\\go\x1b]8;;\x1b\\")
+    t.feed_str(" \x1b]8;id=1;https://a.example\x1b\\ab\x1b]8;id=2;https://a.example\x1b\\cd\x1b]8;;\x1b\\")
+    assert t.format_html_with(nowrap)
+        == fh_t_line_dark("<a href=\"https://example.com/?a=1&amp;b=&quot;q&quot;&amp;c=&#39;s&#39;&amp;d=&lt;t&gt;\">go</a> <a href=\"https://a.example\">abcd</a>")
+
+    // Overlapping style and link keep valid nesting (<a> outside <span>) for allowed and refused links.
+    let nest: Terminal = Terminal.new(1u64, 20u64)
+    nest.feed_str("\x1b[1mA\x1b]8;;https://e.co\x1b\\B\x1b[0mC\x1b]8;;\x1b\\")
+    assert nest.format_html_with(nowrap)
+        == fh_t_line_dark("<span style=\"font-weight:bold\">A</span><a href=\"https://e.co\"><span style=\"font-weight:bold\">B</span>C</a>")
+
+    let nest_bad: Terminal = Terminal.new(1u64, 20u64)
+    nest_bad.feed_str("\x1b[1mA\x1b]8;;javascript:1\x1b\\B\x1b[0mC\x1b]8;;\x1b\\")
+    assert nest_bad.format_html_with(nowrap)
+        == fh_t_line_dark("<span style=\"font-weight:bold\">A</span><a href=\"#\"><span style=\"font-weight:bold\">B</span>C</a>")
+
+    // Distinct refused schemes emit separate <a href="#"> anchors; unlinked text gets no anchor.
+    let bad: Terminal = Terminal.new(1u64, 40u64)
+    bad.feed_str("\x1b]8;;javascript:alert(1)\x1b\\J1\x1b]8;;\x1b\\")
+    bad.feed_str("\x1b]8;;JAVASCRIPT:x\x1b\\J2\x1b]8;;\x1b\\")
+    bad.feed_str("P")
+    bad.feed_str("\x1b]8;;https://ok.co\x1b\\K\x1b]8;;\x1b\\")
+    bad.feed_str("\x1b]8;;data:text/html,hi\x1b\\D1\x1b]8;;\x1b\\")
+    bad.feed_str("\x1b]8;;vbscript:x\x1b\\V1\x1b]8;;\x1b\\")
+    assert bad.format_html_with(nowrap)
+        == fh_t_line_dark("<a href=\"#\">J1</a><a href=\"#\">J2</a>P<a href=\"https://ok.co\">K</a><a href=\"#\">D1</a><a href=\"#\">V1</a>")
+
+    // Trailing space carrying a hyperlink (allowed or refused) is not trimmed.
+    let lsp: Terminal = Terminal.new(1u64, 8u64)
+    lsp.feed_str("\x1b]8;;https://e.co\x1b\\x \x1b]8;;\x1b\\")
+    assert lsp.format_html_with(nowrap) == fh_t_line_dark("<a href=\"https://e.co\">x </a>")
+
+    let lsp_bad: Terminal = Terminal.new(1u64, 8u64)
+    lsp_bad.feed_str("\x1b]8;;/rel\x1b\\x \x1b]8;;\x1b\\")
+    assert lsp_bad.format_html_with(nowrap) == fh_t_line_dark("<a href=\"#\">x </a>")
+
+    // Unbound hyperlink bit emits no anchor tag.
+    let dangling: Terminal = Terminal.new(1u64, 4u64)
+    fh_t_set_raw_cell(mut dangling, 0u64, 0u64, 65u64 | CELL_HYPERLINK_BIT)
+    assert dangling.format_html_with(nowrap) == fh_t_line_dark("A")
+}
+
+test "format_html percent-encodes non-printable and non-ASCII bytes in href" {
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+
+    // Through OSC 8 feed: UTF-8, space, and HTML special characters.
+    let fed: Terminal = Terminal.new(1u64, 10u64)
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    seq.push_str("\x1b]8;;https://example.com/caf")
+    seq.push_bytes([0xC3u8, 0xA9u8])
+    seq.push_str(" a?a=\"1\"&b=<2>&c='3'\x1b\\link\x1b]8;;\x1b\\")
+    fed.feed(seq.view_of())
+    assert fed.format_html_with(nowrap)
+        == fh_t_line_dark("<a href=\"https://example.com/caf%C3%A9%20a?a=&quot;1&quot;&amp;b=&lt;2&gt;&amp;c=&#39;3&#39;\">link</a>")
+
+    // Directly bound in LinkPool so 0x00..=0x1F and 0x7F bypass the OSC stream filter.
+    let raw_uri: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_uri.push_str("https://example.com/")
+    raw_uri.push_bytes([0x00u8, 0x01u8, 0x09u8, 0x0Au8, 0x1Fu8, 0x20u8, 0x7Fu8])
+    raw_uri.push_bytes([0xC3u8, 0xA9u8, 0xF0u8, 0x9Fu8, 0x9Au8, 0x80u8])
+    raw_uri.push_str("%20?q=\"<&>'")
+    let uri_str: str = raw_uri.into_str() ?? ""
+    assert uri_str.len() == 44u64
+
+    let t: Terminal = Terminal.new(1u64, 6u64)
+    t.feed_str("go")
+    assert fh_t_bind_cell_link(mut t, 0u64, 0u64, uri_str)
+    assert fh_t_bind_cell_link(mut t, 0u64, 1u64, uri_str)
+    assert t.format_html_with(nowrap)
+        == fh_t_line_dark("<a href=\"https://example.com/%00%01%09%0A%1F%20%7F%C3%A9%F0%9F%9A%80%20?q=&quot;&lt;&amp;&gt;&#39;\">go</a>")
+}
+
+test "format_html emits numeric entities for non-ASCII scalars, graphemes, and invalid scalars" {
+    let nowrap: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+
+    // Upstream Ghostty #9426 box-drawing vectors.
+    let box: Terminal = Terminal.new(1u64, 10u64)
+    box.feed_str("╰─ ❯")
+    assert box.format_html_with(nowrap) == fh_t_line_dark("&#9584;&#9472; &#10095;")
+
+    let mixed: Terminal = Terminal.new(1u64, 20u64)
+    mixed.feed_str("test ╰─❯ ok")
+    assert mixed.format_html_with(nowrap) == fh_t_line_dark("test &#9584;&#9472;&#10095; ok")
+
+    // Wide CJK wrap emits numeric entities without duplicate tails.
+    let w: Terminal = Terminal.new(2u64, 4u64)
+    w.feed_str("\x1b[1m中a中\x1b[0m")
+    assert w.row_wrapped(0u64)
+    let w_exp: str = fh_t_cat2(
+        fh_t_cat3("<div class=\"vt-line vt-wrap\" ", FH_T_LINE_STYLE_DARK, "><span style=\"font-weight:bold\">&#20013;a</span></div>"),
+        fh_t_line_dark("<span style=\"font-weight:bold\">&#20013;</span>"),
+    )
+    assert w.format_html_with(nowrap) == w_exp
+
+    // ZWJ family grapheme and ASCII '<' with combining acute (U+0301).
+    let g: Terminal = Terminal.new(1u64, 10u64)
+    let zwj: std.bytes.Bytes = std.bytes.Bytes.new()
+    zwj.push_bytes([
+        0xF0u8, 0x9Fu8, 0x91u8, 0xA8u8,
+        0xE2u8, 0x80u8, 0x8Du8,
+        0xF0u8, 0x9Fu8, 0x91u8, 0xA9u8,
+        0xE2u8, 0x80u8, 0x8Du8,
+        0xF0u8, 0x9Fu8, 0x91u8, 0xA7u8,
+        0xE2u8, 0x80u8, 0x8Du8,
+        0xF0u8, 0x9Fu8, 0x91u8, 0xA6u8,
+    ])
+    g.feed(zwj.view_of())
+    g.feed([0x3Cu8, 0xCCu8, 0x81u8])
+    assert g.cell(0u64, 0u64).tag_bits() == TAG_GRAPHEME
+    assert g.format_html_with(nowrap)
+        == fh_t_line_dark("&#128104;&#8205;&#128105;&#8205;&#128103;&#8205;&#128102;&lt;&#769;")
+
+    // Boundary scalars (0x7E, 0x80, 0x10FFFF) and invalid scalars (surrogates, > U+10FFFF -> &#65533;).
+    let raw_t: Terminal = Terminal.new(1u64, 7u64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 0u64, 0x7Eu64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 1u64, 0x80u64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 2u64, 0x10FFFFu64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 3u64, 0xD800u64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 4u64, 0xDFFFu64)
+    fh_t_set_raw_cell(mut raw_t, 0u64, 5u64, 0x110000u64)
+    assert fh_t_set_grapheme_quad(mut raw_t, 0u64, 6u64, 0x41u32, 0xD800u32, 0x110000u32, 0x0301u32)
+    assert raw_t.format_html_with(nowrap)
+        == fh_t_line_dark("~&#128;&#1114111;&#65533;&#65533;&#65533;A&#65533;&#65533;&#769;")
+
+    // 0x7F is strictly ASCII (< 0x80) and is emitted verbatim, not as a numeric entity.
+    let del_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    fh_push_html_scalar(mut del_buf, 0x7Fu32)
+    assert (del_buf.into_str() ?? "") == fh_t_with_byte("", 0x7Fu8, "")
+}
+
+test "format_html respects max_scrollback, alt screen, and cold compressed scrollback" {
+    let t: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(2u64, 8u64),
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5")
+    assert t.scrollback_len() == 4u64
+    let no_wrap0: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) }
+    let no_wrap2: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(2u64) }
+    let no_wrap9: HtmlFormatOptions = HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(99u64) }
+    assert t.format_html_with(no_wrap0) == fh_t_cat2(fh_t_line_dark("L4"), fh_t_line_dark("L5"))
+    assert t.format_html_with(no_wrap2)
+        == fh_t_cat2(fh_t_cat2(fh_t_line_dark("L2"), fh_t_line_dark("L3")), fh_t_cat2(fh_t_line_dark("L4"), fh_t_line_dark("L5")))
+    assert std.text.starts_with(t.format_html_with(no_wrap9), fh_t_cat2(fh_t_line_dark("L0"), fh_t_line_dark("L1")))
+
+    let alt: Terminal = Terminal.new(1u64, 8u64)
+    alt.feed_str("PRI\x1b[?1049h\x1b[1;1HALT")
+    assert alt.is_alt_screen()
+    assert alt.format_html_with(no_wrap0) == fh_t_line_dark("ALT")
+
+    // Compressed cold scrollback roundtrip matches pre-compression output identically.
+    let cold: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(4u64, 256u64),
+        scrollback: .Lines(2000u64),
+        color_scheme: .Dark,
+    })
+    let stream: std.bytes.Bytes = std.bytes.Bytes.with_capacity(520u64 * 48u64)
+    let i: u64 = 0u64
+    while i < 520u64 {
+        stream.push_str("\x1b[1;31mR")
+        stream.push_u64(i)
+        stream.push_str("\x1b[0m \x1b]8;;https://ex.co/")
+        stream.push_u64(i)
+        stream.push_str("\x1b\\<&>\x1b]8;;\x1b\\")
+        if i + 1u64 < 520u64 {
+            stream.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    cold.feed(stream.view_of())
+    let before: str = cold.format_html(1000u64)
+    let _ = cold.compress_cold_scrollback(1000u64)
+    assert cold.scrollback_stats().cold_pages > 0u64
+    let after: str = cold.format_html(1000u64)
+    assert after == before
+}
+
+test "format_html emits DECDWL and DECDHL line-size classes" {
+    assert fh_t_line_size_tag(RowMeta.empty(0u64).line_size()) == 0u64
+    let .Some(f_dwl) = fh_t_find_line_size_flags(1u64) else { assert false; return }
+    let .Some(f_top) = fh_t_find_line_size_flags(2u64) else { assert false; return }
+    let .Some(f_bot) = fh_t_find_line_size_flags(3u64) else { assert false; return }
+
+    let t: Terminal = Terminal.new(4u64, 8u64)
+    t.feed_str("S\r\nW\r\nT\r\nB")
+    fh_t_set_row_flags(mut t, 1u64, f_dwl | ROW_WRAP)
+    fh_t_set_row_flags(mut t, 2u64, f_top)
+    fh_t_set_row_flags(mut t, 3u64, f_bot)
+    let out: str = t.format_html_with(HtmlFormatOptions { wrap_screen: false, ..HtmlFormatOptions.default(0u64) })
+    let r0: str = fh_t_line_dark("S")
+    let r1: str = fh_t_cat3("<div class=\"vt-line vt-decdwl vt-wrap\" ", FH_T_LINE_STYLE_DARK, ">W       </div>")
+    let r2: str = fh_t_cat3("<div class=\"vt-line vt-decdhl-top\" ", FH_T_LINE_STYLE_DARK, ">T</div>")
+    let r3: str = fh_t_cat3("<div class=\"vt-line vt-decdhl-bot\" ", FH_T_LINE_STYLE_DARK, ">B</div>")
+    assert out == fh_t_cat2(fh_t_cat2(r0, r1), fh_t_cat2(r2, r3))
+
+    // Empty DECDWL row inside wrapped screen still keeps min-height:1lh.
+    let empty_dwl: Terminal = Terminal.new(1u64, 8u64)
+    fh_t_set_row_flags(mut empty_dwl, 0u64, f_dwl)
+    assert empty_dwl.format_html(0u64) == fh_t_screen_dark("<div class=\"vt-line vt-decdwl\" style=\"min-height:1lh\"></div>")
+}

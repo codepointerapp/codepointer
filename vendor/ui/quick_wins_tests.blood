@@ -1,0 +1,956 @@
+/// Regression tests for `pkg/ui` engine quick wins: per-run backdrop polarity (`RUN_ON_LIGHT` /
+/// `RUN_ON_DARK`) + analytical IEC 61966-2-1 sRGB-blend inverse in `txb_text_coverage` across dark
+/// and light themes (including shared `#73787F` Faint ink and theme accents), per-corner
+/// `QuadInst.radii` (`[TL, TR, BR, BL]`) with smooth glass/shadow midlines, and `PRESENT_SYNC_TX`.
+namespace ui.quick_wins_tests
+
+fn srgb_u8_to_lin(u: u8) -> f32 {
+    let c = u.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+fn lin_to_srgb(l: f32) -> f32 {
+    if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 }
+}
+
+fn srgb_lightness(r: u8, g: u8, b: u8) -> f32 {
+    lin_to_srgb(0.2126 * srgb_u8_to_lin(r) + 0.7152 * srgb_u8_to_lin(g) + 0.0722 * srgb_u8_to_lin(b))
+}
+
+fn abs_diff_u8(a: u8, b: u8) -> f32 {
+    if a >= b { (a - b).to_f32() } else { (b - a).to_f32() }
+}
+
+fn perceptual_ink_weight(bgra: buf<u8>, npx: u64, bg_r: u8, bg_g: u8, bg_b: u8, fg_r: u8, fg_g: u8, fg_b: u8) -> f32 {
+    let bg_y = srgb_lightness(bg_r, bg_g, bg_b)
+    let fg_y = srgb_lightness(fg_r, fg_g, fg_b)
+    let denom = (fg_y - bg_y).abs()
+    if denom < 0.01 { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..npx {
+        let base = i * 4u64
+        let b = bgra[base]
+        let g = bgra[base + 1u64]
+        let r = bgra[base + 2u64]
+        if r != bg_r || g != bg_g || b != bg_b {
+            let py = srgb_lightness(r, g, b)
+            sum = sum + (py - bg_y).abs() / denom
+        }
+    }
+    sum
+}
+
+fn render_polarity_weight(mut sh: ui.Window, mut px: buf<u8>, sample: str, pol: u8, bg_r: u8, bg_g: u8, bg_b: u8, fg_r: u8, fg_g: u8, fg_b: u8) -> f32 needs { ui.WindowHost } {
+    sh.core.fb.clear()
+    let bg = ui.Color.srgb(bg_r, bg_g, bg_b, 1.0)
+    sh.core.fb.quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, 360.0, 48.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bg, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+    let bytes = ui.engine.shell_bytes(sample)
+    sh.core.fb.runs.push(ui.engine.text_run(ui.Rect.new(12.0, 10.0, 336.0, 28.0), ui.Rect.zero(), 0u32, bytes.len().to_u32(), 13.0, ui.FACE_REGULAR, pol, fg_r, fg_g, fg_b, 255u8))
+    let _ = sh.flush_offscreen(bytes.view_of(), ui.engine.FrameKind.Paint, false)
+    let nbytes = 720u64 * 96u64 * 4u64
+    let read_n = {
+        let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+        sh.read_pixels(mut dst)
+    }
+    assert read_n == nbytes
+    perceptual_ink_weight(px, 720u64 * 96u64, bg_r, bg_g, bg_b, fg_r, fg_g, fg_b)
+}
+
+@derive(Copy)
+struct PolarityProbeApp {}
+
+priv fn polarity_probe_app_draw(s: PolarityProbeApp, mut v: ui.View<u64>) {
+    let _ = s
+    v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+        // Run 0: theme Faint ink (#73787F in both Dark and Light themes) over theme Base.
+        let faint_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x73787fu32, 1.0)) })
+        v.text("faint", "Faint shared #73787F", faint_st)
+        // Run 1: white text inside an opaque #215DA5 blue badge (always light-on-dark, even in Light theme).
+        let blue_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0x21u8, 0x5Du8, 0xA5u8, 1.0)) })
+        v.row("blue_badge", ui.Box { style: blue_st, w: .Hug, h: .Hug }, |mut v| {
+            let white_st = v.style(ui.Style { color: .Some(ui.Color.srgb(0xFFu8, 0xFFu8, 0xFFu8, 1.0)) })
+            v.text("on_blue", "White on Blue", white_st)
+        })
+        // Run 2: dark #101010 text inside an opaque #E0AE57 amber badge (always dark-on-light, even in Dark theme).
+        let amber_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0xE0u8, 0xAEu8, 0x57u8, 1.0)) })
+        v.row("amber_badge", ui.Box { style: amber_st, w: .Hug, h: .Hug }, |mut v| {
+            let dark_st = v.style(ui.Style { color: .Some(ui.Color.srgb(0x10u8, 0x10u8, 0x10u8, 1.0)) })
+            v.text("on_amber", "Dark on Amber", dark_st)
+        })
+    })
+}
+
+test "encode_gpu_stamps_run_polarity_from_backdrop_and_theme" {
+    let app = PolarityProbeApp {}
+    let text = ui.OutlineText {}
+
+    let w_dark = ui.Scene.open<u64>(16, 320.0, 120.0)
+    let sh_dark = ui.Window.headless(.Dark)
+    let _ = w_dark.step_with(app, mut sh_dark, text, polarity_probe_app_draw)
+    assert sh_dark.core.fb.runs.len() == 3u64
+    assert (sh_dark.core.fb.runs[0u64].align & 48u8) == ui.engine.RUN_ON_DARK
+    assert (sh_dark.core.fb.runs[1u64].align & 48u8) == ui.engine.RUN_ON_DARK
+    assert (sh_dark.core.fb.runs[2u64].align & 48u8) == ui.engine.RUN_ON_LIGHT
+
+    let w_light = ui.Scene.open<u64>(16, 320.0, 120.0)
+    let sh_light = ui.Window.headless(.Light)
+    let _ = w_light.step_with(app, mut sh_light, text, polarity_probe_app_draw)
+    assert sh_light.core.fb.runs.len() == 3u64
+    assert (sh_light.core.fb.runs[0u64].align & 48u8) == ui.engine.RUN_ON_LIGHT
+    assert (sh_light.core.fb.runs[1u64].align & 48u8) == ui.engine.RUN_ON_DARK
+    assert (sh_light.core.fb.runs[2u64].align & 48u8) == ui.engine.RUN_ON_LIGHT
+}
+
+test "quick_wins_2polarity_radii_and_sync_tx" {
+    provide { ui.WindowHost } {
+        assert ui.PRESENT_SYNC_TX == 16u64 && (ui.PRESENT_SYNC_TX & ui.PRESENT_OFFSCREEN) == 0u64
+        if ui.host_capabilities().is_empty() { return }
+
+        // 1. 2-polarity Retina text stem weight balance across both Dark theme (RUN_ON_DARK) and
+        //    Light theme (RUN_ON_LIGHT), including shared #73787F Faint ink and saturated accents.
+        let tsh = ui.Window.open(360.0, 48.0, "GammaJudge", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+        defer tsh.close()
+        assert tsh.is_open()
+        let tpx: buf<u8> = std.buf.filled<u8>(720 * 96 * 4, 0u8)
+        let sample = "The quick brown fox jumps 0123456789 Hamburgefonstiv"
+
+        let dol_black  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8, 0x10u8, 0x10u8)
+        let dol_quiet  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xFFu8, 0xFFu8, 0xFFu8, 0x4Eu8, 0x53u8, 0x59u8)
+        let dol_faint  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xFFu8, 0xFFu8, 0xFFu8, 0x73u8, 0x78u8, 0x7Fu8)
+        let dol_sel    = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xD4u8, 0xDBu8, 0xE5u8, 0x73u8, 0x78u8, 0x7Fu8)
+        let dol_red    = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xFFu8, 0xFFu8, 0xFFu8, 0xC5u8, 0x2Bu8, 0x30u8)
+        let dol_blue   = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_LIGHT, 0xFFu8, 0xFFu8, 0xFFu8, 0x21u8, 0x5Du8, 0xA5u8)
+
+        let lod_white  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_DARK,  0x08u8, 0x0Bu8, 0x0Fu8, 0xF5u8, 0xF5u8, 0xF5u8)
+        let lod_quiet  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_DARK,  0x08u8, 0x0Bu8, 0x0Fu8, 0x9Au8, 0x9Fu8, 0xA6u8)
+        let lod_faint  = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_DARK,  0x08u8, 0x0Bu8, 0x0Fu8, 0x73u8, 0x78u8, 0x7Fu8)
+        let lod_accent = render_polarity_weight(mut tsh, mut tpx, sample, ui.engine.RUN_ON_DARK,  0x08u8, 0x0Bu8, 0x0Fu8, 0xE8u8, 0x60u8, 0x5Bu8)
+
+        assert dol_black > 500.0
+        for w in [dol_quiet, dol_faint, dol_sel, dol_red, dol_blue, lod_white, lod_quiet, lod_faint, lod_accent] {
+            let ratio = w / dol_black
+            assert ratio >= 0.94 && ratio <= 1.06
+        }
+
+        // 2. Asymmetric per-corner radii [TL=28, TR=0, BR=14, BL=0] + flush_sync + midline continuity
+        //    on asymmetric glass and narrow shadowed rects.
+        let qsh = ui.Window.open(120.0, 180.0, "RadiiJudge", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer qsh.close()
+        assert qsh.is_open()
+        qsh.core.fb.clear()
+        let dark = ui.Color.srgb(16u8, 18u8, 22u8, 1.0)
+        let red = ui.Color.srgb(235u8, 45u8, 40u8, 1.0)
+        qsh.core.fb.quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, 120.0, 180.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, dark, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+        let asym = ui.engine.quad(ui.Rect.new(20.0, 20.0, 80.0, 80.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, red, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+            .with_radii(28.0, 0.0, 14.0, 0.0)
+        qsh.core.fb.quads.push(asym)
+        let sh_box = ui.engine.quad(ui.Rect.new(40.0, 112.0, 40.0, 32.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, ui.Color.srgb(220u8, 225u8, 235u8, 0.25), ui.Color.clear(), 24.0, 4.0, 0.75, 1.0)
+            .with_radii(12.0, 0.0, 12.0, 0.0)
+        qsh.core.fb.quads.push(sh_box)
+        let gl_rim = ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.4, sheen: 0.6, corner: 0.5, wash: 0.3, prism: 0.0 }
+        let gl_box = ui.engine.glass_quad(ui.Rect.new(30.0, 112.0, 60.0, 32.0), ui.Rect.zero(), ui.engine.QUAD_GLASS, 0u32, 0.0, ui.Color.srgb(80u8, 120u8, 200u8, 0.35), ui.Color.srgb(255u8, 255u8, 255u8, 0.6), gl_rim, 1.0)
+            .with_radii(28.0, 0.0, 14.0, 0.0)
+        qsh.core.fb.quads.push(gl_box)
+
+        let empty_txt: [u8; 0] = []
+        let sync_us = qsh.flush_sync(empty_txt, ui.engine.FrameKind.Paint, false)
+        assert qsh.last_gpu_us == sync_us
+        let qbytes = 120u64 * 180u64 * 4u64
+        let qpx: buf<u8> = std.buf.filled<u8>(120 * 180 * 4, 0u8)
+        let qread = {
+            let dst: [u8] = std.buf.slice_mut<u8>(mut qpx, 0u64, qbytes)
+            qsh.read_pixels(mut dst)
+        }
+        assert qread == qbytes
+        let r_tl_far = qpx[(22u64 * 120u64 + 22u64) * 4u64 + 2u64]
+        let r_tl_mid = qpx[(26u64 * 120u64 + 26u64) * 4u64 + 2u64]
+        let r_tr = qpx[(22u64 * 120u64 + 97u64) * 4u64 + 2u64]
+        let r_br_far = qpx[(97u64 * 120u64 + 97u64) * 4u64 + 2u64]
+        let r_br_mid = qpx[(93u64 * 120u64 + 93u64) * 4u64 + 2u64]
+        let r_bl = qpx[(97u64 * 120u64 + 22u64) * 4u64 + 2u64]
+        assert r_tl_far < 40u8 && r_tl_mid < 40u8
+        assert r_tr > 210u8 && r_bl > 210u8
+        assert r_br_far < 40u8 && r_br_mid > 210u8
+
+        let gl_l = qpx[(124u64 * 120u64 + 59u64) * 4u64 + 2u64]
+        let gl_r = qpx[(124u64 * 120u64 + 60u64) * 4u64 + 2u64]
+        let sh_l = qpx[(154u64 * 120u64 + 59u64) * 4u64 + 2u64]
+        let sh_r = qpx[(154u64 * 120u64 + 60u64) * 4u64 + 2u64]
+        assert abs_diff_u8(gl_l, gl_r) <= 4.0
+        assert abs_diff_u8(sh_l, sh_r) <= 3.0
+    }
+}
+
+namespace ui.engine
+
+priv fn assert_f32x4_bits(a: simd<f32, 4>, b: simd<f32, 4>) {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    for i in 0..4u64 { assert x[i].to_bits() == y[i].to_bits() }
+}
+
+priv fn assert_f16x4_bits(a: simd<f16, 4>, b: simd<f16, 4>) {
+    let x = std.simd.f16x4.to_array(a)
+    let y = std.simd.f16x4.to_array(b)
+    for i in 0..4u64 { assert x[i].to_f32().to_bits() == y[i].to_f32().to_bits() }
+}
+
+priv fn assert_quad_bits(a: ui.engine.QuadInst, b: ui.engine.QuadInst) {
+    assert_f32x4_bits(a.rect, b.rect)
+    assert_f32x4_bits(a.clip, b.clip)
+    assert a.kind == b.kind && a.flags == b.flags
+    assert_f16x4_bits(a.radii, b.radii)
+    assert_f16x4_bits(a.border, b.border)
+    assert_f16x4_bits(a.fill, b.fill)
+    assert_f16x4_bits(a.second_ink, b.second_ink)
+    assert_f16x4_bits(a.shadow, b.shadow)
+}
+
+priv fn assert_run_bits(a: ui.engine.TextRun, b: ui.engine.TextRun) {
+    assert_f32x4_bits(a.rect, b.rect)
+    assert_f32x4_bits(a.clip, b.clip)
+    assert a.byte_off == b.byte_off && a.byte_len == b.byte_len && a.size_milli == b.size_milli
+    assert a.face == b.face && a.align == b.align
+    for i in 0..4u64 { assert a.rgba[i] == b.rgba[i] }
+    let s = std.simd.f32x2.to_array(a.shift)
+    let t = std.simd.f32x2.to_array(b.shift)
+    assert s[0u64].to_bits() == t[0u64].to_bits() && s[1u64].to_bits() == t[1u64].to_bits()
+    assert a.loose.to_bits() == b.loose.to_bits() && a.fade_y.to_bits() == b.fade_y.to_bits()
+}
+
+priv fn assert_icon_bits(a: ui.engine.IconRun, b: ui.engine.IconRun) {
+    assert_f32x4_bits(a.rect, b.rect)
+    assert_f32x4_bits(a.clip, b.clip)
+    assert a.byte_off == b.byte_off && a.byte_len == b.byte_len && a.size_milli == b.size_milli
+    assert a.kind == b.kind && a.weight == b.weight
+    for i in 0..4u64 { assert a.rgba[i] == b.rgba[i] }
+}
+
+priv fn assert_color_bits(a: ui.Color, b: ui.Color) {
+    assert a.r.to_bits() == b.r.to_bits()
+    assert a.g.to_bits() == b.g.to_bits()
+    assert a.b.to_bits() == b.b.to_bits()
+    assert a.a.to_bits() == b.a.to_bits()
+}
+
+test "checks ui.Theme defaults, ink bytes, and button hover/press fill resolution" {
+    let themes: [ui.tokens.Theme; 2] = [ui.tokens.Theme.Dark, ui.tokens.Theme.Light]
+    let dark_pal = ui.Theme.dark()
+    let light_pal = ui.Theme.light()
+    for ti in 0..2u64 {
+        let th = themes[ti]
+        assert theme_ix(th) == ti
+        let pal = if ti == 0u64 { ui.Theme.dark() } else { ui.Theme.light() }
+        let tp = theme_palette(th)
+        assert tp == pal
+        let got_b = THEME_TEXT_BYTES[ti]
+        assert got_b[0u64] == ui.linear_to_srgb_u8(pal.text.r)
+        assert got_b[1u64] == ui.linear_to_srgb_u8(pal.text.g)
+        assert got_b[2u64] == ui.linear_to_srgb_u8(pal.text.b)
+        let plain = ui.Style.plain()
+        let alphas: [f32; 2] = [1.0, 0.5]
+        for a in alphas {
+            let rgba = resolve_ink_rgba(plain, th, a)
+            let (fused, luma) = resolve_ink_with_luma(plain, th, a)
+            assert rgba[0u64] == got_b[0u64] && rgba[1u64] == got_b[1u64] && rgba[2u64] == got_b[2u64]
+            for k in 0..4u64 { assert fused[k] == rgba[k] }
+            assert luma.to_bits() == lin_y(pal.text).to_bits()
+        }
+        let custom = ui.Color { r: 0.18, g: 0.42, b: 0.73, a: 0.6 }
+        let cst = ui.Style { color: .Some(custom) }
+        let crgba = resolve_ink_rgba(cst, th, 0.75)
+        let (cfused, cluma) = resolve_ink_with_luma(cst, th, 0.75)
+        for k in 0..4u64 { assert cfused[k] == crgba[k] }
+        assert cluma.to_bits() == lin_y(custom).to_bits()
+
+        // Unset bg: containers stay clear across all states (unless hover_bg/pressed_bg is set);
+        // unstyled buttons step bg -> surface -> border.
+        assert resolve_quad_fill(plain, false, 0u8, th) == ui.Color.clear()
+        assert resolve_quad_fill(plain, false, ui.engine.HOVER, th) == ui.Color.clear()
+        assert resolve_quad_fill(plain, false, ui.engine.PRESS, th) == ui.Color.clear()
+        assert resolve_quad_fill(plain, true, 0u8, th) == pal.bg
+        assert resolve_quad_fill(plain, true, ui.engine.HOVER, th) == pal.surface
+        assert resolve_quad_fill(plain, true, ui.engine.PRESS, th) == pal.border
+
+        // Explicit clear button bg stays clear even when hovered or pressed.
+        let clear_st = ui.Style.with_bg(plain, ui.Color.clear())
+        assert resolve_quad_fill(clear_st, true, ui.engine.HOVER, th) == ui.Color.clear()
+        assert resolve_quad_fill(clear_st, true, ui.engine.PRESS, th) == ui.Color.clear()
+
+        // Explicit Style.bg without hover_bg/pressed_bg stays exact on both buttons and containers.
+        let base_c = pal.surface
+        let base_st = ui.Style.with_bg(plain, base_c)
+        assert resolve_quad_fill(base_st, true, ui.engine.HOVER, th) == base_c
+        assert resolve_quad_fill(base_st, true, ui.engine.PRESS, th) == base_c
+        assert resolve_quad_fill(base_st, false, ui.engine.HOVER, th) == base_c
+
+        // Explicit hover_bg / pressed_bg win on both buttons and containers (pressed falls back to hover_bg).
+        let explicit_hov = ui.Color.from_rgb(0x112233u32, 0.8)
+        let explicit_prs = ui.Color.from_rgb(0x445566u32, 0.9)
+        let st_both = base_st.with_hover_bg(explicit_hov).with_pressed_bg(explicit_prs)
+        assert resolve_quad_fill(st_both, true, 0u8, th) == base_c
+        assert resolve_quad_fill(st_both, true, ui.engine.HOVER, th) == explicit_hov
+        assert resolve_quad_fill(st_both, true, ui.engine.PRESS, th) == explicit_prs
+        assert resolve_quad_fill(st_both, false, ui.engine.HOVER, th) == explicit_hov
+        let st_hov_only = base_st.with_hover_bg(explicit_hov)
+        assert resolve_quad_fill(st_hov_only, true, ui.engine.PRESS, th) == explicit_hov
+        let st_prs_only = base_st.with_pressed_bg(explicit_prs)
+        assert resolve_quad_fill(st_prs_only, true, ui.engine.HOVER, th) == base_c
+        assert resolve_quad_fill(st_prs_only, true, ui.engine.PRESS, th) == explicit_prs
+    }
+    assert dark_pal.bg != light_pal.bg && dark_pal.text != light_pal.text
+}
+
+@derive(Copy)
+priv struct TransparentFocusApp {}
+
+priv fn transparent_focus_app_draw(s: TransparentFocusApp, mut v: ui.View<u64>) {
+    let _ = s
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+        let clear_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            radii: .Some(ui.CornerRadii { tl: 4.0, tr: 8.0, br: 2.0, bl: 6.0 }),
+        })
+        v.row("clear_focus", ui.Box { style: clear_st, w: .Fixed(60.0), h: .Fixed(24.0) }, |mut _v| {})
+        let zero_st = v.style(ui.Style { bg: .Some(ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 0.0 }) })
+        v.row("zero_fill", ui.Box { style: zero_st, w: .Fixed(40.0), h: .Fixed(16.0) }, |mut _v| {})
+        let nan_st = v.style(ui.Style {
+            overlay: true,
+            frost: nan,
+            border_w: nan,
+            shadow_alpha: nan,
+            bg: .Some(ui.Color { r: 0.5, g: 0.5, b: 0.5, a: nan }),
+        })
+        v.row("nan_box", ui.Box { style: nan_st, w: .Fixed(40.0), h: .Fixed(16.0) }, |mut _v| {})
+    })
+}
+
+test "keeps focus ring on transparent box and skips invisible surfaces" {
+    let app = TransparentFocusApp {}
+    let text = ui.OutlineText {}
+    let target_id = ui.key("root").child("clear_focus")
+    for th in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let w = ui.Scene.open<u64>(16, 200.0, 120.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(th)
+        let _ = w.step_with(app, mut sh, text, transparent_focus_app_draw)
+        assert sh.core.fb.quads.len() == 0u64
+        assert sh.core.fb.glass_layers == 0u8
+
+        let .Some(fi) = w.slab.shown.find(target_id) else { assert false; return }
+        let at = w.slab.shown.presented[fi]
+        let clip = safe_clip(w.slab.shown.clip[fi])
+        let clip_r = w.slab.shown.clip_radii_at(fi)
+        let alpha = w.slab.shown.alpha[fi]
+        let fb = FrameBuffers.new()
+        let bands = DrawBands {}
+        assert !emit_surface(w.slab.shown, th, fi, false, false, at, clip, clip_r, alpha, mut bands, mut fb)
+        assert fb.quads.len() == 0u64
+
+        w.slab.shown.focus_anchor = fi.to_u32()
+        assert !emit_surface(w.slab.shown, th, fi, false, false, at, clip, clip_r, alpha, mut bands, mut fb)
+        assert fb.quads.len() == 1u64
+
+        let fb_full = FrameBuffers.new()
+        encode_gpu(w.slab.v.decl, w.slab.shown, th, mut fb_full)
+        assert fb_full.quads.len() == 1u64
+        assert fb_full.glass_layers == 0u8
+        let want_ink = ui.Color { a: 0.80, ..theme_palette(th).text }
+        let want_q = quad(at.inset(-3.5), clip, QUAD_RECT, 0u32, 7.5, 1.5, ui.Color.clear(), want_ink, 0.0, 0.0, 0.0, alpha)
+            .with_radii(7.5, 11.5, 5.5, 9.5)
+        assert_quad_bits(fb_full.quads[0u64], want_q)
+    }
+}
+
+@derive(Copy)
+priv struct ZeroSquircleApp {}
+
+priv fn zero_squircle_app_draw(_s: ZeroSquircleApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { bg: .Some(ui.Theme.dark().accent), radius: 8.0, squircle: true, overlay: true, frost: 0.5 })
+        v.col("bar", ui.Box { style: st, w: .Fixed(120.0), h: .Fixed(0.0) }, |mut _v| {})
+    })
+}
+
+test "emit_surface skips zero-area and NaN bounds so squircles emit no hairline quad" {
+    let w = ui.Scene.open<u64>(8, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(ZeroSquircleApp {}, mut sh, ui.OutlineText {}, zero_squircle_app_draw)
+    assert sh.core.fb.quads.len() == 0u64
+    assert sh.core.fb.glass_layers == 0u8
+    let .Some(bi) = w.slab.shown.find(ui.key("root").child("bar")) else { assert false; return }
+    let clip = safe_clip(w.slab.shown.clip[bi])
+    let clip_r = w.slab.shown.clip_radii_at(bi)
+    let fb = FrameBuffers.new()
+    let bands = DrawBands {}
+    assert LayerBand.place(mut bands.ov, RANK_IMAGE, 0.0, 0.0, 40.0, 40.0) == 0u32
+    assert !emit_surface(w.slab.shown, ui.tokens.Theme.Dark, bi, false, true, ui.Rect.new(0.0, 0.0, 0.0, 40.0), clip, clip_r, 1.0, mut bands, mut fb)
+    assert !emit_surface(w.slab.shown, ui.tokens.Theme.Dark, bi, false, true, ui.Rect.new(0.0, 0.0, 40.0, 0.0 / 0.0), clip, clip_r, 1.0, mut bands, mut fb)
+    assert fb.quads.len() == 0u64 && fb.glass_layers == 0u8 && bands.ov.band == 0u32 && bands.ov.count == 1u32
+}
+
+@derive(Copy)
+priv struct PolarityTieApp {}
+
+priv fn polarity_tie_app_draw(s: PolarityTieApp, mut v: ui.View<u64>) {
+    let _ = s
+    let bg = ui.Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 }
+    let darker = ui.Color { r: 0.25, g: std.f32.from_bits(bg.g.to_bits() - 1u32), b: 0.25, a: 1.0 }
+    let lighter = ui.Color { r: 0.25, g: std.f32.from_bits(bg.g.to_bits() + 1u32), b: 0.25, a: 1.0 }
+    let nan_col = ui.Color { r: std.f32.from_bits(0x7fc0_0000u32), g: 0.25, b: 0.25, a: 1.0 }
+    let root_st = v.style(ui.Style { bg: .Some(bg) })
+    v.col("root", ui.Box { style: root_st, gap: 2.0 }, |mut v| {
+        let tie_st = v.style(ui.Style { color: .Some(bg) })
+        v.text("tie", "Tie", tie_st)
+        let dark_st = v.style(ui.Style { color: .Some(darker) })
+        v.text("dark", "Darker", dark_st)
+        let light_st = v.style(ui.Style { color: .Some(lighter) })
+        v.text("light", "Lighter", light_st)
+        let nan_st = v.style(ui.Style { color: .Some(nan_col) })
+        v.text("nan", "NaN", nan_st)
+    })
+}
+
+test "preserves strict less-than run polarity tie semantics" {
+    let app = PolarityTieApp {}
+    let text = ui.OutlineText {}
+    let w = ui.Scene.open<u64>(16, 240.0, 120.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, text, polarity_tie_app_draw)
+    assert sh.core.fb.runs.len() == 4u64
+    assert (sh.core.fb.runs[0u64].align & 48u8) == RUN_ON_DARK
+    assert (sh.core.fb.runs[1u64].align & 48u8) == RUN_ON_LIGHT
+    assert (sh.core.fb.runs[2u64].align & 48u8) == RUN_ON_DARK
+    assert (sh.core.fb.runs[3u64].align & 48u8) == RUN_ON_DARK
+}
+
+@derive(Copy)
+priv struct PaletteFrameApp {}
+
+priv fn palette_frame_app_draw(s: PaletteFrameApp, mut v: ui.View<u64>) {
+    let _ = s
+    let card_bg = ui.Color.from_rgb(0x18181bu32, 1.0)
+    let btn_bg = ui.Color.from_rgb(0x27272au32, 1.0)
+    let kw_col = ui.Color.from_rgb(0x93baedu32, 1.0)
+    let acc_col = ui.Color.from_rgb(0xdc2626u32, 1.0)
+    v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+        let card_st = v.style(ui.Style { bg: .Some(card_bg), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
+        v.row("card", ui.Box { style: card_st, gap: 6.0, w: .Fixed(220.0), h: .Fixed(48.0) }, |mut v| {
+            let btn_st = v.style(ui.Style {
+                bg: .Some(btn_bg)
+                border_w: 1.0
+                border: .Some(ui.Color.clear())
+                font: ui.Font { face: ui.FACE_BOLD, ..ui.Font.body() }
+                text_trim: ui.TextTrim.Cap
+            })
+            v.button_box("btn", "Go", .Fixed(48.0), .Fixed(24.0), btn_st, 1u64)
+            let lbl_st = v.style(ui.Style { font: ui.Font { face: ui.FACE_BOLD, ..ui.Font.body() }, color: .Some(kw_col) })
+            v.text("lbl", "Note", lbl_st)
+            let sym_st = v.style(ui.Style { color: .Some(acc_col) })
+            v.system_symbol_styled("sym", "star", 16.0, 14.0, 4u8, ui.IconTint.StyleInk, sym_st)
+        })
+    })
+}
+
+test "matches FrameBuffers records bit-for-bit across colors, border defaults, clear border, and icons" {
+    let app = PaletteFrameApp {}
+    let text = ui.OutlineText {}
+    let card_id = ui.key("root").child("card")
+    let btn_id = card_id.child("btn")
+    let lbl_id = card_id.child("lbl")
+    let sym_id = card_id.child("sym")
+    let card_bg = ui.Color.from_rgb(0x18181bu32, 1.0)
+    let btn_bg = ui.Color.from_rgb(0x27272au32, 1.0)
+    let kw_col = ui.Color.from_rgb(0x93baedu32, 1.0)
+    for th in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let pal = theme_palette(th)
+        let w = ui.Scene.open<u64>(32, 260.0, 100.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(th)
+        let _ = w.step_with(app, mut sh, text, palette_frame_app_draw)
+        let grown = FrameBuffers.empty()
+        grown.ensure_for(w.slab.v.decl, w.slab.shown)
+        let fresh = FrameBuffers.new()
+        encode_gpu(w.slab.v.decl, w.slab.shown, th, mut grown)
+        encode_gpu(w.slab.v.decl, w.slab.shown, th, mut fresh)
+        assert grown.quads.len() == 2u64 && fresh.quads.len() == 2u64
+        assert grown.runs.len() == 2u64 && fresh.runs.len() == 2u64
+        assert grown.icons.len() == 1u64 && fresh.icons.len() == 1u64
+        assert grown.clips.len() == fresh.clips.len()
+        assert grown.glass_layers == fresh.glass_layers && grown.glyph_layers == fresh.glyph_layers
+        for i in 0..2u64 {
+            assert_quad_bits(grown.quads[i], fresh.quads[i])
+            assert_run_bits(grown.runs[i], fresh.runs[i])
+        }
+        assert_icon_bits(grown.icons[0u64], fresh.icons[0u64])
+
+        let .Some(ci) = w.slab.shown.find(card_id) else { assert false; return }
+        let .Some(bi) = w.slab.shown.find(btn_id) else { assert false; return }
+        let .Some(li) = w.slab.shown.find(lbl_id) else { assert false; return }
+        let .Some(si) = w.slab.shown.find(sym_id) else { assert false; return }
+        // Card omits border -> falls back to theme.border; button sets border: .Some(clear) -> stays clear.
+        let want_card = quad(w.slab.shown.presented[ci], safe_clip(w.slab.shown.clip[ci]), QUAD_RECT, 0u32, 6.0, 1.0, card_bg, pal.border, 0.0, 0.0, 0.0, w.slab.shown.alpha[ci])
+        let want_btn = quad(w.slab.shown.presented[bi], safe_clip(w.slab.shown.clip[bi]), QUAD_RECT, 0u32, 0.0, 1.0, btn_bg, ui.Color.clear(), 0.0, 0.0, 0.0, w.slab.shown.alpha[bi])
+        assert_quad_bits(fresh.quads[0u64], want_card)
+        assert_quad_bits(fresh.quads[1u64], want_btn)
+
+        // Button omits color -> falls back to theme.text.
+        let def_b = THEME_TEXT_BYTES[theme_ix(th)]
+        let btn_pol: u8 = if lin_y(pal.text) < lin_y(btn_bg) { RUN_ON_LIGHT } else { RUN_ON_DARK }
+        let btn_tr = button_text_rect(w.slab.shown.presented[bi], w.slab.shown.style[bi].pad)
+        let want_btn_run = text_run(btn_tr, safe_clip(w.slab.shown.clip[bi]), w.slab.v.decl.text_at[bi], w.slab.v.decl.text_len[bi], w.slab.v.decl.font[bi].effective_pt(), ui.FACE_BOLD, btn_pol | RUN_TRIM_CAP, def_b[0u64], def_b[1u64], def_b[2u64], 255u8)
+        assert_run_bits(fresh.runs[0u64], want_btn_run)
+
+        let kw_rgb = ui.rgb_bytes(0x93baedu32)
+        let kw_pol: u8 = if lin_y(kw_col) < lin_y(card_bg) { RUN_ON_LIGHT } else { RUN_ON_DARK }
+        let want_lbl_run = text_run(w.slab.shown.presented[li], safe_clip(w.slab.shown.clip[li]), w.slab.v.decl.text_at[li], w.slab.v.decl.text_len[li], w.slab.v.decl.font[li].effective_pt(), ui.FACE_BOLD, kw_pol, kw_rgb[0u64], kw_rgb[1u64], kw_rgb[2u64], 255u8)
+        assert_run_bits(fresh.runs[1u64], want_lbl_run)
+
+        let acc_rgb = ui.rgb_bytes(0xdc2626u32)
+        let want_icon = icon_symbol(w.slab.shown.presented[si], safe_clip(w.slab.shown.clip[si]), w.slab.v.decl.text_at[si], w.slab.v.decl.text_len[si], 14.0, 4u8, false, acc_rgb[0u64], acc_rgb[1u64], acc_rgb[2u64], 255u8)
+        assert_icon_bits(fresh.icons[0u64], want_icon)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FieldTintMsg { Noop, Press, Edit }
+
+priv fn field_tint_edit(move _c: ui.FieldChange) -> FieldTintMsg { .Edit }
+
+@derive(Copy)
+priv struct FieldTintApp {}
+
+priv fn field_tint_app_draw(_s: FieldTintApp, mut v: ui.View<FieldTintMsg>) {
+    v.col("root", ui.Box { w: .Fixed(220.0), h: .Fixed(140.0), gap: 6.0 }) { mut v =>
+        let bg = ui.Color.from_rgb(0x16181cu32, 1.0)
+        let tf_st = v.style(ui.Style { bg: .Some(bg) })
+        v.text_field("tf_bg", "Input", ui.TextField {}, ui.FieldSpec { style: tf_st }, field_tint_edit)
+        v.text_field("tf_none", "Plain", ui.TextField {}, ui.FieldSpec {}, field_tint_edit)
+        let btn_st = v.style(ui.Style { bg: .Some(bg) })
+        v.button_styled("btn_bg", "Go", btn_st, .Press)
+    }
+}
+
+test "focused and hovered explicit Style.bg stays exact on both TextField and button" {
+    let app = FieldTintApp {}
+    let w = ui.Scene.open<FieldTintMsg>(32, 220.0, 140.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, field_tint_app_draw)
+
+    let root = ui.Id.root().child("root")
+    let .Some(tf_ix) = w.slab.v.decl.find(root.child("tf_bg")) else { assert false; return }
+    let .Some(tf_none_ix) = w.slab.v.decl.find(root.child("tf_none")) else { assert false; return }
+    let .Some(btn_ix) = w.slab.v.decl.find(root.child("btn_bg")) else { assert false; return }
+
+    let fb_rest = ui.engine.FrameBuffers.new()
+    fb_rest.ensure_for(w.slab.v.decl, w.slab.shown)
+    w.slab.shown.focus_visible = true
+    w.slab.shown.state[tf_ix.to_u64()] = 0u8
+    w.slab.shown.state[btn_ix.to_u64()] = 0u8
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb_rest)
+    assert fb_rest.quads.len() == 3u64
+    let rest_tf_fill = std.simd.f16x4.to_array(fb_rest.quads[0u64].fill)
+    let rest_none_fill = std.simd.f16x4.to_array(fb_rest.quads[1u64].fill)
+    let rest_btn_fill = std.simd.f16x4.to_array(fb_rest.quads[2u64].fill)
+    // Unstyled TextField (.None) still receives the theme default resting fill (non-clear).
+    assert rest_none_fill[3u64].to_f32() > 0.0
+
+    // Focusing + hovering explicit-bg controls without hover_bg/pressed_bg keeps both fills bit-identical.
+    let fb_hot = ui.engine.FrameBuffers.new()
+    fb_hot.ensure_for(w.slab.v.decl, w.slab.shown)
+    w.slab.shown.state[tf_ix.to_u64()] = ui.engine.FOCUS | ui.engine.HOVER
+    w.slab.shown.state[tf_none_ix.to_u64()] = 0u8
+    w.slab.shown.state[btn_ix.to_u64()] = ui.engine.FOCUS | ui.engine.HOVER
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb_hot)
+    assert fb_hot.quads.len() == 3u64
+    let hot_tf_fill = std.simd.f16x4.to_array(fb_hot.quads[0u64].fill)
+    let hot_btn_fill = std.simd.f16x4.to_array(fb_hot.quads[2u64].fill)
+    for k in 0..4u64 {
+        assert hot_tf_fill[k].to_f32().to_bits() == rest_tf_fill[k].to_f32().to_bits()
+        assert hot_btn_fill[k].to_f32().to_bits() == rest_btn_fill[k].to_f32().to_bits()
+    }
+}
+
+test "ShellCore.sync_moving_run_loose loosens only moved shift-zero runs while active and restores on rest" {
+    let core = ui.engine.ShellCore.new(0u64, ui.tokens.Theme.Dark)
+    let clip = ui.Rect.zero()
+    let mk = 14.0
+    // Frame 1 (active=true): baseline — nothing auto-loosened.
+    let still0 = ui.engine.text_run(ui.Rect.new(10.0, 20.0, 60.0, 18.0), clip, 0u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let move0 = ui.engine.text_run(ui.Rect.new(10.0, 100.0, 60.0, 18.0), clip, 5u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let shifted0 = ui.engine.text_run(ui.Rect.new(10.0, 140.0, 60.0, 18.0), clip, 10u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8).shifted(0.0, 0.5, 0.0)
+    let custom0 = ui.engine.text_run(ui.Rect.new(10.0, 180.0, 60.0, 18.0), clip, 15u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8).shifted(0.0, 0.0, 0.4)
+    core.fb.runs.push(still0)
+    core.fb.runs.push(move0)
+    core.fb.runs.push(shifted0)
+    core.fb.runs.push(custom0)
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[0u64].loose == 0.0 && core.fb.runs[1u64].loose == 0.0
+    assert core.fb.runs[2u64].loose == 0.0 && core.fb.runs[3u64].loose == 0.4
+
+    // Frame 2 (active=true): warm, move runs 1/2/3 by 0.35 pt vertically; only run 1 (shift==0, loose==0) becomes 1.0.
+    let a0 = std.perf.heap_allocs()
+    core.fb.runs[1u64] = ui.engine.text_run(ui.Rect.new(10.0, 100.35, 60.0, 18.0), clip, 5u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[2u64] = ui.engine.text_run(ui.Rect.new(10.0, 140.35, 60.0, 18.0), clip, 10u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8).shifted(0.0, 0.5, 0.0)
+    core.fb.runs[3u64] = ui.engine.text_run(ui.Rect.new(10.0, 180.35, 60.0, 18.0), clip, 15u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8).shifted(0.0, 0.0, 0.4)
+    core.sync_moving_run_loose(true)
+    assert std.perf.heap_allocs() == a0
+    assert core.fb.runs[0u64].loose == 0.0
+    assert core.fb.runs[1u64].loose == 1.0
+    assert core.fb.runs[2u64].loose == 0.0
+    assert core.fb.runs[3u64].loose == 0.4
+
+    // Frame 3 (active=true, no re-encode, stationary rearm paint): auto-loosened run 1 stays 1.0.
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[1u64].loose == 1.0
+
+    // Frame 4 (active=false, no re-encode): run 1 restores to 0.0; caller-set run 3 stays 0.4.
+    core.sync_moving_run_loose(false)
+    assert core.fb.runs[1u64].loose == 0.0 && core.fb.runs[3u64].loose == 0.4
+    assert std.perf.heap_allocs() == a0
+
+    // Frame 5 (active=true after run count changes): does not confuse shifted indices on the insert frame.
+    core.fb.runs.push(ui.engine.text_run(ui.Rect.new(10.0, 220.0, 60.0, 18.0), clip, 20u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8))
+    core.fb.runs[1u64] = ui.engine.text_run(ui.Rect.new(10.0, 105.0, 60.0, 18.0), clip, 5u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[1u64].loose == 0.0 && core.fb.runs[4u64].loose == 0.0
+    core.restore_auto_loose()
+    assert core.fb.runs[3u64].loose == 0.4
+
+    // Frame 6: restore_auto_loose reverts fb.runs to 0.0 immediately (so offscreen submits stay
+    // untouched), while a subsequent active re-present without encode re-applies 1.0.
+    core.fb.runs.truncate(4u64)
+    core.sync_moving_run_loose(true) // baseline at count 4
+    core.fb.runs[1u64] = ui.engine.text_run(ui.Rect.new(10.0, 106.0, 60.0, 18.0), clip, 5u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let a1 = std.perf.heap_allocs()
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[1u64].loose == 1.0
+    core.restore_auto_loose()
+    assert core.fb.runs[1u64].loose == 0.0 && core.fb.runs[3u64].loose == 0.4
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[1u64].loose == 1.0
+    assert std.perf.heap_allocs() == a1
+
+    // Changing shift in place without calling restore_auto_loose still reverts prior auto-loose.
+    core.fb.runs[1u64] = ui.engine.TextRun { shift: std.simd.f32x2.from_array([1.0, 0.0]), ..core.fb.runs[1u64] }
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[1u64].loose == 0.0
+    core.sync_moving_run_loose(false)
+    assert core.fb.runs[1u64].loose == 0.0
+
+    // Empty reset clears tracked history cleanly.
+    core.fb.runs.clear()
+    core.sync_moving_run_loose(true)
+    core.fb.runs.push(ui.engine.text_run(ui.Rect.new(10.0, 20.0, 60.0, 18.0), clip, 0u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8))
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[0u64].loose == 0.0
+
+    // Single-line height-only and centered/right-aligned width-only animations loosen; multiline
+    // height-only expansion (top-anchored) and byte_len/size/face mismatches or NaN/Inf stay 0.0.
+    core.fb.runs.clear()
+    let sl_h = ui.engine.text_run(ui.Rect.new(0.0, 10.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let ml_h = ui.engine.text_run(ui.Rect.new(0.0, 10.0, 80.0, 40.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let ctr_w = ui.engine.text_run(ui.Rect.new(0.0, 60.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 1u8, 255u8, 255u8, 255u8, 255u8)
+    let rt_w = ui.engine.text_run(ui.Rect.new(0.0, 90.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 2u8, 255u8, 255u8, 255u8, 255u8)
+    let mism = ui.engine.text_run(ui.Rect.new(0.0, 120.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    let nan_r = ui.engine.text_run(ui.Rect.new(0.0, 150.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs.push(sl_h)
+    core.fb.runs.push(ml_h)
+    core.fb.runs.push(ctr_w)
+    core.fb.runs.push(rt_w)
+    core.fb.runs.push(mism)
+    core.fb.runs.push(nan_r)
+    core.sync_moving_run_loose(true)
+    core.fb.runs[0u64] = ui.engine.text_run(ui.Rect.new(0.0, 10.0, 80.0, 20.6), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[1u64] = ui.engine.text_run(ui.Rect.new(0.0, 10.0, 80.0, 60.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[2u64] = ui.engine.text_run(ui.Rect.new(0.0, 60.0, 80.6, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 1u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[3u64] = ui.engine.text_run(ui.Rect.new(0.0, 90.0, 80.6, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 2u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[4u64] = ui.engine.text_run(ui.Rect.new(5.0, 125.0, 80.0, 20.0), clip, 0u32, 5u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.fb.runs[5u64] = ui.engine.text_run(ui.Rect.new(0.0 / 0.0, 150.0, 80.0, 20.0), clip, 0u32, 4u32, mk, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    core.sync_moving_run_loose(true)
+    assert core.fb.runs[0u64].loose == 1.0
+    assert core.fb.runs[1u64].loose == 0.0
+    assert core.fb.runs[2u64].loose == 1.0
+    assert core.fb.runs[3u64].loose == 1.0
+    assert core.fb.runs[4u64].loose == 0.0
+    assert core.fb.runs[5u64].loose == 0.0
+    core.restore_auto_loose()
+}
+
+priv struct AutoLooseApp {
+    y: f32 = 10.0
+    arm_timer: bool = false
+}
+
+priv fn auto_loose_app_draw(s: AutoLooseApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }, |mut v| {
+        v.spacer("sp", .Fixed(1.0), .Fixed(s.y))
+        let st = v.style(ui.Style { font: ui.Font.body() })
+        v.text("lbl", "Hello", st)
+    })
+}
+
+priv fn auto_loose_app_on(mut s: AutoLooseApp, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    if msg == 1u64 { s.arm_timer = true; cmds.after(std.time.millis(500), 2u64) }
+    cmds
+}
+
+test "ShellCore.encode preserves caller loose = 1.0, snaps stationary re-encodes, and ignores queued Cmds.after timers" {
+    let w = ui.Scene.open<u64>(16u64, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let app = AutoLooseApp {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, auto_loose_app_draw)
+    sh.core.sync_moving_run_loose(true)
+    sh.core.restore_auto_loose()
+    assert sh.core.fb.runs.len() == 1u64 && sh.core.fb.runs[0u64].loose == 0.0
+
+    // Move via encode + sync -> 1.0; restore -> 0.0 so offscreen sees 0.0.
+    app.y = 14.5
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, auto_loose_app_draw)
+    sh.core.sync_moving_run_loose(true)
+    assert sh.core.fb.runs[0u64].loose == 1.0
+    sh.core.restore_auto_loose()
+    assert sh.core.fb.runs[0u64].loose == 0.0
+
+    // Stationary re-encode while active = true snaps back to 0.0 (runs_fresh = true).
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, auto_loose_app_draw)
+    sh.core.sync_moving_run_loose(true)
+    assert sh.core.fb.runs[0u64].loose == 0.0
+    sh.core.restore_auto_loose()
+
+    // Explicit caller-supplied loose = 1.0 after encode is preserved across active and rest.
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, auto_loose_app_draw)
+    sh.core.fb.runs[0u64] = ui.engine.TextRun { loose: 1.0, ..sh.core.fb.runs[0u64] }
+    sh.core.sync_moving_run_loose(true)
+    sh.core.restore_auto_loose()
+    assert sh.core.fb.runs[0u64].loose == 1.0
+    sh.core.sync_moving_run_loose(false)
+    assert sh.core.fb.runs[0u64].loose == 1.0
+
+    // Queued Cmds.after timer keeps wants_frame() true while wants_frame_now() stays false,
+    // so the discrete jump on that frame stays crisp (0.0) when passed wants_frame_now().
+    ui.dispatch_with(mut w, mut app, 1u64, auto_loose_app_draw, auto_loose_app_on)
+    app.y = 30.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, auto_loose_app_draw)
+    assert w.wants_frame() && !w.wants_frame_now()
+    sh.core.sync_moving_run_loose(w.wants_frame_now())
+    assert sh.core.fb.runs[0u64].loose == 0.0
+    sh.core.restore_auto_loose()
+}
+
+test "LayerBand.place exits early on first containing box and preserves merge and clash rules" {
+    let lb = LayerBand {}
+    // Box 0 is huge enough that expanding x0 from 0 to -1 rounds to 0.0 area growth in f64.
+    assert LayerBand.place(mut lb, RANK_TRI, 0.0, 0.0, 1.0e20, 1.0e20) == 0
+    for k in 1..16 {
+        if k == 5 {
+            assert LayerBand.place(mut lb, RANK_TRI, -10.0, -10.0, 10.0, 10.0) == 0
+        } else if k == 9 {
+            assert LayerBand.place(mut lb, RANK_TRI, -20.0, -20.0, 20.0, 20.0) == 0
+        } else {
+            let x = k.to_f32() * 100.0
+            assert LayerBand.place(mut lb, RANK_TRI, x, -500.0, x + 10.0, -490.0) == 0
+        }
+    }
+    assert lb.count == 16
+
+    // Picks the first truly containing box (5), leaving huge box 0 and later box 9 untouched.
+    assert LayerBand.place(mut lb, RANK_STROKE, -1.0, 0.0, 0.0, 1.0) == 0
+    assert lb.boxes[0].x0 == 0.0
+    assert lb.boxes[0].max_rank == RANK_TRI
+    assert lb.boxes[5].x0 == -10.0
+    assert lb.boxes[5].x1 == 10.0
+    assert lb.boxes[5].max_rank == RANK_STROKE
+    assert lb.boxes[9].max_rank == RANK_TRI
+
+    // Empty, inverted, and NaN bounds are ignored without mutating any recorded box.
+    let snap = lb.boxes
+    let nan = std.f32.from_bits(0x7fc0_0000)
+    assert LayerBand.place(mut lb, RANK_GLYPH, 1.0, 1.0, 1.0, 2.0) == 0
+    assert LayerBand.place(mut lb, RANK_GLYPH, 2.0, 1.0, 1.0, 2.0) == 0
+    assert LayerBand.place(mut lb, RANK_GLYPH, nan, 0.0, 1.0, 1.0) == 0
+    assert lb.band == 0
+    assert lb.count == 16
+    for k in 0..16 {
+        assert lb.boxes[k].x0 == snap[k].x0
+        assert lb.boxes[k].y0 == snap[k].y0
+        assert lb.boxes[k].x1 == snap[k].x1
+        assert lb.boxes[k].y1 == snap[k].y1
+        assert lb.boxes[k].max_rank == snap[k].max_rank
+    }
+
+    // A lower-rank rect inside box 5 still clashes and advances the band.
+    assert LayerBand.place(mut lb, RANK_IMAGE, -0.5, 0.2, -0.1, 0.8) == 1
+    assert lb.count == 1
+
+    // Non-contained rect on a full band merges into the minimum-growth box.
+    let m = LayerBand {}
+    for k in 0..16 {
+        let x = k.to_f32() * 100.0
+        assert LayerBand.place(mut m, RANK_TRI, x, 0.0, x + 10.0, 10.0) == 0
+    }
+    assert LayerBand.place(mut m, RANK_ICON, 98.0, -2.0, 112.0, 12.0) == 0
+    assert m.boxes[0].x1 == 10.0
+    assert m.boxes[1].x0 == 98.0
+    assert m.boxes[1].y0 == -2.0
+    assert m.boxes[1].x1 == 112.0
+    assert m.boxes[1].y1 == 12.0
+    assert m.boxes[1].max_rank == RANK_ICON
+}
+
+priv fn hint_ink_draw(state: (ui.Color, bool), mut v: ui.View<u64>) {
+    let (custom, show_empty) = state
+    v.col("root", ui.Box { w: .Fixed(240.0), h: .Fixed(160.0), gap: 4.0 }) { mut v =>
+        if show_empty {
+            let est = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x52525b, 1.0)), fade_exit: true })
+            v.field("empty", "Search", "", ui.FieldSpec { style: est }) { move _s => 0 }
+        }
+        v.field("filled", "Search", "hello", ui.FieldSpec {}) { move _s => 0 }
+        let cst = v.style(ui.Style { color: .Some(custom) })
+        v.field("custom", "Search", "", ui.FieldSpec { style: cst }) { move _s => 0 }
+    }
+}
+
+test "empty editable View.field paints placeholder with Theme.muted unless ink is set or preedit is active" {
+    let custom = ui.Color { r: 0.2, g: 0.5, b: 0.8, a: 1.0 }
+    let w = ui.Scene.open<u64>(32, 240.0, 160.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with((custom, true), mut sh, ui.OutlineText {}, hint_ink_draw)
+    let assert .Some(empty_ix) = w.slab.v.decl.find(ui.Id.root().child("root").child("empty"))
+    let want_custom = color_to_rgba(custom, 1.0)
+    for th in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+        let pal = theme_palette(th)
+        let want_muted = color_to_rgba(pal.muted, 1.0)
+        let want_text = color_to_rgba(pal.text, 1.0)
+        assert want_muted != want_text
+        let fb = FrameBuffers.new()
+        fb.ensure_for(w.slab.v.decl, w.slab.shown)
+        encode_gpu(w.slab.v.decl, w.slab.shown, th, mut fb)
+        assert fb.runs.len() == 3
+        assert fb.runs[0].rgba == want_muted
+        assert fb.runs[1].rgba == want_text
+        assert fb.runs[2].rgba == want_custom
+    }
+    // lint_contrast checks the muted placeholder ink (0xa1a1aa on 0x52525b is ~3.0:1 < 4.5:1).
+    let findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig { theme: .Dark }, mut findings)
+    assert findings.len() == 1
+    assert findings[0].rule is .LowContrast
+    assert findings[0].node == empty_ix
+    // Active IME preedit on an empty field paints in normal Theme.text, not muted ink.
+    let dark_text = color_to_rgba(theme_palette(.Dark).text, 1.0)
+    let dark_muted = color_to_rgba(theme_palette(.Dark).muted, 1.0)
+    w.slab.shown.field_preedit_node = empty_ix
+    w.slab.shown.field_text.push('a')
+    let fb_pre = FrameBuffers.new()
+    fb_pre.ensure_for(w.slab.v.decl, w.slab.shown)
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb_pre)
+    assert fb_pre.runs[0].rgba == dark_text
+    // Exiting with active IME preedit clears FADE_TEXT_PLACEHOLDER so the ghost keeps Theme.text.
+    w.prefer(.Full)
+    w.invalidate()
+    let _ = w.step_with((custom, false), mut sh, ui.OutlineText {}, hint_ink_draw)
+    assert w.slab.shown.id.len() > w.slab.shown.exiting_from.to_u64()
+    let fb_ghost = FrameBuffers.new()
+    fb_ghost.ensure_for(w.slab.v.decl, w.slab.shown)
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb_ghost)
+    assert fb_ghost.runs.len() == 3
+    assert fb_ghost.runs[2].rgba[3] > 0
+    for k in 0..3 { assert fb_ghost.runs[2].rgba[k] == dark_text[k] }
+    // Exiting fade_exit ghost of an empty placeholder stays muted instead of flashing to Theme.text.
+    w.invalidate()
+    let _ = w.step_with((custom, true), mut sh, ui.OutlineText {}, hint_ink_draw)
+    w.invalidate()
+    let _ = w.step_with((custom, false), mut sh, ui.OutlineText {}, hint_ink_draw)
+    assert w.slab.shown.id.len() > w.slab.shown.exiting_from.to_u64()
+    fb_ghost.ensure_for(w.slab.v.decl, w.slab.shown)
+    encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb_ghost)
+    assert fb_ghost.runs.len() == 3
+    assert fb_ghost.runs[0].rgba == dark_text
+    assert fb_ghost.runs[2].rgba[3] > 0
+    for k in 0..3 { assert fb_ghost.runs[2].rgba[k] == dark_muted[k] }
+}
+
+test "gradient surface_reach matches flat shadow reach" {
+    let g = ui.Gradient {
+        from: ui.Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 }
+        to: ui.Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 }
+        vertical: true
+    }
+    let flat_st = ui.Style { shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.5 }
+    let grad_st = ui.Style { gradient: .Some(g), ..flat_st }
+    let at = ui.Rect.new(10.0, 20.0, 80.0, 30.0)
+    let flat_reach = surface_reach(flat_st, at, 0.75, .Off, .Present)
+    let grad_reach = surface_reach(grad_st, at, 0.75, .Off, .Present)
+    assert grad_reach == flat_reach && grad_reach != at
+    assert grad_reach.x < at.x && grad_reach.y < at.y
+    assert grad_reach.right() > at.right() && grad_reach.bottom() > at.bottom()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn card_slot_ops_no_alloc(mut s: Shown) {
+    assert s.cards().len() == 0u64
+    assert s.group_alpha_at(0u64) == 1.0
+    assert s.exit_transition_at(0u64) is .Inherit
+    assert card_at_root(s, 0u64) is .None
+    // Empty/inverted ranges are rejected; default CardSlot is 0..0 (no u64.MAX sentinel).
+    assert !card_can_claim(s, 2u64, 2u64)
+    assert !card_push(mut s, CardSlot {})
+    assert !card_push(mut s, CardSlot { from: 4u64, to: 2u64 })
+    // Ascending disjoint claims succeed; out-of-order and overlapping claims are rejected.
+    assert card_push(mut s, CardSlot { from: 2u64, to: 4u64, group_alpha: 0.5 })
+    assert s.rotation_from == 2u64 && s.rotation_end == 4u64
+    assert !card_can_claim(s, 0u64, 2u64)
+    assert !card_push(mut s, CardSlot { from: 0u64, to: 2u64 })
+    assert !card_can_claim(s, 3u64, 6u64)
+    assert card_push(mut s, CardSlot { from: 4u64, to: 6u64, stretch_y: 0.1 })
+    assert s.cards()[1u64].is_stretch()
+    assert card_push(mut s, CardSlot { from: 6u64, to: 8u64, group_alpha: 0.25 })
+    assert card_push(mut s, CardSlot { from: 8u64, to: 10u64, group_alpha: 0.75 })
+    assert !card_can_claim(s, 10u64, 12u64)
+    assert !card_push(mut s, CardSlot { from: 10u64, to: 12u64 })
+    assert s.cards().len() == MAX_CARDS
+    assert card_at_root(s, 4u64) == .Some(1u64)
+    assert card_at_root(s, 5u64) is .None
+    card_set_group_alpha(mut s, 0u64, 0.25)
+    assert s.group_alpha == 0.25 && s.cards()[0u64].group_alpha == 0.25
+    card_set_group_alpha(mut s, 9u64, 0.1)
+    s.clear()
+    assert s.cards().len() == 0u64
+    assert s.rotation_from == std.u64.MAX && s.rotation_end == 0u64 && s.group_alpha == 1.0
+
+    // Raw same-namespace edge cases: stretch skip, first-match, sanitization, card_len clamping.
+    s.card_slots[0u64] = CardSlot { from: 0u64, to: 2u64, group_alpha: 0.25, stretch_y: 0.1 }
+    s.card_slots[1u64] = CardSlot { from: 1u64, to: 4u64, group_alpha: 0.3 }
+    s.card_slots[2u64] = CardSlot { from: 2u64, to: 5u64, group_alpha: 0.0 }
+    s.card_slots[3u64] = CardSlot { from: 5u64, to: 6u64, group_alpha: std.f32.NAN }
+    s.card_len = 99u8
+    assert s.cards().len() == MAX_CARDS
+    assert card_at_root(s, 99u64) is .None
+    card_set_group_alpha(mut s, 4u64, 0.5)
+    assert s.group_alpha_at(0u64) == 1.0
+    assert std.f32.abs(s.group_alpha_at(1u64) - 0.3) < 1e-6
+    assert std.f32.abs(s.group_alpha_at(2u64) - 0.3) < 1e-6
+    assert s.group_alpha_at(4u64) == 0.0
+    assert s.group_alpha_at(5u64) == 1.0
+    s.card_slots[3u64].group_alpha = -0.2
+    assert s.group_alpha_at(5u64) == 1.0
+    s.card_slots[3u64].group_alpha = 1.5
+    assert s.group_alpha_at(5u64) == 1.0
+    assert s.group_alpha_at(6u64) == 1.0
+}
+
+test "Shown card slots stay sealed, ascending, zero-alloc, and clamp raw card_len" {
+    let raw = Shown.new(0u64)
+    card_slot_ops_no_alloc(mut raw)
+}

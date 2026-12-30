@@ -1,0 +1,317 @@
+namespace ui.engine
+
+priv fn push_size_row(
+    mut declaration: Decl,
+    id: ui.Id,
+    width: ui.Sizing,
+    height: ui.Sizing,
+    style_slot: u32,
+    owner_gen: u64,
+) {
+    declaration.id.push(id)
+    declaration.w.push(width)
+    declaration.h.push(height)
+    declaration.style.push(style_slot)
+    declaration.owner_gen.push(owner_gen)
+}
+
+priv fn make_size_morph_sample(
+    id: ui.Id,
+    owner_gen: u64,
+    width: f32,
+    height: f32,
+    width_velocity: f32,
+    height_velocity: f32,
+) -> ui.handoff.MorphSnapshot {
+    ui.handoff.MorphSnapshot {
+        key: ui.handoff.StyleKey { window: 1, id: id.bits, owner_gen }
+        sampled_ns: 0
+        bounds: [0.0, 0.0, width, height]
+        bounds_velocity: [0.0, 0.0, width_velocity, height_velocity]
+        style: ui.handoff.StyleTarget { alpha: 1.0 }
+        style_velocity: ui.handoff.StyleTarget { alpha: 0.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_tracks_size_zero_alloc(
+    mut tracks: Tracks,
+    mut declaration: Decl,
+    previous: Shown,
+    mut inputs: SizeInputs,
+) {
+    let root_id = declaration.id[0]
+    let both_id = declaration.id[1]
+    let width_id = declaration.id[2]
+    let height_id = declaration.id[3]
+    let pinned_id = declaration.id[4]
+    let plain_id = declaration.id[5]
+    let fresh_id = declaration.id[6]
+    let duplicate_id = previous.id[6]
+
+    // Tracks.axis: at-rest no-op, velocity-seeded start, same-target hold, retarget, and .Snap.
+    tracks.axis(both_id, .Width, .Fixed(40.0), 40.0, 0.0, 0, .Inherit)
+    assert !tracks.has_track(both_id, .Width)
+    assert !tracks.sizing
+
+    tracks.axis(both_id, .Width, .Fixed(40.0), 40.0, 50.0, 0, .Inherit)
+    assert tracks.has_track(both_id, .Width)
+    assert tracks.sizing
+    assert tracks.items[slot(tracks, both_id, .Width)].s.seg.target == 40.0
+
+    tracks.axis(both_id, .Width, .Fixed(40.0), 10.0, 0.0, 1_000_000, .Inherit)
+    assert tracks.items[slot(tracks, both_id, .Width)].s.start_ns == 0
+
+    tracks.axis(
+        both_id, .Width, .Fixed(120.0), 40.0, 0.0, 2_000_000, .Curve(motion.SNAP.enter),
+    )
+    let retargeted = tracks.items[slot(tracks, both_id, .Width)].s
+    assert retargeted.seg.target == 120.0
+    assert retargeted.start_ns == 2_000_000
+
+    tracks.axis(both_id, .Width, .Fixed(80.0), 40.0, 0.0, 3_000_000, .Snap)
+    assert !tracks.has_track(both_id, .Width)
+    assert !tracks.sizing
+
+    // Tracks.axis clamps .Fixed through ui.nonneg_f32 and drops tracks for .Fill and .Hug.
+    for clamped_value in [std.f32.NAN, std.f32.INFINITY, -25.0] {
+        tracks.axis(both_id, .Height, .Fixed(clamped_value), 40.0, 0.0, 0, .Inherit)
+        assert tracks.items[slot(tracks, both_id, .Height)].s.seg.target == 0.0
+        tracks.axis(both_id, .Height, .Fill, 40.0, 0.0, 0, .Inherit)
+        assert !tracks.has_track(both_id, .Height)
+    }
+    tracks.axis(both_id, .Height, .Fixed(std.f32.MAX), 40.0, 0.0, 0, .Inherit)
+    assert tracks.items[slot(tracks, both_id, .Height)].s.seg.target == ui.MAX_LAYOUT_F32
+    tracks.axis(both_id, .Height, .Hug, 40.0, 0.0, 0, .Inherit)
+    assert !tracks.has_track(both_id, .Height)
+    assert !tracks.sizing
+    tracks.axis(both_id, .Height, .Hug, 40.0, 0.0, 0, .Inherit)
+    assert !tracks.has_track(both_id, .Height)
+
+    // Tracks.axis ignores pinned tracks for both .Fixed and intrinsic dimensions.
+    tracks.animate(pinned_id, .Width, motion.Pose { x: 20.0, v: 0.0 }, 80.0, 0, .Inherit)
+    tracks.axis(pinned_id, .Width, .Fixed(200.0), 20.0, 0.0, 1_000_000, .Inherit)
+    assert tracks.is_pinned(pinned_id, .Width)
+    assert tracks.items[slot(tracks, pinned_id, .Width)].s.seg.target == 80.0
+    tracks.axis(pinned_id, .Width, .Fill, 20.0, 0.0, 1_000_000, .Inherit)
+    assert tracks.is_pinned(pinned_id, .Width)
+    tracks.axis(pinned_id, .Width, .Hug, 20.0, 0.0, 1_000_000, .Snap)
+    assert tracks.is_pinned(pinned_id, .Width)
+    assert tracks.items[slot(tracks, pinned_id, .Width)].s.seg.target == 80.0
+    tracks.clear()
+
+    // Tracks.start_sizes early returns leave a dirty out.active sentinel untouched.
+    inputs.active.push(SizedNode { id: root_id, row: 0 })
+    inputs.widths.push(.Fixed(999.0))
+    inputs.heights.push(.Fixed(888.0))
+
+    assert tracks.pref is .Full
+    tracks.start_sizes(declaration, previous, 0, .Rebuild(.Msg), mut inputs)
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == root_id
+
+    let opted_rows: [u32; 6] = [0, 1, 2, 3, 4, 6]
+    for row in opted_rows { declaration.sprung.push(row) }
+    tracks.pref = .Reduced
+    tracks.start_sizes(declaration, previous, 0, .Rebuild(.Msg), mut inputs)
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == root_id
+
+    // With morph.pending, match_rows runs before the non-.Full early return.
+    tracks.morph.pending = true
+    tracks.morph.samples.push(make_size_morph_sample(both_id, 1, 40.0, 20.0, 15.0, -10.0))
+    tracks.morph.samples.push(make_size_morph_sample(width_id, 1, 90.0, 30.0, 0.0, 0.0))
+    tracks.morph.samples.push(make_size_morph_sample(height_id, 99, 10.0, 10.0, 0.0, 0.0))
+    tracks.pref = .Instant
+    tracks.start_sizes(declaration, previous, 0, .Rebuild(.Msg), mut inputs)
+    assert tracks.morph.at(1) is .Some
+    assert tracks.morph.at(3) is .None
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == root_id
+
+    // Morph-pending pass proceeds under .Full even when d.sprung is empty.
+    declaration.sprung.clear()
+    tracks.pref = .Full
+    tracks.start_sizes(declaration, previous, 100, .Rebuild(.Open), mut inputs)
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == both_id
+    assert inputs.active[0].row == 1
+    assert tracks.has_track(both_id, .Width)
+    assert tracks.has_track(both_id, .Height)
+    let morph_width = tracks.items[slot(tracks, both_id, .Width)].s.seg
+    assert morph_width.x0 == 40.0
+    assert morph_width.v0 == 15.0
+    assert morph_width.target == 100.0
+    let morph_height = tracks.items[slot(tracks, both_id, .Height)].s.seg
+    assert morph_height.x0 == 20.0
+    assert morph_height.v0 == -10.0
+    assert morph_height.target == 80.0
+    assert !tracks.has_track(width_id, .Width)
+    assert !tracks.has_track(height_id, .Height)
+    assert inputs.widths.len() == declaration.len()
+    assert inputs.heights.len() == declaration.len()
+    assert inputs.widths[0] == .Fixed(400.0)
+    assert inputs.heights[0] == .Fixed(300.0)
+    tracks.clear()
+
+    // Non-Msg rebuild with no existing tracks clears active and leaves widths/heights untouched.
+    for row in opted_rows { declaration.sprung.push(row) }
+    inputs.widths[0] = .Fixed(777.0)
+    inputs.heights[0] = .Fixed(666.0)
+    tracks.start_sizes(declaration, previous, 0, .Rebuild(.Viewport), mut inputs)
+    assert inputs.active.is_empty()
+    assert inputs.widths[0] == .Fixed(777.0)
+    assert inputs.heights[0] == .Fixed(666.0)
+
+    // Tracks.sizes on an empty active list is a no-op.
+    tracks.sizes(50_000_000, mut inputs)
+    assert inputs.widths[0] == .Fixed(777.0)
+    assert inputs.heights[0] == .Fixed(666.0)
+
+    // Msg rebuild: skips opted root, un-opted row, and unseen row; preserves pinned axes.
+    tracks.animate(pinned_id, .Width, motion.Pose { x: 25.0, v: 0.0 }, 55.0, 0, .Inherit)
+    tracks.animate(pinned_id, .Height, motion.Pose { x: 35.0, v: 0.0 }, 65.0, 0, .Inherit)
+    tracks.start_sizes(declaration, previous, 0, .Rebuild(.Msg), mut inputs)
+    assert inputs.active.len() == 4
+    assert inputs.active[0].id == both_id
+    assert inputs.active[0].row == 1
+    assert inputs.active[1].id == width_id
+    assert inputs.active[1].row == 2
+    assert inputs.active[2].id == height_id
+    assert inputs.active[2].row == 3
+    assert inputs.active[3].id == pinned_id
+    assert inputs.active[3].row == 4
+    assert inputs.widths[0] == .Fixed(400.0)
+    assert inputs.heights[0] == .Fixed(300.0)
+    assert !tracks.has_track(root_id, .Width)
+    assert !tracks.has_track(root_id, .Height)
+    assert !tracks.has_track(width_id, .Height)
+    assert !tracks.has_track(height_id, .Width)
+    assert !tracks.has_track(plain_id, .Width)
+    assert !tracks.has_track(fresh_id, .Width)
+    assert !tracks.has_track(fresh_id, .Height)
+    assert tracks.items[slot(tracks, pinned_id, .Width)].s.seg.target == 55.0
+    assert tracks.items[slot(tracks, pinned_id, .Height)].s.seg.target == 65.0
+
+    // Tracks.sizes: start, mid-flight, settled, single-axis preservation, and negative clamping.
+    inputs.heights[2] = .Hug
+    inputs.widths[3] = .Fill
+    tracks.sizes(0, mut inputs)
+    assert inputs.widths[1] == .Fixed(40.0)
+    assert inputs.heights[1] == .Fixed(20.0)
+    assert inputs.widths[2] == .Fixed(50.0)
+    assert inputs.heights[2] is .Hug
+    assert inputs.widths[3] is .Fill
+    assert inputs.heights[3] == .Fixed(25.0)
+    assert inputs.widths[4] == .Fixed(25.0)
+    assert inputs.heights[4] == .Fixed(35.0)
+
+    tracks.sizes(80_000_000, mut inputs)
+    let .Fixed(mid_width) = inputs.widths[1] else { assert false; return }
+    assert mid_width > 40.0
+    assert mid_width < 100.0
+    let .Fixed(mid_height) = inputs.heights[1] else { assert false; return }
+    assert mid_height > 20.0
+    assert mid_height < 80.0
+
+    tracks.sizes(std.u64.MAX, mut inputs)
+    assert inputs.widths[1] == .Fixed(100.0)
+    assert inputs.heights[1] == .Fixed(80.0)
+    assert inputs.widths[2] == .Fixed(90.0)
+    assert inputs.heights[2] is .Hug
+    assert inputs.widths[3] is .Fill
+    assert inputs.heights[3] == .Fixed(75.0)
+    assert inputs.widths[4] == .Fixed(55.0)
+    assert inputs.heights[4] == .Fixed(65.0)
+
+    tracks.to(both_id, .Width, motion.Pose { x: -15.0, v: 0.0 }, 50.0, 0)
+    tracks.to(both_id, .Height, motion.Pose { x: -8.0, v: 0.0 }, 40.0, 0)
+    tracks.drop(width_id, .Width)
+    inputs.widths[2] = .Fill
+    tracks.sizes(0, mut inputs)
+    assert inputs.widths[1] == .Fixed(0.0)
+    assert inputs.heights[1] == .Fixed(0.0)
+    assert inputs.widths[2] is .Fill
+    assert inputs.heights[2] is .Hug
+
+    // Active sizing bypasses the non-.Full / empty-sprung early return to update or drop tracks.
+    tracks.drop(pinned_id, .Width)
+    tracks.drop(pinned_id, .Height)
+    assert tracks.sizing
+    declaration.sprung.clear()
+    declaration.w[1] = .Fill
+    declaration.h[1] = .Hug
+    declaration.w[3] = .Fixed(110.0)
+    declaration.h[3] = .Fixed(95.0)
+    tracks.pref = .Reduced
+    tracks.start_sizes(declaration, previous, 100_000_000, .Relayout, mut inputs)
+    assert !tracks.has_track(both_id, .Width)
+    assert !tracks.has_track(both_id, .Height)
+    assert !tracks.has_track(height_id, .Width)
+    assert tracks.has_track(height_id, .Height)
+    assert tracks.items[slot(tracks, height_id, .Height)].s.seg.target == 95.0
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == height_id
+    assert inputs.active[0].row == 3
+
+    // Duplicate ids are dropped and skipped while unique siblings still start and .Snap drops.
+    tracks.pref = .Full
+    tracks.to(duplicate_id, .Width, motion.Pose { x: 20.0, v: 0.0 }, 80.0, 0)
+    declaration.id[5] = duplicate_id
+    declaration.id[6] = duplicate_id
+    declaration.style[3] = 2
+    declaration.sprung.push(2)
+    declaration.sprung.push(5)
+    declaration.sprung.push(6)
+    tracks.start_sizes(declaration, previous, 200_000_000, .Rebuild(.Msg), mut inputs)
+    assert tracks.dups.len() == 1
+    assert !tracks.has_track(duplicate_id, .Width)
+    assert !tracks.has_track(duplicate_id, .Height)
+    assert !tracks.has_track(height_id, .Height)
+    assert tracks.has_track(width_id, .Width)
+    assert inputs.active.len() == 1
+    assert inputs.active[0].id == width_id
+    assert inputs.active[0].row == 2
+}
+
+test "Tracks size-spring helpers perform zero heap allocations" {
+    let tracks = Tracks.new(8)
+    let declaration = Decl.new(8)
+    declaration.styles.push(ui.Style { transition: .Curve(motion.SNAP.enter) })
+    declaration.styles.push(ui.Style { transition: .Snap })
+
+    let root_id = ui.key("size-root")
+    let both_id = ui.key("size-both")
+    let width_id = ui.key("size-width")
+    let height_id = ui.key("size-height")
+    let pinned_id = ui.key("size-pinned")
+    let plain_id = ui.key("size-plain")
+    let fresh_id = ui.key("size-fresh")
+    let duplicate_id = ui.key("size-duplicate")
+
+    push_size_row(mut declaration, root_id, .Fixed(400.0), .Fixed(300.0), 0, 1)
+    push_size_row(mut declaration, both_id, .Fixed(100.0), .Fixed(80.0), 1, 1)
+    push_size_row(mut declaration, width_id, .Fixed(90.0), .Fixed(30.0), 0, 1)
+    push_size_row(mut declaration, height_id, .Fixed(60.0), .Fixed(75.0), 0, 1)
+    push_size_row(mut declaration, pinned_id, .Fixed(120.0), .Fixed(120.0), 0, 1)
+    push_size_row(mut declaration, plain_id, .Fixed(70.0), .Fixed(70.0), 0, 1)
+    push_size_row(mut declaration, fresh_id, .Fixed(80.0), .Fixed(50.0), 0, 1)
+
+    let previous = Shown.new(8)
+    let prior_rows = [
+        (root_id, ui.Rect.new(0.0, 0.0, 300.0, 200.0)),
+        (both_id, ui.Rect.new(0.0, 0.0, 40.0, 20.0)),
+        (width_id, ui.Rect.new(0.0, 0.0, 50.0, 30.0)),
+        (height_id, ui.Rect.new(0.0, 0.0, 60.0, 25.0)),
+        (pinned_id, ui.Rect.new(0.0, 0.0, 30.0, 30.0)),
+        (plain_id, ui.Rect.new(0.0, 0.0, 10.0, 10.0)),
+        (duplicate_id, ui.Rect.new(0.0, 0.0, 20.0, 20.0)),
+    ]
+    for (id, rect) in prior_rows {
+        previous.id.push(id)
+        previous.laid.push(rect)
+    }
+
+    let inputs = SizeInputs.new(8)
+    exercise_tracks_size_zero_alloc(mut tracks, mut declaration, previous, mut inputs)
+}

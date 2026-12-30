@@ -1,0 +1,452 @@
+/// Compiler-probe and contract tests for Verify v2 Wave V-1 core types:
+/// `Spec<M, S, A, C>`, `Exact<M, S>`, `Folded<M, S>`, `SymmetryMode<M, S>`, `Proof<A>`,
+/// `Witness<A>`, `TapeWitness`, `WitnessOrigin`, `UnknownReason`, `Replay<F>`, `RefusalKind`,
+/// `BreakOptions`, `SurvivedKind`, `assert.blood`, and replay-token formatting rules.
+namespace verify.tests
+
+@derive(Copy, Eq, Hash, verify.Statechart)
+priv enum ProbeState {
+    @verify.Statechart(initial: true)
+    Zero,
+    One,
+    Two,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ProbeAct { Inc }
+
+@derive(Copy)
+priv struct ProbeCopyModel { priv fail_at_two: bool }
+
+impl verify.Model<ProbeState, ProbeAct> for ProbeCopyModel {
+    fn init(_m: Self, mut out: Vec<ProbeState>) { out.push(.Zero) }
+    fn actions(_m: Self, s: ProbeState, mut out: Vec<ProbeAct>) {
+        match s {
+            .Zero | .One => out.push(.Inc),
+            .Two => (),
+        }
+    }
+    fn step(_m: Self, s: ProbeState, _a: ProbeAct) -> Option<ProbeState> {
+        match s {
+            .Zero => .Some(.One),
+            .One => .Some(.Two),
+            .Two => .None,
+        }
+    }
+    fn check(m: Self, s: ProbeState, mut broken: Vec<verify.FailureId>) {
+        if m.fail_at_two && s is .Two {
+            broken.push(verify.FailureId.invariant("probe", .Custom("reached_two")))
+        }
+    }
+}
+
+impl verify.Named<ProbeAct> for ProbeCopyModel {
+    fn action_name(_m: Self, _a: ProbeAct) -> str { "inc" }
+}
+
+impl verify.Symmetric<ProbeState> for ProbeCopyModel {
+    fn canonical(_m: Self, s: ProbeState) -> ProbeState {
+        match s {
+            .Zero => .Zero,
+            .One | .Two => .One,
+        }
+    }
+}
+
+/// Non-`Copy` model owning a heap string, verifying `Spec` does not require `M: Copy`.
+priv struct ProbeOwnedModel { priv label: str }
+
+impl verify.Model<u64, u64> for ProbeOwnedModel {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self, _s: u64, mut _out: Vec<u64>) {}
+    fn step(_m: Self, _s: u64, _a: u64) -> Option<u64> { .None }
+}
+
+impl verify.Named<u64> for ProbeOwnedModel {
+    fn action_name(_m: Self, _a: u64) -> str { "tick" }
+}
+
+/// Probe helper requiring an exact (unfolded) spec; calling with a folded spec is a type error.
+priv fn probe_exact_init<M: verify.Model<S, A>, S, A>(s: verify.Spec<M, S, A, verify.Exact<M, S>>) -> u64 {
+    let inits: Vec<S> = []
+    verify.Model.init(s.model, mut inits)
+    inits.len()
+}
+
+/// Probe helper accepting any symmetry mode and inferring `M`, `S`, `A`, `C` from `s`.
+priv fn probe_any_init<M: verify.Model<S, A>, S, A, C: verify.SymmetryMode<M, S>>(s: verify.Spec<M, S, A, C>) -> u64 {
+    let inits: Vec<S> = []
+    verify.Model.init(s.model, mut inits)
+    inits.len()
+}
+
+test "spec and fold infer M, S, A, C for Copy and non-Copy models and expose SymmetryMode" {
+    let exact = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: false })
+    // `ProbeCopyModel` is `Copy`, so `exact` can be used both directly and folded.
+    assert probe_exact_init(exact) == 1u64
+    let folded = exact.fold()
+    assert probe_any_init(exact) == 1u64
+    assert probe_any_init(folded) == 1u64
+
+    let ex_tag: verify.Exact<ProbeCopyModel, ProbeState> = verify.Exact {}
+    let fl_tag: verify.Folded<ProbeCopyModel, ProbeState> = verify.Folded {}
+    assert ex_tag == verify.Exact {} && fl_tag == verify.Folded {}
+    assert !verify.SymmetryMode.folds(ex_tag)
+    assert verify.SymmetryMode.folds(fl_tag)
+    assert verify.SymmetryMode.key(ex_tag, ProbeCopyModel { fail_at_two: false }, ProbeState.Two) is .None
+    assert verify.SymmetryMode.key(fl_tag, ProbeCopyModel { fail_at_two: false }, ProbeState.Two) == .Some(ProbeState.One)
+
+    let owned = verify.spec<ProbeOwnedModel, u64, u64>(ProbeOwnedModel { label: "owned" })
+    assert probe_exact_init(owned) == 1u64
+    let owned_sp = owned.explore(.{ name: "owned_probe" })
+    assert owned_sp.get_cloned(0u64) == .Some(0u64) && owned_sp.get_cloned(1u64) is .None
+    assert owned.model.label == "owned"
+}
+
+test "TrialOptions and CampaignOptions support all-default and partial .{} literals" {
+    let t_def: verify.TrialOptions = .{}
+    assert t_def.seed == 0u64 && t_def.trials == 100u64 && t_def.shrink_replays == 256u64
+    assert t_def.replay == "" && t_def.regress.len() == 0u64 && t_def.name == ""
+    let t_part: verify.TrialOptions = .{ seed: 42u64 }
+    assert t_part.seed == 42u64 && t_part.trials == 100u64
+    let c_def: verify.CampaignOptions = .{}
+    assert c_def.seed == 1u64 && c_def.trials == 128u64 && c_def.max_steps == 64u64 && c_def.shrink_replays == 256u64 && c_def.name == ""
+    let c_part: verify.CampaignOptions = .{ name: "part", trials: 4u64 }
+    assert c_part.name == "part" && c_part.trials == 4u64 && c_part.seed == 1u64
+}
+
+test "breaks accepts trailing labels, partial .{}, and empty .{} with custom: text prefix" {
+    let bug: verify.Proof<u64> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("s", "probe", .Custom("reached_two")),
+        detail: "hit two",
+        witness: verify.Witness.Trace { steps: [1u64, 2u64] },
+        secondary: [],
+    }
+    verify.breaks("m_any", bug.clone(), .{}).assert_caught()
+    verify.breaks("m_op", bug.clone(), .{ op: .Some("probe") }).assert_caught()
+    verify.breaks("m_both", bug.clone(), op: .Some("probe"), kind: .Some(.Custom("reached_two"))).assert_caught()
+    assert verify.all_break([
+        verify.breaks("m1", bug.clone(), .{}),
+        verify.breaks("m2", bug.clone(), op: .Some("probe"), kind: .Some(.Custom("reached_two"))),
+    ]) == .Ok(2u64)
+
+    let wrong = verify.breaks("m_wrong", bug, op: .Some("probe"), kind: .Some(.Deadlock))
+    assert wrong is verify.BreakVerdict.WrongFailure { why, .. }
+        && why.contains("custom:reached_two")
+        && why.contains("expected probe deadlock")
+}
+
+test "replay_trace and format_tape omit empty-suite and drifted tokens and split trial_seed/campaign_seed" {
+    let spec = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: true })
+
+    // Empty token, malformed token, and overflow token map to typed RefusalKind variants.
+    assert spec.replay_trace("", .Some(4u64)) is verify.Replay.Refused { reason: .EmptyToken, .. }
+    assert spec.replay_trace("not_a_token", .Some(4u64)) is verify.Replay.Refused { reason: .MalformedToken, .. }
+    assert spec.replay_trace("bt1_99999999999999999999_x_1", .Some(4u64)) is verify.Replay.Refused { reason: .Overflow, .. }
+
+    // Empty-suite failing token replays, prints trial_seed, and omits `replay token:`.
+    let empty_tok: str = std.tape.replay_token("", 17u64, [2u64, 0u64, 0u64])
+    let empty_rep = spec.replay_trace(empty_tok, .Some(4u64))
+    assert empty_rep is verify.Replay.Fails { info, .. }
+        && info.text.contains("trial_seed 17")
+        && info.text.contains("custom:reached_two")
+        && !info.text.contains("replay token:")
+
+    // Real failing campaign prints both `trial_seed` and `campaign_seed` under separate names via format_tape.
+    let live_proof = spec.try_campaign(.{ name: "probe_suite", seed: 100u64, trials: 32u64, max_steps: 4u64, shrink_replays: 16u64 })
+    let Option.Some(ok_tok) = live_proof.clone().token() else { assert false; return }
+    let rendered: str = spec.format_tape("probe_suite", live_proof, .Some(4u64))
+    assert rendered.contains("trial_seed ") && rendered.contains(", campaign_seed 100")
+    assert rendered.contains("  replay token: ${ok_tok}\n")
+    assert !rendered.contains("blood test --replay")
+
+    // Clean replay returns Replay.Passes.
+    let pass_tok: str = std.tape.replay_token("probe_suite", 5u64, [1u64, 0u64])
+    assert spec.replay_trace(pass_tok, .Some(4u64)) is verify.Replay.Passes
+}
+
+test "assert.blood methods pass on matching verdicts and zero-trial drivers return Unknown(.NoTrials)" {
+    let proved: verify.Proof<u64> = .Proved { stats: .Linear { calls: 1u64, configs: 1u64, keys: 1u32 } }
+    let sampled: verify.Proof<u64> = .Sampled { accepted: 4u64, rejected: 1u64, masked: 0u64 }
+    let violated: verify.Proof<u64> = .Violated {
+        id: verify.FailureId.in_suite("s", "op", .Custom("bad")),
+        detail: "bad",
+        witness: .Trace { steps: [] },
+        secondary: [],
+    }
+    let rt_ok = verify.ReachTracker.new()
+    let _ = rt_ok.always("ok", true)
+
+    proved.assert_proved()
+    proved.assert_ok()
+    sampled.assert_ok()
+    violated.assert_violated()
+    let caught = verify.breaks("caught", violated, .{})
+    caught.clone().assert_caught()
+    verify.assert_all_break([caught])
+    rt_ok.assert_all()
+
+    // Non-violated verdicts are reported as Survived by breaks.
+    assert verify.breaks("escaped_p", proved, .{}) is verify.BreakVerdict.Survived { kind: .Proved, .. }
+    assert verify.breaks("escaped_s", sampled, .{}) is verify.BreakVerdict.Survived { kind: .Sampled, .. }
+
+    // Zero-trial campaign and simulate return Unknown(.NoTrials).
+    let zero_sim = verify.simulate("zero", verify.CampaignOptions { seed: 1u64, trials: 0u64, shrink_replays: 0u64 }, |mut _t, mut _rt| .Pass)
+    assert zero_sim is verify.Proof.Unknown { reason: .NoTrials, .. }
+    let ok_spec = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: false })
+    let zero_camp = ok_spec.try_campaign(.{ name: "zero_c", seed: 1u64, trials: 0u64, max_steps: 4u64, shrink_replays: 0u64 })
+    assert zero_camp is verify.Proof.Unknown { reason: .NoTrials, .. }
+
+    // Spec.campaign, Spec.try_campaign, and Spec.sweep default empty name to "campaign" / "sweep".
+    ok_spec.campaign(.{ seed: 1u64, trials: 8u64, max_steps: 4u64, shrink_replays: 8u64 })
+    let bad_spec = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: true })
+    let bad_camp = bad_spec.try_campaign(.{ seed: 1u64, trials: 32u64, max_steps: 6u64, shrink_replays: 32u64 })
+    assert match bad_camp {
+        verify.Proof.Violated { id, .. } => id.suite_name() == .Some("campaign") && id.op == "probe",
+        _ => false,
+    }
+    let bad_sw = bad_spec.sweep(.{ seed: 1u64, trials: 32u64, max_steps: 6u64, shrink_replays: 32u64 }, .FirstFailure)
+    assert bad_sw.reports.len() == 1u64 && bad_sw.reports[0].id.suite_name() == .Some("sweep")
+}
+
+/// Code twin for `ProbeCopyModel`: the model's own state plus the latest output, which
+/// `bad_out` can falsify for output-checking refinement runs.
+@derive(Copy)
+priv struct ProbeCopySut { priv st: ProbeState, priv bad_out: bool = false, priv last_out: u64 = 0u64 }
+
+impl verify.Sut<ProbeState, ProbeAct> for ProbeCopySut {
+    fn reset(mut sut: Self) {
+        sut.st = .Zero
+        sut.last_out = 0u64
+    }
+    fn apply(mut sut: Self, a: ProbeAct) fails { verify.Refused } {
+        match (sut.st, a) {
+            (ProbeState.Zero, ProbeAct.Inc) => sut.st = ProbeState.One,
+            (ProbeState.One, ProbeAct.Inc) => sut.st = ProbeState.Two,
+            _ => fail verify.Refused {},
+        }
+        sut.last_out = if sut.bad_out { 99u64 } else { 1u64 }
+    }
+    fn observe(sut: Self) -> ProbeState { sut.st }
+}
+
+impl verify.Snapshot<ProbeState> for ProbeCopySut {
+    fn save(sut: Self) -> ProbeState { sut.st }
+    fn restore(mut sut: Self, move snap: ProbeState) { sut.st = snap }
+}
+
+/// A SUT whose reset drifts off the model's initial state, for default suite-name checks.
+@derive(Copy)
+priv struct ProbeResetDriftSut { priv st: ProbeState }
+
+impl verify.Sut<ProbeState, ProbeAct> for ProbeResetDriftSut {
+    fn reset(mut sut: Self) { sut.st = .One }
+    fn apply(mut _sut: Self, _a: ProbeAct) fails { verify.Refused } { fail verify.Refused {} }
+    fn observe(sut: Self) -> ProbeState { sut.st }
+}
+
+impl verify.Snapshot<ProbeState> for ProbeResetDriftSut {
+    fn save(sut: Self) -> ProbeState { sut.st }
+    fn restore(mut sut: Self, move snap: ProbeState) { sut.st = snap }
+}
+
+/// Non-`Copy` zero-action code twin over `ProbeOwnedModel`, proving neither `Spec` nor `Sut` need be `Copy`.
+priv struct ProbeOwnedSut { priv tag: str = "owned" }
+
+impl verify.Sut<u64, u64> for ProbeOwnedSut {
+    fn reset(mut sut: Self) { sut.tag = "owned" }
+    fn apply(mut _sut: Self, _a: u64) fails { verify.Refused } { fail verify.Refused {} }
+    fn observe(_sut: Self) -> u64 { 0u64 }
+}
+
+impl verify.Snapshot<u64> for ProbeOwnedSut {
+    fn save(_sut: Self) -> u64 { 0u64 }
+    fn restore(mut sut: Self, move _snap: u64) { sut.tag = "owned" }
+}
+
+test "V-4 conform/refine options and zero-type-arg inference cover output checks" {
+    let c_def: verify.ConformOptions = .{}
+    assert c_def.name == "" && c_def.mode is verify.SweepMode.FirstFailure
+    let c_part: verify.ConformOptions = .{ name: "c", mode: .HarvestAll }
+    assert c_part.name == "c" && c_part.mode is verify.SweepMode.HarvestAll
+    let r_def: verify.RefineOptions = .{}
+    assert r_def.name == "" && r_def.max_stutter == 0u64 && r_def.mode is verify.SweepMode.FirstFailure
+    let r_part: verify.RefineOptions = .{ max_stutter: 2u64 }
+    assert r_part.name == "" && r_part.max_stutter == 2u64 && r_part.mode is verify.SweepMode.FirstFailure
+
+    let sp = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: false })
+    let g = sp.explore(.{ name: "probe" })
+    let want: u64 = 1u64
+
+    sp.conform(g, mut ProbeCopySut { st: ProbeState.Zero }, .{})
+    sp.try_conform(g, mut ProbeCopySut { st: ProbeState.Zero }, .{ name: "c", mode: .HarvestAll }).assert_proved()
+    sp.refine(g, mut ProbeCopySut { st: ProbeState.Zero }, .{}) |st: ProbeState| -> ProbeState { st }
+    sp.try_refine(g, mut ProbeCopySut { st: ProbeState.Zero }, .{ max_stutter: 2u64 }, |st: ProbeState| -> ProbeState { st }).assert_proved()
+    sp.refine_out(g, mut ProbeCopySut { st: ProbeState.Zero }, .{ name: "out" }, |st: ProbeState| -> ProbeState { st }, |_st: ProbeState, _a: ProbeAct, sut: ProbeCopySut| -> bool { sut.last_out == 1u64 })
+    let ok_out: verify.Proof<ProbeAct> = sp.try_refine_out(
+        g,
+        mut ProbeCopySut { st: ProbeState.Zero },
+        .{ name: "out" },
+        |st: ProbeState| -> ProbeState { st },
+        |_st: ProbeState, _a: ProbeAct, sut: ProbeCopySut| -> bool { sut.last_out == want },
+    )
+    assert ok_out is verify.Proof.Proved { .. }
+
+    let bad_out: verify.Proof<ProbeAct> = sp.try_refine_out(
+        g,
+        mut ProbeCopySut { st: ProbeState.Zero, bad_out: true },
+        .{ name: "out" },
+        |st: ProbeState| -> ProbeState { st },
+        |_st: ProbeState, _a: ProbeAct, sut: ProbeCopySut| -> bool { sut.last_out == want },
+    )
+    assert match bad_out {
+        verify.Proof.Violated { id, .. } => id.kind == verify.FailureKind.ConformOutput,
+        _ => false,
+    }
+    let ignored: verify.Proof<ProbeAct> = sp.try_refine(
+        g,
+        mut ProbeCopySut { st: ProbeState.Zero, bad_out: true },
+        .{ name: "out" },
+        |st: ProbeState| -> ProbeState { st },
+    )
+    assert ignored is verify.Proof.Proved { .. }
+}
+
+test "V-4 default suite names stamp conform/refine and non-Copy specs stay reusable" {
+    let sp = verify.spec<ProbeCopyModel, ProbeState, ProbeAct>(ProbeCopyModel { fail_at_two: false })
+    let g = sp.explore(.{ name: "probe" })
+    let c_drift: verify.Proof<ProbeAct> = sp.try_conform(g, mut ProbeResetDriftSut { st: ProbeState.Zero }, .{})
+    assert match c_drift {
+        verify.Proof.Violated { id, .. } => id.suite_name() == .Some("conform") && id.op == "init" && id.kind == verify.FailureKind.ConformReset,
+        _ => false,
+    }
+    let r_drift: verify.Proof<ProbeAct> = sp.try_refine(g, mut ProbeResetDriftSut { st: ProbeState.Zero }, .{}, |st: ProbeState| -> ProbeState { st })
+    assert match r_drift {
+        verify.Proof.Violated { id, .. } => id.suite_name() == .Some("refine") && id.op == "init" && id.kind == verify.FailureKind.ConformReset,
+        _ => false,
+    }
+
+    let owned = verify.spec<ProbeOwnedModel, u64, u64>(ProbeOwnedModel { label: "owned" })
+    let owned_sp = owned.explore(.{ name: "owned" })
+    let owned_sut: ProbeOwnedSut = ProbeOwnedSut {}
+    owned.conform(owned_sp, mut owned_sut, .{})
+    owned.refine(owned_sp, mut owned_sut, .{}, |x: u64| -> u64 { x })
+    assert owned.model.label == "owned" && owned_sut.tag == "owned"
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DefTwoLaw { First, Second }
+
+@derive(Copy, Eq, Hash)
+priv enum DefOneLaw { Tick }
+
+@derive(Copy)
+priv struct DefMinimalTemp {}
+
+impl verify.Model<u8, u8> for DefMinimalTemp {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: Self, s: u8, mut out: Vec<u8>) { if s == 0u8 { out.push(1u8) } }
+    fn step(_m: Self, s: u8, a: u8) -> Option<u8> { if s == 0u8 && a == 1u8 { .Some(1u8) } else { .None } }
+}
+
+impl verify.Named<u8> for DefMinimalTemp {
+    fn action_name(_m: Self, _a: u8) -> str { "go" }
+}
+
+impl verify.Temporal<u8, u8, u8, DefOneLaw> for DefMinimalTemp {
+    fn holds(_m: Self, _p: u8, s: u8) -> bool { s == 1u8 }
+}
+
+@derive(Copy)
+priv struct DefSingleLawTemp {}
+
+impl verify.Model<u8, u8> for DefSingleLawTemp {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: Self, s: u8, mut out: Vec<u8>) {
+        if s == 0u8 { out.push(0u8); out.push(1u8) } else { out.push(1u8) }
+    }
+    fn step(_m: Self, s: u8, a: u8) -> Option<u8> { if a == 1u8 { .Some(1u8) } else { .Some(s) } }
+}
+
+impl verify.Named<u8> for DefSingleLawTemp {
+    fn action_name(_m: Self, a: u8) -> str { if a == 1u8 { "done" } else { "idle" } }
+}
+
+impl verify.Temporal<u8, u8, u8, DefOneLaw> for DefSingleLawTemp {
+    fn holds(_m: Self, _p: u8, s: u8) -> bool { s == 1u8 }
+    fn law(_m: Self, a: u8) -> Option<DefOneLaw> { if a == 1u8 { .Some(.Tick) } else { .None } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<u8>>, mut fair: Vec<verify.Fairness<DefOneLaw>>) {
+        props.push(.Eventually { pred: 0u8 })
+        fair.push(.Weak { law: .Tick })
+    }
+}
+
+@derive(Copy)
+priv struct DefDupLawTemp {}
+
+impl verify.Model<u8, u8> for DefDupLawTemp {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: Self, _s: u8, mut out: Vec<u8>) { out.push(0u8); out.push(1u8) }
+    fn step(_m: Self, s: u8, _a: u8) -> Option<u8> { .Some(s) }
+}
+
+impl verify.Named<u8> for DefDupLawTemp {
+    fn action_name(_m: Self, a: u8) -> str { if a == 0u8 { "a" } else { "b" } }
+}
+
+impl verify.Temporal<u8, u8, u8, DefTwoLaw> for DefDupLawTemp {
+    fn holds(_m: Self, _p: u8, _s: u8) -> bool { true }
+    fn law(_m: Self, a: u8) -> Option<DefTwoLaw> { if a == 0u8 { .Some(.First) } else { .Some(.Second) } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<u8>>, mut _fair: Vec<verify.Fairness<DefTwoLaw>>) {
+        props.push(.Eventually { pred: 0u8 })
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum DefChartState { Idle, Busy }
+
+impl verify.Statechart for DefChartState {
+    fn chart_nodes() -> Vec<verify.ChartNode> {
+        [
+            verify.internal.chart_node("Idle", "Idle", .Plain, [], .None),
+            verify.internal.chart_node("Busy", "Busy", .Plain, [], .None),
+        ]
+    }
+    fn chart_id(s: Self) -> str { match s { .Idle => "Idle", .Busy => "Busy" } }
+}
+
+priv fn probe_chart_detail<S: verify.Statechart>(s: S) -> str {
+    verify.Statechart.chart_detail(s)
+}
+
+test "default trait method bodies cover Model, Temporal, and Statechart and fail closed" {
+    // Model omitting `check` (non-Copy `ProbeOwnedModel`; `actions` remains required).
+    let owned = verify.spec<ProbeOwnedModel, u64, u64>(ProbeOwnedModel { label: "def" })
+    let ex_dead = owned.try_explore(.{ deadlock: true })
+    assert ex_dead.verdict is .Violated { id, .. } && id.kind == verify.FailureKind.Deadlock
+    let ex_ok = owned.try_explore(.{ deadlock: false })
+    assert ex_ok.verdict is .Proved { stats: .Graph { states: 1, edges: 0, .. } }
+
+    // Temporal omitting `law`, `law_bit`, and `properties`.
+    assert verify.Temporal.law(DefMinimalTemp {}, 1u8) is .None
+    let mt = verify.spec<DefMinimalTemp, u8, u8>(DefMinimalTemp {})
+    let mt_space = mt.try_explore(.{ deadlock: false }).space
+    assert mt.try_liveness(mt_space, .{}) is .Unknown { reason: .EmptyProperties, .. }
+    let mt_props: Vec<verify.Property<u8>> = [verify.Property.Eventually { pred: 0u8 }]
+    let mt_fair: Vec<verify.Fairness<DefOneLaw>> = []
+    assert mt.try_liveness_of(mt_space, mt_props, mt_fair, .{}) is .Proved { .. }
+
+    // Single-law Temporal inherits `law_bit == 0u8` and proves liveness under fairness.
+    let st = verify.spec<DefSingleLawTemp, u8, u8>(DefSingleLawTemp {})
+    let st_space = st.try_explore(.{ deadlock: false }).space
+    assert st.try_liveness(st_space, .{}) is .Proved { .. }
+
+    // Two distinct laws inheriting `law_bit == 0u8` fail closed with `DuplicateLawBit`.
+    let dt = verify.spec<DefDupLawTemp, u8, u8>(DefDupLawTemp {})
+    let dt_space = dt.try_explore(.{ deadlock: false }).space
+    assert dt.try_liveness(dt_space, .{}) is .Violated { id, .. } && id.kind == verify.FailureKind.DuplicateLawBit
+
+    // Manual Statechart omits `chart_detail` (defaults to "") under both direct and generic dispatch.
+    assert verify.Statechart.chart_detail(DefChartState.Idle) == ""
+    assert probe_chart_detail(DefChartState.Busy) == ""
+}

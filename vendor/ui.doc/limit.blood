@@ -1,0 +1,182 @@
+/// Grapheme-safe length limits for committed UTF-8 text.
+/// Callers should normalize or strip line breaks and controls before applying `LengthLimit` so
+/// dropped or folded bytes do not consume budget.
+namespace ui.doc
+
+/// Unit counted by `LengthLimit`. All cuts still land on extended grapheme cluster boundaries.
+@derive(Copy, Eq, Show)
+pub enum LengthLimit.Unit {
+    Bytes
+    Utf16
+    Graphemes
+}
+
+/// Upper bound on text length in `unit`, always truncating at whole UAX #29 grapheme boundaries.
+@derive(Copy, Eq, Show)
+pub struct LengthLimit {
+    pub unit: LengthLimit.Unit
+    pub max: u64
+}
+
+/// Number of standalone 1-byte ASCII clusters in `bytes[from..to]` (at most `rem`) that can be
+/// skipped safely under UAX #29. Stops at CR (so CRLF stays whole) and holds back one trailing
+/// byte before any byte `>= 0x80` so combining marks, ZWJ, and spacing marks stay attached.
+@inline
+@overflow(wrap)
+priv fn ascii_cluster_take(bytes: [u8], from: u64, to: u64, rem: u64) -> u64 {
+    let scan_to = if to - from > rem { from + rem + 1 } else { to }
+    let j: u64 = from
+    if scan_to - j >= 32 {
+        let cr = std.simd.u8x32.splat(0x0d)
+        let high = std.simd.u8x32.splat(0x80)
+        let lim = scan_to - 32
+        while j <= lim {
+            let v = std.simd.u8x32.load(bytes, j)
+            let bad = ((v >= high) | (v == cr)).bitmask()
+            if bad != 0 {
+                j += bad.to_u64().trailing_zeros()
+                let safe = if j > from && bytes[j] >= 0x80 { j - 1 } else { j }
+                return std.num.min<u64>(safe - from, rem)
+            }
+            j += 32
+        }
+    }
+    while j < scan_to && bytes[j] < 0x80 && bytes[j] != 0x0d { j += 1 }
+    let safe = if j > from && j < to && bytes[j] >= 0x80 { j - 1 } else { j }
+    std.num.min<u64>(safe - from, rem)
+}
+
+/// UTF-16 code-unit length of valid UTF-8 `bytes[from..to]` (`from <= to <= bytes.len()`, both on
+/// scalar boundaries), stopping early once the count reaches `cap`. Exact when `< cap`, else
+/// `>= cap` (always `<= to - from`).
+@inline
+@overflow(wrap)
+priv fn utf16_len_capped(bytes: [u8], from: u64, to: u64, cap: u64) -> u64 {
+    let units: u64 = 0
+    let i: u64 = from
+    if to - i >= 32 {
+        let mask = std.simd.u8x32.splat(0xc0)
+        let cont_tag = std.simd.u8x32.splat(0x80)
+        let four_tag = std.simd.u8x32.splat(0xf0)
+        let lim = to - 32
+        while i <= lim && units < cap {
+            let v = std.simd.u8x32.load(bytes, i)
+            let cont = ((v & mask) == cont_tag).bitmask().to_u64().popcount()
+            let four = (v >= four_tag).bitmask().to_u64().popcount()
+            units += (32 - cont) + four
+            i += 32
+        }
+    }
+    if units < cap {
+        for j in i..to {
+            let b = bytes[j]
+            if (b & 0xc0) != 0x80 { units += if b >= 0xf0 { 2 } else { 1 } }
+        }
+    }
+    units
+}
+
+/// Standalone grapheme count of grapheme-aligned `text[from..to]`, stopping at `cap` on long spans.
+priv fn grapheme_count_capped(text: str, from: u64, to: u64, cap: u64) -> u64 {
+    if to - from <= cap || to - from < 64 { return std.text.grapheme_count(text[from..to]) }
+    let bytes: [u8] = text
+    let slice = bytes[0..to]
+    let i: u64 = from
+    let count: u64 = 0
+    while i < to && count < cap {
+        if bytes[i] < 0x80 && bytes[i] != 0x0d {
+            let take = ascii_cluster_take(bytes, i, to, cap - count)
+            i += take
+            count += take
+            if count >= cap || i >= to { break }
+        }
+        i = std.text.next_grapheme_bytes(slice, i)
+        count += 1
+    }
+    count
+}
+
+/// Measures grapheme-aligned `text[from..to]` in `unit`, stopping once the count reaches `cap`.
+priv fn measure_capped(text: str, from: u64, to: u64, unit: LengthLimit.Unit, cap: u64) -> u64 {
+    if cap == 0 || from >= to { return 0 }
+    match unit {
+        .Bytes => std.num.min<u64>(to - from, cap),
+        .Utf16 => utf16_len_capped(text, from, to, cap),
+        .Graphemes => grapheme_count_capped(text, from, to, cap),
+    }
+}
+
+/// Length of `text` in `limit.unit`.
+pub fn LengthLimit.measure(limit: LengthLimit, text: str) -> u64 {
+    measure_capped(text, 0, text.len(), limit.unit, std.u64.MAX)
+}
+
+/// Whether `text` fits within `limit.max` in `limit.unit`.
+pub fn LengthLimit.fits(limit: LengthLimit, text: str) -> bool {
+    let n: u64 = text.len()
+    if n <= limit.max { return true }
+    if limit.unit is .Bytes { return false }
+    // `n > limit.max` implies `limit.max < std.u64.MAX`, so `limit.max + 1` cannot overflow.
+    measure_capped(text, 0, n, limit.unit, limit.max + 1) <= limit.max
+}
+
+/// Largest grapheme-boundary byte offset `end <= text.len()` such that `text[0..end]` measures
+/// at most `limit.max` in `limit.unit`. A cluster that does not fit whole is excluded.
+pub fn LengthLimit.fit_prefix(limit: LengthLimit, text: str) -> u64 {
+    let n: u64 = text.len()
+    if limit.max == 0 || n == 0 { return 0 }
+    // Bytes, UTF-16 code units, and grapheme clusters are each bounded above by UTF-8 byte length.
+    if n <= limit.max { return n }
+    if limit.unit is .Bytes { return snap(text, limit.max, .Before) }
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let used: u64 = 0
+    while i < n && used < limit.max {
+        if bytes[i] < 0x80 && bytes[i] != 0x0d {
+            let take = ascii_cluster_take(bytes, i, n, limit.max - used)
+            i += take
+            used += take
+            if used >= limit.max || i >= n { break }
+        }
+        let next: u64 = std.text.next_grapheme(text, i)
+        let rem: u64 = limit.max - used
+        let w = if limit.unit is .Utf16 { utf16_len_capped(bytes, i, next, rem + 1) } else { 1 }
+        if w > rem { break }
+        used += w
+        i = next
+    }
+    i
+}
+
+/// Grapheme-boundary byte offset of `insert` that fits when replacing `selection` in `base`.
+/// `selection` endpoints are clamped to `base.len()`, then snapped like `Document.apply` (which
+/// rejects out-of-bounds selections): collapsed down with `.Before`, non-empty outward with
+/// `.Before`/`.After`. Prefix `base[0..lo]` and suffix `base[hi..]` are measured separately;
+/// returns `0` when their sum already meets or exceeds `limit.max`, so deleting from an over-limit
+/// value stays allowed. Under `.Graphemes`, prefix, suffix, and `insert` are budgeted
+/// conservatively by standalone clusters (not welded across seams) so combining marks cannot grow
+/// a full buffer without bound while keeping the spliced result within `limit.max` whenever the
+/// summed prefix and suffix fit.
+pub fn LengthLimit.fit_replace(
+    limit: LengthLimit,
+    base: str,
+    selection: Selection,
+    insert: str,
+) -> u64 {
+    if limit.max == 0 || insert.is_empty() { return 0 }
+    let n: u64 = base.len()
+    let lo0: u64 = std.num.min<u64>(selection.start(), n)
+    let hi0: u64 = std.num.min<u64>(selection.end(), n)
+    // Outward snapping only shrinks kept bytes, so the unsnapped byte count is a safe upper bound.
+    let kept_upper: u64 = lo0 + (n - hi0)
+    if kept_upper <= limit.max && insert.len() <= limit.max - kept_upper { return insert.len() }
+    let lo: u64 = snap(base, lo0, .Before)
+    let hi: u64 = if hi0 == lo0 { lo } else { snap(base, hi0, .After) }
+    let kept_bytes: u64 = lo + (n - hi)
+    if kept_bytes <= limit.max && insert.len() <= limit.max - kept_bytes { return insert.len() }
+    let prefix: u64 = measure_capped(base, 0, lo, limit.unit, limit.max)
+    if prefix >= limit.max { return 0 }
+    let suffix: u64 = measure_capped(base, hi, n, limit.unit, limit.max - prefix)
+    if suffix >= limit.max - prefix { return 0 }
+    LengthLimit { unit: limit.unit, max: limit.max - prefix - suffix }.fit_prefix(insert)
+}

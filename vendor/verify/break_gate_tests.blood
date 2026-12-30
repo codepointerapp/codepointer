@@ -1,0 +1,299 @@
+namespace verify.tests
+
+/// A 2-state latch whose safety check (`count <= 1`) can be muted or broken by a mutant.
+@derive(Eq, Hash, Copy)
+pub enum LatchAct { Arm, Fire }
+
+@derive(Eq, Copy)
+pub enum LatchVariant { Sound, VacuousCheck, DoubleFireBug }
+
+@derive(Copy)
+pub struct LatchSpec { pub variant: LatchVariant }
+
+impl verify.Model<u64, LatchAct> for LatchSpec {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<LatchAct>) {
+        if s == 0 { out.push(LatchAct.Arm) }
+        else if m.variant is LatchVariant.DoubleFireBug && s < 2 { out.push(LatchAct.Fire) }
+        else if s == 1 { out.push(LatchAct.Fire) }
+    }
+    fn step(m: Self, s: u64, a: LatchAct) -> Option<u64> {
+        match a {
+            LatchAct.Arm => if s == 0 { .Some(1) } else { .None },
+            LatchAct.Fire => if m.variant is LatchVariant.DoubleFireBug { .Some(s + 1) } else if s == 1 { .Some(0) } else { .None },
+        }
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if !(m.variant is LatchVariant.VacuousCheck) && s > 1 {
+            broken.push(verify.FailureId.invariant("fire", verify.FailureKind.Custom("overflow")))
+        }
+    }
+}
+
+impl verify.Named<LatchAct> for LatchSpec {
+    fn action_name(_m: Self, a: LatchAct) -> str {
+        match a { LatchAct.Arm => "arm", LatchAct.Fire => "fire" }
+    }
+}
+
+test "verify_breaks catches a real mutant and flags Proved, Bounded, Sampled and Unknown survivors" {
+    let sound = verify.spec<LatchSpec, u64, LatchAct>(LatchSpec { variant: LatchVariant.Sound }).try_explore(.{ name: "latch" }).verdict
+    assert sound is verify.Proof.Proved { .. }
+    let surv_proved = verify.breaks("sound_as_mutant", sound, .{})
+    assert match surv_proved {
+        verify.BreakVerdict.Survived { kind: rank, why, .. } => rank is verify.SurvivedKind.Proved && why.contains("a check you have never seen fail proves nothing") && "${rank}" == "proved",
+        _ => false,
+    }
+    assert surv_proved.render().starts_with("SURVIVED sound_as_mutant survived")
+
+    let bounded: verify.Proof<LatchAct> = verify.spec<LatchSpec, u64, LatchAct>(LatchSpec { variant: LatchVariant.DoubleFireBug }).try_explore(.{ name: "latch", max_depth: .Some(1) }).verdict
+    assert bounded is verify.Proof.Bounded { .. }
+    let surv_bounded = verify.breaks("shallow_miss", bounded, .{})
+    assert match surv_bounded {
+        verify.BreakVerdict.Survived { kind: rank, why, .. } => rank is verify.SurvivedKind.Bounded && why.contains("max depth") && "${rank}" == "bounded",
+        _ => false,
+    }
+
+    let sampled: verify.Proof<u64> = verify.Proof.Sampled { accepted: 32, rejected: 2, masked: 0 }
+    assert match verify.breaks("sampled_miss", sampled, .{}) {
+        verify.BreakVerdict.Survived { kind: rank, why, .. } => rank is verify.SurvivedKind.Sampled && why.contains("32 accepted, 2 rejected") && "${rank}" == "sampled",
+        _ => false,
+    }
+
+    let unknown: verify.Proof<u64> = verify.Proof.Unknown { reason: .BudgetExceeded, detail: "budget spent" }
+    assert match verify.breaks("unknown_miss", unknown, .{}) {
+        verify.BreakVerdict.Survived { kind: rank, why, .. } => rank is verify.SurvivedKind.Unknown && why.contains("budget exceeded: budget spent") && "${rank}" == "unknown",
+        _ => false,
+    }
+
+    let bug = verify.spec<LatchSpec, u64, LatchAct>(LatchSpec { variant: LatchVariant.DoubleFireBug }).try_explore(.{ name: "latch" }).verdict
+    verify.breaks("double_fire", bug.clone(), .{}).assert_caught()
+    verify.breaks("double_fire", bug.clone(), op: Option.Some("fire"), kind: Option.Some(verify.FailureKind.Custom("overflow"))).assert_caught()
+    assert bug.clone().token() is Option.None
+    let wrong_id = verify.breaks("double_fire", bug, op: Option.Some("arm"), kind: Option.Some(verify.FailureKind.Custom("overflow")))
+    assert match wrong_id.clone() {
+        verify.BreakVerdict.WrongFailure { why, token, .. } => why.contains("expected arm custom:overflow") && (token is Option.None),
+        _ => false,
+    }
+    assert wrong_id.render().starts_with("WRONG_FAILURE double_fire tripped")
+    assert verify.all_break([wrong_id]) is Result.Err(_)
+    let lin_ok: verify.Proof<u64> = verify.Proof.Proved { stats: verify.ProofStats.Linear { calls: 4, configs: 9, keys: 2u32 } }
+    assert match verify.breaks("lin_mutant", lin_ok, .{}) {
+        verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Proved, why, .. } => why.contains("proved 4 calls, 9 configs, 2 keys"),
+        _ => false,
+    }
+}
+
+test "verify_all_break rejects an empty mutant list or a vacuous check and carries bt1_ tokens" {
+    assert match verify.all_break([]) {
+        Result.Err(why) => why.contains("no mutants checked"),
+        Result.Ok(_) => false,
+    }
+
+    let vacuous = verify.spec<LatchSpec, u64, LatchAct>(LatchSpec { variant: LatchVariant.VacuousCheck }).try_explore(.{ name: "latch" }).verdict
+    let caught = verify.breaks(
+        "double_fire",
+        verify.spec<LatchSpec, u64, LatchAct>(LatchSpec { variant: LatchVariant.DoubleFireBug }).try_explore(.{ name: "latch" }).verdict,
+        .{},
+    )
+    assert verify.all_break([caught.clone(), verify.breaks("vacuous", vacuous, .{})]) is Result.Err(_)
+
+    let taped: verify.Proof<verify.StepFrame> = verify.simulate(
+        "latch",
+        verify.CampaignOptions { seed: 7, trials: 1, shrink_replays: 0 },
+        |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+            let _ = t.pick(2u64)
+            verify.Check.fail("fire", .Custom("overflow"), "overflow after fire")
+        },
+    )
+    let Option.Some(tok) = taped.clone().token() else { assert false; return }
+    let taped_v = verify.breaks("taped_double_fire", taped, .{})
+    let taped_rendered: str = taped_v.render()
+    assert taped_rendered.contains("  replay token: ${tok}\n") && !taped_rendered.contains("blood test --replay")
+    assert verify.all_break([caught.clone(), taped_v.clone()]) == Result.Ok(2)
+    verify.assert_all_break([caught, taped_v])
+}
+
+test "verify_breaks_id distinguishes FailureKind.Deadlock from FailureKind.Custom(deadlock)" {
+    let custom_p: verify.Proof<u64> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("s", "state", verify.FailureKind.Custom("deadlock")),
+        witness: verify.Witness.Trace { steps: [] },
+        detail: "custom",
+        secondary: [],
+    }
+    let dead_p: verify.Proof<u64> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("s", "state", verify.FailureKind.Deadlock),
+        witness: verify.Witness.Trace { steps: [] },
+        detail: "dead",
+        secondary: [],
+    }
+    assert match verify.breaks("m", custom_p.clone(), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)) {
+        verify.BreakVerdict.WrongFailure { why, .. } => why.contains("custom:deadlock") && why.contains("expected state deadlock"),
+        _ => false,
+    }
+    assert verify.breaks("m", custom_p.clone(), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Custom("deadlock"))) is verify.BreakVerdict.Caught { .. }
+    assert match verify.breaks("m", dead_p.clone(), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Custom("deadlock"))) {
+        verify.BreakVerdict.WrongFailure { why, .. } => why.contains("tripped state deadlock") && why.contains("expected state custom:deadlock"),
+        _ => false,
+    }
+    assert verify.breaks("m", dead_p.clone(), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)) is verify.BreakVerdict.Caught { .. }
+    assert verify.breaks("m", custom_p, op: Option.Some("state"), kind: Option.None) is verify.BreakVerdict.Caught { .. }
+    assert verify.breaks("m", dead_p, op: Option.Some("state"), kind: Option.None) is verify.BreakVerdict.Caught { .. }
+}
+
+priv fn caught_with_token(token: Option<str>) -> verify.BreakVerdict {
+    verify.BreakVerdict.Caught {
+        mutant: "m",
+        id: verify.FailureId.in_suite("s", "op", verify.FailureKind.Custom("boom")),
+        token: token.clone(),
+        detail: "boom",
+    }
+}
+
+test "render_break_verdict emits replay token without bogus blood test --replay command" {
+    let base: str = "CAUGHT m -> s op custom:boom: boom\n"
+
+    // None, empty, and malformed/overflow tokens emit no replay line.
+    assert caught_with_token(Option.None).render() == base
+    assert caught_with_token(Option.Some("")).render() == base
+    assert caught_with_token(Option.Some("not_a_token")).render() == base
+    assert caught_with_token(Option.Some("bt1_nope")).render() == base
+    assert caught_with_token(Option.Some("bt1_99_short_1")).render() == base
+    assert caught_with_token(Option.Some("bt1_99999999999999999999_x_1")).render() == base
+
+    // Empty-suite bt1_ tokens are omitted from printed replay lines (plan §2.9).
+    let empty_suite_tok: str = std.tape.replay_token("", 4u64, [1u64])
+    let empty_suite_out: str = caught_with_token(Option.Some(empty_suite_tok.clone())).render()
+    assert empty_suite_out == base
+    assert !empty_suite_out.contains("replay token:") && !empty_suite_out.contains("blood test --replay")
+
+    // Dotted suites (including names shaped like K2 test roots) still do not claim CLI --replay
+    // because pkg/verify witnesses use in-process tapes and cannot verify a seeded test root.
+    let dotted_tok: str = std.tape.replay_token("app.middle", 17u64, [9u64])
+    let dotted_out: str = caught_with_token(Option.Some(dotted_tok.clone())).render()
+    assert dotted_out == "${base}  replay token: ${dotted_tok}\n"
+    assert !dotted_out.contains("blood test --replay")
+
+    let dotted_space_tok: str = std.tape.replay_token("app.seeded space", 17u64, [9u64])
+    let dotted_space_out: str = caught_with_token(Option.Some(dotted_space_tok.clone())).render()
+    assert dotted_space_out == "${base}  replay token: ${std.os.shell_quote(dotted_space_tok)}\n"
+    assert !dotted_space_out.contains("blood test --replay")
+
+    // Arbitrary suite from verify.check with spaces is shell-quoted, never CLI --replay.
+    let pbt_p: verify.Proof<()> = verify.check(name: "my suite", seed: 3u64, trials: 16u64, shrink_replays: 32u64) { mut t =>
+        t.uint_span(0u64, 10u64) < 1u64
+    }
+    let .Some(pbt_tok) = pbt_p.token() else { assert false; return }
+    let pbt_out: str = caught_with_token(Option.Some(pbt_tok.clone())).render()
+    assert pbt_out == "${base}  replay token: ${std.os.shell_quote(pbt_tok)}\n"
+    assert !pbt_out.contains("blood test --replay")
+
+    // In-process check_compare with a dotted suite name also emits replay token, never CLI --replay.
+    let cmp_p: verify.Proof<()> = verify.check_compare<u64, u64>(
+        .{ name: "app.skips_last", seed: 1u64, trials: 16u64, shrink_replays: 32u64 },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 10u64) },
+        |x: u64| -> u64 { x + 1u64 },
+        |x: u64| -> u64 { x },
+    )
+    let cmp_caught: verify.BreakVerdict = verify.breaks("m", cmp_p, .{})
+    let cmp_tok: str = match cmp_caught.clone() { verify.BreakVerdict.Caught { token: .Some(t), .. } => t, _ => "" }
+    assert cmp_tok.starts_with("bt1_14_app.skips_last_")
+    let cmp_out: str = cmp_caught.render()
+    assert cmp_out.contains("  replay token: ${cmp_tok}\n") && !cmp_out.contains("blood test --replay")
+
+    // Single quotes and shell metacharacters are safely escaped with std.os.shell_quote.
+    let meta_tok: str = std.tape.replay_token("a'b; $$(id)", 7u64, [2u64])
+    let meta_out: str = caught_with_token(Option.Some(meta_tok.clone())).render()
+    assert meta_out == "${base}  replay token: ${std.os.shell_quote(meta_tok)}\n"
+    assert !meta_out.contains("blood test --replay")
+
+    // WrongFailure applies the same formatting and filtering rules.
+    let wf_base: str = "WRONG_FAILURE mismatch\n"
+    let wf_ok: verify.BreakVerdict = verify.BreakVerdict.WrongFailure {
+        mutant: "m",
+        id: verify.FailureId.in_suite("s", "op", verify.FailureKind.Custom("boom")),
+        token: Option.Some(dotted_tok.clone()),
+        why: "mismatch",
+    }
+    assert wf_ok.render() == "${wf_base}  replay token: ${dotted_tok}\n"
+    let wf_bad: verify.BreakVerdict = verify.BreakVerdict.WrongFailure {
+        mutant: "m",
+        id: verify.FailureId.in_suite("s", "op", verify.FailureKind.Custom("boom")),
+        token: Option.Some("bad"),
+        why: "mismatch",
+    }
+    assert wf_bad.render() == wf_base
+}
+
+/// Builds a `WrongFailure` verdict with the given optional replay token and reason.
+priv fn wrong_with_token(token: Option<str>, why: str) -> verify.BreakVerdict {
+    .WrongFailure {
+        mutant: "m",
+        id: verify.FailureId.in_suite("s", "op", .Custom("boom")),
+        token: token.clone(),
+        why: why.clone(),
+    }
+}
+
+test "all_break keeps valid replay tokens on the first wrong-failure mutant" {
+    let fresh = verify.check(name: "gate_prop", seed: 7, trials: 64, shrink_replays: 64) { mut t =>
+        t.uint_span(0, 100) < 50
+    }
+    let assert .Violated { witness: .Tape { witness: fw }, .. } = fresh
+    assert fw.origin is .Trial { campaign_seed: .Some(7), .. }
+    assert fw.shrink.replays > 0
+    let assert .Some(fresh_tok) = fresh.token()
+
+    let caught_first = caught_with_token(.Some(std.tape.replay_token("earlier", 1, [0])))
+    let wrong_kind = verify.breaks("m_kind", fresh, kind: .Some(.Deadlock))
+    let wrong_later = wrong_with_token(.Some(std.tape.replay_token("later", 2, [1])), "later")
+    let assert .Err(msg) = verify.all_break([caught_first, wrong_kind, wrong_later])
+    let want_why = "m_kind tripped property custom:falsified, expected * deadlock"
+    let marker = "${want_why}\n  replay token: "
+    assert msg == "${marker}${fresh_tok}\n"
+    assert !msg.contains("blood test --replay")
+
+    // Extract the emitted token, decode it, and replay it strictly (campaign_seed is .None).
+    let emitted = msg[marker.len()..msg.len() - 1].clone()
+    let decoded = std.tape.decode_token(emitted)?
+    assert decoded.suite == "gate_prop"
+    let replayed = verify.check(replay: emitted.clone()) { mut t => t.uint_span(0, 100) < 50 }
+    let assert .Violated { witness: .Tape { witness: rw }, .. } = replayed
+    assert rw.origin is .Trial { campaign_seed: .None, .. }
+    let wrong_op = verify.breaks("m_op", replayed, op: .Some("other"))
+    let rep_why = "m_op tripped property custom:falsified, expected other *"
+    assert verify.all_break([wrong_op]) == .Err("${rep_why}\n  replay token: ${emitted}\n")
+
+    // Unshrunk simulation witness with a space in its suite name is shell-quoted.
+    let sim = verify.simulate(
+        "gate suite",
+        .{ seed: 5, trials: 1, shrink_replays: 0 },
+        { mut t: std.Tape, mut _rt: verify.ReachTracker =>
+            let _ = t.pick(2)
+            verify.Check.fail("fire", .Custom("overflow"), "overflow")
+        },
+    )
+    let assert .Some(sim_tok) = sim.token()
+    let wrong_sim = verify.breaks("m_sim", sim, op: .Some("arm"), kind: .Some(.Deadlock))
+    let sim_why = "m_sim tripped fire custom:overflow, expected arm deadlock"
+    let want_sim = "${sim_why}\n  replay token: ${std.os.shell_quote(sim_tok)}\n"
+    assert verify.all_break([wrong_sim]) == .Err(want_sim)
+
+    // Missing, empty, malformed, and empty-suite tokens leave `why` unchanged; no blank line
+    // is inserted when `why` already ends with a newline.
+    let empty_suite = std.tape.replay_token("", 4, [1])
+    for bad in [Option<str>.None, .Some(""), .Some("bad"), .Some(empty_suite)] {
+        assert verify.all_break([wrong_with_token(bad, "mismatch")]) == .Err("mismatch")
+    }
+    let trailing_nl = wrong_with_token(.Some(emitted.clone()), "mismatch\n")
+    assert verify.all_break([trailing_nl]) == .Err("mismatch\n  replay token: ${emitted}\n")
+
+    // An earlier survivor still wins and keeps its plain reason without a replay line.
+    let survived: verify.BreakVerdict = .Survived {
+        mutant: "m_surv",
+        kind: .Proved,
+        why: "m_surv survived",
+    }
+    let with_tok = wrong_with_token(.Some(emitted), "mismatch")
+    assert verify.all_break([survived, with_tok]) == .Err("m_surv survived")
+}

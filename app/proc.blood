@@ -1,0 +1,162 @@
+/// Programs that need no terminal: a text goes in, a text comes out. A queue runs them one after
+/// the other, and never makes the window wait.
+namespace codepointer.proc
+
+/// More output than this ends the program.
+pub const MAX_OUTPUT: u64 = 16_777_216
+
+pub struct Request {
+    pub program: str
+    pub args: Vec<str> = []
+    pub dir: str = ""
+    /// Added to the environment.
+    pub env: Vec<(str, str)> = []
+    pub input: str = ""
+}
+
+pub struct Outcome {
+    /// `None` when the program did not end by itself, or never started.
+    pub code: Option<u64> = .None
+    pub output: str = ""
+    pub errors: str = ""
+    pub truncated: bool = false
+}
+
+pub fn Outcome.ok(o: Outcome) -> bool { o.code == .Some(0) }
+
+/// What the user is told: the errors first, and then the output.
+pub fn Outcome.message(o: Outcome) -> str {
+    let errors = o.errors.trim_end()
+    let output = o.output.trim_end()
+    if errors.is_empty() { return output }
+    if output.is_empty() { errors } else { "$errors\n$output" }
+}
+
+struct Job<Tag> {
+    tag: Tag
+    key: str
+    request: Request
+}
+
+struct Running<Tag> {
+    tag: Tag
+    child: std.sys.IoChild
+    output: std.bytes.Bytes
+    errors: std.bytes.Bytes
+    input: std.bytes.Bytes
+    sent: u64 = 0
+}
+
+/// `Tag` tells the owner what a result is for.
+pub struct Queue<Tag> {
+    waiting: Vec<Job<Tag>> = []
+    running: Option<Running<Tag>> = .None
+    /// A program that could not start has its result at once.
+    done: Vec<(Tag, Outcome)> = []
+}
+
+pub fn Queue.new<Tag>() -> Queue<Tag> { Queue<Tag> {} }
+
+pub fn Queue.busy<Tag>(q: Queue<Tag>) -> bool { q.running.is_some() || !q.waiting.is_empty() || !q.done.is_empty() }
+
+/// Adds a program. One that waits with the same key, if it is not empty, is dropped: its answer
+/// is not wanted any more.
+pub fn Queue.run<Tag: std.Storable>(mut q: Queue<Tag>, move tag: Tag, key: str, move request: Request) {
+    if !key.is_empty() { q.waiting.retain { j => j.key != key } }
+    q.waiting.push(Job<Tag> { tag: move tag, key: key.clone(), request: move request })
+}
+
+fn start<Tag: std.Storable>(mut q: Queue<Tag>) needs { std.sys.Process, std.sys.Env } {
+    if q.waiting.is_empty() { return }
+    let job = q.waiting.remove(0) catch { _ => return }
+    let r = move job.request
+    let cmd = std.sys.command(r.program)
+    for a in r.args { std.sys.arg(mut cmd, a) }
+    if !r.dir.is_empty() { std.sys.in_dir(mut cmd, r.dir) }
+    if !r.env.is_empty() {
+        let all: Vec<str> = []
+        for v in std.sys.Env.vars() {
+            if !r.env.any({ e => e.0 == v.0 }) { all.push("${v.0}=${v.1}") }
+        }
+        for e in r.env { all.push("${e.0}=${e.1}") }
+        cmd.env = .Some(move all)
+    }
+    let options = std.sys.SpawnOptions.piped()
+    // No terminal to ask a question on, and helpers end with the program.
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) catch { e => {
+        q.done.push((move job.tag, Outcome { errors: "${r.program}: ${e.kind}" }))
+        return
+    } }
+    let run = Running<Tag> { tag: move job.tag, child: move child, output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), input: r.input.clone().into_bytes() }
+    if r.input.is_empty() { run.child.close_stdin() }
+    put(mut q, move run)
+}
+
+fn end<Tag: std.Storable>(move r: Running<Tag>) needs { std.sys.Process } {
+    let child = move r.child
+    child.abort()
+}
+
+/// Only called when nothing runs.
+fn put<Tag: std.Storable>(mut q: Queue<Tag>, move run: Running<Tag>) needs { std.sys.Process } {
+    let old = std.mem.replace(mut q.running, .Some(move run))
+    match move old {
+        .Some(r) => end(move r)
+        .None => ()
+    }
+}
+
+/// Reads what there is and starts what waits. Returns a result when a program has ended.
+pub fn Queue.poll<Tag: std.Storable>(mut q: Queue<Tag>) -> Option<(Tag, Outcome)> needs { std.sys.Process, std.sys.Env } {
+    if (try q.done.remove(0)).ok() is .Some(d) { return .Some(d) }
+    if q.running.is_none() { start(mut q) }
+    let taken = std.mem.replace(mut q.running, .None)
+    let .Some(run) = taken else { return .None }
+    // Input and output in turns: a program may stop reading until its output is read.
+    for _ in 0..64u64 {
+        let before = run.output.len() + run.errors.len() + run.sent
+        if run.sent < run.input.len() {
+            let to = std.num.min(run.sent + 32_768, run.input.len())
+            // A full pipe takes the rest later. Any other failure: nobody reads it any more.
+            let n = run.child.write_some(run.input.view_range(run.sent, to)) catch { e => if e.kind is .WouldBlock { 0 } else { run.input.len() - run.sent } }
+            run.sent += n
+            if run.sent >= run.input.len() { run.child.close_stdin() }
+        }
+        let _ = run.child.read_stdout_within(mut run.output, 0) catch { _ => 0 }
+        let _ = run.child.read_stderr_within(mut run.errors, 0) catch { _ => 0 }
+        if run.output.len() + run.errors.len() + run.sent == before { break }
+        if run.output.len() + run.errors.len() > MAX_OUTPUT { break }
+    }
+    if run.output.len() + run.errors.len() > MAX_OUTPUT {
+        let out = Outcome { output: std.text.from_utf8_lossy(run.output.view_range(0, run.output.len())), truncated: true }
+        run.child.abort()
+        return .Some((move run.tag, move out))
+    }
+    let exit = run.child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+    let .Some(status) = exit else {
+        put(mut q, move run)
+        return .None
+    }
+    // The last output comes after the end. A helper that stays does not hold the result back.
+    for _ in 0..1000u64 {
+        let a = run.child.read_stdout_within(mut run.output, 0) catch { _ => 0 }
+        let b = run.child.read_stderr_within(mut run.errors, 0) catch { _ => 0 }
+        if a + b == 0 { break }
+    }
+    let out = Outcome {
+        code: if status is .Code(c) { .Some(c.to_u64()) } else { .None }
+        output: std.text.from_utf8_lossy(run.output.view_range(0, run.output.len()))
+        errors: std.text.from_utf8_lossy(run.errors.view_range(0, run.errors.len()))
+    }
+    run.child.abort()
+    .Some((move run.tag, move out))
+}
+
+/// Ends everything, when the app closes.
+pub fn Queue.stop<Tag: std.Storable>(move q: Queue<Tag>) needs { std.sys.Process } {
+    match move q.running {
+        .Some(run) => end(move run)
+        .None => ()
+    }
+}

@@ -1,0 +1,476 @@
+/// Native macOS `NSAlert` sheet (`blood_ui_show_alert` / `Window.show_alert` / `UI_EV_ALERT`) tests.
+namespace ui.mac_shell_tests
+
+test "Window.show_alert returns None on headless window and validates AlertId and Alert defaults" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let alert = ui.Alert { title: "Close tab?" }
+        assert alert.message == ""
+        assert alert.confirm == "OK"
+        assert alert.cancel is .None
+        assert alert.style == .Warning
+        assert alert.action == .Default
+        assert !alert.replace
+        assert sh.show_alert(alert) is .None
+        assert sh.show_alert(ui.Alert { title: "" }) is .None
+        assert sh.show_alert(ui.Alert { title: "T", confirm: "" }) is .None
+        assert sh.show_alert(ui.Alert { title: "T", cancel: .Some("") }) is .None
+        assert ui.AlertId.from_raw(0i32) is .None
+        assert ui.AlertId.from_raw(-1i32) is .None
+        assert ui.AlertId.from_raw(std.i32.MIN) is .None
+        let .Some(one) = ui.AlertId.from_raw(1i32) else { assert false; return }
+        let .Some(max) = ui.AlertId.from_raw(std.i32.MAX) else { assert false; return }
+        assert one.raw() == 1i32 && max.raw() == std.i32.MAX && one < max && one != max
+        assert ui.EV_ALERT == 21u32
+        assert ui.ALERT_CANCEL == 0i32
+        assert ui.ALERT_CONFIRM == 1i32
+    }
+}
+
+test "macOS blood_ui_show_alert validates inputs, manages sheet lifecycle, and latches UI_EV_ALERT" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_alert")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let probe = r##"#import <objc/runtime.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pkg/ui/mac/shell_mac.m"
+
+#define CHECK(c, ok) do { if (!(ok)) { fprintf(stderr, "fail %d\n", (c)); return (c); } } while (0)
+
+typedef void (^AlertHandler)(NSModalResponse);
+static NSAlert *g_last_alert;
+static NSWindow *g_last_parent;
+static AlertHandler g_last_handler;
+static int g_begin_calls;
+static BOOL g_active;
+static NSWindow *g_key;
+static NSArray<NSWindow *> *g_ordered;
+static NSEvent *g_queued_ev;
+static NSWindow *g_ev_win;
+static NSWindow *g_sheet_parent;
+static int g_sent_events;
+
+@interface AlertSpyWin : NSWindow
+@property (nonatomic) BOOL vis, mini, canKey, key;
+@property (nonatomic, strong) NSWindow *activeSheet;
+@property (nonatomic) int endCalls, deminiCalls, closes, makeKeys;
+@property (nonatomic) NSModalResponse lastEndCode;
+@property (nonatomic, strong) NSWindow *lastEndedSheet;
+@property (nonatomic, copy) AlertHandler syncEndHandler;
+@end
+@implementation AlertSpyWin
+- (BOOL)isVisible { return self.vis; }
+- (BOOL)isMiniaturized { return self.mini; }
+- (BOOL)canBecomeKeyWindow { return self.canKey; }
+- (BOOL)isKeyWindow { return self.key; }
+- (NSWindow *)attachedSheet { return self.activeSheet; }
+- (void)deminiaturize:(id)s { (void)s; self.deminiCalls++; self.mini = NO; self.vis = YES; }
+- (void)endSheet:(NSWindow *)sh returnCode:(NSModalResponse)code {
+    self.endCalls++;
+    self.lastEndedSheet = sh;
+    self.lastEndCode = code;
+    if (self.activeSheet == sh) self.activeSheet = nil;
+    AlertHandler h = self.syncEndHandler;
+    self.syncEndHandler = nil;
+    if (h) h(code);
+}
+- (void)close { self.closes++; if (g_key == self) g_key = nil; }
+- (void)makeKeyWindow { self.makeKeys++; g_key = self; }
+@end
+
+static void spy_begin_sheet(NSAlert *self, SEL _cmd, NSWindow *win, AlertHandler handler) {
+    (void)_cmd;
+    g_begin_calls++;
+    g_last_alert = self;
+    g_last_parent = win;
+    g_last_handler = [handler copy];
+    if ([win isKindOfClass:[AlertSpyWin class]]) {
+        ((AlertSpyWin *)win).activeSheet = self.window;
+    }
+}
+static BOOL spy_active(id s, SEL c) { (void)s; (void)c; return g_active; }
+static NSWindow *spy_key(id s, SEL c) { (void)s; (void)c; return g_key; }
+static void spy_enum(id s, SEL c, NSWindowListOptions o, void (^blk)(NSWindow *, BOOL *)) {
+    (void)s; (void)c; (void)o; BOOL stop = NO;
+    for (NSWindow *w in g_ordered) { blk(w, &stop); if (stop) break; }
+}
+static NSEvent *spy_next_ev(id s, SEL c, NSEventMask m, NSDate *d, NSRunLoopMode mode, BOOL dq) {
+    (void)s; (void)c; (void)m; (void)d; (void)mode; (void)dq;
+    NSEvent *e = g_queued_ev;
+    g_queued_ev = nil;
+    return e;
+}
+static void spy_send_ev(id s, SEL c, NSEvent *e) { (void)s; (void)c; (void)e; g_sent_events++; }
+static NSWindow *spy_ev_win(id s, SEL c) { (void)s; (void)c; return g_ev_win; }
+static NSWindow *spy_sheet_parent(id s, SEL c) { (void)c; return (s == g_ev_win) ? g_sheet_parent : nil; }
+
+static AlertSpyWin *mk_win(void) {
+    AlertSpyWin *w = [[AlertSpyWin alloc] initWithContentRect:NSMakeRect(0, 0, 200, 120)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+    w.releasedWhenClosed = NO;
+    w.vis = YES; w.mini = NO; w.canKey = YES;
+    w.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    return w;
+}
+
+static uint64_t mk_shell(AlertSpyWin *w, bool headless, MacShell **out) {
+    MacShell *s = calloc(1, sizeof(MacShell));
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_mutex_init(&s->a11y_mu, NULL);
+    pthread_cond_init(&s->cv, NULL);
+    s->headless = headless;
+    s->window = w;
+    s->w_pt = 200; s->h_pt = 120; s->ui_scale = 1.0f; s->scale = 1.0f;
+    ui_shell_core_set_visible(&s->core, true);
+    uint64_t h = alloc_shell_slot(s);
+    if (out) *out = s;
+    return h;
+}
+
+static uint64_t show_c(uint64_t h, const char *t, const char *m, const char *ok, const char *ca, uint64_t fl) {
+    return blood_ui_show_alert(
+        h,
+        (const uint8_t *)t, t ? (uint64_t)strlen(t) : 0uLL,
+        (const uint8_t *)m, m ? (uint64_t)strlen(m) : 0uLL,
+        (const uint8_t *)ok, ok ? (uint64_t)strlen(ok) : 0uLL,
+        (const uint8_t *)ca, ca ? (uint64_t)strlen(ca) : 0uLL,
+        fl
+    );
+}
+
+static void *off_thread_call(void *arg) {
+    uint64_t h = *(uint64_t *)arg;
+    uint64_t r = show_c(h, "T", "M", "OK", "Cancel", 0uLL);
+    return (void *)(uintptr_t)(r == 0uLL ? 1u : 0u);
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        method_setImplementation(
+            class_getInstanceMethod([NSAlert class], @selector(beginSheetModalForWindow:completionHandler:)),
+            (IMP)spy_begin_sheet);
+        Class appCls = [NSApplication class];
+        method_setImplementation(class_getInstanceMethod(appCls, @selector(isActive)), (IMP)spy_active);
+        method_setImplementation(class_getInstanceMethod(appCls, @selector(keyWindow)), (IMP)spy_key);
+        method_setImplementation(class_getInstanceMethod(appCls, @selector(enumerateWindowsWithOptions:usingBlock:)), (IMP)spy_enum);
+
+        AlertSpyWin *w = mk_win();
+        MacShell *s = NULL;
+        uint64_t h = mk_shell(w, false, &s);
+        CHECK(1, h != 0uLL);
+        MacShell *hs = NULL;
+        uint64_t hh = mk_shell(nil, true, &hs);
+        CHECK(2, hh != 0uLL);
+
+        // 1. Validation and guard rejections.
+        CHECK(3, show_c(0uLL, "T", "", "OK", "", 0uLL) == 0uLL);
+        CHECK(4, show_c(0xDEADuLL, "T", "", "OK", "", 0uLL) == 0uLL);
+        CHECK(5, show_c(hh, "T", "", "OK", "", 0uLL) == 0uLL);
+        CHECK(6, show_c(h, "", "", "OK", "", 0uLL) == 0uLL);
+        CHECK(7, show_c(h, "T", "", "", "", 0uLL) == 0uLL);
+        CHECK(8, show_c(h, "T", "", "OK", "", 3uLL) == 0uLL);
+        CHECK(9, show_c(h, "T", "", "OK", "", 16uLL) == 0uLL);
+        const uint8_t nul_s[3] = { 'a', 0, 'b' };
+        const uint8_t bad_utf8[2] = { 0xFFu, 0xFEu };
+        CHECK(10, blood_ui_show_alert(h, NULL, 1u, NULL, 0u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        CHECK(11, blood_ui_show_alert(h, nul_s, 3u, NULL, 0u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        CHECK(12, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, nul_s, 3u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        CHECK(13, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, NULL, 0u, nul_s, 3u, NULL, 0u, 0u) == 0uLL);
+        CHECK(14, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, NULL, 0u, (const uint8_t *)"OK", 2u, nul_s, 3u, 0u) == 0uLL);
+        CHECK(15, blood_ui_show_alert(h, bad_utf8, 2u, NULL, 0u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        uint8_t big_txt[UI_ALERT_MAX_TEXT_BYTES + 1u]; memset(big_txt, 'x', sizeof(big_txt));
+        uint8_t big_btn[UI_ALERT_MAX_BUTTON_BYTES + 1u]; memset(big_btn, 'x', sizeof(big_btn));
+        CHECK(16, blood_ui_show_alert(h, big_txt, sizeof(big_txt), NULL, 0u, (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        CHECK(17, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, big_txt, sizeof(big_txt), (const uint8_t *)"OK", 2u, NULL, 0u, 0u) == 0uLL);
+        CHECK(18, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, NULL, 0u, big_btn, sizeof(big_btn), NULL, 0u, 0u) == 0uLL);
+        CHECK(19, blood_ui_show_alert(h, (const uint8_t *)"T", 1u, NULL, 0u, (const uint8_t *)"OK", 2u, big_btn, sizeof(big_btn), 0u) == 0uLL);
+
+        w.vis = NO; CHECK(20, show_c(h, "T", "", "OK", "", 0uLL) == 0uLL); w.vis = YES;
+        w.canKey = NO; CHECK(21, show_c(h, "T", "", "OK", "", 0uLL) == 0uLL); w.canKey = YES;
+        s->no_key = true; CHECK(22, show_c(h, "T", "", "OK", "", 0uLL) == 0uLL); s->no_key = false;
+        tl_live_poll.in_callback = true;
+        CHECK(23, show_c(h, "T", "", "OK", "", 0uLL) == 0uLL);
+        tl_live_poll.in_callback = false;
+        pthread_t th; void *tret = NULL;
+        CHECK(24, pthread_create(&th, NULL, off_thread_call, &h) == 0 && pthread_join(th, &tret) == 0 && tret == (void *)1);
+        CHECK(25, g_begin_calls == 0);
+
+        // 2. Foreign attachedSheet rejected even with UI_ALERT_REPLACE.
+        NSWindow *foreign = mk_win();
+        w.activeSheet = foreign;
+        CHECK(26, show_c(h, "T", "", "OK", "Cancel", UI_ALERT_REPLACE) == 0uLL && w.endCalls == 0);
+        w.activeSheet = nil;
+
+        // 3. Present sheet (miniaturized, destructive, custom cancel, appearance + sharingType sync).
+        s->screen_share_private = true;
+        w.vis = NO; w.mini = YES;
+        uint64_t t1 = show_c(h, "Replace?", "Saves backup.", "Replace", "Keep",
+                             UI_ALERT_STYLE_CRITICAL | UI_ALERT_DESTRUCTIVE);
+        CHECK(27, t1 == 1uLL && g_begin_calls == 1 && w.deminiCalls == 1 && g_last_parent == w);
+        CHECK(28, g_last_alert.alertStyle == NSAlertStyleCritical);
+        CHECK(29, g_last_alert.buttons.count == 2u && g_last_alert.buttons[0].hasDestructiveAction == YES);
+        CHECK(30, [g_last_alert.buttons[1].keyEquivalent isEqualToString:@"\x1b"]);
+        CHECK(31, [g_last_alert.window.appearance.name isEqualToString:NSAppearanceNameDarkAqua]);
+        CHECK(32, g_last_alert.window.sharingType == NSWindowSharingNone);
+        CHECK(33, blood_ui_set_theme(h, 1uLL) == 1uLL &&
+                  [g_last_alert.window.appearance.name isEqualToString:NSAppearanceNameAqua]);
+        CHECK(34, blood_ui_set_screen_share_private(h, 0uLL) == 1uLL &&
+                  g_last_alert.window.sharingType == NSWindowSharingReadOnly);
+
+        // windowShouldClose: suppresses duplicate EV_QUIT while a sheet is attached.
+        UiWinDelegate *del = [[UiWinDelegate alloc] init];
+        del.shellHandle = h;
+        CHECK(35, [del windowShouldClose:w] == NO && s->inbox_head == s->inbox_tail && !s->quit_pending);
+
+        // 4. Busy without replace; replace ends prior sheet and suppresses sync/late callback.
+        CHECK(36, show_c(h, "Second", "", "OK", "", 0uLL) == 0uLL);
+        NSWindow *sheet1 = g_last_alert.window;
+        AlertHandler h1 = g_last_handler;
+        w.syncEndHandler = h1;
+        uint64_t t2 = show_c(h, "Quit?", "1 running", "Quit", "Cancel",
+                             UI_ALERT_STYLE_INFORMATIONAL | UI_ALERT_REPLACE);
+        CHECK(37, t2 == 2uLL && w.endCalls == 1 && w.lastEndedSheet == sheet1 &&
+                  w.lastEndCode == NSModalResponseAbort);
+        CHECK(38, g_last_alert.alertStyle == NSAlertStyleInformational &&
+                  g_last_alert.buttons[0].hasDestructiveAction == NO);
+        h1(NSAlertFirstButtonReturn); // late stale callback must be ignored
+        CHECK(39, s->inbox_head == s->inbox_tail && !s->alert_pending && s->alert_token == 2u);
+
+        // 5. Parent-window event while attachedSheet != nil forwards to NSApp sendEvent:.
+        method_setImplementation(
+            class_getInstanceMethod(appCls, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:)),
+            (IMP)spy_next_ev);
+        method_setImplementation(class_getInstanceMethod(appCls, @selector(sendEvent:)), (IMP)spy_send_ev);
+        method_setImplementation(class_getInstanceMethod([NSEvent class], @selector(window)), (IMP)spy_ev_win);
+        method_setImplementation(class_getInstanceMethod([NSWindow class], @selector(sheetParent)), (IMP)spy_sheet_parent);
+        s->left_drag_owner = 1u;
+        // Defer-created NSWindow has windowNumber 0, so route via FlagsChanged with keyWindow = w.
+        g_key = w;
+        g_queued_ev = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagShift timestamp:0 windowNumber:0 context:nil
+            characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:56];
+        HostEvent out[4];
+        g_sent_events = 0;
+        uint64_t pn = blood_ui_poll(h, 0uLL, out, 4uLL);
+        CHECK(40, pn == 0uLL && g_sent_events == 1 && s->left_drag_owner == 0u);
+
+        // 6. Confirm completion delivers UI_EV_ALERT(2, CONFIRM) and clears active sheet.
+        AlertHandler h2 = g_last_handler;
+        w.activeSheet = nil;
+        h2(NSAlertFirstButtonReturn);
+        CHECK(41, s->alert_token == 0u && s->alert_sheet == nil && s->active_alert == nil);
+        pn = blood_ui_poll(h, 0uLL, out, 4uLL);
+        CHECK(42, pn == 1uLL && out[0].kind == UI_EV_ALERT && out[0].a == 2 && out[0].b == UI_ALERT_CONFIRM);
+
+        // 7. Token wrap (0x7FFFFFFF -> 1), single-button alert, and saturated-inbox latch.
+        s->next_alert_token = 0x7FFFFFFFu;
+        uint64_t t3 = show_c(h, "Notice", "", "OK", "", UI_ALERT_STYLE_WARNING);
+        CHECK(43, t3 == 1uLL && g_last_alert.buttons.count == 1u);
+        pthread_mutex_lock(&s->mu);
+        for (uint32_t i = 0u; i < INBOX_CAP - 1u; i++) {
+            CHECK(44, inbox_push_core_locked(s, (HostEvent){ .kind = UI_INBOX_EV_UP, .a = (int32_t)i }));
+        }
+        pthread_mutex_unlock(&s->mu);
+        AlertHandler h3 = g_last_handler;
+        w.activeSheet = nil;
+        h3(NSAlertSecondButtonReturn);
+        CHECK(45, s->alert_pending && match_live_inbox_pending(s, NULL));
+        CHECK(46, show_c(h, "Blocked", "", "OK", "", 0uLL) == 0uLL);
+        // UI_ALERT_REPLACE must not discard an already-completed latched UI_EV_ALERT.
+        CHECK(49, show_c(h, "BlockedReplace", "", "OK", "Cancel", UI_ALERT_REPLACE) == 0uLL &&
+                  s->alert_pending && s->alert_pending_ev.a == 1);
+        HostEvent big[INBOX_CAP + 2u];
+        uint64_t dn = blood_ui_poll(h, 0uLL, big, INBOX_CAP + 2u);
+        CHECK(47, dn == INBOX_CAP && !s->alert_pending);
+        int alert_count = 0;
+        for (uint64_t i = 0u; i < dn; i++) if (big[i].kind == UI_EV_ALERT) alert_count++;
+        CHECK(48, alert_count == 1 && big[INBOX_CAP - 1u].kind == UI_EV_ALERT &&
+                  big[INBOX_CAP - 1u].a == 1 && big[INBOX_CAP - 1u].b == UI_ALERT_CANCEL);
+
+        // Failed replace after endSheet (foreign sheet attached during dismissal) cancels old_tok.
+        uint64_t t_pre = show_c(h, "First", "", "OK", "Cancel", 0uLL);
+        CHECK(55, t_pre == 2uLL);
+        AlertHandler h_pre = g_last_handler;
+        __weak AlertSpyWin *weak_w = w;
+        w.syncEndHandler = ^(NSModalResponse code) { h_pre(code); weak_w.activeSheet = foreign; };
+        CHECK(56, show_c(h, "Second", "", "OK", "Cancel", UI_ALERT_REPLACE) == 0uLL &&
+                  s->alert_token == 0u && s->alert_sheet == nil);
+        dn = blood_ui_poll(h, 0uLL, out, 4uLL);
+        CHECK(57, dn == 1uLL && out[0].kind == UI_EV_ALERT && out[0].a == 2 && out[0].b == UI_ALERT_CANCEL);
+        w.activeSheet = nil;
+
+        // Auto-repeated Return/Enter aimed at a host-owned alert sheet is dropped; non-repeat passes.
+        uint64_t t4 = show_c(h, "Fresh", "", "OK", "Cancel", 0uLL);
+        CHECK(58, t4 == 4uLL);
+        g_ev_win = g_last_alert.window;
+        g_sheet_parent = w;
+        g_sent_events = 0;
+        g_queued_ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+            characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:YES keyCode:36];
+        CHECK(59, blood_ui_poll(h, 0uLL, out, 4uLL) == 0uLL && g_sent_events == 0);
+        g_queued_ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+            characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+        CHECK(60, blood_ui_poll(h, 0uLL, out, 4uLL) == 0uLL && g_sent_events == 1);
+        g_ev_win = nil;
+        g_sheet_parent = nil;
+
+        // 8. blood_ui_adopt ends active sheet and suppresses its completion.
+        AlertHandler h4 = g_last_handler;
+        w.syncEndHandler = h4;
+        int ends_before = w.endCalls;
+        CHECK(50, blood_ui_adopt(h) == h && w.endCalls == ends_before + 1 &&
+                  s->alert_sheet == nil && s->alert_token == 0u && !s->alert_pending);
+        dn = blood_ui_poll(h, 0uLL, big, 8uLL);
+        for (uint64_t i = 0u; i < dn; i++) CHECK(51, big[i].kind != UI_EV_ALERT);
+
+        // 9. Close while sheet is key ends sheet and promotes next eligible window.
+        uint64_t t5 = show_c(h, "Close?", "", "Close", "Cancel", 0uLL);
+        CHECK(52, t5 == 5uLL);
+        AlertSpyWin *survivor = mk_win();
+        g_active = YES;
+        g_key = g_last_alert.window;
+        g_ordered = @[w, g_last_alert.window, survivor];
+        ends_before = w.endCalls;
+        CHECK(53, blood_ui_close(h) == 0uLL && w.endCalls == ends_before + 1 &&
+                  w.closes == 1 && survivor.makeKeys == 1 && g_key == survivor);
+        CHECK(54, blood_ui_close(hh) == 0uLL);
+
+        printf("mac_alert_ok=1\n");
+        return 0;
+    }
+}
+"##
+        let bin = compile_mac_shell_probe(
+            td, "mac_alert", probe, ["-Wshadow", "-Wno-nullability-completeness", "-I."], [],
+        )?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.stdout.contains("mac_alert_ok=1")
+        assert out.status is .Code(0)
+    }
+}
+
+namespace ui
+
+@derive(Copy)
+priv struct FakeAlertState { priv calls: u64, priv next_tok: u64, priv ok: bool }
+
+priv service AlertHost.TestControl {
+    fn set_token(tok: u64)
+    fn stats() -> (u64, bool)
+}
+
+priv layer AlertHost.Test: AlertHost, AlertHost.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeAlertState>> =
+        std.sync.Shared.new_mutex<FakeAlertState>(
+            FakeAlertState { calls: 0u64, next_tok: 1u64, ok: true },
+        )
+
+    fn set_token(tok: u64) {
+        std.sync.Shared.with_mutex<FakeAlertState, ()>(state) { mut d => d.next_tok = tok }
+    }
+
+    fn stats() -> (u64, bool) {
+        std.sync.Shared.with_mutex<FakeAlertState, (u64, bool)>(state) { mut d => (d.calls, d.ok) }
+    }
+
+    fn show(
+        host: u64,
+        title: [u8],
+        message: [u8],
+        confirm: [u8],
+        cancel: [u8],
+        flags: u64,
+    ) -> u64 {
+        std.sync.Shared.with_mutex<FakeAlertState, u64>(state) { mut d =>
+            let idx = d.calls
+            let matched = if idx == 0u64 {
+                host == 42u64 && flags == 1u64 && std.bytes.eq(title, "Close?")
+                    && std.bytes.eq(message, "Unsaved") && std.bytes.eq(confirm, "Close")
+                    && cancel.is_empty()
+            } else if idx == 1u64 {
+                host == 99u64 && flags == 14u64 && std.bytes.eq(title, "Delete?")
+                    && message.is_empty() && std.bytes.eq(confirm, "Delete")
+                    && std.bytes.eq(cancel, "Keep")
+            } else {
+                host == 100u64
+            }
+            d.calls = idx + 1u64
+            d.ok = d.ok && matched
+            d.next_tok
+        }
+    }
+}
+
+test "alert_flags and show_alert_with validate inputs, pack ABI bits, and bound tokens" {
+    // Matches UI_ALERT_* _Static_assert checks in pkg/ui/window_host_tests.blood.
+    assert ALERT_STYLE_WARNING == 0u64
+    assert ALERT_STYLE_INFORMATIONAL == 1u64
+    assert ALERT_STYLE_CRITICAL == 2u64
+    assert ALERT_FLAG_DESTRUCTIVE == 4u64
+    assert ALERT_FLAG_REPLACE == 8u64
+
+    let styles: [(ui.Alert.Style, u64); 3] = [
+        (.Warning, 0u64),
+        (.Informational, 1u64),
+        (.Critical, 2u64),
+    ]
+    for (style, sbits) in styles {
+        for (action, abits) in [(ui.Alert.Action.Default, 0u64), (.Destructive, 4u64)] {
+            for (replace, rbits) in [(false, 0u64), (true, 8u64)] {
+                let a = ui.Alert { title: "T", style, action, replace }
+                assert alert_flags(a) == (sbits | abits | rbits)
+            }
+        }
+    }
+
+    provide { AlertHost.Test } {
+        // Zero handle and empty required/optional-Some strings short-circuit before calling host.
+        assert show_alert_with(0u64, ui.Alert { title: "T" }) is .None
+        assert show_alert_with(7u64, ui.Alert { title: "" }) is .None
+        assert show_alert_with(7u64, ui.Alert { title: "T", confirm: "" }) is .None
+        assert show_alert_with(7u64, ui.Alert { title: "T", cancel: .Some("") }) is .None
+        assert AlertHost.TestControl.stats() == (0u64, true)
+
+        // cancel: .None passes empty bytes; all fields and packed flags forward verbatim.
+        AlertHost.TestControl.set_token(1u64)
+        let a1 = ui.Alert {
+            title: "Close?",
+            message: "Unsaved",
+            confirm: "Close",
+            cancel: .None,
+            style: .Informational,
+            action: .Default,
+            replace: false,
+        }
+        assert show_alert_with(42u64, a1) == ui.AlertId.from_raw(1i32)
+        assert AlertHost.TestControl.stats() == (1u64, true)
+
+        // cancel: .Some forwards bytes and combined critical|destructive|replace bits (2|4|8=14).
+        AlertHost.TestControl.set_token(0x7FFF_FFFFu64)
+        let a2 = ui.Alert {
+            title: "Delete?",
+            message: "",
+            confirm: "Delete",
+            cancel: .Some("Keep"),
+            style: .Critical,
+            action: .Destructive,
+            replace: true,
+        }
+        assert show_alert_with(99u64, a2) == ui.AlertId.from_raw(std.i32.MAX)
+        assert AlertHost.TestControl.stats() == (2u64, true)
+
+        // Out-of-range host tokens map to .None.
+        for bad_tok in [0u64, 0x8000_0000u64, std.u64.MAX] {
+            AlertHost.TestControl.set_token(bad_tok)
+            assert show_alert_with(100u64, ui.Alert { title: "T" }) is .None
+        }
+        assert AlertHost.TestControl.stats() == (5u64, true)
+    }
+}

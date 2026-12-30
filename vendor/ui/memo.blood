@@ -1,0 +1,313 @@
+/// Public `MemoGroup` receipt and `View` memoization entry points.
+namespace ui
+
+/// The receipt for an open memo group. The writer must close the group. A receipt closes only
+/// the matching top entry, once, even at the same depth.
+@derive(Copy)
+pub struct MemoGroup { priv serial: u64 }
+
+@budget(max_heap_allocs: 0)
+priv fn MemoGroup.issue(serial: u64) -> MemoGroup { MemoGroup { serial } }
+
+/// Transfer the one live memo book between committed and draft writers.
+/// A staged declaration may be replaced again before the next step.
+@budget(max_heap_allocs: 0)
+pub fn View.take_memo<Msg>(mut v: View<Msg>, mut other: View<Msg>) {
+    if other.memo.entries.len() == 0 { return }
+    let old = move v.memo
+    v.memo = move other.memo
+    other.memo = move old
+}
+
+/// Shrink unused backing capacity in `v.memo` without discarding live memo hits.
+fn View.trim_memo<Msg>(mut v: View<Msg>, keep_runs: bool) {
+    v.memo.trim(keep_runs)
+}
+
+/// Invalidate all declarations and release any saved messages on code swap.
+@budget(max_heap_allocs: 0)
+pub fn View.reset_memo<Msg>(mut v: View<Msg>) {
+    ui.engine.require_memo_pair(v.memo.stack.len() == 0)
+    ui.engine.release_memos(mut v.memo)
+}
+
+@budget(max_heap_allocs: 0)
+fn View.memo_invalidate<Msg>(mut v: View<Msg>, node: u64) {
+    if v.memo.recording is .Some(r) && node < r.start.nodes { v.memo.recording = .None }
+    // A trailing style may change padding after end_memo. Its declaration
+    // still replays, but its placement is no longer the saved placement.
+    let n = v.memo.runs.len()
+    while n > 0 && node < v.memo.runs[n - 1].end { n -= 1 }
+    if n < v.memo.runs.len() { v.memo.runs.truncate(n) }
+}
+
+/// A style, paint, live-box, or surface call that edits an earlier node isn't a closed subtree.
+@budget(max_heap_allocs: 0)
+pub fn View.memo_edit<Msg>(mut v: View<Msg>, node: u64) {
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    if node < v.memo_edit_floor { v.memo_edit_floor = node }
+    v.memo_invalidate(node)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn View.memo_claimable<Msg>(v: View<Msg>) -> bool {
+    !v.memo_uncached && !v.is_probe && v.request is .None && v.drag_request is .None && v.input_request is .None && !v.request_consumed && v.reply is .None
+}
+
+priv fn View.open_memo<Msg>(mut v: View<Msg>, parent: u32) -> Option<MemoGroup> {
+    v.memo.serial += 1
+    v.memo.stack.push(ui.engine.OpenMemo {
+        serial: v.memo.serial
+        parent
+        read_before: v.reads_viewport
+        read_hover_before: v.reads_hover
+        read_measure_before: v.reads_measure
+        miss_measure_before: v.measure_miss
+    })
+    v.reads_viewport = false
+    v.reads_hover = false
+    v.reads_measure = false
+    v.measure_miss = false
+    .Some(MemoGroup.issue(v.memo.serial))
+}
+
+priv fn View.begin_memo_slot<Msg: std.Clone>(mut v: View<Msg>, parent: u32, i: u64, stamp: u64) -> Option<MemoGroup> {
+    let duplicate = v.memo.entries[i].seen == v.memo.draw
+    if !duplicate {
+        v.memo.entries[i].seen = v.memo.draw
+        v.memo.active += 1
+    }
+    let ord_delta = v.memo.entries[i].ord_delta
+    let rtl = v.rtl()
+    let in_ov = parent != ui.NO_NODE && decl_node_overlay(v.decl, parent.to_u64())
+    if !duplicate && v.memo.entries[i].ready && v.memo.entries[i].stamp == stamp
+        && v.memo.entries[i].rtl == rtl
+        && v.memo.entries[i].in_overlay == in_ov
+        && v.memo.entries[i].window == v.window
+        && v.memo.entries[i].width == v.vw && v.memo.entries[i].height == v.vh
+        && (!v.memo.entries[i].reads_hover || v.memo.entries[i].hovered == v.hovered)
+        && (!v.memo.entries[i].reads_measure
+            || (v.memo.entries[i].measure_font_epoch == v.measure.font_epoch
+                && (!v.memo.entries[i].measure_miss
+                    || (v.memo.entries[i].measure_fill_rev == v.measure.fill_rev
+                        && v.memo.entries[i].measure_drop_rev == v.measure.drop_rev))))
+        && (ord_delta == 0u32 || v.memo.entries[i].start_ord == v.next_ord[v.next_ord.len() - 1]) {
+        if ord_delta > 0u32 {
+            let top = v.next_ord.len() - 1
+            v.next_ord[top] = v.next_ord[top].wrapping_add(ord_delta)
+        }
+        if v.memo.entries[i].reads_viewport { v.reads_viewport = true }
+        if v.memo.entries[i].reads_hover { v.reads_hover = true }
+        if v.memo.entries[i].reads_measure { v.reads_measure = true }
+        if v.memo.entries[i].measure_miss { v.measure_miss = true }
+        let first = v.decl.len()
+        ui.engine.replay_memo(mut v.memo.entries[i], parent, mut v.decl, mut v.msgs)
+        let after = v.decl.len()
+        if after > first {
+            let r = first
+            loop {
+                let nxt = v.decl.end[r].to_u64()
+                if nxt <= r || nxt >= after { break }
+                r = nxt
+            }
+            v.last_closed = r.to_u32()
+        }
+        v.edit_gen = v.edit_gen.wrapping_add(1u64)
+        v.memo.note_run(i, first, v.decl.len())
+        return .None
+    }
+    v.memo.entries[i].ready = false
+    v.memo.entries[i].msgs.clear()
+    if !duplicate {
+        v.memo.entries[i].stamp = stamp
+        v.memo.entries[i].rtl = rtl
+        v.memo.entries[i].in_overlay = in_ov
+        v.memo.entries[i].window = v.window
+        v.memo.entries[i].width = v.vw
+        v.memo.entries[i].height = v.vh
+        let start_ord = v.next_ord[v.next_ord.len() - 1]
+        v.memo.recording = .Some(ui.engine.Recording { slot: i, start: ui.engine.memo_start(v, start_ord) })
+    }
+    v.open_memo(parent)
+}
+
+/// Return None after appending last draw's identical region. On Some,
+/// declare the region normally and close it with end_memo(move group).
+/// The stamp must cover all app inputs, including action payloads. A key
+/// names one region under its parent. Only leaf regions of nested memos
+/// are cached so an outer hit can never hide a changed child stamp.
+pub fn View.begin_memo<Msg: std.Clone>(mut v: View<Msg>, key: str, stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
+    let scope = scope_id(v)
+    let i = v.memo.claim(scope, key)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+/// Zero-copy byte-slice twin of [[View.begin_memo]], sharing the exact same key domain as identical UTF-8 strings.
+pub fn View.begin_memo_bytes<Msg: std.Clone>(mut v: View<Msg>, key: [u8], stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
+    let scope = scope_id(v)
+    let i = v.memo.claim_bytes(scope, key)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+/// Zero-allocation warm-path indexed memo key (`prefix` + `ix`), stored in a domain disjoint from [[View.begin_memo]] / [[View.begin_memo_bytes]].
+pub fn View.begin_memo_prefixed<Msg: std.Clone>(mut v: View<Msg>, prefix: str, ix: u64, stamp: u64) -> Option<MemoGroup> {
+    let parent = ui.engine.memo_parent(v)
+    v.memo.recording = .None
+    v.memo_poisoned = true
+    if !v.memo_claimable() {
+        if v.is_probe && v.probe_done() { return .None }
+        return v.open_memo(parent)
+    }
+    let scope = scope_id(v)
+    let i = v.memo.claim_prefixed(scope, prefix, ix)
+    v.begin_memo_slot(parent, i, stamp)
+}
+
+priv const STAMP_MEMO2: u64 = 0xbe5466cf34e90c6cu64
+priv const STAMP_MEMO3: u64 = 0xc0ac29b7c97c50ddu64
+
+/// Declares a checked multi-node memo region keyed by `key` without adding a wrapper node.
+/// Replays last draw's slice when `ui.Stamp.stamp(deps)` and tracked reads match; otherwise calls
+/// the non-capturing function pointer `body(mut v, deps)` and commits via `end_memo`.
+///
+/// The body is a bare `fn` pointer: it has no `needs`, no `fails`, cannot capture locals, call
+/// `needs` services, or propagate `fails`/`?` outward. Callers must still avoid reading untracked
+/// `View` fields (such as `v.now_ns`, `v.edit_gen`, or `v.node_count()`), non-`needs` globals
+/// (`std.sync.next_unique_id()`, `std.hot`, `std.perf`), or unversioned handles to external
+/// mutable state inside `body`. Callers that need a capturing closure or a fallible body use
+/// [[View.begin_memo]], [[View.end_memo]], and [[View.abort_memo]] directly. Each `key` under a
+/// parent must correspond to a single `body` function; use distinct keys when branching between
+/// two different memo functions.
+///
+/// `Msg: std.Storable` prevents `View<Msg>` from borrowing `deps` past the call, matching
+/// [[Scene.step_with]] and [[Scene.input_with]].
+@inline
+pub fn View.memo<Msg: std.Clone + std.Storable, D: ui.Stamp>(mut v: View<Msg>, key: str, deps: D, body: fn(mut ui.View<Msg>, D) -> ()) {
+    if v.begin_memo(key, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
+    }
+}
+
+/// Two-dependency twin of [[View.memo]] for passing two borrowed deps without constructing a
+/// tuple of borrows. The stamp mixes `STAMP_MEMO2` with `a` and `b` asymmetrically.
+@inline
+pub fn View.memo2<Msg: std.Clone + std.Storable, A: ui.Stamp, B: ui.Stamp>(
+    mut v: View<Msg>, key: str, a: A, b: B, body: fn(mut ui.View<Msg>, A, B) -> (),
+) {
+    let stamp = ui.stamp_mix(
+        ui.stamp_mix(STAMP_MEMO2, ui.Stamp.stamp(a)),
+        ui.Stamp.stamp(b),
+    )
+    if v.begin_memo(key, stamp) is .Some(g) {
+        body(mut v, a, b)
+        v.end_memo(move g)
+    }
+}
+
+/// Three-dependency twin of [[View.memo]] for passing three borrowed deps without constructing a
+/// tuple of borrows. The stamp mixes `STAMP_MEMO3` with `a`, `b`, and `c` asymmetrically.
+@inline
+pub fn View.memo3<Msg: std.Clone + std.Storable, A: ui.Stamp, B: ui.Stamp, C: ui.Stamp>(
+    mut v: View<Msg>, key: str, a: A, b: B, c: C, body: fn(mut ui.View<Msg>, A, B, C) -> (),
+) {
+    let stamp = ui.stamp_mix(
+        ui.stamp_mix(
+            ui.stamp_mix(STAMP_MEMO3, ui.Stamp.stamp(a)),
+            ui.Stamp.stamp(b),
+        ),
+        ui.Stamp.stamp(c),
+    )
+    if v.begin_memo(key, stamp) is .Some(g) {
+        body(mut v, a, b, c)
+        v.end_memo(move g)
+    }
+}
+
+/// Byte-slice twin of [[View.memo]], sharing the exact same cache entry as identical UTF-8 strings.
+/// The body is a bare `fn` pointer; use [[View.begin_memo_bytes]], [[View.end_memo]], and
+/// [[View.abort_memo]] for capturing closures or fallible bodies.
+@inline
+pub fn View.memo_bytes<Msg: std.Clone + std.Storable, D: ui.Stamp>(mut v: View<Msg>, key: [u8], deps: D, body: fn(mut ui.View<Msg>, D) -> ()) {
+    if v.begin_memo_bytes(key, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
+    }
+}
+
+/// Indexed twin of [[View.memo]] keyed by `prefix` and `ix` in a domain disjoint from string and
+/// byte keys. The body is a bare `fn` pointer; use [[View.begin_memo_prefixed]], [[View.end_memo]],
+/// and [[View.abort_memo]] for capturing closures or fallible bodies.
+@inline
+pub fn View.memo_prefixed<Msg: std.Clone + std.Storable, D: ui.Stamp>(
+    mut v: View<Msg>, prefix: str, ix: u64, deps: D, body: fn(mut ui.View<Msg>, D) -> (),
+) {
+    if v.begin_memo_prefixed(prefix, ix, ui.Stamp.stamp(deps)) is .Some(g) {
+        body(mut v, deps)
+        v.end_memo(move g)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pop_memo<Msg>(mut v: View<Msg>, move group: MemoGroup) -> ui.engine.OpenMemo {
+    let depth = v.memo.stack.len()
+    ui.engine.require_memo_pair(depth > 0)
+    let opened = v.memo.stack[depth - 1]
+    ui.engine.require_memo_pair(group.serial == opened.serial && ui.engine.memo_parent(v) == opened.parent)
+    v.memo.stack.truncate(depth - 1)
+    opened
+}
+
+pub fn View.end_memo<Msg: std.Clone>(mut v: View<Msg>, move group: MemoGroup) {
+    let opened = pop_memo(mut v, move group)
+    if v.memo.recording is .Some(r) && ui.engine.memo_closed(v, r.start) {
+        let end_ord = v.next_ord[v.next_ord.len() - 1]
+        v.memo.entries[r.slot].reads_viewport = v.reads_viewport
+        v.memo.entries[r.slot].reads_hover = v.reads_hover
+        v.memo.entries[r.slot].reads_measure = v.reads_measure
+        v.memo.entries[r.slot].measure_miss = v.measure_miss
+        v.memo.entries[r.slot].hovered = if v.reads_hover { v.hovered } else { ui.Id.none() }
+        v.memo.entries[r.slot].measure_font_epoch = if v.reads_measure { v.measure.font_epoch } else { 0u64 }
+        v.memo.entries[r.slot].measure_fill_rev = if v.reads_measure { v.measure.fill_rev } else { 0u64 }
+        v.memo.entries[r.slot].measure_drop_rev = if v.reads_measure { v.measure.drop_rev } else { 0u64 }
+        v.memo.entries[r.slot].start_ord = r.start.start_ord
+        v.memo.entries[r.slot].ord_delta = end_ord.wrapping_sub(r.start.start_ord)
+        ui.engine.capture_memo(mut v.memo.entries[r.slot], v.decl, v.msgs, r.start)
+        v.memo.note_run(r.slot, r.start.nodes, v.decl.len())
+    }
+    v.memo.recording = .None
+    if opened.read_before { v.reads_viewport = true }
+    if opened.read_hover_before { v.reads_hover = true }
+    if opened.read_measure_before { v.reads_measure = true }
+    if opened.miss_measure_before { v.measure_miss = true }
+}
+
+/// Closes an open memo group without caching its partial declaration, restoring
+/// the memo stack, viewport-read, hover-read, and measure-read state.
+@budget(max_heap_allocs: 0)
+pub fn View.abort_memo<Msg>(mut v: View<Msg>, move group: MemoGroup) {
+    let opened = pop_memo(mut v, move group)
+    if v.memo.recording is .Some(r) {
+        v.memo.entries[r.slot].ready = false
+        v.memo.entries[r.slot].msgs.clear()
+    }
+    v.memo.recording = .None
+    if opened.read_before { v.reads_viewport = true }
+    if opened.read_hover_before { v.reads_hover = true }
+    if opened.read_measure_before { v.reads_measure = true }
+    if opened.miss_measure_before { v.measure_miss = true }
+}

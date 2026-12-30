@@ -1,0 +1,794 @@
+/// Refined return type crossing tests for `abi.C` (`@export`, callbacks, `CFn`, and `extern`).
+namespace abi
+
+priv type RefinedPos = i32 where self > 0
+priv type RefinedSmallPos = RefinedPos where self < 100
+
+@derive(Copy) @repr(C)
+priv struct RefinedPoint { priv x: i32, priv y: i32 }
+priv type RefinedOrigin = RefinedPoint where self.x >= 0
+
+@derive(abi.C)
+priv fn refined_ret_pos() -> RefinedPos { RefinedPos(1) }
+
+@derive(abi.C)
+priv fn refined_ret_stacked() -> RefinedSmallPos { RefinedSmallPos(RefinedPos(1)) }
+
+@derive(abi.C)
+priv fn refined_ret_cfn(
+    cb: std.ffi.CFn<fn(i32) -> RefinedPos>,
+) -> std.ffi.CFn<fn(i32) -> RefinedPos> { cb }
+
+@derive(abi.C)
+priv service RefinedCallbackHost {
+    fn both(cb: (i32) -> RefinedPos, cfn: std.ffi.CFn<fn(i32) -> RefinedSmallPos>)
+    fn origin_cb(cb: () -> RefinedOrigin)
+    fn get_cfn() -> std.ffi.CFn<fn() -> RefinedPos>
+    fn take_small(n: RefinedSmallPos)
+}
+
+priv fn refined_decl(name: str, base_ty: u64) -> Decl {
+    let rf = std.meta.Refined {
+        base: mty(base_ty),
+        name: name.clone(),
+        rule: "true",
+        holds: mdef(1),
+    }
+    decl_of(name, .Refined { refined: rf }, lay(.Default, 0, []))
+}
+
+priv fn push_refined_chain(
+    mut extra: Vec<Decl>,
+    mut tys: Vec<std.meta.TyNode>,
+    prefix: str,
+    depth: u64,
+    leaf_ty: u64,
+) -> u64 {
+    let cur = leaf_ty
+    for i in 0..depth {
+        let def_id = 9 + extra.len()
+        extra.push(refined_decl("${prefix}_${i}", cur))
+        cur = 16 + tys.len()
+        tys.push(.Named { def: mdef(def_id), args: [] })
+    }
+    cur
+}
+
+@derive(Copy)
+priv enum RefTarget { Export, Extern }
+
+priv fn refined_chain_result(depth: u64, leaf_ty: u64, mode: RefTarget) -> str {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let cur = push_refined_chain(mut extra, mut tys, "RefChain", depth, leaf_ty)
+    let target = 9 + extra.len()
+    extra.push(match mode {
+        .Extern => svc_decl("RefChainSvc", [op_of("f", "c_f", [], cur, [], false)]),
+        .Export => fn_decl_item("ref_chain", [], cur, []),
+    })
+    emitted(derive_c(extended(target, extra, tys)))
+}
+
+priv fn push_cfn_ret(mut tys: Vec<std.meta.TyNode>, ret_ty: u64) -> u64 {
+    let fn_ty = 16 + tys.len()
+    tys.push(fn_type_node([], ret_ty))
+    let cfn_ty = 16 + tys.len()
+    tys.push(named_arg_node(15, fn_ty))
+    cfn_ty
+}
+
+test "abi.C unwraps refined return types on exports, callbacks, CFn, and @c_symbol" {
+    assert C_for_refined_ret_pos() == "extern int32_t refined_ret_pos(void);\n"
+    assert C_for_refined_ret_stacked() == "extern int32_t refined_ret_stacked(void);\n"
+    let want_fc = "extern int32_t (*refined_ret_cfn(int32_t (*cb)(int32_t a0)))(int32_t a0);\n"
+    assert C_for_refined_ret_cfn() == want_fc
+
+    let host = C_for_RefinedCallbackHost()
+    let want_both = "extern void both(int32_t (*cb)(int32_t a0), int32_t (*cfn)(int32_t a0));\n"
+    assert host.contains(want_both)
+    assert host.contains("extern void origin_cb(RefinedPoint (*cb)(void));\n")
+    assert host.contains("extern int32_t (*get_cfn(void))(void);\n")
+    assert host.contains("extern void take_small(int32_t n);\n")
+
+    // Depth-16 stacked refinements, Option<handle>, Ptr, and CFn / Option<CFn> (via cb_depth).
+    assert refined_chain_result(16, 18, .Export) == "extern int32_t ref_chain(void);\n"
+    assert refined_chain_result(1, 20, .Export).contains("extern HostHandle ref_chain(void);\n")
+    assert refined_chain_result(16, 41, .Export)
+        .contains("extern const struct Rect *ref_chain(void);\n")
+    let want_cfn = "extern uint32_t (*ref_chain(void))(uint64_t a0, const struct Rect *a1);\n"
+    assert refined_chain_result(16, 40, .Export).contains(want_cfn)
+
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let opt_cfn = 16 + tys.len()
+    tys.push(named_arg_node(9, 40))
+    let ref16_opt_cfn = push_refined_chain(mut extra, mut tys, "Roc", 16, opt_cfn)
+    // Ref16<CFn<fn() -> Ref15<i32>>> starts the inner CFn return at cb_depth + 1 = 1.
+    let ref15 = push_refined_chain(mut extra, mut tys, "In", 15, 18)
+    let cfn_ref15 = push_cfn_ret(mut tys, ref15)
+    let out16_in15 = push_refined_chain(mut extra, mut tys, "Out", 16, cfn_ref15)
+    // Refined f16 keeps its _Float16 guard; refined CSize spells size_t; @c_symbol unwraps inner.
+    let f16_ty = 16 + tys.len()
+    tys.push(.Scalar { kind: .F16 })
+    let rf_f16 = push_refined_chain(mut extra, mut tys, "RfF16", 1, f16_ty)
+    let csize_def = 9 + extra.len()
+    extra.push(path_decl("CSize", "std.ffi.CSize", .Other))
+    let csize_ty = 16 + tys.len()
+    tys.push(.Named { def: mdef(csize_def), args: [] })
+    let rf_csize = push_refined_chain(mut extra, mut tys, "RfSz", 1, csize_ty)
+    let pos_ty = push_refined_chain(mut extra, mut tys, "RfPos", 1, 18)
+    let cfn_pos = push_cfn_ret(mut tys, pos_ty)
+    let csym_attrs = c_symbol_attr("c_sym_pos")
+
+    let b = 9 + extra.len()
+    extra.push(fn_decl_item("ref_chain", [], ref16_opt_cfn, []))
+    extra.push(fn_decl_item("nested", [], out16_in15, []))
+    extra.push(fn_decl_item("rf16", [], rf_f16, []))
+    extra.push(fn_decl_item("rfsz", [], rf_csize, []))
+    extra.push(svc_decl("RefCsym", [op_with_attrs("sym", csym_attrs, [], cfn_pos)]))
+    let s = extended(b, extra, tys)
+    assert emitted(derive_c(s)).contains(want_cfn)
+    s.target = mdef(b + 1)
+    assert emitted(derive_c(s)) == "extern int32_t (*nested(void))(void);\n"
+    s.target = mdef(b + 2)
+    let f16_out = emitted(derive_c(s))
+    assert f16_out.contains("blood_f16_abi_checked")
+    assert f16_out.contains("extern blood_f16 rf16(void);\n")
+    s.target = mdef(b + 3)
+    assert emitted(derive_c(s)).contains("extern size_t rfsz(void);\n")
+    s.target = mdef(b + 4)
+    assert emitted(derive_c(s)) == "extern int32_t c_sym_pos(void);\n"
+}
+
+test "abi.C refuses refined extern returns, cycles, depth past 16, and invalid wrapped bases" {
+    assert refined_chain_result(1, 18, .Extern)
+        == "!return: refined return type `RefChain_0` cannot cross from C"
+    assert refined_chain_result(2, 18, .Extern)
+        == "!return: refined return type `RefChain_1` cannot cross from C"
+    let depth_err = "!return: type nests deeper than the 16-level C ABI limit"
+    assert refined_chain_result(17, 18, .Export) == depth_err
+
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    // Inner CFn return at depth 16 (plus cb_depth 1 = 17) is refused.
+    let ref16 = push_refined_chain(mut extra, mut tys, "In", 16, 18)
+    let cfn_ref16 = push_cfn_ret(mut tys, ref16)
+    // Self-referential refinement, non-cyclic parameterized/monomorphized refinement.
+    let cyc_def = 9 + extra.len()
+    let cyc_ty = 16 + tys.len()
+    extra.push(refined_decl("RefCyc", cyc_ty))
+    tys.push(.Named { def: mdef(cyc_def), args: [] })
+    let pos_def = 9 + extra.len()
+    extra.push(refined_decl("RefPos", 18))
+    let gen_args_ty = 16 + tys.len()
+    tys.push(named_arg_node(pos_def, U32))
+    let mono_ta_def = 9 + extra.len()
+    let mono_ta = refined_decl("RefMonoTa", 18)
+    mono_ta.info.type_args = [mty(U32)]
+    extra.push(mono_ta)
+    let mono_ta_ty = 16 + tys.len()
+    tys.push(.Named { def: mdef(mono_ta_def), args: [] })
+    let mono_gp_def = 9 + extra.len()
+    let mono_gp = refined_decl("RefMonoGp", 18)
+    mono_gp.info.generic_path = "m.RefPos"
+    extra.push(mono_gp)
+    let mono_gp_ty = 16 + tys.len()
+    tys.push(.Named { def: mdef(mono_gp_def), args: [] })
+    // Invalid wrapped bases and non-unwrapped containers: str, Option<str>, Option<Ref<Handle>>.
+    let rf_str = push_refined_chain(mut extra, mut tys, "RefStr", 1, STR)
+    let rf_ostr = push_refined_chain(mut extra, mut tys, "RefOptStr", 1, 28)
+    let rf_handle = push_refined_chain(mut extra, mut tys, "RefHandle", 1, HANDLE)
+    let opt_rf_handle = 16 + tys.len()
+    tys.push(named_arg_node(9, rf_handle))
+    // Refined CSize stays refused on a callback; @c_symbol refuses Refined<CFn>.
+    let csize_def = 9 + extra.len()
+    extra.push(path_decl("CSize", "std.ffi.CSize", .Other))
+    let csize_ty = 16 + tys.len()
+    tys.push(.Named { def: mdef(csize_def), args: [] })
+    let rf_csize = push_refined_chain(mut extra, mut tys, "RfSz", 1, csize_ty)
+    let cb_csize = 16 + tys.len()
+    tys.push(fn_type_node([], rf_csize))
+    let rf_cfn = push_refined_chain(mut extra, mut tys, "RfCfn", 1, 40)
+    let csym_attrs = c_symbol_attr("c_sym_bad")
+
+    let b = 9 + extra.len()
+    extra.push(fn_decl_item("in16", [], cfn_ref16, []))
+    extra.push(fn_decl_item("cyc", [], cyc_ty, []))
+    extra.push(fn_decl_item("gargs", [], gen_args_ty, []))
+    extra.push(fn_decl_item("mta", [], mono_ta_ty, []))
+    extra.push(fn_decl_item("mgp", [], mono_gp_ty, []))
+    extra.push(fn_decl_item("rstr", [], rf_str, []))
+    extra.push(fn_decl_item("rostr", [], rf_ostr, []))
+    extra.push(fn_decl_item("oh", [], opt_rf_handle, []))
+    extra.push(svc_decl("CbSz", [op_of("f", "c_f", [ps_of("cb", cb_csize, .Read)], 16, [], false)]))
+    extra.push(svc_decl("BadCsym", [op_with_attrs("sym", csym_attrs, [], rf_cfn)]))
+    let s = extended(b, extra, tys)
+    assert emitted(derive_c(s)) == depth_err
+    s.target = mdef(b + 1)
+    assert emitted(derive_c(s)) == depth_err
+    s.target = mdef(b + 2)
+    let gargs_out = emitted(derive_c(s))
+    assert gargs_out.starts_with("!return: ")
+    assert !gargs_out.contains("deeper than")
+    s.target = mdef(b + 3)
+    assert emitted(derive_c(s)).starts_with("!return: `RefMonoTa` is not")
+    s.target = mdef(b + 4)
+    assert emitted(derive_c(s)).starts_with("!return: `RefMonoGp` is not")
+    s.target = mdef(b + 5)
+    let rstr_out = emitted(derive_c(s))
+    assert rstr_out.starts_with("!return: ")
+    assert rstr_out.contains("std.ffi.CStr")
+    s.target = mdef(b + 6)
+    assert emitted(derive_c(s)) == "!return: `@export` cannot return `Option<str>`"
+    s.target = mdef(b + 7)
+    assert emitted(derive_c(s)).starts_with("!return: `RefHandle_0` is not")
+    s.target = mdef(b + 8)
+    assert emitted(derive_c(s)).contains("target-sized C integer `std.ffi.CSize`")
+    s.target = mdef(b + 9)
+    let bad_csym = emitted(derive_c(s))
+    assert bad_csym.contains("must return a non-null `CFn<F>`, `Ptr<T>`, or `MutPtr<T>`")
+}
+
+test "abi.C keeps direct CFn target-int returns and refuses refined ones" {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let target_ints: [(str, str); 6] = [
+        ("CSize", "std.ffi.CSize"), ("CLong", "std.ffi.CLong"),
+        ("CULong", "std.ffi.CULong"), ("CSsize", "std.ffi.CSsize"),
+        ("CNfds", "std.ffi.CNfds"), ("COff", "std.ffi.COff"),
+    ]
+    let ti_tys: Vec<u64> = []
+    let cfn_rf_tys: Vec<u64> = []
+    for (nm, path) in target_ints {
+        let def_id = 9 + extra.len()
+        extra.push(path_decl(nm, path, .Other))
+        let ty_id = 16 + tys.len()
+        tys.push(.Named { def: mdef(def_id), args: [] })
+        ti_tys.push(ty_id)
+        let rf_ty = push_refined_chain(mut extra, mut tys, "Rf${nm}", 1, ty_id)
+        cfn_rf_tys.push(push_cfn_ret(mut tys, rf_ty))
+    }
+    // Direct CFn<fn() -> CSize> and CFn<fn() -> Ref<CFn<fn() -> CSize>>> stay allowed.
+    let cfn_sz = push_cfn_ret(mut tys, ti_tys[0])
+    let rf_cfn_sz = push_refined_chain(mut extra, mut tys, "RfCfnSz", 1, cfn_sz)
+    let cfn_rf_cfn_sz = push_cfn_ret(mut tys, rf_cfn_sz)
+    let opt_cfn_sz = 16 + tys.len()
+    tys.push(named_arg_node(9, cfn_sz))
+    let rf_opt_cfn_sz = push_refined_chain(mut extra, mut tys, "RfOptCfnSz", 1, opt_cfn_sz)
+    let cfn_rf_opt_cfn_sz = push_cfn_ret(mut tys, rf_opt_cfn_sz)
+    // Stacked and nested refined CSize returns inside CFn, plus Ptr/Option/@repr(C) carriers.
+    let cfn_rf_sz = cfn_rf_tys[0]
+    let rf2_sz = push_refined_chain(mut extra, mut tys, "Rf2Sz", 2, ti_tys[0])
+    let cfn_rf2_sz = push_cfn_ret(mut tys, rf2_sz)
+    let rf_bad_cfn = push_refined_chain(mut extra, mut tys, "RfBadCfn", 1, cfn_rf_sz)
+    let cfn_rf_bad_cfn = push_cfn_ret(mut tys, rf_bad_cfn)
+    let ptr_cfn_rf = 16 + tys.len()
+    tys.push(named_arg_node(16, cfn_rf_sz))
+    let opt_cfn_rf = 16 + tys.len()
+    tys.push(named_arg_node(9, cfn_rf_sz))
+
+    let id_ok = 9 + extra.len()
+    extra.push(fn_decl_item("direct", [], cfn_sz, []))
+    extra.push(fn_decl_item("nested", [], cfn_rf_cfn_sz, []))
+    extra.push(fn_decl_item("nested_opt", [], cfn_rf_opt_cfn_sz, []))
+    let id_vt = 9 + extra.len()
+    extra.push(strukt("RfSzVt", [fld("f", cfn_rf_sz)], lay(.C { nopad: false }, 0, [])))
+    let id_svc = 9 + extra.len()
+    extra.push(svc_decl("RfTiSvc", []))
+
+    let s = extended(id_ok, extra, tys)
+    assert emitted(derive_c(s)).contains("extern size_t (*direct(void))(void);\n")
+    s.target = mdef(id_ok + 1)
+    assert emitted(derive_c(s)).contains("extern size_t (*(*nested(void))(void))(void);\n")
+    s.target = mdef(id_ok + 2)
+    assert emitted(derive_c(s)).contains("extern size_t (*(*nested_opt(void))(void))(void);\n")
+
+    let want_sz = "!return: refined target-sized C integer `std.ffi.CSize` cannot cross on `CFn`"
+    s.target = mdef(id_vt)
+    assert emitted(derive_c(s)) == want_sz
+
+    s.target = mdef(id_svc)
+    let bad_ops: Vec<std.meta.OpSig> = [
+        op_of("p", "c_p", [ps_of("f", cfn_rf_sz, .Read)], 16, [], false),
+        op_of("r", "c_r", [], cfn_rf_sz, [], false),
+        op_with_attrs("sym", c_symbol_attr("c_sym_rfsz"), [], cfn_rf_sz),
+        op_of("pp", "c_pp", [ps_of("f", ptr_cfn_rf, .Read)], 16, [], false),
+        op_of("pr", "c_pr", [], ptr_cfn_rf, [], false),
+        op_of("op", "c_op", [ps_of("f", opt_cfn_rf, .Read)], 16, [], false),
+        op_of("or", "c_or", [], opt_cfn_rf, [], false),
+        op_of("s2", "c_s2", [], cfn_rf2_sz, [], false),
+        op_of("nb", "c_nb", [], cfn_rf_bad_cfn, [], false),
+    ]
+    for op in bad_ops {
+        s.defs[id_svc].shape = .Service { ops: [op.clone()], mounts: [], attrs: [], doc: "" }
+        assert emitted(derive_c(s)) == want_sz
+    }
+    for i in 0..target_ints.len() {
+        let (_, path) = target_ints[i]
+        let op = op_of("t", "c_t", [], cfn_rf_tys[i], [], false)
+        s.defs[id_svc].shape = .Service { ops: [op], mounts: [], attrs: [], doc: "" }
+        let want = "!return: refined target-sized C integer `${path}` cannot cross on `CFn`"
+        assert emitted(derive_c(s)) == want
+    }
+}
+
+test "abi.C disambiguates parameter names shadowing prototype or prelude typedefs" {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let d0 = 9 + extra.len()
+    extra.push(unit_enum("Color", ["Red", "Blue"]))
+    extra.push(unit_enum("Color_0", ["C0"]))
+    extra.push(unit_enum("buf_len", ["B0"]))
+    extra.push(unit_enum("a0", ["A0"]))
+    extra.push(unit_enum("a0_len", ["AL0"]))
+    let t0 = 16 + tys.len()
+    let t_color = t0
+    let t_color0 = t0 + 1
+    let t_buflen = t0 + 2
+    let t_a0 = t0 + 3
+    let t_a0len = t0 + 4
+    let t_f16 = t0 + 5
+    let t_cb_a0 = t0 + 6
+    let t_cb_sl = t0 + 7
+    let t_fn_col = t0 + 8
+    let t_cfn_col = t0 + 9
+    for k in 0..5 { tys.push(.Named { def: mdef(d0 + k), args: [] }) }
+    tys.push(.Scalar(.F16))
+    let no_from = std.meta.FromClause { rows: [] }
+    tys.push(.Fn(std.meta.FnType { from: no_from.clone(), params: [.View(mty(18)), .View(mty(t_a0))], ret: mty(16) }))
+    tys.push(.Fn(std.meta.FnType { from: no_from.clone(), params: [.View(mty(26)), .View(mty(t_a0len))], ret: mty(16) }))
+    tys.push(.Fn(std.meta.FnType { from: no_from, params: [.View(mty(t_color))], ret: mty(16) }))
+    tys.push(.Named { def: mdef(15), args: [mty(t_fn_col)] })
+
+    let f0 = 9 + extra.len()
+    extra.push(fn_decl_item("typedef_shadow", [ps_of("Color", t_color, .Read), ps_of("other", t_color, .Read)], 18, []))
+    extra.push(fn_decl_item("chain_shadow", [ps_of("Color", t_color, .Read), ps_of("Color_0", 18, .Read), ps_of("other", t_color, .Read)], 18, []))
+    extra.push(fn_decl_item("double_shadow", [ps_of("Color", t_color, .Read), ps_of("Color_0", t_color0, .Read), ps_of("other", t_color, .Read)], 16, []))
+    extra.push(fn_decl_item("slice_shadow", [ps_of("buf", 26, .Read), ps_of("other", t_buflen, .Read)], 16, []))
+    extra.push(fn_decl_item("unref_ok", [ps_of("Color", 18, .Read)], 16, []))
+    extra.push(fn_decl_item("marker_ok", [ps_of("Rect", 18, .Read), ps_of("blood_cfn_t", 18, .Read), ps_of("cb", 37, .Read)], 16, []))
+    extra.push(fn_decl_item("ret_f16", [ps_of("blood_f16_defined", 18, .Read), ps_of("blood_f16_abi_checked", 18, .Read)], t_f16, []))
+    extra.push(fn_decl_item("bad_opt", [ps_of("Color", 33, .Read), ps_of("other", t_color, .Read)], 16, []))
+    extra.push(fn_decl_item("bad_dup", [ps_of("buf", 26, .Read), ps_of("buf_len", t_buflen, .Read)], 16, []))
+    let ops: Vec<std.meta.OpSig> = [
+        op_of("early_macro", "early_macro", [ps_of("blood_f16_abi_checked", 18, .Read), ps_of("blood_abi_memcpy", 18, .Read)], 16, [], false),
+        var_ptr_op("ptr_no_shadow", [ps_of("buf", 26, .Read), ps_of("other", t_buflen, .Read)], 16, .None, [0]),
+        var_ptr_op("ptr_shadow", [ps_of("Color", 26, .Read), ps_of("other", t_color, .Read)], 16, .None, [0]),
+        op_of("iov_shadow", "iov_shadow", [ps_of("blood_iovec_t", 18, .Read), ps_of("buf", 36, .Read), ps_of("other", t_buflen, .Read)], 16, [], false),
+        op_of("pre_shadow", "pre_shadow", [ps_of("blood_vec_u32", 18, .Read), ps_of("out", 30, .Inout), ps_of("blood_f16", 18, .Read), ps_of("h", t_f16, .Read), ps_of("blood_span_t", 18, .Read), ps_of("pool", 22, .Inout)], 16, [], false),
+        op_of("cb_shadow", "cb_shadow", [ps_of("Color", 18, .Read), ps_of("cb", t_cb_a0, .Read), ps_of("cs", t_cb_sl, .Read), ps_of("cfn", t_cfn_col, .Read)], 16, [], false),
+    ]
+    extra.push(svc_decl("ShadowHost", ops))
+
+    let s = extended(d0, extra, tys)
+    let decls: Vec<str> = []
+    for k in 0..5 { s.target = mdef(d0 + k); decls.push(emitted(derive_c(s))) }
+    let wants: Vec<str> = [
+        "extern int32_t typedef_shadow(Color Color_0, Color other);\n",
+        "extern int32_t chain_shadow(Color Color_0_1, int32_t Color_0, Color other);\n",
+        "extern void double_shadow(Color Color_0_1, Color_0 Color_0_1_1, Color other);\n",
+        "extern void slice_shadow(const uint8_t *buf_ptr, size_t buf_len_0, buf_len other);\n",
+        "extern void unref_ok(int32_t Color);\n",
+    ]
+    for k in 0..wants.len() {
+        s.target = mdef(f0 + k)
+        let got = emitted(derive_c(s))
+        assert got == wants[k]
+        decls.push(got)
+    }
+    s.target = mdef(f0 + 5)
+    let mk = emitted(derive_c(s))
+    assert mk.ends_with("extern void marker_ok(int32_t Rect, int32_t blood_cfn_t_1, blood_cfn_t cb);\n")
+    decls.push(mk)
+    s.target = mdef(f0 + 6)
+    let rf = emitted(derive_c(s))
+    assert rf.ends_with("extern blood_f16 ret_f16(int32_t blood_f16_defined_0, int32_t blood_f16_abi_checked_1);\n")
+    decls.push(rf)
+    s.target = mdef(f0 + 7)
+    assert emitted(derive_c(s)).starts_with("!Color: ")
+    s.target = mdef(f0 + 8)
+    assert emitted(derive_c(s)) == "!buf_len: duplicate expanded C parameter name `buf_len`"
+    s.target = mdef(f0 + 9)
+    let svc = emitted(derive_c(s))
+    assert svc.contains("extern void early_macro(int32_t blood_f16_abi_checked_0, int32_t blood_abi_memcpy_1);\n")
+    assert svc.contains("extern void ptr_no_shadow(const uint8_t *buf, buf_len other);\n")
+    assert svc.contains("extern void ptr_shadow(const uint8_t *Color_0, Color other);\n")
+    assert svc.contains("extern void iov_shadow(int32_t blood_iovec_t_0, const blood_iovec_t *buf_ptr, int32_t buf_len_1, buf_len other);\n")
+    assert svc.contains("extern void pre_shadow(int32_t blood_vec_u32_0, blood_vec_u32 *out, int32_t blood_f16_2, blood_f16 h, int32_t blood_span_t_4, blood_strpool_t *pool);\n")
+    assert svc.contains("extern void cb_shadow(int32_t Color_0, void (*cb)(int32_t a0_0, a0 a1), void (*cs)(const uint8_t *a0_ptr, size_t a0_len_0, a0_len a1), void (*cfn)(Color a0));\n")
+    decls.push(svc)
+
+    let hdr = abi.c_header("BLOOD_ABI_PARAM_SHADOW_H", decls)
+    let files: Vec<std.r#test.ClangFile> = [
+        std.r#test.ClangFile { name: "shadow.h", text: hdr },
+        std.r#test.ClangFile { name: "probe.c", text: "#include \"shadow.h\"\n" },
+    ]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        std.r#test.assert_clang_c11("abi-param-shadow", files, ["probe.c"], [])?
+    }
+}
+
+test "abi.C disambiguates depth-16 nested CFn params in one pass" {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let d_a0 = 9 + extra.len()
+    extra.push(unit_enum("a0", ["A0"]))
+    let t_a0 = add_ty(mut tys, .Named { def: mdef(d_a0), args: [] })
+    let t_ok = t_a0
+    let t_bad: u64 = 33
+    let want_p: str = "a0 a0_0"
+    for _ in 0..16 {
+        let f_ok = add_fn_ty(mut tys, [.View(mty(t_ok)), .View(mty(t_a0))], 16)
+        t_ok = add_app(mut tys, 15, f_ok)
+        let f_bad = add_fn_ty(mut tys, [.View(mty(t_bad)), .View(mty(t_a0))], 16)
+        t_bad = add_app(mut tys, 15, f_bad)
+        want_p = "void (*a0_0)(${want_p}, a0 a1)"
+    }
+    let t_quad = add_ty(mut tys, .Named { def: mdef(4), args: [] })
+    let t_quad_arr = add_ty(mut tys, .Array { len: 2, elem: mty(t_quad) })
+    let t_ptr_quad_arr = add_app(mut tys, 16, t_quad_arr)
+    let f0 = 9 + extra.len()
+    extra.push(fn_decl_item("deep_ok", [ps_of("a0", t_ok, .Read)], 16, []))
+    extra.push(fn_decl_item("deep_bad", [ps_of("a0", t_bad, .Read)], 16, []))
+    extra.push(fn_decl_item("leaf_no_leak", [ps_of("p", t_ptr_quad_arr, .Read), ps_of("blood_f32x4", 18, .Read)], 16, []))
+    let s = extended(f0, extra, tys)
+    assert emitted(derive_c(s)) == "extern void deep_ok(${want_p});\n"
+    s.target = mdef(f0 + 1)
+    assert emitted(derive_c(s)).starts_with("!a0: ")
+    s.target = mdef(f0 + 2)
+    assert emitted(derive_c(s)) == "extern void leaf_no_leak(const struct QuadInst (*p)[2], int32_t blood_f32x4);\n"
+}
+
+test "abi.C unwraps nested refined extern view params and bounds depth" {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let id_svc = 9 + extra.len()
+    extra.push(svc_decl("RefParamSvc", []))
+    let r15 = push_refined_chain(mut extra, mut tys, "Rp", 15, 18)
+    let r16 = push_refined_chain(mut extra, mut tys, "Rq", 16, 18)
+    let r16_cfn = push_refined_chain(mut extra, mut tys, "Rc", 16, 40)
+    let r1_slice = push_refined_chain(mut extra, mut tys, "Rs", 1, 26)
+    let r1_u8 = push_refined_chain(mut extra, mut tys, "Ru", 1, U8)
+    let r1_fn = push_refined_chain(mut extra, mut tys, "Rf", 1, 39)
+    let cl_ty = add_ty(mut tys, .Closure { ty: std.meta.ClosureType { params: [], ret: mty(16), forwards_fails: false } })
+    let r1_cl = push_refined_chain(mut extra, mut tys, "Rl", 1, cl_ty)
+    let cyc_def = 9 + extra.len()
+    let cyc_ty = add_ty(mut tys, .Named { def: mdef(cyc_def), args: [] })
+    extra.push(refined_decl("RpCyc", cyc_ty))
+    let mono_def = 9 + extra.len()
+    let mono = refined_decl("RpMono", 18)
+    mono.info.type_args = [mty(U32)]
+    extra.push(mono)
+    let mono_ty = add_ty(mut tys, .Named { def: mdef(mono_def), args: [] })
+    let cb_ref = add_fn_ty(mut tys, [.View(mty(r15))], 16)
+    let s = extended(id_svc, extra, tys)
+    let depth_err = "!x: type nests deeper than the 16-level C ABI limit"
+    let cb_err = "!cb: refined parameter `cb` cannot be a C callback"
+    let cases: [(Vec<std.meta.ParamSig>, str)] = [
+        ([cap_refined_param("x", r16, r15, .Read)], "extern void c_f(int32_t x);\n"),
+        ([ps_of("x", r16, .Read)], "extern void c_f(int32_t x);\n"),
+        ([ps_of("x", r16_cfn, .Read)], "extern void c_f(uint32_t (*x)(uint64_t a0, const struct Rect *a1));\n"),
+        ([cap_refined_param("buf", r1_slice, r1_slice, .Read)], "extern void c_f(const uint8_t *buf_ptr, size_t buf_len);\n"),
+        ([cap_refined_param("buf", r1_slice, r1_slice, .Read), ps_of("buf_ptr", 18, .Read)], "!buf_ptr: duplicate expanded C parameter name `buf_ptr`"),
+        ([cap_refined_param("x", r16, r16, .Read)], depth_err.clone()),
+        ([cap_refined_param("x", cyc_ty, cyc_ty, .Read)], depth_err),
+        ([cap_refined_param("cb", r1_fn, r1_fn, .Read)], cb_err.clone()),
+        ([cap_refined_param("cb", r1_cl, r1_cl, .Read)], cb_err),
+        ([cap_refined_param("x", cyc_ty, cyc_ty, .Inout)], "!x: refined parameter `x` crosses only by view (not `mut` or `move`)"),
+        ([ps_of("cb", cb_ref, .Read)], "!a0: refined parameter `a0` cannot cross from C on `@export` or callbacks"),
+    ]
+    for (ps, want) in cases {
+        assert cap_derive_op(mut s, id_svc, op_of("f", "c_f", ps, 16, [], false)) == want
+    }
+    assert cap_derive_op(mut s, id_svc, op_of("f", "c_f", [cap_refined_param("x", mono_ty, mono_ty, .Read)], 16, [], false)).starts_with("!x: `RpMono` is not")
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_v", [ps_of("n", 18, .Read), cap_refined_param("x", r16, r15, .Read)], 16, .Some(1), [])) == "extern void c_v(int32_t n, ...);\n"
+    assert cap_derive_op(mut s, id_svc, var_ptr_op("c_v", [ps_of("n", 18, .Read), cap_refined_param("x", r1_u8, r1_u8, .Read)], 16, .Some(1), [])).starts_with("!x: variadic parameter `x` must be a C-promoted type")
+    assert cap_derive_export(mut s, id_svc, "exp_r", [ps_of("x", cyc_ty, .Read)]) == "!x: refined parameter `x` cannot cross from C on `@export` or callbacks"
+}
+
+test "abi.C avoids shadowing element typedef in Vec prelude helpers" {
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let d0 = 9 + extra.len()
+    extra.push(unit_enum("out", ["OutA"]))
+    extra.push(unit_enum("count", ["CountA"]))
+    extra.push(strukt("value", [fld("n", 18)], lay(.C { nopad: false }, 0, [])))
+    extra.push(unit_enum("slot", ["SlotA"]))
+    for (name, var_name) in [
+        ("src", "SrcA"), ("n", "NA"), ("dst", "DstA"),
+        ("pool", "PoolA"), ("s", "SA"), ("raw_off", "RawOffA"),
+        ("vec_slot", "A"), ("elem_size", "A"), ("elem_align", "A"),
+        ("blood_out", "A"), ("blood_count", "A"), ("blood_value", "A"),
+        ("blood_slot", "A"), ("blood_abi_out", "A"),
+    ] {
+        extra.push(unit_enum(name, [var_name.clone()]))
+    }
+    extra.push(unit_enum("blood", ["src", "n", "dst", "pool", "s", "raw_off"]))
+    let t_out = add_ty(mut tys, .Named { def: mdef(d0), args: [] })
+    let t_count = add_ty(mut tys, .Named { def: mdef(d0 + 1), args: [] })
+    let t_value = add_ty(mut tys, .Named { def: mdef(d0 + 2), args: [] })
+    let t_slot = add_ty(mut tys, .Named { def: mdef(d0 + 3), args: [] })
+    let t_bout = add_ty(mut tys, .Named { def: mdef(d0 + 13), args: [] })
+    let t_bcount = add_ty(mut tys, .Named { def: mdef(d0 + 14), args: [] })
+    let v_out = add_app(mut tys, 10, t_out)
+    let v_count = add_app(mut tys, 10, t_count)
+    let v_value = add_app(mut tys, 10, t_value)
+    let v_slot = add_app(mut tys, 10, t_slot)
+    let v_bout = add_app(mut tys, 10, t_bout)
+    let v_bcount = add_app(mut tys, 10, t_bcount)
+    let ptr_i32 = add_app(mut tys, 16, 18)
+    let ops: Vec<std.meta.OpSig> = [
+        op_of(
+            "fill_out", "fill_out",
+            [ps_of("out", v_out, .Inout), ps_of("x", t_out, .Read)], 16, [], false,
+        ),
+        op_of("fill_out_only", "fill_out_only", [ps_of("out", v_out, .Inout)], 16, [], false),
+        op_of("fill_count", "fill_count", [ps_of("xs", v_count, .Inout)], 16, [], false),
+        op_of("fill_value", "fill_value", [ps_of("xs", v_value, .Inout)], 16, [], false),
+        op_of("fill_slot", "fill_slot", [ps_of("xs", v_slot, .Inout)], 16, [], false),
+        op_of("fill_blood_out", "fill_blood_out", [ps_of("xs", v_bout, .Inout)], 16, [], false),
+        op_of(
+            "fill_blood_count", "fill_blood_count",
+            [ps_of("xs", v_bcount, .Inout)], 16, [], false,
+        ),
+        op_of("fill_u32", "fill_u32", [ps_of("xs", 30, .Inout)], 16, [], false),
+        op_of(
+            "fill_u32_pair", "fill_u32_pair",
+            [ps_of("a", 30, .Inout), ps_of("b", 30, .Inout)], 16, [], false,
+        ),
+        op_of("fill_bytes", "fill_bytes", [ps_of("b", 24, .Inout)], 16, [], false),
+        op_of(
+            "fill_pool", "fill_pool",
+            [ps_of("a", 22, .Inout), ps_of("b", 22, .Inout)], 16, [], false,
+        ),
+    ]
+    let d_svc = 9 + extra.len()
+    extra.push(svc_decl("VecShadowHost", ops))
+    let glob_op = op_with_attrs("glob", [], [], ptr_i32)
+    glob_op.symbol = .Some("c_symbol:blood_out")
+    let d_glob = 9 + extra.len()
+    extra.push(svc_decl("GlobalHost", [glob_op]))
+    let d_sink = 9 + extra.len()
+    extra.push(svc_decl("SinkHost", [
+        op_of("fill_u32", "sink_u32", [ps_of("xs", 30, .Inout)], 16, [], false),
+        op_of("fill_bytes", "sink_bytes", [ps_of("buf", 24, .Inout)], 16, [], false),
+        op_of("fill_pool", "sink_pool", [ps_of("sp", 22, .Inout)], 16, [], false),
+    ]))
+
+    let s = extended(d0, extra, tys)
+    let decls: Vec<str> = []
+    for k in 0..19 { s.target = mdef(d0 + k); decls.push(emitted(derive_c(s))) }
+    s.target = mdef(d_svc)
+    let svc = emitted(derive_c(s))
+    s.target = mdef(d_glob)
+    let glob_svc = emitted(derive_c(s))
+    s.target = mdef(d_sink)
+    let sink_svc = emitted(derive_c(s))
+    decls.push(svc.clone())
+    let hdr = abi.c_header("BLOOD_ABI_VEC_SHADOW_H", decls)
+    let sinks_hdr = abi.c_header("BLOOD_ABI_SINKS_H", [glob_svc, sink_svc])
+
+    let probe_body: str = "void use_vecs(blood_vec_out *vo, blood_vec_count *vc, "
+    probe_body.push("blood_vec_value *vv, blood_vec_slot *vs, blood_vec_blood_out *vbo, ")
+    probe_body.push("blood_vec_blood_count *vbc, blood_vec_u32 *vu, ")
+    probe_body.push("blood_bytes_t *bb, blood_strpool_t *bp) {\n")
+    probe_body.push("    out *po = blood_vec_out_extend(vo, 1);\n")
+    probe_body.push("    blood_vec_out_push(vo, out_OutA);\n")
+    probe_body.push("    count *pc = blood_vec_count_extend(vc, 1);\n")
+    probe_body.push("    blood_vec_count_push(vc, count_CountA);\n")
+    probe_body.push("    value item = { 7 };\n")
+    probe_body.push("    value *pv = blood_vec_value_extend(vv, 1);\n")
+    probe_body.push("    blood_vec_value_push(vv, item);\n")
+    probe_body.push("    slot *ps = blood_vec_slot_extend(vs, 1);\n")
+    probe_body.push("    blood_vec_slot_push(vs, slot_SlotA);\n")
+    probe_body.push("    blood_out *pbo = blood_vec_blood_out_extend(vbo, 1);\n")
+    probe_body.push("    blood_vec_blood_out_push(vbo, blood_out_A);\n")
+    probe_body.push("    blood_count *pbc = blood_vec_blood_count_extend(vbc, 1);\n")
+    probe_body.push("    blood_vec_blood_count_push(vbc, blood_count_A);\n")
+    probe_body.push("    uint32_t *pu = blood_vec_u32_extend(vu, 1);\n")
+    probe_body.push("    blood_vec_u32_push(vu, 9u);\n")
+    probe_body.push("    blood_bytes_push(bb, \"hi\", 2);\n")
+    probe_body.push("    blood_span_t sp = blood_strpool_push(bp, \"hi\", 2);\n")
+    probe_body.push("    (void)po; (void)pc; (void)pv; (void)ps; (void)pbo;\n")
+    probe_body.push("    (void)pbc; (void)pu; (void)sp;\n}\n")
+
+    let g_head: str = "extern int out, count, value, slot, src, n, dst, pool, s, raw_off;\n"
+    g_head.push("extern int vec_slot, elem_size, elem_align;\n")
+    g_head.push("extern int blood_count, blood_value, blood_slot, blood_src, blood_n, ")
+    g_head.push("blood_dst, blood_pool, blood_s, blood_raw_off;\n")
+    g_head.push("extern int blood_abi_out, blood_abi_count, blood_abi_value, blood_abi_slot, ")
+    g_head.push("blood_abi_src, blood_abi_n, blood_abi_dst, blood_abi_pool, ")
+    g_head.push("blood_abi_s, blood_abi_raw_off;\n")
+    let g_tail: str = "void use_sinks(blood_vec_u32 *vu, blood_bytes_t *bb, "
+    g_tail.push("blood_strpool_t *bp) {\n")
+    g_tail.push("    uint32_t *pu = blood_vec_u32_extend(vu, 1);\n")
+    g_tail.push("    blood_vec_u32_push(vu, 3u);\n")
+    g_tail.push("    blood_bytes_push(bb, \"ok\", 2);\n")
+    g_tail.push("    blood_span_t sp = blood_strpool_push(bp, \"ok\", 2);\n")
+    g_tail.push("    (void)pu; (void)sp;\n}\n")
+
+    assert svc.contains("extern void fill_out(blood_vec_out *out_0, out x);\n")
+    assert svc.contains("extern void fill_out_only(blood_vec_out *out);\n")
+    assert std.text.count(svc, "#ifndef blood_vec_extend_defined\n") == 1
+    assert std.text.count(svc, "#ifndef blood_vec_u32_defined\n") == 1
+    assert std.text.count(svc, "#ifndef blood_bytes_t_defined\n") == 1
+    assert std.text.count(svc, "#ifndef blood_strpool_t_defined\n") == 1
+    assert sinks_hdr.contains("#include <stdint.h>\n\nextern const int32_t blood_out;\n")
+    let want_ext = "extern void *blood_vec_extend(void *_blood_abi_vec_slot, "
+    want_ext.push("size_t _blood_abi_count, size_t _blood_abi_elem_size, ")
+    want_ext.push("size_t _blood_abi_elem_align);\n")
+    assert svc.contains(want_ext)
+    for (elem, tag) in [
+        ("out", "out"), ("count", "count"), ("value", "value"), ("slot", "slot"),
+        ("blood_out", "blood_out"), ("blood_count", "blood_count"), ("uint32_t", "u32"),
+    ] {
+        let vt = "blood_vec_${tag}"
+        let want = "static inline ${elem} *${vt}_extend("
+        want.push("${vt} *_blood_abi_out, size_t _blood_abi_count) {\n")
+        want.push("    return (${elem} *)blood_vec_extend((void *)_blood_abi_out, ")
+        want.push("_blood_abi_count, sizeof(${elem}), _Alignof(${elem}));\n}\n")
+        want.push("static inline void ${vt}_push(")
+        want.push("${vt} *_blood_abi_out, ${elem} _blood_abi_value) {\n")
+        want.push("    ${elem} *_blood_abi_slot = ${vt}_extend(_blood_abi_out, 1);\n")
+        want.push("    *_blood_abi_slot = _blood_abi_value;\n}\n")
+        assert svc.contains(want)
+    }
+    let want_bext = "extern uint8_t *blood_bytes_extend("
+    want_bext.push("blood_bytes_t *_blood_abi_out, size_t _blood_abi_n);\n")
+    assert svc.contains(want_bext)
+    assert svc.contains(
+        "extern const uint8_t *blood_bytes_base(const blood_bytes_t *_blood_abi_out);\n",
+    )
+    let want_bytes = "static inline void blood_bytes_push("
+    want_bytes.push("blood_bytes_t *_blood_abi_out, const void *_blood_abi_src, ")
+    want_bytes.push("size_t _blood_abi_n) {\n")
+    want_bytes.push("    if (_blood_abi_n == 0) { return; }\n")
+    want_bytes.push("    uint8_t *_blood_abi_dst = ")
+    want_bytes.push("blood_bytes_extend(_blood_abi_out, _blood_abi_n);\n")
+    want_bytes.push("    blood_abi_memcpy(_blood_abi_dst, _blood_abi_src, _blood_abi_n);\n}\n")
+    assert svc.contains(want_bytes)
+    let want_pool = "static inline blood_span_t blood_strpool_push("
+    want_pool.push("blood_strpool_t *_blood_abi_pool, const char *_blood_abi_s, ")
+    want_pool.push("size_t _blood_abi_n) {\n")
+    want_pool.push("    if (_blood_abi_n > UINT32_MAX) { blood_abi_trap(); }\n")
+    want_pool.push("    uint8_t *_blood_abi_dst = blood_bytes_extend(")
+    want_pool.push("(blood_bytes_t *)_blood_abi_pool, _blood_abi_n);\n")
+    want_pool.push("    uintptr_t _blood_abi_raw_off = (uintptr_t)_blood_abi_dst - ")
+    want_pool.push("(uintptr_t)blood_bytes_base((const blood_bytes_t *)_blood_abi_pool);\n")
+    want_pool.push("    if (_blood_abi_raw_off > ")
+    want_pool.push("(uintptr_t)(UINT32_MAX - (uint32_t)_blood_abi_n)) { blood_abi_trap(); }\n")
+    want_pool.push("    if (_blood_abi_n != 0) ")
+    want_pool.push("{ blood_abi_memcpy(_blood_abi_dst, _blood_abi_s, _blood_abi_n); }\n")
+    want_pool.push("    return (blood_span_t)")
+    want_pool.push("{ (uint32_t)_blood_abi_raw_off, (uint32_t)_blood_abi_n };\n}\n")
+    assert svc.contains(want_pool)
+
+    let probe = "#include \"vec_shadow.h\"\n${probe_body}"
+    let g_probe = "${g_head}#include \"sinks.h\"\n${g_tail}"
+    let files: Vec<std.r#test.ClangFile> = [
+        std.r#test.ClangFile { name: "vec_shadow.h", text: hdr },
+        std.r#test.ClangFile { name: "probe.c", text: probe },
+        std.r#test.ClangFile { name: "sinks.h", text: sinks_hdr },
+        std.r#test.ClangFile { name: "globals_probe.c", text: g_probe },
+    ]
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        std.r#test.assert_clang_c11(
+            "abi-vec-shadow", files, ["probe.c", "globals_probe.c"],
+            ["-Wpedantic", "-Wshadow", "-Wreserved-identifier"],
+        )?
+    }
+}
+
+test "abi.C refuses reserved _blood_abi_ declarations and skips seen preludes" {
+    let why = "uses the `_blood_abi_` prefix `abi.C` reserves for generated prelude binders"
+    let c_lay = lay(.C { nopad: false }, 0, [])
+    let extra = ffi_base_decls()
+    let tys = ffi_base_types()
+    let d0 = 9 + extra.len()
+    extra.push(strukt("_blood_abi_out", [fld("x", 18)], c_lay))
+    extra.push(unit_enum("_blood_abi_count", ["A"]))
+    extra.push(unit_enum("_blood_abi", ["out"]))
+    extra.push(unit_enum("_blood", ["abi_out"]))
+    extra.push(strukt("Holder", [fld("_blood_abi_out", 18)], c_lay))
+    extra.push(unit_enum("Tag", ["_blood_abi_out"]))
+    let t_bad = add_ty(mut tys, .Named { def: mdef(d0), args: [] })
+    let v_bad = add_app(mut tys, 10, t_bad)
+    let ptr_i32 = add_app(mut tys, 16, 18)
+    let p_bad = add_app(mut tys, 16, t_bad)
+    let cfn_bad = add_app(mut tys, 15, t_bad)
+    extra.push(svc_decl("BadVec", [op_of("f", "c_f", [ps_of("xs", v_bad, .Inout)], 16, [], false)]))
+    extra.push(fn_decl_item("_blood_abi_out", [], 16, []))
+    extra.push(svc_decl("BadOp", [op_of("call", "_blood_abi_out", [], 16, [], false)]))
+    let bad_glob = op_with_attrs("glob", [], [], ptr_i32)
+    bad_glob.symbol = .Some("c_symbol:_blood_abi_out")
+    extra.push(svc_decl("BadGlob", [bad_glob]))
+    let ok_glob = op_with_attrs("main_q", [], [], ptr_i32)
+    ok_glob.symbol = .Some("c_symbol:_dispatch_main_q")
+    extra.push(svc_decl("OkHost", [
+        op_of("exit_now", "_exit", [ps_of("code", 18, .Read)], 16, [], false),
+        ok_glob,
+        op_of(
+            "take", "c_take",
+            [ps_of("_blood_abi_out", 18, .Read), ps_of("_blood_abi", 26, .Read)],
+            16, [], false,
+        ),
+    ]))
+    extra.push(strukt("Padded", [fld("_pad", 18)], c_lay))
+    extra.push(strukt("PtrHolder", [fld("p", p_bad)], c_lay))
+    extra.push(svc_decl("BadPtr", [op_of("f", "c_f", [ps_of("p", p_bad, .Read)], 16, [], false)]))
+    extra.push(svc_decl("BadCfn", [
+        op_of("f", "c_f", [ps_of("cb", cfn_bad, .Read)], 16, [], false),
+    ]))
+
+    let s = extended(d0, extra, tys)
+    let refused = [
+        (0u64, "!: type name `_blood_abi_out` ${why}"),
+        (1u64, "!: type name `_blood_abi_count` ${why}"),
+        (2u64, "!out: enum constant `_blood_abi_out` ${why}"),
+        (3u64, "!abi_out: enum constant `_blood_abi_out` ${why}"),
+        (4u64, "!_blood_abi_out: field name `_blood_abi_out` ${why}"),
+        (5u64, "!_blood_abi_out: variant name `_blood_abi_out` ${why}"),
+        (6u64, "!xs: type name `_blood_abi_out` ${why}"),
+        (8u64, "!call: C symbol `_blood_abi_out` ${why}"),
+        (9u64, "!glob: C symbol `_blood_abi_out` ${why}"),
+        (12u64, "!p: type name `_blood_abi_out` ${why}"),
+        (13u64, "!p: type name `_blood_abi_out` ${why}"),
+        (14u64, "!cb: type name `_blood_abi_out` ${why}"),
+    ]
+    for (off, want) in refused {
+        s.target = mdef(d0 + off)
+        assert emitted(derive_c(s)) == want
+    }
+    s.target = mdef(d0 + 7)
+    assert emitted(derive_c(s)).starts_with("!_blood_abi_out: exported symbol")
+
+    s.target = mdef(d0 + 10)
+    let ok_svc = emitted(derive_c(s))
+    assert ok_svc.contains("extern void _exit(int32_t code);\n")
+    assert ok_svc.contains("extern const int32_t _dispatch_main_q;\n")
+    let want_take = "extern void c_take(int32_t _blood_abi_out, "
+    want_take.push("const uint8_t *_blood_abi_ptr, size_t _blood_abi_len);\n")
+    assert ok_svc.contains(want_take)
+    s.target = mdef(d0 + 11)
+    assert emitted(derive_c(s)).contains("int32_t _pad;")
+    s.target = mdef(d0 + 4)
+    let metal_holder = emitted(derive_metal(s))
+    assert !metal_holder.starts_with("!")
+    assert metal_holder.contains("_blood_abi_out;")
+    s.target = mdef(d0 + 5)
+    assert emitted(derive_wgsl(s)) == "alias Tag = u32;\nconst Tag__blood_abi_out: Tag = 0u;\n"
+    let want_hlsl_tag = "typedef uint Tag;\nstatic const Tag Tag__blood_abi_out = (uint)0;\n"
+    assert emitted(derive_hlsl(s)) == want_hlsl_tag
+    s.target = mdef(d0 + 2)
+    assert emitted(derive_wgsl(s)).contains("const _blood_abi_out: _blood_abi = 0u;\n")
+    let want_hlsl_join = "static const _blood_abi _blood_abi_out = (uint)0;\n"
+    assert emitted(derive_hlsl(s)).contains(want_hlsl_join)
+    let kw_tag = extended(9, [unit_enum("KwTag", ["size_t"])], [])
+    let want_kw = "!size_t: variant name `size_t` is not a legal non-keyword C identifier"
+    assert emitted(derive_wgsl(kw_tag)) == want_kw
+    assert emitted(derive_hlsl(kw_tag)) == want_kw
+
+    let pre_hit = prelude_new()
+    let _ = pre_hit.reserved.insert("blood_bytes_t")
+    let _ = pre_hit.reserved.insert("blood_strpool_t")
+    let _ = pre_hit.reserved.insert("blood_vec_u32")
+    emit_bytes_prelude(mut pre_hit)
+    emit_strpool_prelude(mut pre_hit)
+    emit_vec_prelude(mut pre_hit, "uint32_t", "u32")
+    assert pre_hit.text == ""
+    assert pre_hit.seen.len() == 0
+
+    let pre = prelude_new()
+    emit_vec_prelude(mut pre, "uint32_t", "u32")
+    emit_bytes_prelude(mut pre)
+    emit_strpool_prelude(mut pre)
+    let first_text = pre.text.clone()
+    emit_vec_prelude(mut pre, "uint64_t", "u32")
+    emit_bytes_prelude(mut pre)
+    emit_strpool_prelude(mut pre)
+    assert pre.text == first_text
+    assert pre.reserved.contains_str("blood_vec_u32")
+    assert pre.reserved.contains_str("blood_bytes_t")
+    assert pre.reserved.contains_str("blood_strpool_t")
+    assert pre.reserved.contains_str("blood_span_t")
+}

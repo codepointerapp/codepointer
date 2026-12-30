@@ -1,0 +1,116 @@
+/// Pure N-slot per-frame bump allocator for GPU upload/instance rings.
+///
+/// Tracks only offsets, capacities, and unique exact in-flight `Fence` tokens — the caller owns
+/// the underlying backend buffers (`MTLBuffer`, `ID3D12Resource`, `WGPUBuffer`, or staging memory).
+/// A slot stays locked until its exact `Fence` completes, and may only grow while idle and empty.
+namespace gpu
+
+/// Maximum number of slots accepted by `FrameRing.new`.
+pub const FRAME_RING_MAX_SLOTS: u32 = 1024u32
+
+/// One aligned sub-allocation inside `FrameRing`'s active slot.
+@derive(Copy, Eq, Show)
+pub struct RingSlice {
+    pub slot: u32
+    pub offset: u64
+    pub size: u64
+}
+
+/// N-slot round-robin frame ring. Only `FrameRing.new` allocates.
+pub struct FrameRing {
+    priv slot_count: u32
+    priv active: u32
+    priv cursor: u64
+    priv caps: Vec<u64>
+    priv fences: Vec<Option<Fence>>
+}
+
+/// Creates a ring with `slot_count` (`1..=FRAME_RING_MAX_SLOTS`) idle slots, each initialized to
+/// `initial_cap` bytes. Returns `.None` when `slot_count` is zero or exceeds `FRAME_RING_MAX_SLOTS`.
+pub fn FrameRing.new(slot_count: u32, initial_cap: u64) -> Option<FrameRing> {
+    if slot_count == 0u32 || slot_count > FRAME_RING_MAX_SLOTS { return .None }
+    let n = slot_count.to_u64()
+    .Some(FrameRing {
+        slot_count
+        active: 0u32
+        cursor: 0u64
+        caps: Vec.filled(n, initial_cap)
+        fences: Vec.filled(n, Option<Fence>.None)
+    })
+}
+
+@inline
+pub fn FrameRing.slot_count(r: FrameRing) -> u32 { r.slot_count }
+
+@inline
+pub fn FrameRing.active_slot(r: FrameRing) -> u32 { r.active }
+
+@inline
+pub fn FrameRing.slot_cap(r: FrameRing, slot: u32) -> u64 {
+    if slot >= r.slot_count { 0u64 } else { r.caps[slot.to_u64()] }
+}
+
+@inline
+pub fn FrameRing.used(r: FrameRing) -> u64 { r.cursor }
+
+@inline
+pub fn FrameRing.remaining(r: FrameRing) -> u64 { r.caps[r.active.to_u64()] - r.cursor }
+
+/// The outstanding `Fence` guarding the active slot, if the GPU has not yet released it.
+@inline
+pub fn FrameRing.active_fence(r: FrameRing) -> Option<Fence> { r.fences[r.active.to_u64()] }
+
+@inline
+pub fn FrameRing.is_active_busy(r: FrameRing) -> bool { r.fences[r.active.to_u64()] is .Some(_) }
+
+/// Sub-allocates `size` bytes aligned to `align` (a non-zero power of two) from the active slot.
+/// Returns `.None` without advancing the cursor if the slot is busy, `align` is invalid, `offset +
+/// size` overflows, or the slot lacks room.
+pub fn FrameRing.alloc(mut r: FrameRing, size: u64, align: u64) -> Option<RingSlice> {
+    if r.is_active_busy() { return .None }
+    let offset = align_up_u64(r.cursor, align)?
+    if size > std.u64.MAX - offset { return .None }
+    let end = offset + size
+    let cap = r.caps[r.active.to_u64()]
+    if end > cap { return .None }
+    r.cursor = end
+    .Some(RingSlice { slot: r.active, offset, size })
+}
+
+/// Grows the active slot's recorded capacity to hold at least `needed` bytes via `next_cap_pow2`
+/// (starting from `initial`, clamped to `limit`; rejects `needed > limit` or `current > limit`).
+/// Only allowed while the slot is idle and empty (`cursor == 0`) so no previously returned
+/// `RingSlice` offsets are invalidated.
+pub fn FrameRing.grow_active(mut r: FrameRing, needed: u64, initial: u64, limit: u64) -> Option<u64> {
+    if r.is_active_busy() || r.cursor != 0u64 { return .None }
+    let idx = r.active.to_u64()
+    let next = next_cap_pow2(r.caps[idx], needed, initial, limit)?
+    r.caps[idx] = next
+    .Some(next)
+}
+
+/// Seals the active slot under a unique `fence`, rotates to the next slot, and resets the bump
+/// cursor. Returns `false` without mutating state if the active slot is still busy or if another
+/// slot is already guarded by `fence`.
+pub fn FrameRing.finish_frame(mut r: FrameRing, fence: Fence) -> bool {
+    if r.is_active_busy() { return false }
+    for i in 0..r.fences.len() {
+        if r.fences[i] is .Some(f) && f == fence { return false }
+    }
+    r.fences[r.active.to_u64()] = .Some(fence)
+    r.active = (r.active + 1u32) % r.slot_count
+    r.cursor = 0u64
+    true
+}
+
+/// Releases the slot guarded by the exact `fence`. Returns `true` for a matching outstanding slot
+/// (including out-of-order completions), and `false` if no slot holds `fence`.
+pub fn FrameRing.complete(mut r: FrameRing, fence: Fence) -> bool {
+    for item in mut r.fences {
+        if item is .Some(f) && f == fence {
+            item = .None
+            return true
+        }
+    }
+    false
+}

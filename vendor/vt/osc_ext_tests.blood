@@ -1,0 +1,1539 @@
+/// Direct unit tests for extended OSC parsers and reply formatters in `pkg/vt/protocol/osc_ext.blood`.
+/// Covers OSC 9 (`9;4` / `9;<body>`), 17, 19, 21, 22, 50, 52, 66, 99, 117, 119, 777, 1337,
+/// 3008, 5522, 7501, plus `osc_ext_parse_133_meta` and `osc_ext_unescape_3008`.
+namespace vt
+
+priv fn ox_t_repeat_byte(mut b: std.bytes.Bytes, ch: u8, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        b.push_byte(ch)
+        i += 1u64
+    }
+}
+
+priv fn ox_t_repeat_bytes(mut b: std.bytes.Bytes, pat: [u8], count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        b.push_bytes(pat)
+        i += 1u64
+    }
+}
+
+priv fn ox_t_kv_find(fields: [KittyKv], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n: u64 = fields.len()
+    while i < n {
+        if fields[i].key == key {
+            return .Some(fields[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ox_t_bytes_str(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+priv fn ox_t_bytes(src: [u8]) -> std.bytes.Bytes {
+    if src.len() == 0u64 { return std.bytes.Bytes.new() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn ox_t_show_event(ev: OscExtEvent) -> str {
+    let out: str = ""
+    std.Show.show(ev, mut out)
+    out
+}
+
+priv fn ox_t_show_clip(cb: KittyClipboard) -> str {
+    let out: str = ""
+    std.Show.show(cb, mut out)
+    out
+}
+
+priv fn ox_t_ps_field_eq(input: [u8], key: str, want: str) -> bool {
+    let .Some(rep) = osc_ext_parse_program_status(input) else { return false }
+    if rep is .Report { fields, .. } {
+        if ox_t_kv_find(fields.view_of(), key) is .Some(v) { v == want } else { false }
+    } else {
+        false
+    }
+}
+
+priv fn ox_t_ps_field_absent(input: [u8], key: str) -> bool {
+    let .Some(rep) = osc_ext_parse_program_status(input) else { return false }
+    if rep is .Report { fields, .. } {
+        ox_t_kv_find(fields.view_of(), key) is .None
+    } else {
+        false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ox_t_idle_zero_alloc() -> bool {
+    let empty_ops: [KittyColorOp] = []
+    let reply: std.bytes.Bytes = osc_ext_format_kitty_color_reply(empty_ops, .St)
+    if reply.len() != 0u64 { return false }
+    let pal: Palette = Palette.default_dark()
+    let (r_opt, fwd): (Option<std.bytes.Bytes>, Vec<KittyColorOp>) =
+        osc_ext_apply_kitty_color(mut pal, empty_ops, .Bel)
+    if !(r_opt is .None) || fwd.len() != 0u64 { return false }
+    let parsed: Option<Vec<KittyColorOp>> = osc_ext_parse_kitty_color(b"")
+    let ok_empty: bool = if parsed is .Some(v) { v.len() == 0u64 } else { false }
+    let x11_ok: bool = ox_lookup_x11_color(b"light goldenrod yellow") is .Some(_)
+        && ox_lookup_x11_color(b"not-a-color") is .None
+    ok_empty && x11_ok && osc_ext_handles_cmd(21u64) && !osc_ext_handles_cmd(0u64)
+}
+
+test "osc_ext idle paths allocate zero heap" {
+    assert ox_t_idle_zero_alloc()
+}
+
+test "osc_ext_handles_cmd matches exact 15 extended OSC numbers" {
+    let handled: [u64; 15] = [
+        17, 19, 21, 22, 50, 52, 66, 99,
+        117, 119, 777, 1337, 3008, 5522, 7501,
+    ]
+    assert osc_ext_handles_cmd(21)
+    assert !osc_ext_handles_cmd(0)
+    let i: u64 = 0
+    while i < 15 {
+        assert osc_ext_handles_cmd(handled[i])
+        i += 1
+    }
+
+    let skipped: [u64; 16] = [
+        0, 1, 2, 4, 7, 8, 9, 10, 11, 12,
+        104, 110, 111, 112, 133, 99999,
+    ]
+    let j: u64 = 0
+    while j < 16 {
+        assert !osc_ext_handles_cmd(skipped[j])
+        assert osc_ext_parse(skipped[j], b"?", .St) is .None
+        j += 1u64
+    }
+}
+
+// ============================================================================
+// OSC 21 — Kitty Color Protocol
+// ============================================================================
+
+test "OSC 21 parses special keys, palette indexes, resets, queries, and skips invalid" {
+    let .Some(empty) = osc_ext_parse_kitty_color(b"") else { assert false; return }
+    assert empty.len() == 0u64
+
+    let input: [u8] = b"foreground=?;background= rgb:f0/f8/ff ;cursor=#aabbcc;cursor_text;visual_bell=;selection_foreground=#xxxyyzz;selection_background=?;second_transparent_background=   ;0=#f0a;10=?;255=#111122223333;256=#000000;1_0=?;unknown=?;=?"
+    let .Some(ops) = osc_ext_parse_kitty_color(input) else { assert false; return }
+    assert ops.len() == 10u64
+    assert ops[0u64] == KittyColorOp.Query(.Special(.Foreground))
+    assert ops[1u64] == KittyColorOp.Set { key: .Special(.Background), color: Rgb.new(0xF0u8, 0xF8u8, 0xFFu8) }
+    assert ops[2u64] == KittyColorOp.Set { key: .Special(.Cursor), color: Rgb.new(0xAAu8, 0xBBu8, 0xCCu8) }
+    assert ops[3u64] == KittyColorOp.Reset(.Special(.CursorText))
+    assert ops[4u64] == KittyColorOp.Reset(.Special(.VisualBell))
+    assert ops[5u64] == KittyColorOp.Query(.Special(.SelectionBackground))
+    assert ops[6u64] == KittyColorOp.Reset(.Special(.SecondTransparentBackground))
+    assert ops[7u64] == KittyColorOp.Set { key: .Palette(0u8), color: Rgb.new(0xFFu8, 0x00u8, 0xAAu8) }
+    assert ops[8u64] == KittyColorOp.Query(.Palette(10u8))
+    assert ops[9u64] == KittyColorOp.Set { key: .Palette(255u8), color: Rgb.new(0x11u8, 0x22u8, 0x33u8) }
+
+    let .Some(sf) = osc_ext_parse_kitty_color(b"selection_foreground=#010203") else { assert false; return }
+    assert sf.len() == 1u64
+    assert sf[0u64] == KittyColorOp.Set { key: .Special(.SelectionForeground), color: Rgb.new(1u8, 2u8, 3u8) }
+}
+
+test "OSC 21 enforces (255 + 8) * 2 op cap at 525, 526, and 527" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let i: u64 = 0u64
+    while i < 525u64 {
+        if i > 0u64 { buf.push_byte(';') }
+        buf.push_str("0=")
+        i += 1u64
+    }
+    let .Some(ok525) = osc_ext_parse_kitty_color(buf.view_of()) else { assert false; return }
+    assert ok525.len() == 525u64
+
+    buf.push_str(";0=")
+    let .Some(ok526) = osc_ext_parse_kitty_color(buf.view_of()) else { assert false; return }
+    assert ok526.len() == 526u64
+
+    let with_unknown: std.bytes.Bytes = std.bytes.Bytes.with_capacity(buf.len() + 16u64)
+    with_unknown.push_bytes(buf.view_of())
+    with_unknown.push_str(";unknown=?")
+    assert osc_ext_parse_kitty_color(with_unknown.view_of()) is .None
+
+    buf.push_str(";0=")
+    assert osc_ext_parse_kitty_color(buf.view_of()) is .None
+}
+
+test "OSC 21 matches 9-op kitty_color.zig reference fixture" {
+    let input: [u8] = b"foreground=?;background=rgb:f0/f8/ff;cursor=aliceblue;cursor_text;visual_bell=;selection_foreground=#xxxyyzz;selection_background=?;selection_background=#aabbcc;2=?;3=rgbi:1.0/1.0/1.0"
+    let .Some(ops) = osc_ext_parse_kitty_color(input) else { assert false; return }
+    assert ops.len() == 9u64
+    assert ops[0u64] == KittyColorOp.Query(.Special(.Foreground))
+    assert ops[1u64] == KittyColorOp.Set { key: .Special(.Background), color: Rgb.new(0xF0u8, 0xF8u8, 0xFFu8) }
+    assert ops[2u64] == KittyColorOp.Set { key: .Special(.Cursor), color: Rgb.new(0xF0u8, 0xF8u8, 0xFFu8) }
+    assert ops[3u64] == KittyColorOp.Reset(.Special(.CursorText))
+    assert ops[4u64] == KittyColorOp.Reset(.Special(.VisualBell))
+    assert ops[5u64] == KittyColorOp.Query(.Special(.SelectionBackground))
+    assert ops[6u64] == KittyColorOp.Set { key: .Special(.SelectionBackground), color: Rgb.new(0xAAu8, 0xBBu8, 0xCCu8) }
+    assert ops[7u64] == KittyColorOp.Query(.Palette(2u8))
+    assert ops[8u64] == KittyColorOp.Set { key: .Palette(3u8), color: Rgb.new(0xFFu8, 0xFFu8, 0xFFu8) }
+}
+
+test "osc_ext_parse_color matches color.zig hex, rgb, rgbi, bare hex, and X11 names" {
+    assert osc_ext_parse_color(b"rgbi:1.0/0/0") == .Some(Rgb.new(255u8, 0u8, 0u8))
+    assert osc_ext_parse_color(b"rgbi:0.5/0.25/1.") == .Some(Rgb.new(127u8, 63u8, 255u8))
+    assert osc_ext_parse_color(b"rgbi:.5/+0.5/-0.0") == .Some(Rgb.new(127u8, 127u8, 0u8))
+    assert osc_ext_parse_color(b"rgbi:00.00/01.0/-0") == .Some(Rgb.new(0u8, 255u8, 0u8))
+    assert osc_ext_parse_color(b"rgb:7f/a0a0/0") == .Some(Rgb.new(127u8, 160u8, 0u8))
+    assert osc_ext_parse_color(b"rgb:f/ff/fff") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#ffffff") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#fff") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#fffffffff") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#ffffffffffff") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#ff0010") == .Some(Rgb.new(255u8, 0u8, 16u8))
+    assert osc_ext_parse_color(b"0A0B0C") == .Some(Rgb.new(10u8, 11u8, 12u8))
+    assert osc_ext_parse_color(b"FFFFFF") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"FFF") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"#345") == .Some(Rgb.new(51u8, 68u8, 85u8))
+    assert osc_ext_parse_color(b" #AABBCC   ") == .Some(Rgb.new(170u8, 187u8, 204u8))
+
+    assert osc_ext_parse_color(b"black") == .Some(Rgb.new(0u8, 0u8, 0u8))
+    assert osc_ext_parse_color(b"red") == .Some(Rgb.new(255u8, 0u8, 0u8))
+    assert osc_ext_parse_color(b"green") == .Some(Rgb.new(0u8, 255u8, 0u8))
+    assert osc_ext_parse_color(b"blue") == .Some(Rgb.new(0u8, 0u8, 255u8))
+    assert osc_ext_parse_color(b"white") == .Some(Rgb.new(255u8, 255u8, 255u8))
+    assert osc_ext_parse_color(b"LawnGreen") == .Some(Rgb.new(124u8, 252u8, 0u8))
+    assert osc_ext_parse_color(b"medium spring green") == .Some(Rgb.new(0u8, 250u8, 154u8))
+    assert osc_ext_parse_color(b" Forest Green ") == .Some(Rgb.new(34u8, 139u8, 34u8))
+    assert osc_ext_parse_color(b"\tForestGreen\t") == .Some(Rgb.new(34u8, 139u8, 34u8))
+    assert osc_ext_parse_color(b"FoReStGReen") == .Some(Rgb.new(34u8, 139u8, 34u8))
+    assert osc_ext_parse_color(b"alice blue") == .Some(Rgb.new(240u8, 248u8, 255u8))
+    assert osc_ext_parse_color(b"gray50") == .Some(Rgb.new(127u8, 127u8, 127u8))
+    assert osc_ext_parse_color(b"grey90") == .Some(Rgb.new(229u8, 229u8, 229u8))
+
+    assert osc_ext_parse_color(b"") is .None
+    assert osc_ext_parse_color(b"  ") is .None
+    assert osc_ext_parse_color(b"rgb;") is .None
+    assert osc_ext_parse_color(b"rgb:") is .None
+    assert osc_ext_parse_color(b":a/a/a") is .None
+    assert osc_ext_parse_color(b"a/a/a") is .None
+    assert osc_ext_parse_color(b"rgb:a/a/a/") is .None
+    assert osc_ext_parse_color(b"rgb:00000///") is .None
+    assert osc_ext_parse_color(b"rgb:000/") is .None
+    assert osc_ext_parse_color(b"rgbi:a/a/a") is .None
+    assert osc_ext_parse_color(b"RGBI:1.0/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:-0.5/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:1.0000001/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:2/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:./0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:1e-1/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:0/0/0/0") is .None
+    assert osc_ext_parse_color(b"rgbi:0/0") is .None
+    assert osc_ext_parse_color(b"rgb:0.5/0.0/1.0") is .None
+    assert osc_ext_parse_color(b"rgb:not/hex/zz") is .None
+    assert osc_ext_parse_color(b"rgb:f_f/0/0") is .None
+    assert osc_ext_parse_color(b"#") is .None
+    assert osc_ext_parse_color(b"#ff") is .None
+    assert osc_ext_parse_color(b"#ffff") is .None
+    assert osc_ext_parse_color(b"#fffff") is .None
+    assert osc_ext_parse_color(b"#gggggg") is .None
+    assert osc_ext_parse_color(b"#12345") is .None
+    assert osc_ext_parse_color(b"#f_f000000") is .None
+    assert osc_ext_parse_color(b"12345") is .None
+    assert osc_ext_parse_color(b"nosuchcolor") is .None
+    assert osc_ext_parse_color(b"forest  green") is .None
+    assert osc_ext_parse_color(b"gray 50") is .None
+}
+
+test "X11 color table is strictly sorted lowercase and round-trips" {
+    assert X11_COLORS.len() == 782
+    assert X11_NAME_OFFSETS[X11_COLOR_COUNT].to_u64() == X11_NAMES.len()
+    let i: u64 = 0u64
+    while i < X11_COLORS.len() {
+        let name = X11_COLORS[i].name
+        let nb: [u8] = name[0u64..name.len()]
+        assert !nb.is_empty() && nb.len() <= X11_MAX_NAME_LEN
+        let j: u64 = 0u64
+        while j < nb.len() {
+            let c: u8 = nb[j]
+            assert (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' '
+            j += 1u64
+        }
+        if i > 0u64 {
+            let prev = X11_COLORS[i - 1].name
+            assert ox_cmp_ascii_lower(prev[0u64..prev.len()], name) == -1i32
+        }
+        let hex = X11_COLORS[i].rgb
+        let want: Rgb = Rgb.new(
+            ((hex >> 16u32) & 0xFFu32).to_u8(),
+            ((hex >> 8u32) & 0xFFu32).to_u8(),
+            (hex & 0xFFu32).to_u8(),
+        )
+        assert osc_ext_parse_color(nb) == .Some(want)
+        i += 1u64
+    }
+}
+
+test "OSC 21 formats replies with ST and BEL terminators" {
+    let entries: [KittyColorOp; 3] = [
+        .Set { key: .Special(.Foreground), color: Rgb.new(0xE5u8, 0xE5u8, 0xE5u8) },
+        .Set { key: .Palette(1u8), color: Rgb.new(0xCDu8, 0x00u8, 0x00u8) },
+        .Reset(.Special(.Cursor)),
+    ]
+    assert ox_t_bytes_str(osc_ext_format_kitty_color_reply(entries, .St))
+        == "\x1b]21;foreground=rgb:e5e5/e5e5/e5e5;1=rgb:cdcd/0000/0000;cursor=\x1b\\"
+    assert ox_t_bytes_str(osc_ext_format_kitty_color_reply(entries, .Bel))
+        == "\x1b]21;foreground=rgb:e5e5/e5e5/e5e5;1=rgb:cdcd/0000/0000;cursor=\x07"
+
+    let queries_only: [KittyColorOp; 1] = [.Query(.Palette(0u8))]
+    assert osc_ext_format_kitty_color_reply(queries_only, .St).len() == 0u64
+}
+
+test "OSC 21 apply_kitty_color updates Palette, replies to known queries, and forwards rest" {
+    let pal: Palette = Palette.default_dark()
+    let red: Rgb = Rgb.new(0x11u8, 0x22u8, 0x33u8)
+    let ops: [KittyColorOp; 6] = [
+        .Query(.Special(.Foreground)),
+        .Set { key: .Palette(5u8), color: red },
+        .Query(.Palette(5u8)),
+        .Query(.Special(.SelectionBackground)),
+        .Set { key: .Special(.VisualBell), color: Rgb.new(0xAAu8, 0xBBu8, 0xCCu8) },
+        .Reset(.Palette(5u8)),
+    ]
+    let (reply_opt, fwd): (Option<std.bytes.Bytes>, Vec<KittyColorOp>) =
+        osc_ext_apply_kitty_color(mut pal, ops, .St)
+    let .Some(reply) = reply_opt else { assert false; return }
+    assert ox_t_bytes_str(reply)
+        == "\x1b]21;foreground=rgb:e5e5/e5e5/e5e5;5=rgb:1111/2222/3333\x1b\\"
+    // Palette 5 was set and then reset back to default.
+    assert pal.get(.Palette(5u8)) == DEFAULT_ANSI_COLORS[5u64]
+    // Forwarded: all Set/Reset (3) + unhandled special query SelectionBackground (1).
+    assert fwd.len() == 4u64
+    assert fwd[0u64] == KittyColorOp.Set { key: .Palette(5u8), color: red }
+    assert fwd[1u64] == KittyColorOp.Query(.Special(.SelectionBackground))
+    assert fwd[2u64] == KittyColorOp.Set { key: .Special(.VisualBell), color: Rgb.new(0xAAu8, 0xBBu8, 0xCCu8) }
+    assert fwd[3u64] == KittyColorOp.Reset(.Palette(5u8))
+
+    // Unhandled query alone produces no reply.
+    let host_only: [KittyColorOp; 2] = [
+        .Query(.Special(.CursorText)),
+        .Set { key: .Special(.Background), color: Rgb.new(0x10u8, 0x20u8, 0x30u8) },
+    ]
+    let (r2, f2): (Option<std.bytes.Bytes>, Vec<KittyColorOp>) =
+        osc_ext_apply_kitty_color(mut pal, host_only, .Bel)
+    assert r2 is .None
+    assert f2.len() == 2u64
+    assert pal.get(.Background) == Rgb.new(0x10u8, 0x20u8, 0x30u8)
+
+    // Unified dispatch preserves terminator.
+    let .Some(ev) = osc_ext_parse(21u64, b"cursor=?", .Bel) else { assert false; return }
+    match ev {
+        .KittyColor { ops: ev_ops, term } => {
+            assert ev_ops.len() == 1u64
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+}
+
+// ============================================================================
+// OSC 66 — Kitty Text Sizing
+// ============================================================================
+
+test "OSC 66 parses parameters, defaults, UTF-8, and rejects unsafe or oversized payloads" {
+    assert osc_ext_parse_text_sizing(b"s=2") is .None
+
+    let .Some(d) = osc_ext_parse_text_sizing(b";hello") else { assert false; return }
+    assert d == TextSizing {
+        scale: 1u8,
+        width: 0u8,
+        numerator: 0u8,
+        denominator: 0u8,
+        valign: .Top,
+        halign: .Left,
+        text: "hello",
+    }
+
+    let .Some(full) = osc_ext_parse_text_sizing(b"s=2:w=7:n=13:d=15:v=1:h=2;long") else {
+        assert false
+        return
+    }
+    assert full == TextSizing {
+        scale: 2u8,
+        width: 7u8,
+        numerator: 13u8,
+        denominator: 15u8,
+        valign: .Bottom,
+        halign: .Center,
+        text: "long",
+    }
+
+    let .Some(bad_params) = osc_ext_parse_text_sizing(b"s=0:s=8:s=0_2:w=8:n=16:d=16:v=3:h=3:ss=2:x=1;") else {
+        assert false
+        return
+    }
+    assert bad_params.scale == 1u8 && bad_params.width == 0u8
+    assert bad_params.numerator == 0u8 && bad_params.denominator == 0u8
+    assert bad_params.valign == TextVAlign.Top && bad_params.halign == TextHAlign.Left
+    assert bad_params.text == ""
+
+    // Safe multibyte UTF-8.
+    let utf8_s: str = ";👻魑魅"
+    let .Some(u) = osc_ext_parse_text_sizing(utf8_s[0u64..utf8_s.len()]) else { assert false; return }
+    assert u.text == "👻魑魅"
+
+    // Unsafe control characters & invalid UTF-8 rejected.
+    assert osc_ext_parse_text_sizing(b";\n") is .None
+    assert osc_ext_parse_text_sizing(b";\x00") is .None
+    assert osc_ext_parse_text_sizing(b";\x7f") is .None
+    assert osc_ext_parse_text_sizing(b";\xc2\x9b") is .None
+    assert osc_ext_parse_text_sizing(b";\xff") is .None
+
+    // Exact 4096 B accepted, 4097 B rejected.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4100u64)
+    big.push_byte(';')
+    ox_t_repeat_byte(mut big, 'a', 4096u64)
+    assert osc_ext_parse_text_sizing(big.view_of()) is .Some(_)
+    big.push_byte('a')
+    assert osc_ext_parse_text_sizing(big.view_of()) is .None
+
+    assert osc_ext_parse(66u64, b"v=2:h=1;ok", .St) is .Some(.TextSizing(_))
+}
+
+// ============================================================================
+// OSC 99 — Kitty Desktop Notifications
+// ============================================================================
+
+test "OSC 99 parses defaults, fields, repeated keys, limits, and safe UTF-8" {
+    assert osc_ext_parse_kitty_notif(b"i=only_meta") is .None
+
+    let .Some(def) = osc_ext_parse_kitty_notif(b";") else { assert false; return }
+    assert def.done
+    assert def.id == ""
+    assert def.payload_type == "title"
+    assert !def.encoding_base64
+    assert def.urgency == KittyNotifUrgency.Normal
+    assert !def.close_event
+    assert def.app_name == ""
+    assert def.icon_name == ""
+    assert def.group == ""
+    assert def.occasion == "always"
+    assert def.sound == "system"
+    assert def.actions == ""
+    assert def.timeout_ms == -1i32
+    assert def.payload == ""
+    assert def.extras.len() == 0u64
+
+    let full_in: [u8] = b"d=0:i=org.ghostty:i=second:p=body:e=1:u=2:c=1:f=myapp:n=mail:n=alert:g=grp-1_2+3:o=unfocused:s=bell:a=focus,-report:w=5000: t = chat ;SGVsbG8="
+    let .Some(n) = osc_ext_parse_kitty_notif(full_in) else { assert false; return }
+    assert !n.done
+    assert n.id == "org.ghostty"
+    assert n.payload_type == "body"
+    assert n.encoding_base64
+    assert n.urgency == KittyNotifUrgency.Critical
+    assert n.close_event
+    assert n.app_name == "myapp"
+    assert n.icon_name == "mail"
+    assert n.group == "grp-1_2+3"
+    assert n.occasion == "unfocused"
+    assert n.sound == "bell"
+    assert n.actions == "focus,-report"
+    assert n.timeout_ms == 5000i32
+    assert n.payload == "SGVsbG8="
+    assert n.extras.len() == 2u64
+    assert n.extras[0u64] == KittyKv { key: "n", value: "alert" }
+    assert n.extras[1u64] == KittyKv { key: "t", value: "chat" }
+
+    // `p=?` vs disallowed `p=query`, urgency `u=0`, invalid `w` and `i`.
+    let .Some(pq) = osc_ext_parse_kitty_notif(b"p=?:u=0:w=0;") else { assert false; return }
+    assert pq.payload_type == "?" && pq.urgency == KittyNotifUrgency.Low && pq.timeout_ms == 0i32
+    let .Some(pbad) = osc_ext_parse_kitty_notif(b"p=query:w=-2:i=bad!id;x") else { assert false; return }
+    assert pbad.payload_type == "unknown" && pbad.timeout_ms == -1i32 && pbad.id == ""
+    let .Some(wsep) = osc_ext_parse_kitty_notif(b"w=4_2;x") else { assert false; return }
+    assert wsep.timeout_ms == -1i32
+    let .Some(wovf) = osc_ext_parse_kitty_notif(b"w=4294967296;x") else { assert false; return }
+    assert wovf.timeout_ms == -1i32
+
+    // Plain (2048 B) vs base64 (4096 B) limits.
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2060u64)
+    plain.push_byte(';')
+    ox_t_repeat_byte(mut plain, 'a', 2048u64)
+    assert osc_ext_parse_kitty_notif(plain.view_of()) is .Some(_)
+    plain.push_byte('a')
+    assert osc_ext_parse_kitty_notif(plain.view_of()) is .None
+
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4110u64)
+    enc.push_str("e=1;")
+    ox_t_repeat_byte(mut enc, 'a', 4096u64)
+    assert osc_ext_parse_kitty_notif(enc.view_of()) is .Some(_)
+    enc.push_byte('a')
+    assert osc_ext_parse_kitty_notif(enc.view_of()) is .None
+
+    // Unsafe UTF-8 rejected.
+    assert osc_ext_parse_kitty_notif(b";line1\nline2") is .None
+    assert osc_ext_parse_kitty_notif(b";\xc2\x85") is .None
+    assert osc_ext_parse_kitty_notif(b";\xfe") is .None
+
+    let .Some(ev_bel) = osc_ext_parse(99u64, b"p=?;", .Bel) else { assert false; return }
+    let bel_ok: bool = if ev_bel is .KittyNotification { notification, term } {
+        notification.payload_type == "?" && term == OscTerminator.Bel
+    } else {
+        false
+    }
+    assert bel_ok
+
+    let .Some(ev_st) = osc_ext_parse(99u64, b";hi", .St) else { assert false; return }
+    let st_ok: bool = if ev_st is .KittyNotification { notification, term } {
+        notification.payload == "hi" && term == OscTerminator.St
+    } else {
+        false
+    }
+    assert st_ok
+}
+
+// ============================================================================
+// OSC 1337 — iTerm2 Extensions
+// ============================================================================
+
+test "OSC 1337 matches iterm2.zig Copy and CurrentDir only" {
+    assert osc_ext_parse_iterm2(b"") is .None
+    assert osc_ext_parse_iterm2(b"UnknownCmd=1") is .None
+
+    // Copy requires case-insensitive key, '=' , ':' prefix, non-empty payload, and not '?'.
+    assert osc_ext_parse_iterm2(b"Copy=:YWJjMTIz") == .Some(.Copy("YWJjMTIz"))
+    assert osc_ext_parse_iterm2(b"copy=:aGk=") == .Some(.Copy("aGk="))
+    assert osc_ext_parse_iterm2(b"COPY=:aGk=") == .Some(.Copy("aGk="))
+    assert osc_ext_parse_iterm2(b"Copy=:??") == .Some(.Copy("??"))
+    assert osc_ext_parse_iterm2(b"Copy=:a:b=c") == .Some(.Copy("a:b=c"))
+    assert osc_ext_parse_iterm2(b"Copy") is .None
+    assert osc_ext_parse_iterm2(b"Copy=") is .None
+    assert osc_ext_parse_iterm2(b"Copy=:") is .None
+    assert osc_ext_parse_iterm2(b"Copy=:?") is .None
+    assert osc_ext_parse_iterm2(b"Copy=YWJjMTIz") is .None
+    assert osc_ext_parse_iterm2(b"Copy=:\xff") is .None
+
+    // CurrentDir requires non-empty valid UTF-8 value.
+    assert osc_ext_parse_iterm2(b"currentdir=/tmp/work") == .Some(.CurrentDir("/tmp/work"))
+    assert osc_ext_parse_iterm2(b"CurrentDir=abc123") == .Some(.CurrentDir("abc123"))
+    assert osc_ext_parse_iterm2(b"CurrentDir=") is .None
+    assert osc_ext_parse_iterm2(b"CurrentDir") is .None
+    assert osc_ext_parse_iterm2(b"CurrentDir=\xff") is .None
+
+    // Unimplemented iTerm2 keys return .None matching iterm2.zig.
+    assert osc_ext_parse_iterm2(b"SetBadgeFormat") is .None
+    assert osc_ext_parse_iterm2(b"SetBadgeFormat=") is .None
+    assert osc_ext_parse_iterm2(b"SetBadgeFormat=abc123") is .None
+    assert osc_ext_parse_iterm2(b"setbadgeformat=abc123") is .None
+    assert osc_ext_parse_iterm2(b"SetUserVar=foo=YmFy") is .None
+    assert osc_ext_parse_iterm2(b"SetMark") is .None
+    assert osc_ext_parse_iterm2(b"RequestAttention=fireworks") is .None
+    assert osc_ext_parse_iterm2(b"SetProfile=Dark") is .None
+    assert osc_ext_parse_iterm2(b"SetBackgroundImageFile=img.png") is .None
+    assert osc_ext_parse_iterm2(b"CursorShape=2") is .None
+    assert osc_ext_parse_iterm2(b"File=inline=1;size=3:QUJD") is .None
+    assert osc_ext_parse_iterm2(b"MultipartFile=inline=1") is .None
+    assert osc_ext_parse_iterm2(b"FilePart=QUJD") is .None
+    assert osc_ext_parse_iterm2(b"FileEnd") is .None
+
+    assert osc_ext_parse(1337u64, b"Copy=:YWJjMTIz", .St) == .Some(.Iterm2(.Copy("YWJjMTIz")))
+    assert osc_ext_parse(1337u64, b"SetMark", .St) is .None
+}
+
+// ============================================================================
+// OSC 7501 — Program Status Protocol
+// ============================================================================
+
+test "OSC 7501 query, reply formatting, states, whitespace, and last-value-wins" {
+    assert osc_ext_parse_program_status(b"?") == .Some(.Query)
+    assert ox_t_bytes_str(osc_ext_format_program_status_reply(.St))
+        == "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
+    assert ox_t_bytes_str(osc_ext_format_program_status_reply(.Bel))
+        == "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x07"
+
+    assert osc_ext_parse_program_status(b"state=idle")
+        == .Some(.Report { state: .Idle, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=working")
+        == .Some(.Report { state: .Working, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=done")
+        == .Some(.Report { state: .Done, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=blocked")
+        == .Some(.Report { state: .Waiting, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=error")
+        == .Some(.Report { state: .Failed, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=clear")
+        == .Some(.Report { state: .Clear, fields: Vec.new<KittyKv>() })
+
+    let .Some(rep) = osc_ext_parse_program_status(
+        b" state = idle : app=a :\tstate=done:app=b:garbage:=x:Bad=1:app=b@d:future=yes:msg=UGxhbg:title=UGxhbg==:::"
+    ) else { assert false; return }
+    match rep {
+        .Report { state, fields } => {
+            assert state == ProgramState.Done
+            assert ox_t_kv_find(fields.view_of(), "app") == .Some("b")
+            assert ox_t_kv_find(fields.view_of(), "future") == .Some("yes")
+            assert ox_t_kv_find(fields.view_of(), "msg") == .Some("UGxhbg")
+            assert ox_t_kv_find(fields.view_of(), "title") == .Some("UGxhbg==")
+        },
+        _ => { assert false },
+    }
+
+    // Invalid app with slash is ignored without discarding the report; empty title/msg are absent.
+    let .Some(rep2) = osc_ext_parse_program_status(b"state=idle:app=a/b:title=:msg=") else {
+        assert false
+        return
+    }
+    match rep2 {
+        .Report { state, fields } => {
+            assert state == ProgramState.Idle
+            assert ox_t_kv_find(fields.view_of(), "app") is .None
+            assert ox_t_kv_find(fields.view_of(), "title") is .None
+            assert ox_t_kv_find(fields.view_of(), "msg") is .None
+        },
+        _ => { assert false },
+    }
+
+    let .Some(ev) = osc_ext_parse(7501u64, b"?", .Bel) else { assert false; return }
+    match ev {
+        .ProgramStatus { status, term } => {
+            assert status == ProgramStatus.Query
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+}
+
+test "OSC 7501 supports state=clear and filters kind and progress by state and syntax" {
+    assert osc_ext_parse_program_status(b"state=clear")
+        == .Some(.Report { state: .Clear, fields: Vec.new<KittyKv>() })
+    assert osc_ext_parse_program_status(b"state=clear:id=bad/id/") is .None
+
+    let .Some(clr_id) = osc_ext_parse_program_status(b"state=clear:id=deploy:kind=auth:progress=50") else {
+        assert false
+        return
+    }
+    let clr_ok: bool = if clr_id is .Report { state, fields } {
+        state == ProgramState.Clear
+            && ox_t_kv_find(fields.view_of(), "id") == .Some("deploy")
+            && ox_t_kv_find(fields.view_of(), "kind") is .None
+            && ox_t_kv_find(fields.view_of(), "progress") is .None
+    } else {
+        false
+    }
+    assert clr_ok
+
+    let .Some(blk) = osc_ext_parse_program_status(b"state=blocked:kind=permission:progress=42") else {
+        assert false
+        return
+    }
+    let blk_ok: bool = if blk is .Report { state, fields } {
+        state == ProgramState.Waiting
+            && ox_t_kv_find(fields.view_of(), "kind") == .Some("permission")
+            && ox_t_kv_find(fields.view_of(), "progress") == .Some("42")
+    } else {
+        false
+    }
+    assert blk_ok
+
+    assert ox_t_ps_field_eq(b"state=blocked:kind=question", "kind", "question")
+    assert ox_t_ps_field_eq(b"state=blocked:kind=dance:kind=auth", "kind", "auth")
+    assert ox_t_ps_field_absent(b"state=blocked:kind=permission:kind=dance", "kind")
+
+    // Working keeps progress, drops kind; done/idle/error drop both.
+    assert ox_t_ps_field_absent(b"state=working:kind=auth:progress=10", "kind")
+    assert ox_t_ps_field_eq(b"state=working:kind=auth:progress=10", "progress", "10")
+    assert ox_t_ps_field_absent(b"state=done:kind=auth:progress=10", "kind")
+    assert ox_t_ps_field_absent(b"state=done:kind=auth:progress=10", "progress")
+    assert ox_t_ps_field_absent(b"state=idle:kind=auth:progress=10", "kind")
+    assert ox_t_ps_field_absent(b"state=error:kind=auth:progress=10", "progress")
+
+    // Validation uses the winning state.
+    assert ox_t_ps_field_eq(b"state=done:kind=auth:state=blocked", "kind", "auth")
+    assert ox_t_ps_field_absent(b"state=blocked:kind=auth:progress=20:state=done", "kind")
+    assert ox_t_ps_field_absent(b"state=blocked:kind=auth:progress=20:state=done", "progress")
+
+    // Valid progress values (including leading zeros) are kept; out-of-range/malformed are dropped.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let valid_p: [str; 3] = ["0", "100", "007"]
+    let vi: u64 = 0u64
+    while vi < 3u64 {
+        buf.clear()
+        buf.push_str("state=working:progress=")
+        buf.push_str(valid_p[vi])
+        assert ox_t_ps_field_eq(buf.view_of(), "progress", valid_p[vi])
+        vi += 1u64
+    }
+
+    let bad_p: [str; 8] = ["101", "256", "99999999999999999999", "-1", "+1", "4.5", "1_0", ""]
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        buf.clear()
+        buf.push_str("state=working:progress=50:progress=")
+        buf.push_str(bad_p[bi])
+        assert ox_t_ps_field_absent(buf.view_of(), "progress")
+        bi += 1u64
+    }
+
+    // Removing entries shifts in place (preserving order) without reallocating or cloning
+    // surviving heap-backed (> 56 B) values, including across repeated OSC 7501 field clears.
+    let va = std.text.repeat("a", 80u64)
+    let vb = std.text.repeat("b", 80u64)
+    let vc = std.text.repeat("c", 80u64)
+    let kvs = Vec.new<KittyKv>()
+    kvs.push(KittyKv { key: "first", value: va.clone() })
+    kvs.push(KittyKv { key: "mid", value: vb })
+    kvs.push(KittyKv { key: "last", value: vc.clone() })
+    let allocs_before = std.perf.heap_allocs()
+    ox_kv_remove(mut kvs, "mid")
+    ox_kv_remove(mut kvs, "missing")
+    assert std.perf.heap_allocs() == allocs_before
+    assert kvs.len() == 2u64 && kvs[0u64].key == "first" && kvs[0u64].value == va
+    assert kvs[1u64].key == "last" && kvs[1u64].value == vc
+    ox_kv_remove(mut kvs, "first")
+    assert std.perf.heap_allocs() == allocs_before
+    assert kvs.len() == 1u64 && kvs[0u64].key == "last" && kvs[0u64].value == vc
+
+    let churn = std.bytes.Bytes.with_capacity(1024u64)
+    churn.push_str("state=working:x=${va}:app=a:z=${vc}")
+    for _ in 0u64..40u64 {
+        churn.push_str(":app=:app=a")
+    }
+    churn.push_str(":app=")
+    let .Some(.Report { state: _, fields }) = osc_ext_parse_program_status(churn.view_of()) else {
+        assert false
+        return
+    }
+    assert fields.len() == 2u64 && fields[0u64].key == "x" && fields[0u64].value == va
+    assert fields[1u64].key == "z" && fields[1u64].value == vc
+}
+
+test "OSC 7501 validates base64 text, ids, and exact byte limits" {
+    // Missing/invalid/overwritten states.
+    assert osc_ext_parse_program_status(b"") is .None
+    assert osc_ext_parse_program_status(b"app=cargo") is .None
+    assert osc_ext_parse_program_status(b"state=sleeping") is .None
+    assert osc_ext_parse_program_status(b"state=") is .None
+    assert osc_ext_parse_program_status(b"state=IDLE") is .None
+    assert osc_ext_parse_program_status(b"state=idle:state=sleeping") is .None
+
+    // Base64 text validation: invalid b64, C0, C1, invalid UTF-8 rejected; Unicode accepted.
+    assert osc_ext_parse_program_status(b"state=done:msg=a") is .None
+    assert osc_ext_parse_program_status(b"state=done:msg=QQ=") is .None
+    assert osc_ext_parse_program_status(b"state=done:title=a") is .None
+    assert osc_ext_parse_program_status(b"state=done:msg=YQpi") is .None
+    assert osc_ext_parse_program_status(b"state=done:msg=wps=") is .None
+    assert osc_ext_parse_program_status(b"state=done:msg=/w==") is .None
+    assert osc_ext_parse_program_status(b"state=done:msg=5a6J5YWo") is .Some(_)
+
+    // ID validation (including earlier invalid id followed by valid id).
+    assert osc_ext_parse_program_status(b"state=idle:id=a/b/c/d/e/f/g/h") is .Some(_)
+    assert osc_ext_parse_program_status(b"state=idle:id=a/b/c/d/e/f/g/h/i") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=/") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=/a") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=a/") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=a//b") is .None
+    assert osc_ext_parse_program_status(b"state=idle:id=a@b:id=ok") is .None
+
+    // 128-byte vs 129-byte ID.
+    let id_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    id_ok.push_str("state=idle:id=")
+    ox_t_repeat_byte(mut id_ok, 'a', 32u64)
+    id_ok.push_byte('/')
+    ox_t_repeat_byte(mut id_ok, 'a', 32u64)
+    id_ok.push_byte('/')
+    ox_t_repeat_byte(mut id_ok, 'a', 31u64)
+    id_ok.push_byte('/')
+    ox_t_repeat_byte(mut id_ok, 'a', 30u64)
+    assert osc_ext_parse_program_status(id_ok.view_of()) is .Some(_)
+    id_ok.push_byte('a')
+    assert osc_ext_parse_program_status(id_ok.view_of()) is .None
+
+    // Key length 16 ok, 17 rejected.
+    let k_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    k_buf.push_str("state=idle:")
+    ox_t_repeat_byte(mut k_buf, 'k', 16u64)
+    k_buf.push_str("=1")
+    assert osc_ext_parse_program_status(k_buf.view_of()) is .Some(_)
+    let k_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    k_bad.push_str("state=idle:")
+    ox_t_repeat_byte(mut k_bad, 'k', 17u64)
+    k_bad.push_str("=1")
+    assert osc_ext_parse_program_status(k_bad.view_of()) is .None
+
+    // App length > 32 rejected even with disallowed byte or later valid app.
+    let app_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    app_bad.push_str("state=idle:app=@")
+    ox_t_repeat_byte(mut app_bad, 'a', 32u64)
+    app_bad.push_str(":app=ok")
+    assert osc_ext_parse_program_status(app_bad.view_of()) is .None
+
+    // Title 192 B (256 b64) ok, 260 b64 rejected.
+    let t_ok: std.bytes.Bytes = std.bytes.Bytes.with_capacity(300u64)
+    t_ok.push_str("state=idle:title=")
+    ox_t_repeat_bytes(mut t_ok, b"QUFB", 64u64)
+    assert osc_ext_parse_program_status(t_ok.view_of()) is .Some(_)
+    t_ok.push_str("QUFB")
+    assert osc_ext_parse_program_status(t_ok.view_of()) is .None
+
+    // Msg 2048 B unpadded & padded ok, 2049 B (683 * "QUFB") rejected.
+    let m_base: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2800u64)
+    m_base.push_str("state=idle:msg=")
+    ox_t_repeat_bytes(mut m_base, b"QUFB", 682u64)
+    m_base.push_str("QUE")
+    assert osc_ext_parse_program_status(m_base.view_of()) is .Some(_)
+    m_base.push_byte('=')
+    assert osc_ext_parse_program_status(m_base.view_of()) is .Some(_)
+    let m_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2800u64)
+    m_bad.push_str("state=idle:msg=")
+    ox_t_repeat_bytes(mut m_bad, b"QUFB", 683u64)
+    assert osc_ext_parse_program_status(m_bad.view_of()) is .None
+
+    // Body limit 4087 ok, 4088 rejected (`state=idle:` is 11 bytes).
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    body.push_str("state=idle:")
+    ox_t_repeat_byte(mut body, 'x', 4076u64)
+    assert body.len() == 4087u64
+    assert osc_ext_parse_program_status(body.view_of()) is .Some(_)
+    body.push_byte('x')
+    assert body.len() == 4088u64
+    assert osc_ext_parse_program_status(body.view_of()) is .None
+}
+
+// ============================================================================
+// OSC 3008 — UAPI Hierarchical Context Signalling
+// ============================================================================
+
+test "OSC 3008 unescapes \\x3b and \\x5c and leaves other sequences verbatim" {
+    assert osc_ext_unescape_3008(b"") == ""
+    assert osc_ext_unescape_3008(b"plain") == "plain"
+    assert osc_ext_unescape_3008(b"echo \\x3b \\x5c") == "echo ; \\"
+    assert osc_ext_unescape_3008(b"\\x5csystem07\\x5cC$\\x5c") == "\\system07\\C$\\"
+    assert osc_ext_unescape_3008(b"\\x3B\\x41\\x3") == "\\x3B\\x41\\x3"
+}
+
+test "OSC 3008 parses start/end contexts and validates id bounds and charset" {
+    let .Some(ctx) = osc_ext_parse_context(b"start=myctx;type=shell;cmdline=echo \\x3b ok;bad;;user=root") else {
+        assert false
+        return
+    }
+    assert ctx.id == "myctx"
+    assert ox_t_kv_find(ctx.fields.view_of(), "action") == .Some("start")
+    assert ox_t_kv_find(ctx.fields.view_of(), "type") == .Some("shell")
+    assert ox_t_kv_find(ctx.fields.view_of(), "cmdline") == .Some("echo ; ok")
+    assert ox_t_kv_find(ctx.fields.view_of(), "user") == .Some("root")
+
+    let .Some(end_ctx) = osc_ext_parse_context(b"end=abc123;exit=success;status=0") else {
+        assert false
+        return
+    }
+    assert end_ctx.id == "abc123"
+    assert ox_t_kv_find(end_ctx.fields.view_of(), "action") == .Some("end")
+    assert ox_t_kv_find(end_ctx.fields.view_of(), "exit") == .Some("success")
+
+    // Exact 64-byte id accepted, 65-byte rejected.
+    let id64: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64)
+    id64.push_str("start=")
+    ox_t_repeat_byte(mut id64, 'a', 64u64)
+    assert osc_ext_parse_context(id64.view_of()) is .Some(_)
+    id64.push_byte('a')
+    assert osc_ext_parse_context(id64.view_of()) is .None
+
+    assert osc_ext_parse_context(b"") is .None
+    assert osc_ext_parse_context(b"bogus=abc") is .None
+    assert osc_ext_parse_context(b"start=") is .None
+    assert osc_ext_parse_context(b"start=;type=shell") is .None
+    assert osc_ext_parse_context(b"start=a\x1fb") is .None
+    assert osc_ext_parse_context(b"start=a\x7fb") is .None
+
+    assert osc_ext_parse(3008u64, b"start=ok", .St) is .Some(.ContextSignal(_))
+}
+
+// ============================================================================
+// OSC 5522 — Kitty Multi-MIME Clipboard
+// ============================================================================
+
+test "OSC 5522 distinguishes absent vs empty payload, preserves raw bytes, and keeps term" {
+    let .Some(e1) = osc_ext_parse_kitty_clipboard(b"") else { assert false; return }
+    assert e1.kind == "" && e1.metadata.len() == 0u64 && e1.payload is .None
+
+    let .Some(e2) = osc_ext_parse_kitty_clipboard(b";") else { assert false; return }
+    assert e2.kind == "" && e2.metadata.len() == 0u64
+    let e2_empty: bool = if e2.payload is .Some(p) { p.len() == 0u64 } else { false }
+    assert e2_empty
+    assert !(e1 == e2)
+
+    let .Some(no_pay) = osc_ext_parse_kitty_clipboard(b"type=read:status=OK") else { assert false; return }
+    assert no_pay.kind == "read" && no_pay.payload is .None
+    assert ox_t_kv_find(no_pay.metadata.view_of(), "status") == .Some("OK")
+
+    let .Some(full) = osc_ext_parse_kitty_clipboard(b" type = wdata : type=ignored : mime=dGV4dC9wbGFpbg== ;R2hvc3R0eQ==") else {
+        assert false
+        return
+    }
+    assert full.kind == "wdata"
+    assert ox_t_kv_find(full.metadata.view_of(), "mime") == .Some("dGV4dC9wbGFpbg==")
+    let full_ok: bool = if full.payload is .Some(p) {
+        std.bytes.eq(p.view_of(), b"R2hvc3R0eQ==")
+    } else {
+        false
+    }
+    assert full_ok
+
+    // Raw non-UTF-8 bytes and subsequent semicolons are preserved verbatim.
+    let .Some(raw_cb) = osc_ext_parse_kitty_clipboard(b"type=read;\xff\x00;\xfe") else {
+        assert false
+        return
+    }
+    let raw_ok: bool = if raw_cb.payload is .Some(p) {
+        std.bytes.eq(p.view_of(), b"\xff\x00;\xfe")
+    } else {
+        false
+    }
+    assert raw_ok
+
+    let .Some(ev_bel) = osc_ext_parse(5522u64, b"type=write", .Bel) else { assert false; return }
+    let bel_ok: bool = if ev_bel is .KittyClipboard { clipboard, term } {
+        clipboard.kind == "write" && clipboard.payload is .None && term == OscTerminator.Bel
+    } else {
+        false
+    }
+    assert bel_ok
+
+    let .Some(ev_st) = osc_ext_parse(5522u64, b"type=write;", .St) else { assert false; return }
+    let st_ok: bool = if ev_st is .KittyClipboard { clipboard, term } {
+        clipboard.kind == "write" && (clipboard.payload is .Some(_)) && term == OscTerminator.St
+    } else {
+        false
+    }
+    assert st_ok
+    assert !(ev_bel == ev_st)
+}
+
+test "KittyClipboard and OscExtEvent support Eq and Show" {
+    let cb_none: KittyClipboard = KittyClipboard {
+        kind: "read",
+        metadata: Vec.new<KittyKv>(),
+        payload: .None,
+    }
+    let cb_empty: KittyClipboard = KittyClipboard {
+        kind: "read",
+        metadata: Vec.new<KittyKv>(),
+        payload: .Some(ox_t_bytes(b"")),
+    }
+    let cb_raw_a: KittyClipboard = KittyClipboard {
+        kind: "wdata",
+        metadata: Vec.new<KittyKv>(),
+        payload: .Some(ox_t_bytes(b"\xff\x01")),
+    }
+    let cb_raw_b: KittyClipboard = KittyClipboard {
+        kind: "wdata",
+        metadata: Vec.new<KittyKv>(),
+        payload: .Some(ox_t_bytes(b"\xff\x01")),
+    }
+    let cb_raw_c: KittyClipboard = KittyClipboard {
+        kind: "wdata",
+        metadata: Vec.new<KittyKv>(),
+        payload: .Some(ox_t_bytes(b"\xff\x02")),
+    }
+    assert cb_raw_a == cb_raw_b
+    assert !(cb_raw_a == cb_raw_c)
+    assert !(cb_none == cb_empty)
+    assert ox_t_show_clip(cb_none) == "KittyClipboard { kind: read, metadata: [], payload: None }"
+    assert ox_t_show_clip(cb_raw_a) == "KittyClipboard { kind: wdata, metadata: [], payload: Some(len=2) }"
+
+    let .Some(ev_a) = osc_ext_parse(5522u64, b"type=read;hi", .Bel) else { assert false; return }
+    let .Some(ev_b) = osc_ext_parse(5522u64, b"type=read;hi", .Bel) else { assert false; return }
+    let .Some(ev_c) = osc_ext_parse(5522u64, b"type=read;hi", .St) else { assert false; return }
+    let .Some(ev_n) = osc_ext_parse(99u64, b";hi", .Bel) else { assert false; return }
+    assert ev_a == ev_b
+    assert !(ev_a == ev_c)
+    assert !(ev_a == ev_n)
+    assert ox_t_show_event(ev_a).len() > 0u64
+    assert ox_t_show_event(ev_n).len() > 0u64
+}
+
+// ============================================================================
+// OSC 17 / 19 / 117 / 119 (Selection Colors) & OSC 50 (Font)
+// ============================================================================
+
+test "OSC 17/19/117/119 selection colors and OSC 50 font dispatch cleanly" {
+    let .Some(q17) = osc_ext_parse(17u64, b"?", .Bel) else { assert false; return }
+    match q17 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Query(.Background)
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+    let .Some(s17) = osc_ext_parse(17u64, b"#112233", .St) else { assert false; return }
+    match s17 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Set { slot: .Background, color: Rgb.new(0x11u8, 0x22u8, 0x33u8) }
+            assert term == OscTerminator.St
+        },
+        _ => { assert false },
+    }
+    assert osc_ext_parse(17u64, b"aliceblue", .St)
+        == .Some(.SelectionColor { op: .Set { slot: .Background, color: Rgb.new(0xF0u8, 0xF8u8, 0xFFu8) }, term: .St })
+    assert osc_ext_parse(17u64, b"notacolor", .St) is .None
+
+    let .Some(q19) = osc_ext_parse(19u64, b"?", .St) else { assert false; return }
+    match q19 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Query(.Foreground)
+            assert term == OscTerminator.St
+        },
+        _ => { assert false },
+    }
+    let .Some(s19) = osc_ext_parse(19u64, b"rgb:aa/bb/cc", .Bel) else { assert false; return }
+    match s19 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Set { slot: .Foreground, color: Rgb.new(0xAAu8, 0xBBu8, 0xCCu8) }
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+    assert osc_ext_parse(19u64, b"rgbi:1.0/0.5/0", .Bel)
+        == .Some(.SelectionColor { op: .Set { slot: .Foreground, color: Rgb.new(255u8, 127u8, 0u8) }, term: .Bel })
+    assert osc_ext_parse(19u64, b"", .St) is .None
+
+    let .Some(r117) = osc_ext_parse(117u64, b"", .Bel) else { assert false; return }
+    match r117 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Reset(.Background)
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+    let .Some(r119) = osc_ext_parse(119u64, b"", .St) else { assert false; return }
+    match r119 {
+        .SelectionColor { op, term } => {
+            assert op == SelectionColorOp.Reset(.Foreground)
+            assert term == OscTerminator.St
+        },
+        _ => { assert false },
+    }
+
+    let .Some(fq) = osc_ext_parse(50u64, b"?", .Bel) else { assert false; return }
+    match fq {
+        .Font { op, term } => {
+            assert op == FontOp.Query
+            assert term == OscTerminator.Bel
+        },
+        _ => { assert false },
+    }
+    let .Some(fs) = osc_ext_parse(50u64, b"JetBrains Mono", .St) else { assert false; return }
+    match fs {
+        .Font { op, term } => {
+            assert op == FontOp.Set("JetBrains Mono")
+            assert term == OscTerminator.St
+        },
+        _ => { assert false },
+    }
+    assert osc_ext_parse(50u64, b"", .St) is .None
+    assert osc_ext_parse(50u64, b"\xff", .St) is .None
+}
+
+// ============================================================================
+// OSC 133 Metadata
+// ============================================================================
+
+test "OSC 133 metadata parses prompt options, exit codes, and rejects malformed forms" {
+    let empty: Osc133Meta = Osc133Meta {
+        kind: "",
+        aid: "",
+        cl: "",
+        redraw: .None,
+        special_key: .None,
+        click_events: .None,
+        cmdline: "",
+        cmdline_url: "",
+        err: "",
+        exit_code: .None,
+    }
+    assert osc_ext_parse_133_meta(b"") == empty
+    assert osc_ext_parse_133_meta(b"A") == empty
+    assert osc_ext_parse_133_meta(b"AA;aid=1") == empty
+    assert osc_ext_parse_133_meta(b"L;aid=1") == empty
+    assert osc_ext_parse_133_meta(b"Z;aid=1") == empty
+
+    let m_a: Osc133Meta = osc_ext_parse_133_meta(b"A;aid=14;cl=line;k=i;redraw=0;special_key=1;click_events=1;aid=ignored")
+    assert m_a == Osc133Meta {
+        kind: "i",
+        aid: "14",
+        cl: "line",
+        redraw: .Some(.False),
+        special_key: .Some(true),
+        click_events: .Some(.Absolute),
+        cmdline: "",
+        cmdline_url: "",
+        err: "",
+        exit_code: .None,
+    }
+
+    let m_eq: Osc133Meta = osc_ext_parse_133_meta(b"A;aid=a=b;cl=m;k=r;redraw=1;special_key=0;click_events=2")
+    assert m_eq.aid == "a=b" && m_eq.cl == "m" && m_eq.kind == "r"
+    assert m_eq.redraw == .Some(.True) && m_eq.special_key == .Some(false)
+    assert m_eq.click_events == .Some(.Relative)
+
+    // redraw=last and first-occurrence-wins precedence for redraw and click_events.
+    let m_last: Osc133Meta = osc_ext_parse_133_meta(b"A;redraw=last;redraw=0;click_events=2;click_events=1")
+    assert m_last.redraw == .Some(.Last)
+    assert m_last.click_events == .Some(.Relative)
+
+    let m_inv: Osc133Meta = osc_ext_parse_133_meta(b"P;cl=invalid;k=ii;redraw=x;redraw=1;special_key=x;click_events=yes;click_events=1")
+    assert m_inv == empty
+    assert osc_ext_parse_133_meta(b"A;redraw=2").redraw is .None
+    assert osc_ext_parse_133_meta(b"A;redraw=10").redraw is .None
+    assert osc_ext_parse_133_meta(b"A;redraw=").redraw is .None
+    assert osc_ext_parse_133_meta(b"A;redraw=LAST").redraw is .None
+    assert osc_ext_parse_133_meta(b"A;click_events=0").click_events is .None
+    assert osc_ext_parse_133_meta(b"A;click_events=3").click_events is .None
+    assert osc_ext_parse_133_meta(b"A;click_events=12").click_events is .None
+
+    // cmdline and cmdline_url retain first raw occurrence (including empty first occurrence).
+    let m_cmd: Osc133Meta = osc_ext_parse_133_meta(b"C;cmdline=FOO=1 bar;cmdline=second;cmdline_url=echo%20hi;cmdline_url=later")
+    assert m_cmd.cmdline == "FOO=1 bar"
+    assert m_cmd.cmdline_url == "echo%20hi"
+
+    let m_url: Osc133Meta = osc_ext_parse_133_meta(b"C;cmdline_url=echo%20hi")
+    assert m_url.cmdline == "" && m_url.cmdline_url == "echo%20hi"
+
+    let m_empty_cmd: Osc133Meta = osc_ext_parse_133_meta(b"C;cmdline=;cmdline=later;cmdline_url=;cmdline_url=later")
+    assert m_empty_cmd.cmdline == "" && m_empty_cmd.cmdline_url == ""
+
+    let m_d0: Osc133Meta = osc_ext_parse_133_meta(b"D;0;err=some_error")
+    assert m_d0.exit_code == .Some(0i32) && m_d0.err == "some_error"
+
+    let m_dneg: Osc133Meta = osc_ext_parse_133_meta(b"D;-1;aid=xyz")
+    assert m_dneg.exit_code == .Some(-1i32) && m_dneg.aid == "xyz"
+
+    let m_dsep: Osc133Meta = osc_ext_parse_133_meta(b"D;1_0")
+    assert m_dsep.exit_code is .None
+
+    let m_dnocode: Osc133Meta = osc_ext_parse_133_meta(b"D;aid=only")
+    assert m_dnocode.exit_code is .None && m_dnocode.aid == "only"
+
+    let m_dempty: Osc133Meta = osc_ext_parse_133_meta(b"D;;err=boom")
+    assert m_dempty.exit_code is .None && m_dempty.err == "boom"
+}
+
+test "OSC 52 validates selection targets, strict RFC 4648 base64, and MAX_OSC_BYTES bounds" {
+    // Valid xterm selection targets (empty default, every single target, and 12-byte max).
+    let valid_targets: [str; 14] = [
+        "", "c", "p", "q", "s", "0", "1", "2", "3", "4", "5", "6", "7", "cpqs01234567",
+    ]
+    for target in valid_targets {
+        let raw = std.bytes.Bytes.with_capacity(target.len() + 5)
+        raw.push_str(target)
+        raw.push_bytes(b";aGk=")
+        let .Some(ev) = osc_ext_parse(52, raw.view_of(), .Bel) else { assert false; return }
+        assert ev == .Clipboard { selection: target.clone(), data: .Some(ox_t_bytes(b"aGk=")), term: .Bel }
+    }
+
+    // Query and explicit empty clear stay distinct.
+    assert osc_ext_parse(52, b"p;?", .St) == .Some(.Clipboard { selection: "p", data: .None, term: .St })
+    assert osc_ext_parse(52, b"c;", .Bel) == .Some(.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"")), term: .Bel })
+    assert osc_ext_parse(52, b";aQ==", .St) == .Some(.Clipboard { selection: "", data: .Some(ox_t_bytes(b"aQ==")), term: .St })
+
+    // Invalid selection targets (too long, out-of-set, uppercase, C0/DEL/C1, missing ';').
+    assert osc_ext_parse(52, b"cpqs01234567c;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"8;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"C;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"x;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"c\x00;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"c\x1b;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"c\x7f;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"c\xc2\x85;aGk=", .Bel) is .None
+    assert osc_ext_parse(52, b"c", .Bel) is .None
+    assert osc_ext_parse(52, b"", .Bel) is .None
+
+    // Strict RFC 4648 standard base64 rejections (trailing garbage, non-zero pad bits, unpadded,
+    // whitespace, URL-safe alphabet, non-ASCII, and embedded '=' across a 256-byte chunk boundary).
+    assert osc_ext_parse(52, b"c;=!!!", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGk=!!!", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGk=!!!!", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGk=GARBAGE", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGl=", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aR==", .Bel) is .None
+    assert osc_ext_parse(52, b"c;====", .Bel) is .None
+    assert osc_ext_parse(52, b"c;a===", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aGk", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aG k", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aG-_", .Bel) is .None
+    assert osc_ext_parse(52, b"c;aG\xff=", .Bel) is .None
+    assert osc_ext_parse(52, b"c;??", .Bel) is .None
+    let mid_pad = std.bytes.Bytes.with_capacity(262)
+    mid_pad.push_bytes(b"c;")
+    ox_t_repeat_byte(mut mid_pad, 'A', 252)
+    mid_pad.push_bytes(b"aGk=AAAA")
+    assert osc_ext_parse(52, mid_pad.view_of(), .Bel) is .None
+
+    // Direct osc_ext_parse enforces MAX_OSC_BYTES (16384) exactly with valid 4-byte-aligned base64.
+    let direct_exact = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    direct_exact.push_bytes(b"cpq;")
+    ox_t_repeat_byte(mut direct_exact, 'A', MAX_OSC_BYTES - 4)
+    assert direct_exact.len() == MAX_OSC_BYTES
+    let .Some(.Clipboard { selection: exact_sel, data: .Some(exact_data), term: .St }) =
+        osc_ext_parse(52, direct_exact.view_of(), .St) else { assert false; return }
+    assert exact_sel == "cpq"
+    assert exact_data.len() == MAX_OSC_BYTES - 4
+
+    let direct_over = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 1)
+    direct_over.push_bytes(b"cpqs;")
+    ox_t_repeat_byte(mut direct_over, 'A', MAX_OSC_BYTES - 4)
+    assert direct_over.len() == MAX_OSC_BYTES + 1
+    assert osc_ext_parse(52, direct_over.view_of(), .St) is .None
+    assert osc_ext_parse(50, direct_over.view_of(), .St) is .None
+
+    // Terminal.feed enforces MAX_OSC_BYTES across the full "52;Pc;Pd" payload without desyncing.
+    let term = Terminal.new(2, 16)
+    let wire_exact = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 4)
+    wire_exact.push_bytes(b"\x1b]52;;")
+    ox_t_repeat_byte(mut wire_exact, 'A', MAX_OSC_BYTES - 4)
+    wire_exact.push_byte(0x07)
+    term.feed(wire_exact.view_of())
+    let events: Vec<Event> = []
+    term.drain_events(mut events)
+    assert events.len() == 1
+    let .OscExt(.Clipboard { selection: wire_sel, data: .Some(wire_data), term: .Bel }) = events[0] else {
+        assert false
+        return
+    }
+    assert wire_sel == ""
+    assert wire_data.len() == MAX_OSC_BYTES - 4
+
+    let wire_over = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 8)
+    wire_over.push_bytes(b"\x1b]52;c;")
+    ox_t_repeat_byte(mut wire_over, 'A', MAX_OSC_BYTES - 4)
+    wire_over.push_bytes(b"\x07ok")
+    term.feed(wire_over.view_of())
+    events.clear()
+    term.drain_events(mut events)
+    assert events.len() == 0
+    assert term.row_text(0) == "ok"
+}
+
+test "OSC 22, 777, and 9 validate charsets, safe UTF-8, length caps, and progress edge cases" {
+    // OSC 22 pointer shape: empty resets to .None; ASCII [a-zA-Z0-9_-] up to 64 bytes.
+    assert osc_ext_parse(22, b"", .Bel) == .Some(.PointerShape(.None))
+    assert osc_ext_parse(22, b"pointer", .St) == .Some(.PointerShape(.Some("pointer")))
+    assert osc_ext_parse(22, b"ns-resize_2A", .Bel) == .Some(.PointerShape(.Some("ns-resize_2A")))
+    let shape_64 = std.bytes.Bytes.with_capacity(65)
+    ox_t_repeat_byte(mut shape_64, 'a', 64)
+    assert osc_ext_parse(22, shape_64.view_of(), .Bel) is .Some(.PointerShape(.Some(_)))
+    shape_64.push_byte('a')
+    assert osc_ext_parse(22, shape_64.view_of(), .Bel) is .None
+    assert osc_ext_parse(22, b"../etc", .Bel) is .None
+    assert osc_ext_parse(22, b"a/b", .Bel) is .None
+    assert osc_ext_parse(22, b"a\\b", .Bel) is .None
+    assert osc_ext_parse(22, b"a b", .Bel) is .None
+    assert osc_ext_parse(22, b"a.b", .Bel) is .None
+    assert osc_ext_parse(22, b"a+b", .Bel) is .None
+    assert osc_ext_parse(22, b"?__current__", .Bel) is .None
+    assert osc_ext_parse(22, b">pointer", .Bel) is .None
+    assert osc_ext_parse(22, b"<", .Bel) is .None
+    assert osc_ext_parse(22, b"=pointer", .Bel) is .None
+    assert osc_ext_parse(22, b"ptr\x00", .Bel) is .None
+    assert osc_ext_parse(22, b"ptr\x1b", .Bel) is .None
+    assert osc_ext_parse(22, b"ptr\x7f", .Bel) is .None
+    assert osc_ext_parse(22, b"ptr\xc2\x80", .Bel) is .None
+    assert osc_ext_parse(22, b"caf\xc3\xa9", .Bel) is .None
+
+    // OSC 777: exact lowercase "notify", rejects all-empty, enforces safe UTF-8 and 2048 B/field.
+    assert osc_ext_parse(777, b"notify;Hi;Body", .Bel) == .Some(.Notification { title: "Hi", body: "Body" })
+    assert osc_ext_parse(777, b"notify;Hi;", .St) == .Some(.Notification { title: "Hi", body: "" })
+    assert osc_ext_parse(777, b"notify;;Body", .St) == .Some(.Notification { title: "", body: "Body" })
+    assert osc_ext_parse(777, b"notify;Hi;a;b", .Bel) == .Some(.Notification { title: "Hi", body: "a;b" })
+    assert osc_ext_parse(777, b"notify;;", .Bel) is .None
+    assert osc_ext_parse(777, b"NOTIFY;Hi;Body", .Bel) is .None
+    assert osc_ext_parse(777, b"Notify;Hi;Body", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;OnlyTitle", .Bel) is .None
+    assert osc_ext_parse(777, b"other;Hi;Body", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi\x1b;Body", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\n", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\r", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\x07", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\x00", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\x7f", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi\xc2\x9f;Body", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;Body\xc2\x80", .Bel) is .None
+    assert osc_ext_parse(777, b"notify;Hi;\xff", .Bel) is .None
+    let notif_ok = std.bytes.Bytes.with_capacity(4110)
+    notif_ok.push_bytes(b"notify;")
+    ox_t_repeat_byte(mut notif_ok, 't', 2048)
+    notif_ok.push_byte(';')
+    ox_t_repeat_byte(mut notif_ok, 'b', 2048)
+    assert osc_ext_parse(777, notif_ok.view_of(), .Bel) is .Some(.Notification { .. })
+    notif_ok.push_byte('b')
+    assert osc_ext_parse(777, notif_ok.view_of(), .Bel) is .None
+    let title_over = std.bytes.Bytes.with_capacity(2060)
+    title_over.push_bytes(b"notify;")
+    ox_t_repeat_byte(mut title_over, 't', 2049)
+    title_over.push_bytes(b";ok")
+    assert osc_ext_parse(777, title_over.view_of(), .Bel) is .None
+
+    // OSC 9;4 progress: all 5 states, clamping, omitted/empty, Hidden/Indeterminate normalization,
+    // and strict rejection of malformed percentages.
+    assert parse_osc9(b"4;0") == .Some(.Progress { state: .Hidden, progress: .None })
+    assert parse_osc9(b"4;0;") == .Some(.Progress { state: .Hidden, progress: .None })
+    assert parse_osc9(b"4;0;0") == .Some(.Progress { state: .Hidden, progress: .None })
+    assert parse_osc9(b"4;0;75") == .Some(.Progress { state: .Hidden, progress: .None })
+    assert parse_osc9(b"4;1") == .Some(.Progress { state: .Normal, progress: .None })
+    assert parse_osc9(b"4;1;") == .Some(.Progress { state: .Normal, progress: .None })
+    assert parse_osc9(b"4;1;0") == .Some(.Progress { state: .Normal, progress: .Some(0) })
+    assert parse_osc9(b"4;1;100") == .Some(.Progress { state: .Normal, progress: .Some(100) })
+    assert parse_osc9(b"4;1;150") == .Some(.Progress { state: .Normal, progress: .Some(100) })
+    assert parse_osc9(b"4;2;42") == .Some(.Progress { state: .Error, progress: .Some(42) })
+    assert parse_osc9(b"4;3") == .Some(.Progress { state: .Indeterminate, progress: .None })
+    assert parse_osc9(b"4;3;0") == .Some(.Progress { state: .Indeterminate, progress: .None })
+    assert parse_osc9(b"4;4;80") == .Some(.Progress { state: .Paused, progress: .Some(80) })
+    assert parse_osc9(b"4;1;abc") is .None
+    assert parse_osc9(b"4;1;-5") is .None
+    assert parse_osc9(b"4;1;50;extra") is .None
+    assert parse_osc9(b"4;1;50%") is .None
+    assert parse_osc9(b"4;1;50;") is .None
+    assert parse_osc9(b"4;1;;") is .None
+    assert parse_osc9(b"4;0;abc") is .None
+    assert parse_osc9(b"4;3;abc") is .None
+    assert parse_osc9(b"4;5;10") is .None
+    assert parse_osc9(b"4;10;10") is .None
+    assert parse_osc9(b"4;") is .None
+
+    // OSC 9 notifications vs ConEmu numeric subcommands, safe UTF-8, and 2048 B cap.
+    assert parse_osc9(b"") is .None
+    assert parse_osc9(b"4") is .None
+    assert parse_osc9(b"5") is .None
+    assert parse_osc9(b"9") is .None
+    assert parse_osc9(b"9;/tmp") is .None
+    assert parse_osc9(b"1;200") is .None
+    assert parse_osc9(b"2;msg") is .None
+    assert parse_osc9(b"6;macro") is .None
+    assert parse_osc9(b"04;1;50") is .None
+    assert parse_osc9(b"12;end") is .None
+    assert parse_osc9(b"hello") == .Some(.Notification { title: "", body: "hello" })
+    assert parse_osc9(b" 42") == .Some(.Notification { title: "", body: " 42" })
+    assert parse_osc9(b"42 tests passed") == .Some(.Notification { title: "", body: "42 tests passed" })
+    assert parse_osc9(b"hi\x1b") is .None
+    assert parse_osc9(b"hi\x7f") is .None
+    assert parse_osc9(b"hi\xc2\x85") is .None
+    assert parse_osc9(b"hi\xff") is .None
+    let osc9_body = std.bytes.Bytes.with_capacity(2049)
+    ox_t_repeat_byte(mut osc9_body, 'm', 2048)
+    assert parse_osc9(osc9_body.view_of()) is .Some(.Notification { .. })
+    osc9_body.push_byte('m')
+    assert parse_osc9(osc9_body.view_of()) is .None
+}
+
+test "OSC 52/22/777/9 handle BEL, ST, split ESC-backslash, CAN/SUB, C1 via feed, and Eq/Show" {
+    let term = Terminal.new(2, 16)
+    // Split across chunks, including right between ESC and '\'.
+    term.feed_str("\x1b]52;c;")
+    term.feed_str("aGk=\x1b")
+    term.feed_str("\\\x1b]22;\x07")
+    // CAN (0x18) and SUB (0x1A) abort in-flight OSC without emitting or corrupting following text.
+    term.feed_str("\x1b]52;c;aGk=\x18\x1b]777;notify;A;B\x1a")
+    // UTF-8 C1 controls arriving through Terminal.feed are rejected.
+    term.feed(b"\x1b]9;bad\xc2\x9bmsg\x07\x1b]777;notify;ok;bad\xc2\x80\x07\x1b]52;c\xc2\x85;aGk=\x07")
+    // Unknown numeric OSC stays ignored (does not allocate/queue).
+    term.feed_str("\x1b]7577;tok=abc\x1b\\\x1b]9;4;3;0\x1b\\ok")
+    let events: Vec<Event> = []
+    term.drain_events(mut events)
+    assert events.len() == 3
+    assert events[0] == .OscExt(.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aGk=")), term: .St })
+    assert events[1] == .OscExt(.PointerShape(.None))
+    assert events[2] == .OscExt(.Progress { state: .Indeterminate, progress: .None })
+    assert term.row_text(0) == "ok"
+
+    // Queue saturation (MAX_QUEUED_OTHER = 768) drops pure-event OSC 9/22/52/777 cleanly.
+    let bells = std.bytes.Bytes.with_capacity(MAX_QUEUED_OTHER)
+    ox_t_repeat_byte(mut bells, 0x07, MAX_QUEUED_OTHER)
+    term.feed(bells.view_of())
+    term.feed_str("\x1b]52;c;aGk=\x07\x1b]22;text\x07\x1b]777;notify;A;B\x07\x1b]9;hi\x07\x1b]9;4;1;50\x07\x1b]9;9;/after\x07")
+    assert term.cwd() == "/after"
+    events.clear()
+    term.drain_events(mut events)
+    assert events.len() == MAX_QUEUED_OTHER
+
+    // Eq and redacted Show.
+    let clip_query = OscExtEvent.Clipboard { selection: "c", data: .None, term: .St }
+    let clip_empty = OscExtEvent.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"")), term: .St }
+    let clip_hi = OscExtEvent.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aGk=")), term: .Bel }
+    let clip_hi_same = OscExtEvent.Clipboard { selection: "c", data: .Some(ox_t_bytes(b"aGk=")), term: .Bel }
+    let clip_other = OscExtEvent.Clipboard { selection: "p", data: .Some(ox_t_bytes(b"aGk=")), term: .Bel }
+    assert clip_hi == clip_hi_same
+    assert !(clip_hi == clip_other)
+    assert !(clip_query == clip_empty)
+    assert ox_t_show_event(clip_query) == "Clipboard { selection: c, data: None, term: OscTerminator.St }"
+    assert ox_t_show_event(clip_hi) == "Clipboard { selection: c, data: Some(len=4), term: OscTerminator.Bel }"
+    assert !ox_t_show_event(clip_hi).contains("aGk=")
+
+    let prog_a = OscExtEvent.Progress { state: .Paused, progress: .Some(25) }
+    let prog_b = OscExtEvent.Progress { state: .Paused, progress: .None }
+    assert !(prog_a == prog_b)
+    assert ox_t_show_event(prog_a) == "Progress { state: ProgressState.Paused, progress: Option.Some { value: 25 } }"
+
+    let notif = OscExtEvent.Notification { title: "CI", body: "ok" }
+    assert !(notif == .Notification { title: "CI", body: "fail" })
+    assert ox_t_show_event(notif) == "Notification { title: CI, body: ok }"
+
+    let ptr_set = OscExtEvent.PointerShape(.Some("pointer"))
+    let ptr_reset = OscExtEvent.PointerShape(.None)
+    assert !(ptr_set == ptr_reset)
+    assert ox_t_show_event(ptr_set) == "PointerShape(Option.Some { value: pointer })"
+    assert ox_t_show_event(ptr_reset) == "PointerShape(Option.None)"
+}
+
+test "RIS emits progress and pointer shape resets in wire order only when active" {
+    let term = Terminal.new(2, 16)
+    let events: Vec<Event> = []
+
+    // Idle RIS emits no spurious reset events.
+    term.feed_str("\x1bc")
+    term.drain_events(mut events)
+    assert events.len() == 0
+
+    // Active overrides emit resets on RIS; a second RIS is a no-op.
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07")
+    term.drain_events(mut events)
+    assert events.len() == 2
+    events.clear()
+    term.feed_str("\x1bc\x1bc")
+    term.drain_events(mut events)
+    assert events.len() == 2
+    assert events[0] == .OscExt(.Progress { state: .Hidden, progress: .None })
+    assert events[1] == .OscExt(.PointerShape(.None))
+
+    // Already-cleared overrides do not emit duplicate resets on RIS.
+    events.clear()
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]9;4;0\x07\x1b]22;pointer\x07\x1b]22;\x07\x1bc")
+    term.drain_events(mut events)
+    assert events.len() == 4
+
+    // Updates following RIS in the same feed stay ordered after the resets.
+    events.clear()
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07\x1bc\x1b]9;4;2\x07\x1b]22;ns-resize\x07")
+    term.drain_events(mut events)
+    assert events.len() == 6
+    assert events[0] == .OscExt(.Progress { state: .Normal, progress: .Some(50) })
+    assert events[1] == .OscExt(.PointerShape(.Some("pointer")))
+    assert events[2] == .OscExt(.Progress { state: .Hidden, progress: .None })
+    assert events[3] == .OscExt(.PointerShape(.None))
+    assert events[4] == .OscExt(.Progress { state: .Error, progress: .None })
+    assert events[5] == .OscExt(.PointerShape(.Some("ns-resize")))
+}
+
+priv fn saturate_other_queue(mut term: Terminal, count: u64) {
+    for _ in 0..count {
+        term.feed_str("\x07")
+    }
+    assert term.sink.other_count == count
+}
+
+test "OSC 9;4, OSC 22, and RIS retain override flags across MAX_QUEUED_OTHER saturation" {
+    let term = Terminal.new(2, 16)
+    let events: Vec<Event> = []
+
+    // Accepted direct push_event calls own both override flags.
+    term.sink.push_event(.OscExt(.Progress { state: .Normal, progress: .Some(25) }))
+    term.sink.push_event(.OscExt(.PointerShape(.Some("pointer"))))
+    assert term.sink.has_progress && term.sink.has_pointer_shape
+    term.sink.push_event(.OscExt(.Progress { state: .Hidden, progress: .None }))
+    term.sink.push_event(.OscExt(.PointerShape(.None)))
+    assert !term.sink.has_progress && !term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == 4
+
+    // Dropped updates on a full queue must not arm either override flag.
+    saturate_other_queue(mut term, MAX_QUEUED_OTHER)
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07")
+    term.sink.push_event(.OscExt(.Progress { state: .Normal, progress: .Some(50) }))
+    term.sink.push_event(.OscExt(.PointerShape(.Some("pointer"))))
+    assert !term.sink.has_progress && !term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == MAX_QUEUED_OTHER
+    term.feed_str("\x1bc")
+    term.drain_events(mut events)
+    assert events.is_empty()
+
+    // Dropped clears and a suppressed RIS on a full queue retain both flags until drain + retry.
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07")
+    assert term.sink.has_progress && term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    saturate_other_queue(mut term, MAX_QUEUED_OTHER)
+    term.feed_str("\x1b]9;4;0\x07\x1b]22;\x07\x1bc")
+    term.sink.push_event(.OscExt(.Progress { state: .Hidden, progress: .None }))
+    term.sink.push_event(.OscExt(.PointerShape(.None)))
+    assert term.sink.has_progress && term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == MAX_QUEUED_OTHER
+    term.feed_str("\x1bc")
+    assert !term.sink.has_progress && !term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == 2
+    assert events[0] == .OscExt(.Progress { state: .Hidden, progress: .None })
+    assert events[1] == .OscExt(.PointerShape(.None))
+
+    // With one slot free, RIS queues only the progress reset and keeps pointer shape for retry.
+    term.feed_str("\x1b]9;4;1;50\x07\x1b]22;pointer\x07")
+    term.drain_events(mut events)
+    saturate_other_queue(mut term, MAX_QUEUED_OTHER - 1)
+    term.feed_str("\x1bc")
+    assert !term.sink.has_progress && term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == MAX_QUEUED_OTHER
+    assert events[MAX_QUEUED_OTHER - 1] == .OscExt(.Progress { state: .Hidden, progress: .None })
+    term.feed_str("\x1bc")
+    assert !term.sink.has_progress && !term.sink.has_pointer_shape
+    term.drain_events(mut events)
+    assert events.len() == 1
+    assert events[0] == .OscExt(.PointerShape(.None))
+    term.feed_str("\x1bc")
+    term.drain_events(mut events)
+    assert events.is_empty()
+}
+
+test "OSC 99, 7501, and 5522 skip long colon-only runs and bare segments without crossing ':'" {
+    // OSC 99: colon-only metadata and bare segments around a trailing key=value pair.
+    let notif_empty = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    ox_t_repeat_byte(mut notif_empty, ':', MAX_OSC_BYTES - 1)
+    notif_empty.push_byte(';')
+    let .Some(ne) = osc_ext_parse_kitty_notif(notif_empty.view_of()) else { assert false; return }
+    assert ne.id == "" && ne.extras.is_empty() && ne.payload == ""
+
+    let notif_tail = "bare:i=ok:noop;hi"
+    let notif_in = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    ox_t_repeat_byte(mut notif_in, ':', MAX_OSC_BYTES - notif_tail.len())
+    notif_in.push_str(notif_tail)
+    let .Some(nt) = osc_ext_parse_kitty_notif(notif_in.view_of()) else { assert false; return }
+    assert nt.id == "ok" && nt.extras.is_empty() && nt.payload == "hi"
+
+    // OSC 7501: colon-only body yields .None (missing state); trailing state=working still parses.
+    let ps_empty = std.bytes.Bytes.with_capacity(OX_PS_MAX_BODY_BYTES)
+    ox_t_repeat_byte(mut ps_empty, ':', OX_PS_MAX_BODY_BYTES)
+    assert osc_ext_parse_program_status(ps_empty.view_of()) is .None
+
+    let ps_tail = "bare:state=working:noop"
+    let ps_in = std.bytes.Bytes.with_capacity(OX_PS_MAX_BODY_BYTES)
+    ox_t_repeat_byte(mut ps_in, ':', OX_PS_MAX_BODY_BYTES - ps_tail.len())
+    ps_in.push_str(ps_tail)
+    assert osc_ext_parse_program_status(ps_in.view_of())
+        == .Some(.Report { state: .Working, fields: [] })
+
+    // OSC 5522: colon-only metadata and bare segments around a trailing type=read pair.
+    let cb_empty = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    ox_t_repeat_byte(mut cb_empty, ':', MAX_OSC_BYTES)
+    let .Some(ce) = osc_ext_parse_kitty_clipboard(cb_empty.view_of()) else { assert false; return }
+    assert ce.kind == "" && ce.metadata.is_empty() && ce.payload is .None
+
+    let cb_tail = "bare:type=read:noop"
+    let cb_in = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES)
+    ox_t_repeat_byte(mut cb_in, ':', MAX_OSC_BYTES - cb_tail.len())
+    cb_in.push_str(cb_tail)
+    let .Some(ct) = osc_ext_parse_kitty_clipboard(cb_in.view_of()) else { assert false; return }
+    assert ct.kind == "read" && ct.metadata.is_empty() && ct.payload is .None
+}

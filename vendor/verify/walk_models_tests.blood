@@ -1,0 +1,380 @@
+namespace verify.tests
+
+// The toy models and the one trial walk. Every model is a handful of plain fns; `walk_u64`
+// drives any model of `u64` state and `u64` actions through its callbacks, records the frames
+// of its steps, and hands each step to `judge_step`. A two-draw action packs both picks
+// into one `u64`, so there is one walk and not one per action shape.
+
+/// Test-only output expectation used by the toy trial walks in `walk_models_tests.blood`.
+pub enum Expect<O> {
+    Exact { want: O },
+    OneOf { wants: Vec<O> },
+    AtLeast { label: str, floor: O },
+    Any,
+}
+
+/// Whether one toy step's SUT output satisfies `e`.
+pub fn expect_holds<O: std.Ord>(e: Expect<O>, out: O) -> bool {
+    match (e) {
+        Expect.Any => true,
+        Expect.Exact { want } => std.Ord.cmp(want, out) is std.Ordering.Equal,
+        Expect.OneOf { wants } => {
+            for i in 0..wants.len() {
+                if std.Ord.cmp(wants[i], out) is std.Ordering.Equal { return true }
+            }
+            false
+        },
+        Expect.AtLeast { floor, .. } => !(std.Ord.cmp(out, floor) is std.Ordering.Less),
+    }
+}
+
+/// The failure kind a rejected toy expectation maps to, or `.None` for `Expect.Any`.
+pub fn expect_kind<O>(e: Expect<O>) -> Option<verify.FailureKind> {
+    match e {
+        Expect.Any => Option.None,
+        Expect.Exact { .. } => Option.Some(verify.FailureKind.Custom("expect.exact")),
+        Expect.OneOf { .. } => Option.Some(verify.FailureKind.Custom("expect.one_of")),
+        Expect.AtLeast { label, .. } => Option.Some(verify.FailureKind.Custom("satisfies.${label}")),
+    }
+}
+
+/// One plain line naming what the toy expectation rejected for `op`.
+pub fn expect_detail<O>(e: Expect<O>, op: str) -> str {
+    match (e) {
+        Expect.Any => "${op} failed a step that asks nothing of it",
+        Expect.Exact { .. } => "${op} returned something other than the one right answer",
+        Expect.OneOf { .. } => "${op} returned something outside the allowed answers",
+        Expect.AtLeast { label, .. } => "${op} broke ${label}",
+    }
+}
+
+/// Test-only failure hit recorded by `judge_step`.
+pub struct WalkHit {
+    pub at: u64,
+    pub id: verify.FailureId,
+    pub detail: str,
+}
+
+/// Test-only step audit verdict for the toy trial walks.
+pub enum StepVerdict {
+    Clean,
+    Masked,
+    Failed { hit: WalkHit },
+}
+
+priv fn walk_masked(mask: Option<verify.FailureKind>, kind: verify.FailureKind) -> bool {
+    match (mask) {
+        .Some(value) => value == kind,
+        .None => false,
+    }
+}
+
+/// Test-only step audit for `walk_u64`: checks divergence, expectation, and state invariants while
+/// respecting an optional masked failure kind.
+pub fn judge_step<O: std.Ord>(suite: str, op: str, at: u64, e: Expect<O>, answer: O, diverge: bool, broken: Vec<verify.FailureId>, mask: Option<verify.FailureKind>) -> StepVerdict {
+    let saw_masked: bool = false
+    if diverge {
+        if walk_masked(mask, verify.FailureKind.DiffDiverge) {
+            saw_masked = true
+        } else {
+            return StepVerdict.Failed { hit: WalkHit { at, id: verify.FailureId.in_suite(suite, op, verify.FailureKind.DiffDiverge), detail: "fast and slow disagree on ${op}" } }
+        }
+    }
+    if !expect_holds(e, answer) {
+        if expect_kind(e) is .Some(kind) {
+            if walk_masked(mask, kind) {
+                saw_masked = true
+            } else {
+                return StepVerdict.Failed { hit: WalkHit { at, id: verify.FailureId.in_suite(suite, op, move kind), detail: expect_detail(e, op) } }
+            }
+        }
+    }
+    for i: u64 in 0..broken.len() {
+        let id: verify.FailureId = verify.FailureId.in_suite(suite, broken[i].op, broken[i].kind.clone())
+        if walk_masked(mask, id.kind) {
+            saw_masked = true
+        } else {
+            let kind_text: str = id.kind.text()
+            return StepVerdict.Failed { hit: WalkHit { at, detail: "${id.op} ${kind_text} after ${op}", id } }
+        }
+    }
+    if saw_masked { StepVerdict.Masked } else { StepVerdict.Clean }
+}
+
+/// What one toy step decides: the state after it, what the answer must satisfy, and a known bug the
+/// step masks.
+pub struct Turn {
+    pub next: u64,
+    pub expect: Expect<u64>,
+    pub mask: Option<verify.FailureKind>,
+}
+/// The counter model starts empty and saturates at 100.
+pub fn counter_draw(s: u64, mut t: std.Tape) -> Option<u64> {
+    Option<u64>.Some { value: 30 + t.pick(41) }
+}
+
+pub fn counter_tag(a: u64) -> str { "add" }
+
+pub fn counter_step(s: u64, a: u64) -> Turn {
+    let next: u64 = if s + a > 100 { 100 } else { s + a }
+    Turn { next, expect: Expect<u64>.Exact { want: next }, mask: Option<verify.FailureKind>.None }
+}
+
+/// The real counter wraps past 100 instead of saturating: the planted bug.
+pub fn counter_sut(s: u64, a: u64) -> (u64, bool) { ((s + a) % 101, false) }
+
+/// The counter with its bug removed, for the clean campaign.
+pub fn counter_ok(s: u64, a: u64) -> (u64, bool) { (if s + a > 100 { 100 } else { s + a }, false) }
+
+/// No state-level invariant failure.
+pub fn no_check(s: u64) -> Vec<verify.FailureId> { [] }
+
+/// Every writer step draws one harvest ask of 0..5.
+pub fn writer_draw(s: u64, mut t: std.Tape) -> Option<u64> {
+    Option<u64>.Some { value: t.pick(6) }
+}
+
+pub fn writer_tag(v: u64) -> str { if v == 0 { "lock" } else { "harvest" } }
+
+/// A refused ask leaves the head where it was; an accepted one moves it down to its floor of 3.
+pub fn writer_step(s: u64, v: u64) -> Turn {
+    if v == 0 {
+        Turn { next: s, expect: Expect<u64>.Exact { want: s }, mask: Option<verify.FailureKind>.None }
+    } else {
+        let next: u64 = if s <= v || s - v < 3 { 3 } else { s - v }
+        Turn { next, expect: Expect<u64>.AtLeast { label: "head-floor", floor: 3 }, mask: Option<verify.FailureKind>.None }
+    }
+}
+
+/// Two planted bugs: a refused ask reports head + 1, and a full harvest of 5 reports 0.
+pub fn writer_sut(s: u64, v: u64) -> (u64, bool) {
+    let ans: u64 = if v == 0 {
+        s + 1
+    } else if v == 5 && s >= 3 {
+        0
+    } else if s <= v || s - v < 3 {
+        3
+    } else {
+        s - v
+    }
+    (ans, false)
+}
+
+/// One diff step draws two picks, kept as one action: the low 32 bits are the first, the high 32
+/// the second, so the one walk drives both models.
+pub fn diff_draw(s: u64, mut t: std.Tape) -> Option<u64> {
+    let x: u64 = t.pick(41)
+    let y: u64 = t.pick(41)
+    Option<u64>.Some { value: (x & 0xffff_ffffu64) | (y << 32) }
+}
+
+pub fn diff_tag(p: u64) -> str { "pick" }
+
+pub fn diff_step(s: u64, p: u64) -> Turn {
+    Turn { next: s, expect: Expect<u64>.Any, mask: Option<verify.FailureKind>.None }
+}
+
+/// Fast folds each pick into a nibble before summing; slow adds them raw.
+pub fn diff_oracle(s: u64, p: u64) -> (u64, bool) {
+    let x: u64 = p & 0xffff_ffffu64
+    let y: u64 = p >> 32
+    let fast: u64 = (x % 16) + (y % 16)
+    let slow: u64 = x + y
+    (slow, !(std.Ord.cmp(fast, slow) is std.Ordering.Equal))
+}
+
+/// Every cap step adds one draw of 7..14.
+pub fn cap_draw(s: u64, mut t: std.Tape) -> Option<u64> {
+    Option<u64>.Some { value: 7 + t.pick(8) }
+}
+
+pub fn cap_tag(a: u64) -> str { "add" }
+
+/// The model believes the counter is unbounded while expecting answers capped at 20.
+pub fn cap_step(s: u64, a: u64) -> Turn {
+    let answer: u64 = if s + a > 20 { 20 } else { s + a }
+    Turn { next: s + a, expect: Expect<u64>.Exact { want: answer }, mask: Option<verify.FailureKind>.None }
+}
+
+pub fn cap_sut(s: u64, a: u64) -> (u64, bool) { (if s + a > 20 { 20 } else { s + a }, false) }
+
+/// The counter again, with its wrap declared as a bug already known: every step masks `expect.exact`,
+/// so a campaign meets the bug and counts it instead of reporting a pass.
+pub fn masked_step(s: u64, a: u64) -> Turn {
+    let next: u64 = if s + a > 100 { 100 } else { s + a }
+    Turn { next, expect: Expect<u64>.Exact { want: next }, mask: Option.Some { value: verify.FailureKind.Custom("expect.exact") } }
+}
+
+/// State audit: a model state over the real cap is a bug the model owns.
+pub fn cap_check(s: u64) -> Vec<verify.FailureId> {
+    if s > 20 { [verify.FailureId.invariant("state", verify.FailureKind.Custom("over-cap"))] } else { [] }
+}
+
+/// Core walk over a raw `std.Tape` so both `Judge.run` and direct test replays share one loop.
+pub fn walk_u64_tape(
+    suite: str,
+    mut t: std.Tape,
+    planned: u64,
+    mut masked: u64,
+    mut frames: Vec<verify.StepFrame>,
+    move initial: u64,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
+) -> verify.Check {
+    let state: u64 = initial
+    loop (i: u64 = 0) {
+        if i >= planned {
+            break verify.Check.Pass
+        }
+        let start: u64 = t.at
+        if draw(state, mut t) is Option.Some { value } {
+            t.mark(0, start)
+            let action_tag: str = tag(value)
+            let tr: Turn = step(state, value)
+            let (answer, diverge) = oracle(state, value)
+            let broken: Vec<verify.FailureId> = check(tr.next)
+            let verdict: StepVerdict = judge_step(suite, action_tag, i, tr.expect, answer, diverge, broken, tr.mask)
+            frames.push(verify.StepFrame { start, end: t.at, action_tag })
+            let next_state: u64 = tr.next
+            match (verdict) {
+                StepVerdict.Failed { hit } => {
+                    break verify.Check.Fail { op: hit.id.op, kind: hit.id.kind, detail: hit.detail }
+                },
+                StepVerdict.Masked => {
+                    masked = masked + 1
+                    state = next_state
+                    continue(i + 1)
+                },
+                StepVerdict.Clean => {
+                    state = next_state
+                    continue(i + 1)
+                },
+            }
+        } else {
+            break verify.Check.Pass
+        }
+    }
+}
+
+/// The one trial walk over `u64` state and `u64` actions: draws from the trial's tape, records
+/// each step's frame, and hands the step to `judge_step`. A step that draws twice packs both
+/// picks into one action, so every model here shares this walk.
+pub fn walk_u64(
+    suite: str,
+    mut tr: verify.Trial,
+    move initial: u64,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
+) -> verify.Check {
+    let t: std.Tape = tr.take_tape()
+    let masked: u64 = 0u64
+    let frames: Vec<verify.StepFrame> = []
+    let chk: verify.Check = walk_u64_tape(suite, mut t, tr.planned(), mut masked, mut frames, move initial, draw, tag, step, oracle, check)
+    tr.put_tape(move t)
+    tr.add_masked(masked)
+    for f in frames { tr.record_span(f.start, f.end, f.action_tag) }
+    chk
+}
+
+pub fn replay_u64(
+    suite: str,
+    draws: Vec<u64>,
+    max_steps: u64,
+    move initial: u64,
+    draw: (u64, mut std.Tape) -> Option<u64>,
+    tag: u64 -> str,
+    step: (u64, u64) -> Turn,
+    oracle: (u64, u64) -> (u64, bool),
+    check: u64 -> Vec<verify.FailureId>,
+) -> verify.Check {
+    let t: std.Tape = std.Tape.replaying(draws)
+    let planned: u64 = t.uint_span(0u64, max_steps)
+    let masked: u64 = 0u64
+    let frames: Vec<verify.StepFrame> = []
+    walk_u64_tape(suite, mut t, planned, mut masked, mut frames, move initial, draw, tag, step, oracle, check)
+}
+
+pub fn counter_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("counter", mut tr, 0, counter_draw, counter_tag, counter_step, counter_sut, no_check)
+}
+
+pub fn counter_ok_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("counter", mut tr, 0, counter_draw, counter_tag, counter_step, counter_ok, no_check)
+}
+
+pub fn diff_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("diff", mut tr, 0, diff_draw, diff_tag, diff_step, diff_oracle, no_check)
+}
+
+pub fn masked_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("counter", mut tr, 0, counter_draw, counter_tag, masked_step, counter_sut, no_check)
+}
+
+pub fn cap_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("cap", mut tr, 0, cap_draw, cap_tag, cap_step, cap_sut, cap_check)
+}
+
+pub fn writer_judge(mut tr: verify.Trial) -> verify.Check {
+    walk_u64("writer", mut tr, 5, writer_draw, writer_tag, writer_step, writer_sut, no_check)
+}
+
+/// A trial that dies in its first step and keeps only the two draws it read, while framing two
+/// steps: its record is shorter than the tape it was given, so a pass must take the record it
+/// just got as the tape and never index an older candidate's frame past it.
+pub fn short_judge(mut tr: verify.Trial) -> verify.Check {
+    if tr.planned() == 0u64 { return verify.Check.Pass }
+    let t: std.Tape = tr.take_tape()
+    let _v: u64 = t.pick(4)
+    let at: u64 = t.at
+    t.draws.truncate(at)
+    tr.put_tape(move t)
+    tr.record_span(1u64, at, "short")
+    tr.record_span(at, at + 1u64, "short")
+    verify.Check.fail("go", verify.FailureKind.Custom("kind"), "short")
+}
+
+/// A failed trial with the exact draws and frames a lying judge writes onto `t`.
+pub fn edge_failed(mut tr: verify.Trial, move t: std.Tape, move draws: Vec<u64>, move frames: Vec<verify.StepFrame>) -> verify.Check {
+    let tape: std.Tape = t
+    tape.draws = draws
+    tr.put_tape(move tape)
+    for f in frames { tr.record_span(f.start, f.end, f.action_tag) }
+    verify.Check.fail("go", verify.FailureKind.Custom("kind"), "edge")
+}
+
+/// The last probe of a halving search, made to lose its slot: on `[1, 1, ·]` it rewrites the tape
+/// to `[1, 1, 5]`, then fails on `[·, 0, 5]` and keeps only the first slot.
+pub fn halve_edge_judge(mut tr: verify.Trial) -> verify.Check {
+    let t: std.Tape = tr.take_tape()
+    let d0: u64 = t.draws[0]
+    let v1: u64 = if t.draws.len() > 1u64 { t.draws[1] } else { 9u64 }
+    let v2: u64 = if t.draws.len() > 2u64 { t.draws[2] } else { 9u64 }
+    if tr.planned() > 0u64 && d0 == 1u64 && v1 == 1u64 { return edge_failed(mut tr, move t, [1, 1, 5], []) }
+    if tr.planned() > 0u64 && v1 == 0u64 && v2 == 5u64 { return edge_failed(mut tr, move t, [d0], []) }
+    tr.put_tape(move t)
+    verify.Check.Pass
+}
+
+/// A judge that always fails while the planned count is positive, keeps one slot, and frames a
+/// pair whose second step ends before it starts.
+pub fn backward_frames_judge(mut tr: verify.Trial) -> verify.Check {
+    if tr.planned() == 0u64 { return verify.Check.Pass }
+    let t: std.Tape = tr.take_tape()
+    let d0: u64 = t.draws[0]
+    let frames: Vec<verify.StepFrame> = [verify.StepFrame { start: 1u64, end: 2u64, action_tag: "edge" }, verify.StepFrame { start: 2u64, end: 1u64, action_tag: "edge" }]
+    edge_failed(mut tr, move t, [d0], frames)
+}
+
+/// Whether a trial's check matches the operation and kind of `id`.
+pub fn failed_with(chk: verify.Check, id: verify.FailureId) -> bool {
+    match chk {
+        verify.Check.Fail { op, kind, .. } => op == id.op && kind == id.kind,
+        _ => false,
+    }
+}

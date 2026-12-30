@@ -1,0 +1,2483 @@
+/// Direct unit tests for the pure-Blood Kitty graphics protocol engine
+/// (`pkg/vt/kitty/graphics.blood`).
+namespace vt
+
+priv fn kg_test_grid() -> GridSize {
+    GridSize.new(24u64, 80u64)
+}
+
+priv fn kg_test_px() -> Option<PixelSize> {
+    // 80x24 grid at 800x480 => 10x20 pixels per cell.
+    .Some(PixelSize.new(800u32, 480u32))
+}
+
+priv fn kg_test_exec(mut st: KittyGraphicsStore, payload: [u8]) -> KittyExecResult {
+    st.execute(payload, 0u32, 0u32, 0u64, RowId.new(1u64), false, kg_test_grid(), kg_test_px())
+}
+
+priv fn kg_test_exec_at(
+    mut st: KittyGraphicsStore,
+    payload: [u8],
+    cursor_row: u32,
+    cursor_col: u32,
+    abs_row: u64,
+    alt_screen: bool,
+) -> KittyExecResult {
+    st.execute(payload, cursor_row, cursor_col, abs_row, RowId.new(abs_row + 1u64), alt_screen, kg_test_grid(), kg_test_px())
+}
+
+priv fn kg_test_reply(res: KittyExecResult) -> str {
+    match res.reply {
+        .Some(b) => b.to_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn kg_test_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s[0u64..s.len()]
+    let pb: [u8] = prefix[0u64..prefix.len()]
+    if sb.len() < pb.len() { return false }
+    std.bytes.eq(sb[0u64..pb.len()], pb)
+}
+
+priv fn kg_test_cmd_with_b64(ctrl: str, raw: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ctrl.len() + 1u64 + raw.len() * 2u64)
+    out.push_str(ctrl)
+    out.push_byte(';')
+    out.push_str(std.enc.base64_str(raw, std.enc.Base64.Standard))
+    out
+}
+
+priv fn kg_test_cmd_with_zlib(ctrl: str, raw: [u8]) -> std.bytes.Bytes {
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
+    kg_test_cmd_with_b64(ctrl, z.view_of())
+}
+
+priv fn kg_test_solid_rgba(pixels: u64, r: u8, g: u8, b: u8, a: u8) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels * 4u64)
+    let i: u64 = 0u64
+    while i < pixels {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+        i += 1u64
+    }
+    out
+}
+
+priv fn kg_test_solid_rgb(pixels: u64, r: u8, g: u8, b: u8) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels * 3u64)
+    let i: u64 = 0u64
+    while i < pixels {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn kg_test_png_header(w: u32, h: u32) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33u64)
+    out.push_bytes([0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    out.push_u32_be(13u32)
+    out.push_str("IHDR")
+    out.push_u32_be(w)
+    out.push_u32_be(h)
+    // bit depth, color type, compression, filter, interlace + dummy CRC
+    out.push_bytes([8u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    out
+}
+
+priv fn kg_test_rgba_byte(d: KittyImageData, at: u64) -> u8 {
+    match d {
+        .Rgba(b) => b.byte(at),
+        .Rgb(b) => b.byte(at),
+        .Png { bytes, .. } => bytes.byte(at),
+    }
+}
+
+priv fn kg_test_put_1x1(mut st: KittyGraphicsStore, ctrl: str) -> KittyExecResult {
+    let px: std.bytes.Bytes = kg_test_solid_rgba(1u64, 10u8, 20u8, 30u8, 255u8)
+    let cmd: std.bytes.Bytes = kg_test_cmd_with_b64(ctrl, px.view_of())
+    kg_test_exec(mut st, cmd.view_of())
+}
+
+priv fn kg_test_put_1x1_at(mut st: KittyGraphicsStore, ctrl: str, row: u32, col: u32, abs_row: u64) -> KittyExecResult {
+    let px: std.bytes.Bytes = kg_test_solid_rgba(1u64, 10u8, 20u8, 30u8, 255u8)
+    let cmd: std.bytes.Bytes = kg_test_cmd_with_b64(ctrl, px.view_of())
+    kg_test_exec_at(mut st, cmd.view_of(), row, col, abs_row, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kg_test_new_zero_alloc() -> bool {
+    let a: KittyGraphicsStore = KittyGraphicsStore.new()
+    let b: KittyGraphicsStore = KittyGraphicsStore.with_limit(256u64)
+    a.image_count() == 0u64
+        && a.placement_count() == 0u64
+        && a.used_bytes() == 0u64
+        && b.image_count() == 0u64
+        && b.max_bytes == 256u64
+}
+
+test "KittyGraphicsStore empty store allocates zero heap" {
+    assert kg_test_new_zero_alloc()
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    assert st.max_bytes == KITTY_DEFAULT_MAX_BYTES
+    assert st.get_image(0u32) is .None
+    assert st.get_image(1u32) is .None
+    assert st.find_by_number(0u32) is .None
+    assert st.find_by_number(1u32) is .None
+    assert st.placements_sorted(false).len() == 0u64
+    assert st.placements_sorted(true).len() == 0u64
+}
+
+test "kitty_parse_command valid actions, action-specific keys, and strict rejections" {
+    // Bare payload with `;` defaults to Transmit RGBA Direct.
+    if kitty_parse_command(b";AAAA") is .Some(c) {
+        assert c.action == .Transmit
+        assert c.format == .Rgba32
+        assert c.medium == .Direct
+        assert !c.has_format
+        assert !c.has_zlib
+        assert !c.has_delete
+        assert c.payload_start == 1u64
+    } else {
+        assert false
+    }
+
+    // Format 0/24/32/100 and unknown single-letter key `N=1` ignored.
+    if kitty_parse_command(b"a=t,f=0,N=1,s=2,v=3,S=24,O=0") is .Some(c) {
+        assert c.format == .Rgba32
+        assert c.has_format
+        assert c.width == 2u32
+        assert c.height == 3u32
+        assert c.data_size == 24u64
+    } else {
+        assert false
+    }
+    if kitty_parse_command(b"f=24") is .Some(c) { assert c.format == .Rgb24 && !c.format_unknown } else { assert false }
+    if kitty_parse_command(b"f=32") is .Some(c) { assert c.format == .Rgba32 && !c.format_unknown } else { assert false }
+    if kitty_parse_command(b"f=100") is .Some(c) { assert c.format == .Png && !c.format_unknown } else { assert false }
+    // Unknown f= (including f=280 which must NOT truncate to u8 24) defers EINVAL via format_unknown.
+    if kitty_parse_command(b"f=280,i=10,s=1,v=1") is .Some(c) {
+        assert c.format_unknown && c.image_id == 10u32
+    } else {
+        assert false
+    }
+    if kitty_parse_command(b"f=42,I=7") is .Some(c) {
+        assert c.format_unknown && c.image_number == 7u32
+    } else {
+        assert false
+    }
+    assert kitty_parse_command(b"a=x") is .None
+    assert kitty_parse_command(b"a=tt") is .None
+    assert kitty_parse_command(b"o=g") is .None
+    assert kitty_parse_command(b"t=q") is .None
+    assert kitty_parse_command(b"a=d,d=w") is .None
+
+    // i and I both non-zero rejected; either zero accepted.
+    assert kitty_parse_command(b"a=t,i=1,I=2") is .None
+    assert kitty_parse_command(b"a=t,i=1,I=0") is .Some(_)
+    assert kitty_parse_command(b"a=t,i=0,I=2") is .Some(_)
+    assert kitty_parse_command(b"a=t,i=0,I=0") is .Some(_)
+
+    // Overflow & boundary checks.
+    assert kitty_parse_command(b"a=p,i=4294967295") is .Some(_)
+    assert kitty_parse_command(b"a=p,i=4294967296") is .None
+    assert kitty_parse_command(b"a=p,i=999999999999999999999") is .None
+    assert kitty_parse_command(b"a=p,i=-1") is .None
+    if kitty_parse_command(b"a=p,i=1,z=-2147483648,H=-5,V=2147483647") is .Some(c) {
+        assert c.z_index == (-2147483647i32 - 1i32)
+        assert c.rel_col == -5i32
+        assert c.rel_row == 2147483647i32
+    } else {
+        assert false
+    }
+    assert kitty_parse_command(b"a=p,i=1,z=-2147483649") is .None
+    assert kitty_parse_command(b"a=p,i=1,z=2147483648") is .None
+
+    // Malformed k=v.
+    assert kitty_parse_command(b"") is .None
+    assert kitty_parse_command(b"a=t,") is .None
+    assert kitty_parse_command(b",a=t") is .None
+    assert kitty_parse_command(b"a=t,,i=1") is .None
+    assert kitty_parse_command(b"a=t,b") is .None
+    assert kitty_parse_command(b"=1") is .None
+    assert kitty_parse_command(b"a=") is .None
+    assert kitty_parse_command(b"ab=1") is .None
+    assert kitty_parse_command(b"!=1") is .None
+
+    // `m=1` ignored for non-direct media and non-transmission actions.
+    if kitty_parse_command(b"a=t,t=f,m=1,i=1") is .Some(c) {
+        assert c.medium == .File
+        assert !c.more
+    } else {
+        assert false
+    }
+    if kitty_parse_command(b"a=p,i=1,m=1") is .Some(c) {
+        assert !c.more
+    } else {
+        assert false
+    }
+
+    // `q` > 2 maps to Silent.
+    if kitty_parse_command(b"a=t,q=5") is .Some(c) {
+        assert c.quiet == .Silent
+    } else {
+        assert false
+    }
+
+    // Action-specific keys: a=f, a=a, a=c.
+    if kitty_parse_command(b"a=f,i=7,s=4,v=5,x=1,y=2,c=1,r=2,z=-3,X=1,Y=4278190335") is .Some(c) {
+        assert c.action == .Frame
+        assert c.width == 4u32 && c.height == 5u32
+        assert c.src_x == 1u32 && c.src_y == 2u32
+        assert c.base_frame == 1u32 && c.edit_frame == 2u32
+        assert c.gap_ms == -3i32
+        assert c.composition == .Overwrite
+        assert c.bg_rgba == 0xFF00_00FFu32
+    } else {
+        assert false
+    }
+    if kitty_parse_command(b"a=a,i=7,s=3,v=4,r=2,z=50,c=3") is .Some(c) {
+        assert c.action == .Animate
+        assert c.anim_state == .Some(.Running)
+        assert c.loops == .Some(4u32)
+        assert c.edit_frame == 2u32
+        assert c.gap_ms == 50i32
+        assert c.root_frame == 3u32
+    } else {
+        assert false
+    }
+    if kitty_parse_command(b"a=c,i=7,r=1,c=2,w=3,h=4,x=5,y=6,X=7,Y=8,C=2") is .Some(c) {
+        assert c.action == .Compose
+        assert c.edit_frame == 1u32 && c.base_frame == 2u32
+        assert c.src_w == 3u32 && c.src_h == 4u32
+        assert c.src_x == 5u32 && c.src_y == 6u32
+        assert c.cell_x_off == 7u32 && c.cell_y_off == 8u32
+        assert c.composition == .Overwrite
+    } else {
+        assert false
+    }
+}
+
+test "kitty_parse_png_dims and kitty_format_reply" {
+    let good: std.bytes.Bytes = kg_test_png_header(320u32, 240u32)
+    assert kitty_parse_png_dims(good.view_of()) == .Some((320u32, 240u32))
+    assert kitty_parse_png_dims(good.view_of()[0u64..24u64]) == .Some((320u32, 240u32))
+    assert kitty_parse_png_dims(good.view_of()[0u64..23u64]) is .None
+
+    let bad_sig: std.bytes.Bytes = kg_test_png_header(10u32, 10u32)
+    bad_sig.set(0u64, 0u8)
+    assert kitty_parse_png_dims(bad_sig.view_of()) is .None
+
+    let bad_len: std.bytes.Bytes = kg_test_png_header(10u32, 10u32)
+    bad_len.put_u32_be(8u64, 12u32)
+    assert kitty_parse_png_dims(bad_len.view_of()) is .None
+
+    let bad_type: std.bytes.Bytes = kg_test_png_header(10u32, 10u32)
+    bad_type.set(12u64, 'X')
+    assert kitty_parse_png_dims(bad_type.view_of()) is .None
+
+    assert kitty_parse_png_dims(kg_test_png_header(0u32, 10u32).view_of()) is .None
+    assert kitty_parse_png_dims(kg_test_png_header(10u32, 0u32).view_of()) is .None
+
+    let r0: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 0u32, image_number: 0u32, placement_id: 0u32, frame: 0u32, ok: true, code: "OK", message: "" })
+    assert r0.len() == 0u64
+    let r1: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 4u32, image_number: 0u32, placement_id: 0u32, frame: 0u32, ok: true, code: "OK", message: "" })
+    assert (r1.to_str() ?? "") == "\x1b_Gi=4;OK\x1b\\"
+    let r2: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 12u32, image_number: 4u32, placement_id: 9u32, frame: 0u32, ok: true, code: "OK", message: "" })
+    assert (r2.to_str() ?? "") == "\x1b_Gi=12,I=4,p=9;OK\x1b\\"
+    let r3: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 7u32, image_number: 0u32, placement_id: 0u32, frame: 0u32, ok: false, code: "ENOENT", message: "missing" })
+    assert (r3.to_str() ?? "") == "\x1b_Gi=7;ENOENT:missing\x1b\\"
+    let r4: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 0u32, image_number: 3u32, placement_id: 0u32, frame: 0u32, ok: false, code: "EINVAL", message: "" })
+    assert (r4.to_str() ?? "") == "\x1b_GI=3;EINVAL\x1b\\"
+    let r5: std.bytes.Bytes = kitty_format_reply(KittyReply { image_id: 12u32, image_number: 4u32, placement_id: 9u32, frame: 3u32, ok: true, code: "OK", message: "" })
+    assert (r5.to_str() ?? "") == "\x1b_Gi=12,I=4,p=9,r=3;OK\x1b\\"
+}
+
+test "RGB, RGBA, PNG, zlib, and transmission validation/rejection" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+
+    // f=24 RGB 2x1 (6 bytes).
+    let rgb: std.bytes.Bytes = kg_test_solid_rgb(2u64, 1u8, 2u8, 3u8)
+    let c_rgb: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=1,f=24,s=2,v=1", rgb.view_of())
+    let res_rgb: KittyExecResult = kg_test_exec(mut st, c_rgb.view_of())
+    assert kg_test_reply(res_rgb) == "\x1b_Gi=1;OK\x1b\\"
+    assert res_rgb.dirty
+    assert st.used_bytes() == 6u64
+
+    // f=32 RGBA 1x1 unpadded base64 ("AAAAAA" -> 4 zero bytes).
+    let res_rgba: KittyExecResult = kg_test_exec(mut st, b"a=t,i=2,f=32,s=1,v=1;AAAAAA")
+    assert kg_test_reply(res_rgba) == "\x1b_Gi=2;OK\x1b\\"
+    assert st.used_bytes() == 10u64
+
+    // f=100 PNG stored without decoding pixels.
+    let png: std.bytes.Bytes = kg_test_png_header(16u32, 32u32)
+    let c_png: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=3,f=100", png.view_of())
+    let res_png: KittyExecResult = kg_test_exec(mut st, c_png.view_of())
+    assert kg_test_reply(res_png) == "\x1b_Gi=3;OK\x1b\\"
+    // 16x32 PNG charges max(33, 16*32*4) = 2048 bytes (10 + 2048 = 2058).
+    assert st.used_bytes() == 2058u64
+    if st.get_image(3u32) is .Some(idx) {
+        assert st.images[idx].width == 16u32
+        assert st.images[idx].height == 32u32
+        assert st.images[idx].byte_size == 2048u64
+        assert st.images[idx].root is .Png { .. }
+    } else {
+        assert false
+    }
+
+    // Corrupt PNG and zero-dim PNG rejected.
+    let c_bad_png: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=4,f=100", b"not-a-png-at-all-12345678")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, c_bad_png.view_of())), "\x1b_Gi=4;EINVAL:")
+    let c_zero_png: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=4,f=100", kg_test_png_header(0u32, 4u32).view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, c_zero_png.view_of())), "\x1b_Gi=4;EINVAL:")
+
+    // o=z zlib-compressed RGB and RGBA.
+    let c_zrgb: std.bytes.Bytes = kg_test_cmd_with_zlib("a=t,i=5,f=24,o=z,s=2,v=1", rgb.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, c_zrgb.view_of())) == "\x1b_Gi=5;OK\x1b\\"
+    let rgba: std.bytes.Bytes = kg_test_solid_rgba(2u64, 9u8, 8u8, 7u8, 255u8)
+    let c_zrgba: std.bytes.Bytes = kg_test_cmd_with_zlib("a=t,i=6,f=32,o=z,s=2,v=1", rgba.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, c_zrgba.view_of())) == "\x1b_Gi=6;OK\x1b\\"
+
+    // Corrupt zlib rejected.
+    let c_bad_z: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=7,f=32,o=z,s=1,v=1", [0x78u8, 0x9Cu8, 0xFFu8, 0x00u8])
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, c_bad_z.view_of())), "\x1b_Gi=7;EINVAL:")
+
+    // Invalid base64 & embedded `=` rejected.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=8,f=24,s=1,v=1;A!AA")), "\x1b_Gi=8;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=8,f=24,s=1,v=1;AB=C")), "\x1b_Gi=8;EINVAL:")
+    // Length mismatch rejected.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=8,f=32,s=1,v=1;AAAA")), "\x1b_Gi=8;EINVAL:")
+    // Overflow pixel count rejected.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=8,f=32,s=100000,v=100000;AAAA")), "\x1b_Gi=8;EINVAL:")
+    // Non-direct media rejected with ENOTSUP (and m=1 ignored).
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=9,t=f,m=1;L3RtcC94")), "\x1b_Gi=9;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=9,t=t;L3RtcC94")), "\x1b_Gi=9;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=9,t=s;L3ht")), "\x1b_Gi=9;ENOTSUP:")
+    // f=280 replies EINVAL carrying i= or I=; unknown o= still returns .None.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,i=10,f=280,s=1,v=1;AAAA")), "\x1b_Gi=10;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=t,I=11,f=280,s=1,v=1;AAAA")), "\x1b_GI=11;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=q,i=10,f=280,s=1,v=1;AAAA")), "\x1b_Gi=10;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=f,i=1,f=280;")), "\x1b_Gi=1;EINVAL:")
+    assert kg_test_exec(mut st, b"a=t,i=10,f=24,o=g,s=1,v=1;AAAA").reply is .None
+    assert st.image_count() == 5u64
+}
+
+test "multi-chunk m=1 reassembly, stray keys ignored, and EFBIG cleanup" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let raw: std.bytes.Bytes = kg_test_solid_rgba(2u64, 11u8, 22u8, 33u8, 255u8)
+    let b64: str = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    let b64v: [u8] = b64[0u64..b64.len()]
+    assert b64v.len() == 12u64
+
+    let c1: std.bytes.Bytes = std.bytes.Bytes.new()
+    c1.push_str("a=t,i=5,f=32,s=2,v=1,m=1;")
+    c1.push_bytes(b64v[0u64..4u64])
+    let r1: KittyExecResult = kg_test_exec(mut st, c1.view_of())
+    assert r1.reply is .None
+    assert !r1.dirty
+
+    // Stray keys f=999,x=77 are ignored on continuation chunks (a=d is handled separately).
+    let c2: std.bytes.Bytes = std.bytes.Bytes.new()
+    c2.push_str("m=1,f=999,x=77;")
+    c2.push_bytes(b64v[4u64..8u64])
+    let r2: KittyExecResult = kg_test_exec(mut st, c2.view_of())
+    assert r2.reply is .None
+
+    let c3: std.bytes.Bytes = std.bytes.Bytes.new()
+    c3.push_str("m=0;")
+    c3.push_bytes(b64v[8u64..12u64])
+    let r3: KittyExecResult = kg_test_exec(mut st, c3.view_of())
+    assert kg_test_reply(r3) == "\x1b_Gi=5;OK\x1b\\"
+    assert r3.dirty
+    assert st.image_count() == 1u64
+    assert st.used_bytes() == 8u64
+
+    // EFBIG overflow cleanup on small store.
+    let small: KittyGraphicsStore = KittyGraphicsStore.with_limit(8u64)
+    assert kg_test_exec(mut small, b"a=t,i=1,f=32,s=2,v=1,m=1;AAAA").reply is .None
+    assert kg_test_exec(mut small, b"m=1;AAAA").reply is .None
+    let ov: KittyExecResult = kg_test_exec(mut small, b"m=0;AAAA")
+    assert kg_test_starts_with(kg_test_reply(ov), "\x1b_Gi=1;EFBIG:")
+    assert small.image_count() == 0u64
+    // Store recovered cleanly and accepts a normal 1x1 upload.
+    assert kg_test_reply(kg_test_put_1x1(mut small, "a=t,i=2,f=32,s=1,v=1")) == "\x1b_Gi=2;OK\x1b\\"
+    assert small.image_count() == 1u64
+}
+
+test "query, quiet suppression, ID/number assignment, placement, virtual, relative, and cursor advance" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+
+    // Query without i= or I= produces no reply (neither OK nor error), matching libghostty.
+    let q0: KittyExecResult = kg_test_exec(mut st, b"a=q,f=24,s=1,v=1;AAAA")
+    assert q0.reply is .None
+    assert !q0.dirty
+    assert st.image_count() == 0u64
+    assert kg_test_exec(mut st, b"a=q,f=32,s=1,v=1;AAAA").reply is .None
+
+    let q1: KittyExecResult = kg_test_exec(mut st, b"a=q,i=31,f=24,s=1,v=1;AAAA")
+    assert kg_test_reply(q1) == "\x1b_Gi=31;OK\x1b\\"
+    assert st.image_count() == 0u64
+
+    // Quiet suppression: q=1 suppresses OK, keeps error; q=2 suppresses both.
+    assert kg_test_exec(mut st, b"a=q,i=31,q=1,f=24,s=1,v=1;AAAA").reply is .None
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=q,i=31,q=1,f=32,s=1,v=1;AAAA")), "\x1b_Gi=31;EINVAL:")
+    assert kg_test_exec(mut st, b"a=q,i=31,q=2,f=32,s=1,v=1;AAAA").reply is .None
+
+    // Unsolicited reply suppressed when i=0 and I=0 on Transmit.
+    assert kg_test_put_1x1(mut st, "a=t,f=32,s=1,v=1").reply is .None
+    assert st.image_count() == 1u64
+    // Auto-assigned id=1.
+    assert st.get_image(1u32) is .Some(_)
+
+    // Image number `I=7` assigns next id=2 and echoes both `i=2,I=7`.
+    assert kg_test_reply(kg_test_put_1x1(mut st, "a=t,I=7,f=32,s=1,v=1")) == "\x1b_Gi=2,I=7;OK\x1b\\"
+    assert st.find_by_number(7u32) == .Some(2u32)
+    // Second image with same number `I=7` gets id=3; find_by_number returns newest (3).
+    assert kg_test_reply(kg_test_put_1x1(mut st, "a=t,I=7,f=32,s=1,v=1")) == "\x1b_Gi=3,I=7;OK\x1b\\"
+    assert st.find_by_number(7u32) == .Some(3u32)
+
+    // Placement replacement on same (image_id, placement_id).
+    let p1: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=10,c=4,r=2")
+    assert kg_test_reply(p1) == "\x1b_Gi=1,p=10;OK\x1b\\"
+    assert p1.cursor_dx == 4u32 && p1.cursor_dy == 2u32
+    assert st.placement_count() == 1u64
+    // Replace p=10 with C=1 (no cursor move).
+    let p1b: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=10,c=5,r=3,C=1")
+    assert p1b.cursor_dx == 0u32 && p1b.cursor_dy == 0u32
+    assert st.placement_count() == 1u64
+
+    // Computed cursor advance from pixel_size (cell 10x20): 25x21 PNG -> ceil(25/10)=3, ceil(21/20)=2.
+    let big_png: std.bytes.Bytes = kg_test_cmd_with_b64("a=T,i=20,f=100", kg_test_png_header(25u32, 21u32).view_of())
+    let p_calc: KittyExecResult = kg_test_exec(mut st, big_png.view_of())
+    assert p_calc.cursor_dx == 3u32 && p_calc.cursor_dy == 2u32
+
+    // Virtual placement U=1: zero cursor advance, anchor is .Virtual.
+    let pv: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=11,U=1,c=6,r=4")
+    assert pv.cursor_dx == 0u32 && pv.cursor_dy == 0u32
+    // Virtual + relative rejected.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=2,U=1,P=1,Q=10")), "\x1b_Gi=2;EINVAL:")
+
+    // Relative placement P/Q/H/V: valid, zero cursor advance.
+    let pr: KittyExecResult = kg_test_exec(mut st, b"a=p,i=2,p=12,P=1,Q=10,H=-2,V=3,c=2,r=1")
+    assert kg_test_reply(pr) == "\x1b_Gi=2,p=12;OK\x1b\\"
+    assert pr.cursor_dx == 0u32 && pr.cursor_dy == 0u32
+    // Resolve the parent before checking whether it is the placement itself.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=2,P=999,Q=1")), "\x1b_Gi=2;ENOPARENT:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=2,p=12,P=2,Q=12")), "\x1b_Gi=2,p=12;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=2,p=99,P=2,Q=99")), "\x1b_Gi=2,p=99;ENOPARENT:")
+}
+
+// Automatic allocation through a dense prefix stays linear in the number of images.
+@budget(max_steps: 1_000_000)
+priv fn kg_test_transmit_within_id_budget(mut st: KittyGraphicsStore) -> KittyExecResult {
+    kg_test_exec(mut st, b"I=1,s=1,v=1;AAAAAA==")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn kg_test_allocate_free_image_id(mut st: KittyGraphicsStore) -> u32 {
+    kg_alloc_image_id(mut st)
+}
+
+test "automatic Kitty image IDs bound work on a dense prefix" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=1,s=1,v=1;AAAAAA==")
+    for i in 2u64..=4096u64 {
+        let image = st.images[0].clone()
+        image.id = i.to_u32()
+        st.images.push(move image)
+        st.completed_loops.push(0)
+        st.used += 4
+    }
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=4097,I=1;OK\x1b\\"
+    assert st.image_count() == 4097
+    assert st.used_bytes() == 4097 * 4u64
+    assert kg_test_allocate_free_image_id(mut st) == 4098
+}
+
+test "automatic Kitty image IDs observe in-place edits, holes, duplicates, zero and wraparound" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=1,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=2,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=3,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=4,s=1,v=1;AAAAAA==")
+    let rev = st.revision()
+    st.images[1].id = 4
+    st.images[2].id = 0
+    st.next_id = 0
+    assert st.revision() == rev
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=2,I=1;OK\x1b\\"
+    st.images[3].id = 3
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=5,I=1;OK\x1b\\"
+    st.images[0].id = std.u32.MAX
+    st.images[1].id = std.u32.MAX - 1
+    st.next_id = std.u32.MAX - 1
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=1,I=1;OK\x1b\\"
+    st.images[0].id = 0
+    st.next_id = std.u32.MAX
+    assert kg_test_allocate_free_image_id(mut st) == std.u32.MAX
+    assert st.next_id == 1
+}
+
+test "automatic Kitty image IDs skip the pending explicit ID after or before collisions" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=1,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=2,s=1,v=1;AAAAAA==")
+    assert kg_test_exec(mut st, b"i=3,s=1,v=1,m=1;AAAA").reply is .None
+    let first = st.place_rgba(
+        1, 1, move Vec.filled(4, 0u8),
+        0, 0, RowId.new(1), false, kg_test_grid(), .None,
+    )
+    assert first.dirty
+    assert st.images[2].id == 4
+    st.next_id = 3
+    let second = st.place_rgba(
+        1, 1, move Vec.filled(4, 0u8),
+        0, 0, RowId.new(1), false, kg_test_grid(), .None,
+    )
+    assert second.dirty
+    assert st.images[3].id == 5
+    assert kg_test_reply(kg_test_exec(mut st, b"m=0;AA==")) == "\x1b_Gi=3;OK\x1b\\"
+    assert st.get_image(3) is .Some(_)
+}
+
+test "automatic Kitty image IDs reuse slots after protocol deletion and clear_all" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=1,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=2,s=1,v=1;AAAAAA==")
+    let _ = kg_test_exec(mut st, b"i=3,s=1,v=1;AAAAAA==")
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=4,I=1;OK\x1b\\"
+
+    assert kg_test_exec(mut st, b"a=d,d=I,i=2").dirty
+    st.next_id = 1
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=2,I=1;OK\x1b\\"
+
+    assert kg_test_exec(mut st, b"a=d,d=A").dirty
+    assert st.image_count() == 0
+    let _ = kg_test_exec(mut st, b"i=3,s=1,v=1;AAAAAA==")
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=4,I=1;OK\x1b\\"
+
+    assert kg_test_exec(mut st, b"i=2,s=1,v=1,m=1;AAAA").reply is .None
+    st.clear_all()
+    assert !st.has_pending_transmission()
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=1,I=1;OK\x1b\\"
+    st.next_id = 1
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=2,I=1;OK\x1b\\"
+    assert st.image_count() == 2
+}
+
+test "automatic Kitty image IDs skip occupied and reserved IDs across wraparound" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=4294967295,s=1,v=1;AAAAAA==")
+    st.next_id = std.u32.MAX
+    assert kg_test_exec(mut st, b"i=1,s=1,v=1,m=1;AAAA").reply is .None
+    let placed = st.place_rgba(
+        1, 1, move Vec.filled(4, 0u8),
+        0, 0, RowId.new(1), false, kg_test_grid(), .None,
+    )
+    assert placed.dirty
+    assert st.images[1].id == 2
+    assert kg_test_reply(kg_test_exec(mut st, b"m=0;AA==")) == "\x1b_Gi=1;OK\x1b\\"
+
+    st.next_id = std.u32.MAX
+    assert kg_test_reply(kg_test_transmit_within_id_budget(mut st)) == "\x1b_Gi=3,I=1;OK\x1b\\"
+}
+
+test "automatic Kitty image IDs interleave place_rgba with a pending auto-ID upload" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_exec(mut st, b"i=1,s=1,v=1;AAAAAA==")
+    assert kg_test_exec(mut st, b"I=9,s=1,v=1,m=1;AAAA").reply is .None
+    assert st.has_pending_transmission() && st.pending_cmd.image_id == 0
+    let placed = st.place_rgba(
+        1, 1, move Vec.filled(4, 127u8),
+        0, 0, RowId.new(1), false, kg_test_grid(), .None,
+    )
+    assert placed.dirty && placed.reply is .None
+    assert st.images[1].id == 2 && kg_test_rgba_byte(st.images[1].root, 0) == 127
+    assert st.has_pending_transmission()
+    assert kg_test_reply(kg_test_exec(mut st, b"m=0;AA==")) == "\x1b_Gi=3,I=9;OK\x1b\\"
+    assert !st.has_pending_transmission() && st.find_by_number(9) == .Some(3)
+    assert st.image_count() == 3 && st.placement_count() == 1
+    assert kg_test_rgba_byte(st.images[2].root, 0) == 0
+}
+
+test "all 11 delete modes: lowercase retains image, uppercase frees unreferenced image" {
+    // 1. a / A
+    let s1: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s1, "a=T,i=1,f=32,s=1,v=1,c=1,r=1")
+    let _ = kg_test_exec(mut s1, b"a=d,d=a")
+    assert s1.placement_count() == 0u64 && s1.image_count() == 1u64
+    let _ = kg_test_exec(mut s1, b"a=d,d=A")
+    assert s1.image_count() == 0u64 && s1.used_bytes() == 0u64
+
+    // 2. i / I (with p= retaining image until last placement removed)
+    let s2: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1")
+    let _ = kg_test_exec(mut s2, b"a=p,i=1,p=2,c=1,r=1")
+    assert kg_test_exec(mut s2, b"a=d,d=i,i=1,p=1").reply is .None
+    assert s2.placement_count() == 1u64 && s2.image_count() == 1u64
+    assert kg_test_exec(mut s2, b"a=d,d=I,i=1,p=2").reply is .None
+    assert s2.placement_count() == 0u64 && s2.image_count() == 0u64
+
+    // 3. n / N (targets newest image with matching I=)
+    let s3: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s3, "a=T,I=5,f=32,s=1,v=1,c=1,r=1") // id=1
+    let _ = kg_test_put_1x1(mut s3, "a=T,I=5,f=32,s=1,v=1,c=1,r=1") // id=2
+    assert kg_test_exec(mut s3, b"a=d,d=n,I=5").reply is .None
+    assert s3.placement_count() == 1u64 && s3.image_count() == 2u64
+    assert kg_test_exec(mut s3, b"a=d,d=N,I=5").reply is .None
+    assert s3.image_count() == 1u64 && s3.get_image(1u32) is .Some(_)
+
+    // 4. c / C (cursor intersection; unaffected unplaced image stays)
+    let s4: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut s4, "a=T,i=1,f=32,s=1,v=1,c=2,r=2", 2u32, 3u32, 12u64)
+    let _ = kg_test_put_1x1(mut s4, "a=t,i=2,f=32,s=1,v=1") // unplaced
+    let _ = kg_test_exec_at(mut s4, b"a=d,d=c", 3u32, 4u32, 13u64, false)
+    assert s4.placement_count() == 0u64 && s4.image_count() == 2u64
+    let _ = kg_test_exec_at(mut s4, b"a=p,i=1,c=2,r=2", 2u32, 3u32, 12u64, false)
+    let _ = kg_test_exec_at(mut s4, b"a=d,d=C", 3u32, 4u32, 13u64, false)
+    assert s4.image_count() == 1u64 && s4.get_image(2u32) is .Some(_)
+
+    // 5. f / F (animation frames)
+    let s5: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s5, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s5, "a=f,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s5, "a=f,i=1,f=32,s=1,v=1")
+    assert s5.used_bytes() == 12u64
+    assert kg_test_exec(mut s5, b"a=d,d=f,i=1,r=2").reply is .None
+    assert s5.used_bytes() == 8u64 && s5.image_count() == 1u64
+    assert kg_test_exec(mut s5, b"a=d,d=F,i=1").reply is .None
+    assert s5.used_bytes() == 4u64 && s5.image_count() == 1u64
+
+    // 6. p / P (1-based cell coords)
+    let s6: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut s6, "a=T,i=1,f=32,s=1,v=1,c=2,r=2", 1u32, 2u32, 11u64)
+    let _ = kg_test_exec_at(mut s6, b"a=d,d=p,x=3,y=2", 0u32, 0u32, 10u64, false)
+    assert s6.placement_count() == 0u64 && s6.image_count() == 1u64
+    let _ = kg_test_exec_at(mut s6, b"a=p,i=1,c=2,r=2", 1u32, 2u32, 11u64, false)
+    let _ = kg_test_exec_at(mut s6, b"a=d,d=P,x=4,y=3", 0u32, 0u32, 10u64, false)
+    assert s6.image_count() == 0u64
+
+    // 7. q / Q (1-based cell + z)
+    let s7: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut s7, "a=T,i=1,f=32,s=1,v=1,c=1,r=1,z=-2", 0u32, 0u32, 0u64)
+    let _ = kg_test_put_1x1_at(mut s7, "a=T,i=2,f=32,s=1,v=1,c=1,r=1,z=5", 0u32, 0u32, 0u64)
+    let _ = kg_test_exec(mut s7, b"a=d,d=q,x=1,y=1,z=-2")
+    assert s7.placement_count() == 1u64 && s7.image_count() == 2u64
+    let _ = kg_test_exec(mut s7, b"a=d,d=Q,x=1,y=1,z=5")
+    assert s7.placement_count() == 0u64 && s7.image_count() == 1u64
+
+    // 8. r / R (inclusive ID range; inverted matches nothing)
+    let s8: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s8, "a=T,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s8, "a=T,i=2,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s8, "a=T,i=3,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut s8, b"a=d,d=r,x=3,y=1")
+    assert s8.placement_count() == 3u64
+    let _ = kg_test_exec(mut s8, b"a=d,d=r,x=2,y=3")
+    assert s8.placement_count() == 1u64 && s8.image_count() == 3u64
+    let _ = kg_test_exec(mut s8, b"a=d,d=R,x=2,y=3")
+    assert s8.image_count() == 1u64 && s8.get_image(1u32) is .Some(_)
+
+    // 9. x / X (1-based column)
+    let s9: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut s9, "a=T,i=1,f=32,s=1,v=1,c=1,r=1", 0u32, 4u32, 0u64)
+    let _ = kg_test_exec(mut s9, b"a=d,d=x,x=5")
+    assert s9.placement_count() == 0u64 && s9.image_count() == 1u64
+    let _ = kg_test_exec_at(mut s9, b"a=p,i=1,c=1,r=1", 0u32, 4u32, 0u64, false)
+    let _ = kg_test_exec(mut s9, b"a=d,d=X,x=5")
+    assert s9.image_count() == 0u64
+
+    // 10. y / Y (1-based row)
+    let s10: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut s10, "a=T,i=1,f=32,s=1,v=1,c=1,r=1", 3u32, 0u32, 3u64)
+    let _ = kg_test_exec(mut s10, b"a=d,d=y,y=4")
+    assert s10.placement_count() == 0u64 && s10.image_count() == 1u64
+    let _ = kg_test_exec_at(mut s10, b"a=p,i=1,c=1,r=1", 3u32, 0u32, 3u64, false)
+    let _ = kg_test_exec(mut s10, b"a=d,d=Y,y=4")
+    assert s10.image_count() == 0u64
+
+    // 11. z / Z (z-index)
+    let s11: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s11, "a=T,i=1,f=32,s=1,v=1,z=-7")
+    let _ = kg_test_exec(mut s11, b"a=d,d=z,z=-7")
+    assert s11.placement_count() == 0u64 && s11.image_count() == 1u64
+    let _ = kg_test_exec(mut s11, b"a=p,i=1,z=-7")
+    let _ = kg_test_exec(mut s11, b"a=d,d=Z,z=-7")
+    assert s11.image_count() == 0u64
+}
+
+test "animation frames, control, compose, and advance_frame" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    // Root 2x1 RGBA: black opaque + transparent.
+    let root: std.bytes.Bytes = std.bytes.Bytes.new()
+    root.push_bytes([0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 0u8])
+    let cr: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=1,f=32,s=2,v=1", root.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cr.view_of())) == "\x1b_Gi=1;OK\x1b\\"
+
+    // Add frame 2 with bg_rgba = opaque red (0xFF0000FF = 4278190335), empty payload; echoes r=2.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,i=1,Y=4278190335;")) == "\x1b_Gi=1,r=2;OK\x1b\\"
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].frames.len() == 1u64
+        assert st.images[idx].frames[0u64].gap_ms == 40i32
+        assert kg_test_rgba_byte(st.images[idx].frames[0u64].data, 0u64) == 255u8
+        assert kg_test_rgba_byte(st.images[idx].frames[0u64].data, 3u64) == 255u8
+    } else {
+        assert false
+    }
+
+    // Add frame 3 (gapless z=-1) cloning base frame 1, placing 1x1 white@alpha=128 at x=0; echoes r=3.
+    let half_w: std.bytes.Bytes = kg_test_solid_rgba(1u64, 255u8, 255u8, 255u8, 128u8)
+    let cf3: std.bytes.Bytes = kg_test_cmd_with_b64("a=f,i=1,f=32,s=1,v=1,c=1,x=0,y=0,z=-1", half_w.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cf3.view_of())) == "\x1b_Gi=1,r=3;OK\x1b\\"
+
+    // Edit frame 2 pixel 1 with overwrite (X=1) and new gap z=100; echoes r=2.
+    let green: std.bytes.Bytes = kg_test_solid_rgba(1u64, 0u8, 200u8, 0u8, 255u8)
+    let ce2: std.bytes.Bytes = kg_test_cmd_with_b64("a=f,i=1,f=32,s=1,v=1,r=2,x=1,y=0,X=1,z=100", green.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, ce2.view_of())) == "\x1b_Gi=1,r=2;OK\x1b\\"
+
+    // Compose frame 2 pixel 1 onto frame 1 pixel 1 with overwrite (C=1).
+    assert kg_test_reply(kg_test_exec(mut st, b"a=c,i=1,r=2,c=1,w=1,h=1,X=1,Y=0,x=1,y=0,C=1")) == "\x1b_Gi=1;OK\x1b\\"
+    // Compose out-of-bounds rejected.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=c,i=1,r=2,c=1,w=2,h=1,X=1,Y=0,x=0,y=0")), "\x1b_Gi=1;EINVAL:")
+    // Verify alpha-blended frame 3 pixel 0 == (128, 128, 128, 255) and frame 1 pixel 1 == green.
+    if st.get_image(1u32) is .Some(idx) {
+        assert kg_test_rgba_byte(st.images[idx].frames[1u64].data, 0u64) == 128u8
+        assert kg_test_rgba_byte(st.images[idx].frames[1u64].data, 3u64) == 255u8
+        assert kg_test_rgba_byte(st.images[idx].root, 5u64) == 200u8
+        assert st.images[idx].frames[0u64].gap_ms == 100i32
+    } else {
+        assert false
+    }
+
+    // Control & advance_frame: stopped does not advance; loading advances then parks before wrapping.
+    assert st.advance_frame(1u32) is .None
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,s=2")) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.advance_frame(1u32) == .Some(2u32)
+    assert st.advance_frame(1u32) is .None
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].anim_state == .Loading
+        assert st.images[idx].current_frame == 2u32
+    } else {
+        assert false
+    }
+
+    // Start running with v=2 (1 loop), root gap 50ms, current_frame=1.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,s=3,v=2,r=1,z=50,c=1")) == "\x1b_Gi=1;OK\x1b\\"
+    // Frame 1 -> frame 2 -> (skips gapless frame 3) -> wrap hits loop limit 1 -> stops.
+    assert st.advance_frame(1u32) == .Some(2u32)
+    assert st.advance_frame(1u32) is .None
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].anim_state == .Stopped
+        assert st.images[idx].root_gap_ms == 50i32
+        assert st.images[idx].loops == 1u32
+    } else {
+        assert false
+    }
+
+    // Infinite loops (v=1) wraps cleanly: 2 -> 1 -> 2.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,s=3,v=1")) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.advance_frame(1u32) == .Some(1u32)
+    assert st.advance_frame(1u32) == .Some(2u32)
+}
+
+test "FIFO eviction, ENOSPC, clear_screen, prune_before_abs_row, and placements_sorted" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.with_limit(8u64)
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,f=32,s=1,v=1") // 4B
+    let _ = kg_test_put_1x1(mut st, "a=T,i=2,f=32,s=1,v=1") // 4B -> total 8B
+    assert st.image_count() == 2u64 && st.used_bytes() == 8u64
+
+    // Oversized single image (12B) returns ENOSPC without evicting 1 or 2.
+    let big: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=9,f=32,s=3,v=1", kg_test_solid_rgba(3u64, 1u8, 1u8, 1u8, 255u8).view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, big.view_of())), "\x1b_Gi=9;ENOSPC:")
+    assert st.image_count() == 2u64 && st.get_image(1u32) is .Some(_)
+
+    // Adding image 3 (4B) evicts oldest image 1 and its placement.
+    let _ = kg_test_put_1x1(mut st, "a=T,i=3,f=32,s=1,v=1")
+    assert st.image_count() == 2u64 && st.used_bytes() == 8u64
+    assert st.get_image(1u32) is .None
+    assert st.get_image(2u32) is .Some(_)
+    assert st.get_image(3u32) is .Some(_)
+    assert st.placement_count() == 2u64
+
+    // Screen isolation, pruning, and z-order sorting.
+    let s: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s, "a=t,i=2,f=32,s=1,v=1")
+    let _ = kg_test_exec_at(mut s, b"a=p,i=2,p=1,z=5", 0u32, 0u32, 2u64, false)
+    let _ = kg_test_exec_at(mut s, b"a=p,i=1,p=2,z=-3", 0u32, 0u32, 10u64, false)
+    let _ = kg_test_exec_at(mut s, b"a=p,i=1,p=1,z=-3", 0u32, 0u32, 12u64, false)
+    let _ = kg_test_exec_at(mut s, b"a=p,i=1,p=3,U=1,z=0", 0u32, 0u32, 0u64, false)
+    let _ = kg_test_exec_at(mut s, b"a=p,i=2,p=4,P=1,Q=1,H=1,V=0,z=0", 0u32, 0u32, 0u64, false)
+    let _ = kg_test_exec_at(mut s, b"a=p,i=1,p=5,z=1", 0u32, 0u32, 1u64, true)
+
+    let sorted: Vec<KittyPlacement> = s.placements_sorted(false)
+    assert sorted.len() == 5u64
+    assert sorted[0u64].image_id == 1u32 && sorted[0u64].placement_id == 1u32 && sorted[0u64].z_index == -3i32
+    assert sorted[1u64].image_id == 1u32 && sorted[1u64].placement_id == 2u32
+    assert sorted[4u64].image_id == 2u32 && sorted[4u64].z_index == 5i32
+
+    // prune_before_abs_row(10) drops only primary Absolute abs_row=2 (keeps 10, 12, Virtual, Relative, alt abs_row=1).
+    s.prune_before_abs_row(10u64)
+    assert s.placements_sorted(false).len() == 4u64
+    assert s.placements_sorted(true).len() == 1u64
+
+    // clear_screen(true) clears alt only; clear_screen(false) clears primary only; images preserved.
+    s.clear_screen(true)
+    assert s.placements_sorted(true).len() == 0u64
+    assert s.placements_sorted(false).len() == 4u64
+    s.clear_screen(false)
+    assert s.placement_count() == 0u64 && s.image_count() == 2u64
+
+    s.clear_all()
+    assert s.image_count() == 0u64 && s.used_bytes() == 0u64
+}
+
+test "compose alpha-blend, RGB promotion, PNG compose ENOTSUP, unplaced delete, and chunk mismatch" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    // 1x1 RGB black root (3 bytes).
+    let rgb0: std.bytes.Bytes = kg_test_solid_rgb(1u64, 0u8, 0u8, 0u8)
+    let c0: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=1,f=24,s=1,v=1", rgb0.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, c0.view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.used_bytes() == 3u64
+
+    // Frame 2: 1x1 white@alpha=128 over transparent bg (4 bytes).
+    let hw: std.bytes.Bytes = kg_test_solid_rgba(1u64, 255u8, 255u8, 255u8, 128u8)
+    let cf2: std.bytes.Bytes = kg_test_cmd_with_b64("a=f,i=1,f=32,s=1,v=1", hw.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cf2.view_of())) == "\x1b_Gi=1,r=2;OK\x1b\\"
+    assert st.used_bytes() == 7u64
+
+    // Compose frame 2 over RGB root frame 1 with alpha-blend (C=0): promotes root to RGBA (+1 byte => 8B) and blends to 128.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=c,i=1,r=2,c=1,C=0")) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.used_bytes() == 8u64
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].root is .Rgba(_)
+        assert kg_test_rgba_byte(st.images[idx].root, 0u64) == 128u8
+        assert kg_test_rgba_byte(st.images[idx].root, 3u64) == 255u8
+    } else {
+        assert false
+    }
+
+    // PNG image rejects editing/composing with ENOTSUP, and unplaced d=I frees it.
+    let cp: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=2,f=100", kg_test_png_header(2u32, 2u32).view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cp.view_of())) == "\x1b_Gi=2;OK\x1b\\"
+    let bad_edit: std.bytes.Bytes = kg_test_cmd_with_b64("a=f,i=2,r=1,f=32,s=1,v=1", hw.view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, bad_edit.view_of())), "\x1b_Gi=2;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=c,i=2,r=1,c=1")), "\x1b_Gi=2;EINVAL:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=c,i=2,r=1,c=1,w=1,h=1,X=0,Y=0,x=1,y=0")), "\x1b_Gi=2;ENOTSUP:")
+    let _ = kg_test_exec(mut st, b"a=d,d=I,i=2")
+    assert st.get_image(2u32) is .None
+    assert st.used_bytes() == 8u64
+
+    // Continuation image id mismatch fails with EINVAL and clears pending state.
+    assert kg_test_exec(mut st, b"a=t,i=10,f=32,s=1,v=1,m=1;AAAA").reply is .None
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"i=11,m=0;AA==")), "\x1b_Gi=10;EINVAL:")
+    assert st.get_image(10u32) is .None
+    assert kg_test_reply(kg_test_put_1x1(mut st, "a=t,i=12,f=32,s=1,v=1")) == "\x1b_Gi=12;OK\x1b\\"
+}
+
+test "animation echoes r=, skips zero-gap root, and Loading parks without looping" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    assert kg_test_reply(kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")) == "\x1b_Gi=1;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,i=1;")) == "\x1b_Gi=1,r=2;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,i=1,z=60;")) == "\x1b_Gi=1,r=3;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,i=1,z=-5;")) == "\x1b_Gi=1,r=4;OK\x1b\\"
+    // Editing root echoes r=1 (and p=9 when given); r=99 past end creates frame 5.
+    let px: std.bytes.Bytes = kg_test_solid_rgba(1u64, 1u8, 2u8, 3u8, 255u8)
+    let edit_root: std.bytes.Bytes = kg_test_cmd_with_b64("a=f,i=1,p=9,r=1,f=32,s=1,v=1", px.view_of())
+    assert kg_test_reply(kg_test_exec(mut st, edit_root.view_of())) == "\x1b_Gi=1,p=9,r=1;OK\x1b\\"
+    // Image-number frame upload echoes i=, I=, and r=.
+    assert kg_test_reply(kg_test_put_1x1(mut st, "a=t,I=7,f=32,s=1,v=1")) == "\x1b_Gi=2,I=7;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,I=7;")) == "\x1b_Gi=2,I=7,r=2;OK\x1b\\"
+
+    // Loading (s=2) with v=2 (1 loop limit) advances 1 -> 2 -> 3, skips gapless 4, parks on 3.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,s=2,v=2")) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.advance_frame(1u32) == .Some(2u32)
+    assert st.advance_frame(1u32) == .Some(3u32)
+    assert st.advance_frame(1u32) is .None
+    assert st.advance_frame(1u32) is .None
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].anim_state == .Loading
+        assert st.images[idx].current_frame == 3u32
+        assert st.images[idx].frames[2u64].gap_ms == 0i32
+    } else {
+        assert false
+    }
+
+    // Appending frame 5 (via r=99 past total) lets Loading advance 3 -> 5, then park again.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=f,i=1,r=99,z=30;")) == "\x1b_Gi=1,r=5;OK\x1b\\"
+    assert st.advance_frame(1u32) == .Some(5u32)
+    assert st.advance_frame(1u32) is .None
+
+    // Running (s=3, v=1 infinite) wraps past zero-gap root frame 1 straight to frame 2.
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,s=3,v=1")) == "\x1b_Gi=1;OK\x1b\\"
+    assert st.advance_frame(1u32) == .Some(2u32)
+    // Negative z on a=a normalizes frame 2 to gapless (0).
+    assert kg_test_reply(kg_test_exec(mut st, b"a=a,i=1,r=2,z=-1")) == "\x1b_Gi=1;OK\x1b\\"
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].frames[0u64].gap_ms == 0i32
+    } else {
+        assert false
+    }
+    // All-gapless animation never advances.
+    let _ = kg_test_put_1x1(mut st, "a=t,i=3,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut st, b"a=f,i=3,z=-1;")
+    let _ = kg_test_exec(mut st, b"a=a,i=3,s=3,v=1")
+    assert st.advance_frame(3u32) is .None
+}
+
+test "placement replacement is scoped to alt_screen" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=3,r=2", 0u32, 0u32, 0u64, false)
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=5,r=4", 0u32, 0u32, 0u64, true)
+    assert st.placement_count() == 2u64
+    // Replace only alt-screen placement (1, 1).
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=7,r=6", 0u32, 0u32, 0u64, true)
+    assert st.placement_count() == 2u64
+    let pri: Vec<KittyPlacement> = st.placements_sorted(false)
+    let alt: Vec<KittyPlacement> = st.placements_sorted(true)
+    assert pri.len() == 1u64 && pri[0u64].cols == 3u32 && pri[0u64].rows == 2u32
+    assert alt.len() == 1u64 && alt[0u64].cols == 7u32 && alt[0u64].rows == 6u32
+    // Leaving alt screen leaves primary placement intact.
+    st.clear_screen(true)
+    assert st.placement_count() == 1u64
+    let pri_after: Vec<KittyPlacement> = st.placements_sorted(false)
+    assert pri_after.len() == 1u64 && pri_after[0u64].cols == 3u32 && pri_after[0u64].rows == 2u32
+}
+
+test "PNG decoded byte budget enforcement and non-representable PNG frame rejection" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    // 8192x8192 PNG header is 33B compressed but 256 MiB RGBA -> ENOSPC without evicting i=1.
+    let bomb: std.bytes.Bytes = kg_test_png_header(8192u32, 8192u32)
+    let c_bomb: std.bytes.Bytes = kg_test_cmd_with_b64("a=t,i=2,f=100", bomb.view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, c_bomb.view_of())), "\x1b_Gi=2;ENOSPC:")
+    let c_zbomb: std.bytes.Bytes = kg_test_cmd_with_zlib("a=t,i=3,f=100,o=z", bomb.view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, c_zbomb.view_of())), "\x1b_Gi=3;ENOSPC:")
+    assert st.image_count() == 1u64 && st.get_image(1u32) is .Some(_)
+
+    // Small 2x2 PNG charges max(33, 16) = 33 bytes; 16x16 charges max(33, 1024) = 1024 bytes.
+    let small: KittyGraphicsStore = KittyGraphicsStore.with_limit(4096u64)
+    let p2: std.bytes.Bytes = kg_test_png_header(2u32, 2u32)
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_b64("a=t,i=1,f=100", p2.view_of()).view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    assert small.used_bytes() == 33u64
+    let p16: std.bytes.Bytes = kg_test_png_header(16u32, 16u32)
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_b64("a=t,i=2,f=100", p16.view_of()).view_of())) == "\x1b_Gi=2;OK\x1b\\"
+    assert small.used_bytes() == 1057u64
+    // Full-size default PNG frame succeeds, echoes r=2, charges 1024, and d=f refunds 1024.
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_b64("a=f,i=2,f=100", p16.view_of()).view_of())) == "\x1b_Gi=2,r=2;OK\x1b\\"
+    assert small.used_bytes() == 2081u64
+    assert kg_test_exec(mut small, b"a=d,d=f,i=2,r=2").reply is .None
+    assert small.used_bytes() == 1057u64
+
+    // Eviction uses decoded RGBA budget (1024 + 1024 > 1500).
+    let tight: KittyGraphicsStore = KittyGraphicsStore.with_limit(1500u64)
+    assert kg_test_reply(kg_test_exec(mut tight, kg_test_cmd_with_b64("a=t,i=1,f=100", p16.view_of()).view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut tight, kg_test_cmd_with_b64("a=t,i=2,f=100", p16.view_of()).view_of())) == "\x1b_Gi=2;OK\x1b\\"
+    assert tight.image_count() == 1u64 && tight.get_image(1u32) is .None && tight.used_bytes() == 1024u64
+
+    // Reject partial, mismatched-size, offset, base-frame, bg_rgba, and overwrite PNG frames.
+    let fs: KittyGraphicsStore = KittyGraphicsStore.new()
+    let root: std.bytes.Bytes = kg_test_solid_rgba(4u64, 0u8, 0u8, 0u8, 255u8)
+    assert kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=t,i=1,f=32,s=2,v=2", root.view_of()).view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    let p1: std.bytes.Bytes = kg_test_png_header(1u32, 1u32)
+    let p3: std.bytes.Bytes = kg_test_png_header(3u32, 2u32)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,Y=4278190335", p1.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100", p3.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,x=1", p2.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,y=1", p2.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,c=1", p2.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,Y=4278190335", p2.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut fs, kg_test_cmd_with_b64("a=f,i=1,f=100,X=1", p2.view_of()).view_of())), "\x1b_Gi=1;ENOTSUP:")
+    if fs.get_image(1u32) is .Some(idx) {
+        assert fs.images[idx].frames.len() == 0u64
+    } else {
+        assert false
+    }
+    assert fs.used_bytes() == 16u64
+}
+
+test "delete during chunked upload discards pending upload and executes delete" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,f=32,s=1,v=1")
+    // Identified delete discards pending i=2 and deletes i=1 without replying.
+    assert kg_test_exec(mut st, b"a=t,i=2,f=24,s=1,v=1,m=1;AAAA").reply is .None
+    let del1: KittyExecResult = kg_test_exec(mut st, b"a=d,d=I,i=1")
+    assert del1.reply is .None && del1.dirty
+    assert st.get_image(1u32) is .None && st.get_image(2u32) is .None
+    // Trailing m=0 must not resurrect image 2.
+    let _ = kg_test_exec(mut st, b"m=0;")
+    assert st.get_image(2u32) is .None
+
+    // Untargeted delete discards pending i=4 (does not commit buffered RGB) and clears visible placement.
+    let _ = kg_test_put_1x1(mut st, "a=T,i=3,f=32,s=1,v=1")
+    assert kg_test_exec(mut st, b"a=t,i=4,f=24,s=1,v=1,m=1;AAAA").reply is .None
+    let del2: KittyExecResult = kg_test_exec(mut st, b"a=d")
+    assert del2.reply is .None && del2.dirty
+    assert st.get_image(4u32) is .None
+    assert st.get_image(3u32) is .Some(_) && st.placement_count() == 0u64
+
+    // Same-id delete during chunked upload cancels pending i=6 without committing it.
+    assert kg_test_exec(mut st, b"a=t,i=6,f=24,s=1,v=1,m=1;AAAA").reply is .None
+    assert kg_test_exec(mut st, b"a=d,d=I,i=6").reply is .None
+    assert st.get_image(6u32) is .None
+
+    // Invalid base64 on delete during chunked upload leaves pending upload and placements untouched.
+    let _ = kg_test_exec(mut st, b"a=p,i=3,c=1,r=1")
+    assert kg_test_exec(mut st, b"a=t,i=5,f=24,s=1,v=1,m=1;AAAA").reply is .None
+    let bad_del: KittyExecResult = kg_test_exec(mut st, b"a=d,d=A;%%%")
+    assert bad_del.reply is .None && !bad_del.dirty
+    assert st.placement_count() == 1u64
+    assert kg_test_reply(kg_test_exec(mut st, b"m=0;")) == "\x1b_Gi=5;OK\x1b\\"
+    assert st.get_image(5u32) is .Some(_)
+}
+
+test "relative placement cycles (ECYCLE) and self-parent (EINVAL) preserve existing placement" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=2,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=3,f=32,s=1,v=1")
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=1,r=1", 5u32, 0u32, 5u64, false)
+    let _ = kg_test_exec(mut st, b"a=p,i=2,p=2,P=1,Q=1")
+    // 2-node cycle rejected with ECYCLE; (1,1) stays Absolute at abs_row=5.
+    let cyc2: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=1,P=2,Q=2")
+    assert kg_test_starts_with(kg_test_reply(cyc2), "\x1b_Gi=1,p=1;ECYCLE:") && !cyc2.dirty
+    // 3-node cycle rejected with ECYCLE.
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=3,P=2,Q=2")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=1,p=1,P=3,Q=3")), "\x1b_Gi=1,p=1;ECYCLE:")
+    // Self-parent via Q=0 matching (1,1) rejected with EINVAL.
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=p,i=1,p=1,P=1,Q=0")), "\x1b_Gi=1,p=1;EINVAL:")
+    let pri: Vec<KittyPlacement> = st.placements_sorted(false)
+    let kept_abs: bool = false
+    let i: u64 = 0u64
+    while i < pri.len() {
+        if pri[i].image_id == 1u32 && pri[i].placement_id == 1u32 {
+            if pri[i].anchor is .Absolute { abs_row: ar, .. } {
+                if ar == 5u64 { kept_abs = true }
+            }
+        }
+        i += 1u64
+    }
+    assert kept_abs
+    // Alt screen ancestor chain is independent, so (1,1) -> (2,2) on alt succeeds.
+    let _ = kg_test_exec_at(mut st, b"a=p,i=2,p=2,c=1,r=1", 0u32, 0u32, 0u64, true)
+    assert kg_test_reply(kg_test_exec_at(mut st, b"a=p,i=1,p=1,P=2,Q=2", 0u32, 0u32, 0u64, true)) == "\x1b_Gi=1,p=1;OK\x1b\\"
+}
+
+test "relative placement depth limit (ETOODEEP), 8-node cycle (ECYCLE), and missing ancestor (ENOENT)" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    // Root placement (1,1) plus 8 relative links: (1,9) -> ... -> (1,2) -> (1,1).
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=1,r=1", 3, 0, 3, false)
+    for id in 2..10 {
+        let cmd = "a=p,i=1,p=${id},P=1,Q=${id - 1}"
+        let r = kg_test_exec(mut st, cmd[0..cmd.len()])
+        assert kg_test_reply(r) == "\x1b_Gi=1,p=${id};OK\x1b\\"
+    }
+    // 9th link fails with ETOODEEP for both explicit p=10 and anonymous p=0.
+    let deep_named = kg_test_exec(mut st, b"a=p,i=1,p=10,P=1,Q=9")
+    assert kg_test_starts_with(kg_test_reply(deep_named), "\x1b_Gi=1,p=10;ETOODEEP:") && !deep_named.dirty
+    let deep_anon = kg_test_exec(mut st, b"a=p,i=1,P=1,Q=9")
+    assert kg_test_starts_with(kg_test_reply(deep_anon), "\x1b_Gi=1;ETOODEEP:") && !deep_anon.dirty
+    // 8th link works for an anonymous placement too (parent is (1,8), depth 7 -> child depth 8).
+    let ok_anon = kg_test_exec(mut st, b"a=p,i=1,P=1,Q=8")
+    assert kg_test_reply(ok_anon) == "\x1b_Gi=1;OK\x1b\\" && ok_anon.dirty
+    // 8-node cycle (1,1) -> (1,8) -> ... -> (1,1) reports ECYCLE; 9-node (1,1) -> (1,9) hits ETOODEEP first.
+    let cyc8 = kg_test_exec(mut st, b"a=p,i=1,p=1,P=1,Q=8")
+    assert kg_test_starts_with(kg_test_reply(cyc8), "\x1b_Gi=1,p=1;ECYCLE:") && !cyc8.dirty
+    let cyc9 = kg_test_exec(mut st, b"a=p,i=1,p=1,P=1,Q=9")
+    assert kg_test_starts_with(kg_test_reply(cyc9), "\x1b_Gi=1,p=1;ETOODEEP:") && !cyc9.dirty
+    // Root (1,1) remains untouched as Absolute at abs_row=3 and no extra placements were added.
+    assert st.placement_count() == 10
+    assert st.placements[0].anchor is .Absolute { abs_row: 3, .. }
+
+    // Dangling ancestor beyond the immediate parent reports ENOENT (even when pointing at the
+    // new child key, matching Kitty; Ghostty checks child-key equality before lookup).
+    let st_dang = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st_dang, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut st_dang, b"a=p,i=1,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st_dang, b"a=p,i=1,p=2,P=1,Q=1")
+    st_dang.placements[1] = KittyPlacement {
+        anchor: .Relative { parent_image_id: 1, parent_placement_id: 3, offset_col: 0, offset_row: 0 },
+        ..st_dang.placements[1]
+    }
+    let dang = kg_test_exec(mut st_dang, b"a=p,i=1,p=3,P=1,Q=2")
+    assert kg_test_starts_with(kg_test_reply(dang), "\x1b_Gi=1,p=3;ENOENT:") && !dang.dirty
+    // When depth 8 is already reached on a dangling ancestor link, ETOODEEP fires before lookup.
+    st.placements[1] = KittyPlacement {
+        anchor: .Relative { parent_image_id: 99, parent_placement_id: 99, offset_col: 0, offset_row: 0 },
+        ..st.placements[1]
+    }
+    let deep_dang = kg_test_exec(mut st, b"a=p,i=1,p=10,P=1,Q=9")
+    assert kg_test_starts_with(kg_test_reply(deep_dang), "\x1b_Gi=1,p=10;ETOODEEP:") && !deep_dang.dirty
+    let shallow_dang = kg_test_exec(mut st, b"a=p,i=1,p=10,P=1,Q=8")
+    assert kg_test_starts_with(kg_test_reply(shallow_dang), "\x1b_Gi=1,p=10;ENOENT:") && !shallow_dang.dirty
+}
+
+test "cascade delete removes relative descendants in delete, eviction, and prune" {
+    // Out-of-order grandchild + uppercase d=I frees unplaced descendants, keeps shared image 4.
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=2,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=3,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=4,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=3,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=2,p=2,P=1,Q=1")
+    // Re-parent (3,3) in place so it precedes (2,2) in st.placements.
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=3,P=2,Q=2")
+    let _ = kg_test_exec(mut st, b"a=p,i=4,p=4,P=1,Q=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=4,p=9,c=1,r=1")
+    assert kg_test_exec(mut st, b"a=d,d=I,i=1").reply is .None
+    assert st.placement_count() == 1u64
+    assert st.image_count() == 1u64 && st.get_image(4u32) is .Some(_)
+    assert st.used_bytes() == 4u64
+
+    // Lowercase d=i removes descendants but retains image data.
+    let s2: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut s2, b"a=d,d=i,i=1")
+    assert s2.placement_count() == 0u64 && s2.image_count() == 2u64 && s2.used_bytes() == 8u64
+
+    // Spatial d=C cascades to relative child and frees both images; alt screen copy survives.
+    let s3: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s3, "a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1")
+    let _ = kg_test_put_1x1(mut s3, "a=T,i=2,p=2,P=1,Q=1,H=10,V=10,f=32,s=1,v=1")
+    let _ = kg_test_exec_at(mut s3, b"a=p,i=1,p=1,c=1,r=1", 0u32, 0u32, 0u64, true)
+    let _ = kg_test_exec_at(mut s3, b"a=p,i=2,p=2,P=1,Q=1", 0u32, 0u32, 0u64, true)
+    let _ = kg_test_exec_at(mut s3, b"a=d,d=C", 0u32, 0u32, 0u64, false)
+    assert s3.placements_sorted(false).len() == 0u64
+    assert s3.placements_sorted(true).len() == 2u64
+    assert s3.image_count() == 2u64
+
+    // Post-put quota order (matching Kitty): with max_bytes=4, a=T relative to i=1 places
+    // against (1,1) first (returning OK), then evicts i=1 while protecting i=2 (cascading (2,2)).
+    let tight_ok = KittyGraphicsStore.with_limit(4)
+    assert kg_test_reply(kg_test_put_1x1(mut tight_ok, "a=T,i=1,p=1,f=32,s=1,v=1")) == "\x1b_Gi=1,p=1;OK\x1b\\"
+    assert kg_test_reply(kg_test_put_1x1(mut tight_ok, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")) == "\x1b_Gi=2,p=2;OK\x1b\\"
+    assert tight_ok.image_count() == 1 && tight_ok.get_image(2) is .Some(_)
+    assert tight_ok.placement_count() == 0 && tight_ok.used_bytes() == 4
+
+    // Post-put quota still runs when a=T placement fails, keeping the new image. Returning
+    // ENOPARENT here (matching Ghostty, rather than Kitty's OK built before put) is intentional.
+    let tight_err = KittyGraphicsStore.with_limit(4)
+    let _ = kg_test_put_1x1(mut tight_err, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let bad = kg_test_put_1x1(mut tight_err, "a=T,i=2,p=2,P=999,Q=1,f=32,s=1,v=1")
+    assert kg_test_starts_with(kg_test_reply(bad), "\x1b_Gi=2,p=2;ENOPARENT:")
+    assert tight_err.image_count() == 1 && tight_err.get_image(2) is .Some(_)
+    assert tight_err.used_bytes() == 4
+
+    // Eviction cascades to child and reclaims unplaced child image bytes.
+    let ev: KittyGraphicsStore = KittyGraphicsStore.with_limit(8u64)
+    let _ = kg_test_put_1x1(mut ev, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut ev, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut ev, "a=T,i=3,p=3,f=32,s=1,v=1")
+    assert ev.image_count() == 1u64 && ev.get_image(3u32) is .Some(_)
+    assert ev.placement_count() == 1u64 && ev.used_bytes() == 4u64
+
+    // Eviction with keep_id removes orphaned child placement without freeing target image i=2.
+    let ev2: KittyGraphicsStore = KittyGraphicsStore.with_limit(8u64)
+    let _ = kg_test_put_1x1(mut ev2, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut ev2, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")
+    assert kg_test_reply(kg_test_exec(mut ev2, b"a=f,i=2;")) == "\x1b_Gi=2,r=2;OK\x1b\\"
+    assert ev2.image_count() == 1u64 && ev2.get_image(2u32) is .Some(_)
+    assert ev2.placement_count() == 0u64 && ev2.used_bytes() == 8u64
+
+    // prune_before_abs_row cascades to descendants of pruned primary placements only.
+    let pr: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1_at(mut pr, "a=T,i=1,p=1,f=32,s=1,v=1", 0u32, 0u32, 2u64)
+    let _ = kg_test_put_1x1(mut pr, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut pr, "a=T,i=3,p=3,P=2,Q=2,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1_at(mut pr, "a=T,i=4,p=4,f=32,s=1,v=1", 0u32, 0u32, 12u64)
+    let _ = kg_test_put_1x1(mut pr, "a=T,i=5,p=5,P=4,Q=4,f=32,s=1,v=1")
+    pr.prune_before_abs_row(10u64)
+    assert pr.placement_count() == 2u64
+}
+
+test "bulk FIFO reclamation credits orphan bytes at each victim and keeps loop counts" {
+    let st = KittyGraphicsStore.with_limit(36)
+    for id in [80u32, 90, 70, 60, 50, 40, 20, 30] {
+        let _ = kg_test_put_1x1(mut st, "a=t,i=${id},f=32,s=1,v=1")
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=90,p=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=60,p=1,P=90,Q=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=60,p=2,U=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=50,p=1,P=60,Q=0")
+    let _ = kg_test_exec(mut st, b"a=p,i=40,p=1,P=50,Q=1")
+    let _ = kg_test_exec_at(mut st, b"a=p,i=40,p=2,U=1", 0, 0, 0, true)
+    let _ = kg_test_exec(mut st, b"a=f,i=20,z=40;")
+    let _ = kg_test_exec(mut st, b"a=a,i=20,s=3,v=3,r=1,z=40,c=1")
+    assert st.advance_frame(20) == .Some(2)
+    assert st.advance_frame(20) == .Some(1)
+    assert st.advance_frame(20) == .Some(2)
+    assert st.used_bytes() == 36 && st.placement_count() == 6
+
+    // Evict unplaced 80, then 90. Its cascade frees image 50 despite the later virtual
+    // sibling of its wildcard parent. The alt placement protects 40; 70 is never evicted.
+    let cmd = kg_test_cmd_with_b64("a=t,i=99,f=32,s=3,v=1", kg_test_solid_rgba(3, 1, 2, 3, 255).view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cmd.view_of())) == "\x1b_Gi=99;OK\x1b\\"
+    let expected = [70u32, 60, 40, 20, 30, 99]
+    assert st.image_count() == expected.len() && st.used_bytes() == 36
+    for i in 0..expected.len() { assert st.images[i].id == expected[i] }
+    assert st.placement_count() == 2
+    assert st.placements[0].image_id == 60 && st.placements[0].placement_id == 2
+    assert st.placements[1].image_id == 40 && st.placements[1].alt_screen
+    assert st.advance_frame(20) is .None
+    let _ = kg_test_put_1x1(mut st, "a=t,i=98,f=32,s=1,v=1")
+    assert st.images[0].id == 60 && st.get_image(70) is .None
+}
+
+test "FIFO reclamation validates dangling placements only at a placed victim" {
+    let st = KittyGraphicsStore.with_limit(12)
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=2,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=3,p=1,P=2,Q=1,f=32,s=1,v=1")
+    st.placements[1] = KittyPlacement {
+        anchor: .Relative { parent_image_id: 99, parent_placement_id: 1, offset_col: 0, offset_row: 0 },
+        ..st.placements[1]
+    }
+    let _ = kg_test_put_1x1(mut st, "a=t,i=4,f=32,s=1,v=1")
+    assert st.get_image(1) is .None && st.get_image(3) is .Some(_)
+    assert st.placement_count() == 2 && st.used_bytes() == 12
+    let _ = kg_test_put_1x1(mut st, "a=t,i=5,f=32,s=1,v=1")
+    assert st.placement_count() == 0 && st.used_bytes() == 8
+    assert st.images[0].id == 4 && st.images[1].id == 5
+}
+
+test "FIFO reclamation leaves cycles until the first placed victim and credits their bytes" {
+    let st = KittyGraphicsStore.with_limit(20)
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=2,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=t,i=3,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=4,p=1,P=2,Q=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=5,p=1,P=4,Q=1,f=32,s=1,v=1")
+    st.placements[1] = KittyPlacement {
+        anchor: .Relative { parent_image_id: 5, parent_placement_id: 1, offset_col: 0, offset_row: 0 },
+        ..st.placements[1]
+    }
+    let _ = kg_test_put_1x1(mut st, "a=t,i=6,f=32,s=1,v=1")
+    assert st.get_image(1) is .None && st.placement_count() == 3 && st.used_bytes() == 20
+    let cmd = kg_test_cmd_with_b64("a=t,i=7,f=32,s=3,v=1", kg_test_solid_rgba(3, 1, 2, 3, 255).view_of())
+    assert kg_test_reply(kg_test_exec(mut st, cmd.view_of())) == "\x1b_Gi=7;OK\x1b\\"
+    assert st.placement_count() == 0 && st.image_count() == 3 && st.used_bytes() == 20
+    assert st.images[0].id == 3 && st.images[1].id == 6 && st.images[2].id == 7
+
+    let altered = KittyGraphicsStore.with_limit(8)
+    let _ = kg_test_put_1x1(mut altered, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut altered, "a=T,i=2,p=1,P=1,Q=1,f=32,s=1,v=1")
+    altered.images[0].byte_size = std.u64.MAX
+    let _ = kg_test_put_1x1(mut altered, "a=t,i=3,f=32,s=1,v=1")
+    assert altered.placement_count() == 0 && altered.image_count() == 1 && altered.images[0].id == 3
+}
+
+test "bulk uppercase range and delete-all reclaim only unplaced selected or affected images" {
+    let st = KittyGraphicsStore.new()
+    for id in [8u32, 2, 9, 1, 6, 3, 7, 4, 10] {
+        let _ = kg_test_put_1x1(mut st, "a=t,i=${id},f=32,s=1,v=1")
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=1")
+    for _ in 0..128 {
+        let _ = kg_test_exec(mut st, b"a=p,i=3")
+        let _ = kg_test_exec(mut st, b"a=p,i=9,P=3,Q=1")
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=1,P=3,Q=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=2,U=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=6,p=1,U=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=8,p=1,U=1")
+    let _ = kg_test_exec_at(mut st, b"a=p,i=7,p=1", 0, 0, 0, true)
+    let _ = kg_test_exec(mut st, b"a=f,i=7,z=40;")
+    let _ = kg_test_exec(mut st, b"a=a,i=7,s=3,v=3,r=1,z=40,c=1")
+    assert st.advance_frame(7) == .Some(2)
+    assert st.advance_frame(7) == .Some(1)
+    assert st.advance_frame(7) == .Some(2)
+
+    assert kg_test_exec(mut st, b"a=d,d=R,x=2,y=4").dirty
+    let expected = [8u32, 1, 6, 7, 10]
+    assert st.image_count() == expected.len() && st.placement_count() == 4
+    for i in 0..expected.len() { assert st.images[i].id == expected[i] }
+    assert !kg_test_exec(mut st, b"a=d,d=a").dirty && st.get_image(10) is .Some(_)
+    assert kg_test_exec(mut st, b"a=d,d=A").dirty && st.get_image(10) is .None
+    assert !kg_test_exec(mut st, b"a=d,d=A").dirty
+    assert st.image_count() == 4 && st.placement_count() == 4 && st.used_bytes() == 20
+    assert st.advance_frame(7) is .None
+}
+
+test "delete-all preserves scrollback placements and removes partially visible ones" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    // Viewport at abs_row=30, cursor_row=0 on 24x80 grid is [30, 54) x [0, 80).
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1", 0u32, 0u32, 0u64)
+    let _ = kg_test_put_1x1(mut st, "a=T,i=6,p=6,P=1,Q=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=2,p=2,f=32,s=1,v=1,c=1,r=1", 0u32, 0u32, 29u64)
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=3,p=3,f=32,s=1,v=1,c=1,r=2", 0u32, 0u32, 29u64)
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=4,p=4,f=32,s=1,v=1,c=2,r=1", 5u32, 79u32, 35u64)
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=5,p=5,f=32,s=1,v=1,c=2,r=1", 5u32, 80u32, 35u64)
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=7,p=7,f=32,s=1,v=1,c=1,r=2", 23u32, 0u32, 53u64)
+    let _ = kg_test_put_1x1_at(mut st, "a=T,i=8,p=8,f=32,s=1,v=1,c=1,r=1", 23u32, 0u32, 54u64)
+
+    let del: KittyExecResult = kg_test_exec_at(mut st, b"a=d,d=A", 5u32, 0u32, 35u64, false)
+    assert del.reply is .None && del.dirty
+    assert st.get_image(3u32) is .None && st.get_image(4u32) is .None && st.get_image(7u32) is .None
+    assert st.get_image(1u32) is .Some(_) && st.get_image(6u32) is .Some(_)
+    assert st.get_image(2u32) is .Some(_) && st.get_image(5u32) is .Some(_) && st.get_image(8u32) is .Some(_)
+    assert st.placement_count() == 5u64
+
+    // Alt screen live_top_abs is 0 regardless of abs_row/cursor_row.
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=9,c=1,r=1", 0u32, 0u32, 0u64, true)
+    assert st.placements_sorted(true).len() == 1u64
+    let _ = kg_test_exec_at(mut st, b"a=d,d=a", 5u32, 0u32, 10u64, true)
+    assert st.placements_sorted(true).len() == 0u64
+    assert st.placements_sorted(false).len() == 5u64
+}
+
+test "single-axis scaling, source cropping, and overflow-safe extents" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let png100: std.bytes.Bytes = kg_test_png_header(100u32, 100u32)
+    assert kg_test_reply(kg_test_exec(mut st, kg_test_cmd_with_b64("a=t,i=1,f=100", png100.view_of()).view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    // 100x100 on 10x20 cells with c=4 -> 40x40 px -> 4x2 cells (not 4x5).
+    let r_c: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=1,c=4")
+    assert r_c.cursor_dx == 4u32 && r_c.cursor_dy == 2u32
+    // Row 3 (1-based) does not intersect a 2-row placement; row 2 does.
+    let _ = kg_test_exec(mut st, b"a=d,d=p,x=1,y=3")
+    assert st.placement_count() == 1u64
+    let _ = kg_test_exec(mut st, b"a=d,d=p,x=1,y=2")
+    assert st.placement_count() == 0u64
+    // Symmetric r=2 -> 4x2 cells.
+    let r_r: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=2,r=2")
+    assert r_r.cursor_dx == 4u32 && r_r.cursor_dy == 2u32
+    // Source cropping x=90,w=100 clips to 10x100 -> 1x5 cells, and c=2 scales to 2x10.
+    let r_crop: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=3,x=90,w=100")
+    assert r_crop.cursor_dx == 1u32 && r_crop.cursor_dy == 5u32
+    let r_crop_c: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=4,x=90,w=100,c=2")
+    assert r_crop_c.cursor_dx == 2u32 && r_crop_c.cursor_dy == 10u32
+    // Fully outside crop clips to 0x0.
+    let r_out: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=5,x=100,w=50,y=120,h=50")
+    assert r_out.cursor_dx == 0u32 && r_out.cursor_dy == 0u32
+    // Virtual placement does not aspect-scale missing axis.
+    let r_virt: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=6,U=1,c=4")
+    assert r_virt.cursor_dx == 0u32 && r_virt.cursor_dy == 0u32
+    let pls: Vec<KittyPlacement> = st.placements_sorted(false)
+    let crop_ok: bool = false
+    let virt_ok: bool = false
+    let i: u64 = 0u64
+    while i < pls.len() {
+        if pls[i].placement_id == 3u32 && pls[i].src_w == 10u32 && pls[i].src_h == 100u32 && pls[i].cols == 1u32 && pls[i].rows == 5u32 {
+            crop_ok = true
+        }
+        if pls[i].placement_id == 6u32 && pls[i].cols == 4u32 && pls[i].rows == 5u32 {
+            virt_ok = true
+        }
+        i += 1u64
+    }
+    assert crop_ok && virt_ok
+
+    // Ceiling rounding: 100x101 with c=4 on 10x20 -> ceil(40*101/100/20) = 3.
+    let png101: std.bytes.Bytes = kg_test_png_header(100u32, 101u32)
+    let _ = kg_test_exec(mut st, kg_test_cmd_with_b64("a=t,i=2,f=100", png101.view_of()).view_of())
+    let r_ceil: KittyExecResult = kg_test_exec(mut st, b"a=p,i=2,c=4")
+    assert r_ceil.cursor_dx == 4u32 && r_ceil.cursor_dy == 3u32
+
+    // Overflow-safe scaling clamps to u32.MAX without trapping.
+    let huge_res: KittyExecResult = st.execute(
+        b"a=p,i=1,p=7,c=4294967295",
+        0u32,
+        0u32,
+        0u64,
+        RowId.new(1u64),
+        false,
+        GridSize.new(1u64, 1u64),
+        .Some(PixelSize.new(std.u32.MAX, 1u32)),
+    )
+    assert huge_res.cursor_dx == std.u32.MAX && huge_res.cursor_dy == std.u32.MAX
+    let huge_hi: KittyExecResult = st.execute(
+        b"a=p,i=2,p=8,c=4294967295",
+        0u32,
+        0u32,
+        0u64,
+        RowId.new(1u64),
+        false,
+        GridSize.new(1u64, 1u64),
+        .Some(PixelSize.new(std.u32.MAX, 1u32)),
+    )
+    assert huge_hi.cursor_dx == std.u32.MAX && huge_hi.cursor_dy == std.u32.MAX
+}
+
+test "overlapping same-frame compose returns EINVAL without mutation or promotion" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    // 1x1 RGBA alpha=128.
+    let hw: std.bytes.Bytes = kg_test_solid_rgba(1u64, 255u8, 255u8, 255u8, 128u8)
+    let _ = kg_test_exec(mut st, kg_test_cmd_with_b64("a=t,i=1,f=32,s=1,v=1", hw.view_of()).view_of())
+    let ov1: KittyExecResult = kg_test_exec(mut st, b"a=c,i=1,r=1,c=1")
+    assert kg_test_starts_with(kg_test_reply(ov1), "\x1b_Gi=1;EINVAL:") && !ov1.dirty
+    if st.get_image(1u32) is .Some(idx) {
+        assert kg_test_rgba_byte(st.images[idx].root, 3u64) == 128u8
+    } else {
+        assert false
+    }
+
+    // 2x1 RGB stays .Rgb (not promoted to .Rgba) on overlap.
+    let rgb: std.bytes.Bytes = kg_test_solid_rgb(2u64, 10u8, 20u8, 30u8)
+    let _ = kg_test_exec(mut st, kg_test_cmd_with_b64("a=t,i=2,f=24,s=2,v=1", rgb.view_of()).view_of())
+    let used_before: u64 = st.used_bytes()
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=c,i=2,r=1,c=1")), "\x1b_Gi=2;EINVAL:")
+    assert st.used_bytes() == used_before
+    if st.get_image(2u32) is .Some(idx) {
+        assert st.images[idx].root is .Rgb(_)
+    } else {
+        assert false
+    }
+
+    // 3x1 RGBA: partial overlap rejected; adjacent and separated disjoint copies succeed.
+    let row: std.bytes.Bytes = std.bytes.Bytes.new()
+    row.push_bytes([1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8, 7u8, 8u8, 9u8, 255u8])
+    let _ = kg_test_exec(mut st, kg_test_cmd_with_b64("a=t,i=3,f=32,s=3,v=1", row.view_of()).view_of())
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut st, b"a=c,i=3,r=1,c=1,w=2,h=1,X=0,Y=0,x=1,y=0,C=1")), "\x1b_Gi=3;EINVAL:")
+    assert kg_test_reply(kg_test_exec(mut st, b"a=c,i=3,r=1,c=1,w=1,h=1,X=0,Y=0,x=1,y=0,C=1")) == "\x1b_Gi=3;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut st, b"a=c,i=3,r=1,c=1,w=1,h=1,X=0,Y=0,x=2,y=0,C=1")) == "\x1b_Gi=3;OK\x1b\\"
+    if st.get_image(3u32) is .Some(idx) {
+        assert kg_test_rgba_byte(st.images[idx].root, 4u64) == 1u8
+        assert kg_test_rgba_byte(st.images[idx].root, 8u64) == 1u8
+    } else {
+        assert false
+    }
+}
+
+test "invalid base64 on non-transmission commands leaves store unchanged" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut st, b"a=f,i=1,Y=4278190335;")
+    let bad_a: KittyExecResult = kg_test_exec(mut st, b"a=d,d=A;%%%")
+    assert bad_a.reply is .None && !bad_a.dirty
+    let bad_i: KittyExecResult = kg_test_exec(mut st, b"a=d,d=I,i=1;%%%")
+    assert kg_test_starts_with(kg_test_reply(bad_i), "\x1b_Gi=1;EINVAL:") && !bad_i.dirty
+    let bad_p: KittyExecResult = kg_test_exec(mut st, b"a=p,i=1,p=2;%%%")
+    assert kg_test_starts_with(kg_test_reply(bad_p), "\x1b_Gi=1,p=2;EINVAL:") && !bad_p.dirty
+    let bad_anim: KittyExecResult = kg_test_exec(mut st, b"a=a,i=1,s=3;%%%")
+    assert kg_test_starts_with(kg_test_reply(bad_anim), "\x1b_Gi=1;EINVAL:") && !bad_anim.dirty
+    let bad_c: KittyExecResult = kg_test_exec(mut st, b"a=c,i=1,r=2,c=1,C=1;%%%")
+    assert kg_test_starts_with(kg_test_reply(bad_c), "\x1b_Gi=1;EINVAL:") && !bad_c.dirty
+    let bad_pad: KittyExecResult = kg_test_exec(mut st, b"a=d,d=A;AB=C")
+    assert bad_pad.reply is .None && !bad_pad.dirty
+    assert st.image_count() == 1u64 && st.placement_count() == 1u64 && st.used_bytes() == 8u64
+    if st.get_image(1u32) is .Some(idx) {
+        assert st.images[idx].anim_state == .Stopped
+        assert kg_test_rgba_byte(st.images[idx].root, 0u64) == 10u8
+    } else {
+        assert false
+    }
+    // Valid base64 on delete still executes.
+    let ok_d: KittyExecResult = kg_test_exec(mut st, b"a=d,d=A;AAAA")
+    assert ok_d.reply is .None && ok_d.dirty && st.image_count() == 0u64
+}
+
+test "Re-transmitting a parent image cascades child placements without freeing child image data" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut st, "a=T,i=2,p=2,P=1,Q=1,f=32,s=1,v=1")
+    assert st.image_count() == 2u64 && st.placement_count() == 2u64
+    // Re-transmit image 1 without placement: cascades (2,2), retains image 2's pixel data.
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    assert st.image_count() == 2u64 && st.placement_count() == 0u64
+    // Image 2 can still be placed afterward.
+    let rp: KittyExecResult = kg_test_exec(mut st, b"a=p,i=2,p=3;")
+    assert kg_test_reply(rp) == "\x1b_Gi=2,p=3;OK\x1b\\" && st.placement_count() == 1u64
+}
+
+test "Deleting a wildcard Q=0 parent removes self and mutual cycles and frees bytes on uppercase d=I" {
+    // Self-referential wildcard: (1,2) references P=1 (Q=0), originally satisfied by (1,1).
+    let s1: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s1, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let r2: KittyExecResult = kg_test_exec(mut s1, b"a=p,i=1,p=2,P=1;")
+    assert kg_test_reply(r2) == "\x1b_Gi=1,p=2;OK\x1b\\" && s1.placement_count() == 2u64
+    let d1: KittyExecResult = kg_test_exec(mut s1, b"a=d,d=I,i=1,p=1;")
+    assert d1.dirty && s1.placement_count() == 0u64 && s1.image_count() == 0u64 && s1.used_bytes() == 0u64
+
+    // Lowercase d=i removes both placements too, while retaining image 1 data.
+    let s1l: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s1l, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut s1l, b"a=p,i=1,p=2,P=1;")
+    let d1l: KittyExecResult = kg_test_exec(mut s1l, b"a=d,d=i,i=1,p=1;")
+    assert d1l.dirty && s1l.placement_count() == 0u64 && s1l.image_count() == 1u64 && s1l.used_bytes() == 4u64
+
+    // Mutual wildcard cycle across two images: (1,2)->(2,*) and (2,2)->(1,*).
+    let s2: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=2,p=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut s2, b"a=p,i=1,p=2,P=2;")
+    let _ = kg_test_exec(mut s2, b"a=p,i=2,p=2,P=1;")
+    assert s2.placement_count() == 4u64 && s2.image_count() == 2u64
+    // Deleting (1,1) leaves (2,1) anchoring (1,2) and (2,2).
+    let _ = kg_test_exec(mut s2, b"a=d,d=I,i=1,p=1;")
+    assert s2.placement_count() == 3u64 && s2.image_count() == 2u64
+    // Deleting (2,1) leaves no surviving absolute/virtual root: both mutual children drop and images free.
+    let _ = kg_test_exec(mut s2, b"a=d,d=I,i=2,p=1;")
+    assert s2.placement_count() == 0u64 && s2.image_count() == 0u64 && s2.used_bytes() == 0u64
+}
+
+test "kg_dispatch bumps revision on failed transmit-and-display after mutation and advance_frame auto-stop" {
+    let st: KittyGraphicsStore = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,f=32,s=1,v=1")
+    let r1: u64 = st.revision()
+    // Re-transmit image 1 while referencing nonexistent parent P=999 -> image mutated before Place fails.
+    let fail_res: KittyExecResult = kg_test_put_1x1(mut st, "a=T,i=1,f=32,s=1,v=1,P=999")
+    assert kg_test_reply(fail_res).contains("ENOPARENT")
+    assert st.revision() > r1
+
+    // Add frame 2, run with 1 loop (v=2), advance to frame 2, then auto-stop bumps revision and anim_gen.
+    let _ = kg_test_put_1x1(mut st, "a=f,i=1,f=32,s=1,v=1,z=10")
+    let _ = kg_test_exec(mut st, b"a=a,i=1,s=3,r=1,z=10,v=2;")
+    let a1: Option<u32> = st.advance_frame(1u32)
+    assert a1 == .Some(2u32)
+    let r2: u64 = st.revision()
+    let ag_before: u64 = st.images[0u64].anim_gen
+    let a2: Option<u32> = st.advance_frame(1u32)
+    assert a2 is .None
+    assert st.images[0u64].anim_state is .Stopped
+    assert st.revision() > r2 && st.images[0u64].anim_gen != ag_before
+}
+
+priv fn kg_test_ext_term() -> Terminal {
+    let t: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(24u64, 80u64),
+        scrollback: .Disabled,
+        color_scheme: .Dark,
+    })
+    t.resize_with_pixels(GridSize.new(24u64, 80u64), .Some(PixelSize.new(800u32, 480u32)))
+    t
+}
+
+priv fn kg_test_ext_apc(ctrl: str, raw: [u8]) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = kg_test_cmd_with_b64(ctrl, raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 5u64)
+    out.push_str("\x1b_G")
+    out.push_bytes(body.view_of())
+    out.push_str("\x1b\\")
+    out
+}
+
+priv fn kg_test_ext_replies(mut t: Terminal) -> Vec<str> {
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < evs.len() {
+        if evs.get_view(i) is .Some(ev) {
+            if ev is .Reply(r) {
+                out.push(r.to_str() ?? "")
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+test "external Kitty transfer t=f a=T raw RGBA advances cursor and replies OK" {
+    let t: Terminal = kg_test_ext_term()
+    let apc: std.bytes.Bytes = kg_test_ext_apc("a=T,t=f,i=1,p=2,f=32,s=1,v=1,c=2,r=3", b"/tmp/img.rgba")
+    let step: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    let want: KittyFeedStep = KittyFeedStep {
+        consumed: apc.len(),
+        request: .Some(KittyTransferRequest {
+            medium: .File,
+            path: "/tmp/img.rgba",
+            offset: 0u64,
+            size: 4u64,
+            max_bytes: KITTY_DEFAULT_MAX_BYTES,
+            is_query: false,
+        }),
+    }
+    assert step == want
+    assert t.kitty_image_count() == 0u64 && t.kitty_placement_count() == 0u64
+    assert t.cursor().row == 0u64 && t.cursor().col == 0u64
+
+    let gen_before: u64 = t.generation
+    let px_buf: std.bytes.Bytes = kg_test_solid_rgba(1u64, 11u8, 22u8, 33u8, 255u8)
+    let px_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px_buf))
+    t.complete_kitty_transfer(move px_res)
+
+    assert t.generation > gen_before
+    assert t.kitty_image_count() == 1u64 && t.kitty_placement_count() == 1u64
+    assert t.cursor().row == 2u64 && t.cursor().col == 2u64
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 1u64 && reps[0u64] == "\x1b_Gi=1,p=2;OK\x1b\\"
+    if t.sink.kitty.get_image(1u32) is .Some(idx) {
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 0u64) == 11u8
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 1u64) == 22u8
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 2u64) == 33u8
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 3u64) == 255u8
+    } else {
+        assert false
+    }
+}
+
+test "external Kitty transfer t=t a=q validates without storing and exposes query budget" {
+    let t: Terminal = kg_test_ext_term()
+    let apc: std.bytes.Bytes = kg_test_ext_apc("a=q,t=t,i=4,f=32,s=1,v=1", b"/tmp/tty-graphics-protocol-q")
+    let step: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    assert step.consumed == apc.len()
+    if step.request is .Some(req) {
+        assert req.medium == .TempFile
+        assert req.path == "/tmp/tty-graphics-protocol-q"
+        assert req.is_query
+        assert req.max_bytes == KITTY_MAX_CHUNK_BYTES
+    } else {
+        assert false
+    }
+
+    let px_buf: std.bytes.Bytes = kg_test_solid_rgba(1u64, 1u8, 2u8, 3u8, 4u8)
+    let ok_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px_buf))
+    t.complete_kitty_transfer(move ok_res)
+
+    assert t.kitty_image_count() == 0u64 && t.kitty_placement_count() == 0u64
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 1u64 && reps[0u64] == "\x1b_Gi=4;OK\x1b\\"
+}
+
+test "external Kitty transfer t=s a=t pauses before following a=p and text in same buffer" {
+    let t: Terminal = kg_test_ext_term()
+    let first: std.bytes.Bytes = kg_test_ext_apc("a=t,t=s,i=1,f=32,s=1,v=1", b"/kitty-shm-1")
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first.len() + 32u64)
+    combined.push_bytes(first.view_of())
+    combined.push_str("\x1b_Ga=p,i=1,p=5,c=1,r=1,C=1;\x1b\\HI")
+
+    let all: [u8] = combined.view_of()
+    let step1: KittyFeedStep = t.feed_until_kitty_transfer(all)
+    assert step1.consumed == first.len()
+    if step1.request is .Some(req) {
+        assert req.medium == .SharedMem
+        assert req.path == "/kitty-shm-1"
+        assert !req.is_query
+    } else {
+        assert false
+    }
+    assert t.row_text(0u64) == "" && t.kitty_placement_count() == 0u64
+
+    let px_buf: std.bytes.Bytes = kg_test_solid_rgba(1u64, 9u8, 8u8, 7u8, 255u8)
+    let ok_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px_buf))
+    t.complete_kitty_transfer(move ok_res)
+
+    let step2: KittyFeedStep = t.feed_until_kitty_transfer(all[step1.consumed..all.len()])
+    assert step2.consumed == all.len() - step1.consumed
+    assert step2.request is .None
+    assert t.kitty_image_count() == 1u64 && t.kitty_placement_count() == 1u64
+    assert t.row_text(0u64) == "HI"
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 2u64
+    assert reps[0u64] == "\x1b_Gi=1;OK\x1b\\"
+    assert reps[1u64] == "\x1b_Gi=1,p=5;OK\x1b\\"
+}
+
+test "external Kitty transfer supports zlib o=z, PNG f=100, and non-empty/empty a=f frames" {
+    let t: Terminal = kg_test_ext_term()
+
+    // Zlib-compressed 1x1 RGBA via t=f.
+    let z_apc: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=1,f=32,o=z,s=1,v=1", b"/tmp/z.bin")
+    let sz: KittyFeedStep = t.feed_until_kitty_transfer(z_apc.view_of())
+    assert sz.request is .Some(_)
+    let raw_px: std.bytes.Bytes = kg_test_solid_rgba(1u64, 10u8, 20u8, 30u8, 255u8)
+    let z_vec: Vec<u8> = std.compress.deflate.deflate_zlib(raw_px.view_of())
+    let z_res: Result<Vec<u8>, KittyTransferError> = .Ok(move z_vec)
+    t.complete_kitty_transfer(move z_res)
+
+    // Non-empty animation frame 2 via t=f.
+    let f2_apc: std.bytes.Bytes = kg_test_ext_apc("a=f,t=f,i=1,f=32,s=1,v=1", b"/tmp/f2.bin")
+    let sf2: KittyFeedStep = t.feed_until_kitty_transfer(f2_apc.view_of())
+    assert sf2.request is .Some(_)
+    let f2_buf: std.bytes.Bytes = kg_test_solid_rgba(1u64, 40u8, 50u8, 60u8, 255u8)
+    let f2_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move f2_buf))
+    t.complete_kitty_transfer(move f2_res)
+
+    // Empty animation frame 3 filled with background color via t=f.
+    let f3_apc: std.bytes.Bytes = kg_test_ext_apc("a=f,t=f,i=1,Y=4278190335", b"/tmp/f3.empty")
+    let sf3: KittyFeedStep = t.feed_until_kitty_transfer(f3_apc.view_of())
+    assert sf3.request is .Some(_)
+    let f3_res: Result<Vec<u8>, KittyTransferError> = .Ok(Vec.new<u8>())
+    t.complete_kitty_transfer(move f3_res)
+
+    // PNG via t=f.
+    let p_apc: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=2,f=100", b"/tmp/pic.png")
+    let sp: KittyFeedStep = t.feed_until_kitty_transfer(p_apc.view_of())
+    assert sp.request is .Some(_)
+    let png_buf: std.bytes.Bytes = kg_test_png_header(3u32, 2u32)
+    let p_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move png_buf))
+    t.complete_kitty_transfer(move p_res)
+
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 4u64
+    assert reps[0u64] == "\x1b_Gi=1;OK\x1b\\"
+    assert reps[1u64] == "\x1b_Gi=1,r=2;OK\x1b\\"
+    assert reps[2u64] == "\x1b_Gi=1,r=3;OK\x1b\\"
+    assert reps[3u64] == "\x1b_Gi=2;OK\x1b\\"
+    if t.sink.kitty.get_image(1u32) is .Some(i1) {
+        assert t.sink.kitty.images[i1].frames.len() == 2u64
+        assert kg_test_rgba_byte(t.sink.kitty.images[i1].frames[0u64].data, 0u64) == 40u8
+        assert kg_test_rgba_byte(t.sink.kitty.images[i1].frames[1u64].data, 0u64) == 255u8
+    } else {
+        assert false
+    }
+    if t.sink.kitty.get_image(2u32) is .Some(i2) {
+        assert t.sink.kitty.images[i2].width == 3u32 && t.sink.kitty.images[i2].height == 2u32
+    } else {
+        assert false
+    }
+}
+
+test "external Kitty transfer passes O/S and pauses cleanly on split ESC \\ terminator" {
+    let t: Terminal = kg_test_ext_term()
+    let apc: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=3,f=32,s=1,v=1,O=128,S=4", b"/tmp/slice.bin")
+    let raw: [u8] = apc.view_of()
+    // Split right between ESC (raw.len() - 2) and '\\' (raw.len() - 1).
+    let split_at: u64 = raw.len() - 1u64
+    let s1: KittyFeedStep = t.feed_until_kitty_transfer(raw[0u64..split_at])
+    assert s1.consumed == split_at && s1.request is .None
+
+    let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail.push_byte('\\')
+    tail.push_str("X")
+    let tv: [u8] = tail.view_of()
+    let s2: KittyFeedStep = t.feed_until_kitty_transfer(tv)
+    assert s2.consumed == 1u64
+    if s2.request is .Some(req) {
+        assert req.offset == 128u64 && req.size == 4u64 && req.path == "/tmp/slice.bin"
+    } else {
+        assert false
+    }
+    assert t.row_text(0u64) == ""
+
+    let px_buf: std.bytes.Bytes = kg_test_solid_rgba(1u64, 5u8, 6u8, 7u8, 8u8)
+    let ok_res: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px_buf))
+    t.complete_kitty_transfer(move ok_res)
+
+    let s3: KittyFeedStep = t.feed_until_kitty_transfer(tv[1u64..tv.len()])
+    assert s3.consumed == 1u64 && s3.request is .None
+    assert t.row_text(0u64) == "X" && t.kitty_image_count() == 1u64
+}
+
+test "external Kitty transfer rejects malformed paths and unknown formats without pausing" {
+    let t: Terminal = kg_test_ext_term()
+
+    // Invalid base64.
+    let bad_b64: [u8] = b"\x1b_Ga=t,t=f,i=1,f=32,s=1,v=1;%%%\x1b\\"
+    let r1: KittyFeedStep = t.feed_until_kitty_transfer(bad_b64)
+    assert r1.consumed == bad_b64.len() && r1.request is .None
+
+    // Empty path.
+    let empty_p: [u8] = b"\x1b_Ga=t,t=f,i=2,f=32,s=1,v=1;\x1b\\"
+    let r2: KittyFeedStep = t.feed_until_kitty_transfer(empty_p)
+    assert r2.consumed == empty_p.len() && r2.request is .None
+
+    // Embedded NUL byte.
+    let nul_p: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=3,f=32,s=1,v=1", [0x2Fu8, 0x74u8, 0x00u8, 0x61u8])
+    let r3: KittyFeedStep = t.feed_until_kitty_transfer(nul_p.view_of())
+    assert r3.consumed == nul_p.len() && r3.request is .None
+
+    // Unknown format.
+    let bad_fmt: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=4,f=99,s=1,v=1", b"/tmp/ok")
+    let r4: KittyFeedStep = t.feed_until_kitty_transfer(bad_fmt.view_of())
+    assert r4.consumed == bad_fmt.len() && r4.request is .None
+
+    // Invalid UTF-8 path.
+    let bad_utf8: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=5,f=32,s=1,v=1", [0x2Fu8, 0xFFu8])
+    let r5: KittyFeedStep = t.feed_until_kitty_transfer(bad_utf8.view_of())
+    assert r5.consumed == bad_utf8.len() && r5.request is .None
+
+    // Decoded path exceeding 4096 bytes.
+    let long_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4097u64)
+    let k: u64 = 0u64
+    while k < 4097u64 {
+        long_raw.push_byte('a')
+        k += 1u64
+    }
+    let long_p: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=6,f=32,s=1,v=1", long_raw.view_of())
+    let r6: KittyFeedStep = t.feed_until_kitty_transfer(long_p.view_of())
+    assert r6.consumed == long_p.len() && r6.request is .None
+
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 6u64
+    assert kg_test_starts_with(reps[0u64], "\x1b_Gi=1;EINVAL:")
+    assert kg_test_starts_with(reps[1u64], "\x1b_Gi=2;EINVAL:")
+    assert kg_test_starts_with(reps[2u64], "\x1b_Gi=3;EINVAL:")
+    assert kg_test_starts_with(reps[3u64], "\x1b_Gi=4;EINVAL:")
+    assert kg_test_starts_with(reps[4u64], "\x1b_Gi=5;EINVAL:")
+    assert kg_test_starts_with(reps[5u64], "\x1b_Gi=6;EINVAL:")
+}
+
+test "external Kitty transfer error mappings, plain feed ENOTSUP, and reset/resize/feed while paused" {
+    let cases: [(KittyTransferError, str); 7] = [
+        (.Unsupported, "ENOTSUP:"),
+        (.NotFound, "ENOENT:"),
+        (.AccessDenied, "EACCES:"),
+        (.TooLarge, "EFBIG:"),
+        (.InvalidPath, "EINVAL:"),
+        (.InvalidOffset, "EINVAL:"),
+        (.IoFailed, "EIO:"),
+    ]
+    let t: Terminal = kg_test_ext_term()
+    let ci: u64 = 0u64
+    while ci < cases.len() {
+        let apc: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=10,f=32,s=1,v=1", b"/tmp/err")
+        let stp: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+        assert stp.request is .Some(_)
+        let err_res: Result<Vec<u8>, KittyTransferError> = .Err(cases[ci].0)
+        t.complete_kitty_transfer(move err_res)
+        let reps: Vec<str> = kg_test_ext_replies(mut t)
+        assert reps.len() == 1u64
+        assert kg_test_starts_with(reps[0u64], "\x1b_Gi=10;")
+        assert reps[0u64].contains(cases[ci].1)
+        ci += 1u64
+    }
+
+    // Plain Terminal.feed still rejects t=f, t=t, and t=s with ENOTSUP.
+    t.feed(b"\x1b_Ga=t,t=f,i=1,f=32,s=1,v=1;L3RtcC94\x1b\\")
+    t.feed(b"\x1b_Ga=t,t=t,i=2,f=32,s=1,v=1;L3RtcC94\x1b\\")
+    t.feed(b"\x1b_Ga=t,t=s,i=3,f=32,s=1,v=1;L3ht\x1b\\")
+    let plain_reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert plain_reps.len() == 3u64
+    assert kg_test_starts_with(plain_reps[0u64], "\x1b_Gi=1;ENOTSUP:")
+    assert kg_test_starts_with(plain_reps[1u64], "\x1b_Gi=2;ENOTSUP:")
+    assert kg_test_starts_with(plain_reps[2u64], "\x1b_Gi=3;ENOTSUP:")
+
+    // Calling Terminal.feed while paused auto-completes with ENOTSUP and keeps consuming.
+    let apc: std.bytes.Bytes = kg_test_ext_apc("a=t,t=f,i=20,f=32,s=1,v=1", b"/tmp/wedge")
+    let sp: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    assert sp.request is .Some(_)
+    t.feed(b"OK")
+    let wedge_reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert wedge_reps.len() == 1u64 && kg_test_starts_with(wedge_reps[0u64], "\x1b_Gi=20;ENOTSUP:")
+    assert t.row_text(0u64) == "OK"
+
+    // Reset and resize while paused discard the pending transfer cleanly.
+    let sp2: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    assert sp2.request is .Some(_)
+    t.reset()
+    let px1: std.bytes.Bytes = kg_test_solid_rgba(1u64, 1u8, 2u8, 3u8, 4u8)
+    let r1: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px1))
+    t.complete_kitty_transfer(move r1)
+    assert t.kitty_image_count() == 0u64 && kg_test_ext_replies(mut t).len() == 0u64
+
+    let sp3: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    assert sp3.request is .Some(_)
+    t.resize(25u64, 80u64)
+    let px2: std.bytes.Bytes = kg_test_solid_rgba(1u64, 1u8, 2u8, 3u8, 4u8)
+    let r2: Result<Vec<u8>, KittyTransferError> = .Ok(std.bytes.Bytes.into_vec(move px2))
+    t.complete_kitty_transfer(move r2)
+    assert t.kitty_image_count() == 0u64 && kg_test_ext_replies(mut t).len() == 0u64
+}
+
+test "external Kitty transfer derives raw size without S= and trims trailing page padding" {
+    let t: Terminal = kg_test_ext_term()
+    let apc: std.bytes.Bytes = kg_test_ext_apc("a=T,t=s,i=7,f=24,s=2,v=2", b"/kitty-shm-pad")
+    let step: KittyFeedStep = t.feed_until_kitty_transfer(apc.view_of())
+    assert step.consumed == apc.len()
+    if step.request is .Some(req) {
+        assert req.medium == .SharedMem
+        assert req.size == 12u64
+    } else {
+        assert false
+    }
+
+    let expected: [u8] = b"RGB0RGB1RGB2"
+    let padded: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    padded.push_bytes(expected)
+    while padded.len() < 4096u64 {
+        padded.push(0u8)
+    }
+    let pad_res: Result<Vec<u8>, KittyTransferError> = .Ok(move padded)
+    t.complete_kitty_transfer(move pad_res)
+
+    let reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert reps.len() == 1u64 && reps[0u64] == "\x1b_Gi=7;OK\x1b\\"
+    if t.sink.kitty.get_image(7u32) is .Some(idx) {
+        let ok: bool = match t.sink.kitty.images[idx].root {
+            .Rgb(b) => b.len() == 12u64 && std.bytes.eq(b.view_of(), expected),
+            _ => false,
+        }
+        assert ok
+    } else {
+        assert false
+    }
+
+    // Short payloads still fail with LengthMismatch.
+    let apc_short: std.bytes.Bytes = kg_test_ext_apc("a=T,t=s,i=8,f=24,s=2,v=2", b"/kitty-shm-short")
+    let step_short: KittyFeedStep = t.feed_until_kitty_transfer(apc_short.view_of())
+    assert step_short.request is .Some(_)
+    let short_vec: Vec<u8> = Vec.with_capacity<u8>(11u64)
+    short_vec.push_bytes(expected[0u64..11u64])
+    let short_res: Result<Vec<u8>, KittyTransferError> = .Ok(move short_vec)
+    t.complete_kitty_transfer(move short_res)
+
+    let short_reps: Vec<str> = kg_test_ext_replies(mut t)
+    assert short_reps.len() == 1u64
+    assert kg_test_starts_with(short_reps[0u64], "\x1b_Gi=8;EINVAL:")
+    assert short_reps[0u64].contains("pixel data length mismatch")
+    assert t.sink.kitty.get_image(8u32) is .None
+}
+
+test "in-place relative replacement enforces descendant depth across root, interior, leaf, and alt screen" {
+    let st = KittyGraphicsStore.new()
+    for id in 1..5 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut st, cmd)
+    }
+
+    // (1,1) abs at abs_row=7 with 8 relative descendants (1,9)->...->(1,2)->(1,1).
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=1,r=1", 7, 0, 7, false)
+    for id in 2..10 {
+        let cmd = "a=p,i=1,p=${id},P=1,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut st, cmd[0..cmd.len()])) == "\x1b_Gi=1,p=${id};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=2,p=1,c=1,r=1")
+    let over8 = kg_test_exec(mut st, b"a=p,i=1,p=1,P=2,Q=1")
+    assert kg_test_starts_with(kg_test_reply(over8), "\x1b_Gi=1,p=1;ETOODEEP:") && !over8.dirty
+    assert st.placements[0].anchor is .Absolute { abs_row: 7, .. }
+
+    // Alt-screen (1,1) has no descendants, so attaching it under an alt root succeeds.
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=1,c=1,r=1", 0, 0, 0, true)
+    let _ = kg_test_exec_at(mut st, b"a=p,i=2,p=1,c=1,r=1", 0, 0, 0, true)
+    assert kg_test_reply(kg_test_exec_at(mut st, b"a=p,i=1,p=1,P=2,Q=1", 0, 0, 0, true)) == "\x1b_Gi=1,p=1;OK\x1b\\"
+
+    // (3,1) with 7 descendants (3,8)->...->(3,1): anc_depth=2 fails (9), anc_depth=1 succeeds (8).
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=1,c=1,r=1")
+    for id in 2..9 {
+        let cmd = "a=p,i=3,p=${id},P=3,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut st, cmd[0..cmd.len()])) == "\x1b_Gi=3,p=${id};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=4,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=4,p=2,P=4,Q=1")
+    let over7 = kg_test_exec(mut st, b"a=p,i=3,p=1,P=4,Q=2")
+    assert kg_test_starts_with(kg_test_reply(over7), "\x1b_Gi=3,p=1;ETOODEEP:") && !over7.dirty
+    let fit8 = kg_test_exec(mut st, b"a=p,i=3,p=1,P=4,Q=1")
+    assert kg_test_reply(fit8) == "\x1b_Gi=3,p=1;OK\x1b\\" && fit8.dirty
+
+    // Interior node (3,4) has 4 descendants (3,5..8): depth-4 (1,5) fails (5+4=9), depth-3 (1,4) fits (4+4=8).
+    let mid_over = kg_test_exec(mut st, b"a=p,i=3,p=4,P=1,Q=5")
+    assert kg_test_starts_with(kg_test_reply(mid_over), "\x1b_Gi=3,p=4;ETOODEEP:") && !mid_over.dirty
+    assert kg_test_reply(kg_test_exec(mut st, b"a=p,i=3,p=4,P=1,Q=4")) == "\x1b_Gi=3,p=4;OK\x1b\\"
+
+    // At anc_depth=8 (parent depth 7), 1-child (3,7) fails (8+1=9) while leaf (3,8) fits (8+0=8).
+    let child_over = kg_test_exec(mut st, b"a=p,i=3,p=7,P=1,Q=8")
+    assert kg_test_starts_with(kg_test_reply(child_over), "\x1b_Gi=3,p=7;ETOODEEP:") && !child_over.dirty
+    assert kg_test_reply(kg_test_exec(mut st, b"a=p,i=3,p=8,P=1,Q=8")) == "\x1b_Gi=3,p=8;OK\x1b\\"
+}
+
+test "wildcard Q=0 replacement and removal follow first non-self sibling and prune depth overflow" {
+    let st = KittyGraphicsStore.new()
+    for id in 1..4 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut st, cmd)
+    }
+    // (2,1) resolves Q=0 to first sibling (1,1), not second sibling (1,2).
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=2,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=2,p=1,P=1,Q=0")
+    for id in 2..9 {
+        let cmd = "a=p,i=2,p=${id},P=2,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut st, cmd[0..cmd.len()])) == "\x1b_Gi=2,p=${id};OK\x1b\\"
+    }
+    let w_first = kg_test_exec(mut st, b"a=p,i=1,p=1,P=3,Q=1")
+    assert kg_test_starts_with(kg_test_reply(w_first), "\x1b_Gi=1,p=1;ETOODEEP:") && !w_first.dirty
+    assert kg_test_reply(kg_test_exec(mut st, b"a=p,i=1,p=2,P=3,Q=1")) == "\x1b_Gi=1,p=2;OK\x1b\\"
+
+    // Deleting (1,1) re-anchors (2,1) onto (1,2) (depth 1): (2,7) stays (depth 8), (2,8) drops (depth 9).
+    assert kg_test_exec(mut st, b"a=d,d=i,i=1,p=1").dirty
+    let saw_2_7 = false
+    let saw_2_8 = false
+    for i in 0..st.placements.len() {
+        let p = st.placements[i]
+        if p.image_id == 2 && p.placement_id == 7 { saw_2_7 = true }
+        if p.image_id == 2 && p.placement_id == 8 { saw_2_8 = true }
+    }
+    assert saw_2_7 && !saw_2_8
+
+    // Earlier depth-8 sibling (2,2) beats later root (2,3) for (3,1)->(2,0): deleting (2,1)
+    // drops (3,1) immediately rather than keeping it via (2,3) past the depth limit.
+    let s2 = KittyGraphicsStore.new()
+    for id in 1..4 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut s2, cmd)
+    }
+    let _ = kg_test_exec(mut s2, b"a=p,i=1,p=1,c=1,r=1")
+    for id in 2..9 {
+        let cmd = "a=p,i=1,p=${id},P=1,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut s2, cmd[0..cmd.len()])) == "\x1b_Gi=1,p=${id};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut s2, b"a=p,i=2,p=1,c=1,r=1")
+    assert kg_test_reply(kg_test_exec(mut s2, b"a=p,i=2,p=2,P=1,Q=8")) == "\x1b_Gi=2,p=2;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s2, b"a=p,i=2,p=3,c=1,r=1")) == "\x1b_Gi=2,p=3;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s2, b"a=p,i=3,p=1,P=2,Q=0")) == "\x1b_Gi=3,p=1;OK\x1b\\"
+    assert kg_test_exec(mut s2, b"a=d,d=i,i=2,p=1").dirty
+    let saw_3_1 = for i in 0..s2.placements.len() {
+        if s2.placements[i].image_id == 3 { break true }
+    } else {
+        false
+    }
+    assert !saw_3_1
+
+    // When the earlier sibling (2,2) is at depth 7, (3,1) stays at depth 8, replacing later
+    // sibling (2,3) under depth 7 succeeds, and an unrelated alt-screen delete still keeps (3,1).
+    let s2_ok = KittyGraphicsStore.new()
+    for id in 1..4 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut s2_ok, cmd)
+    }
+    let _ = kg_test_exec(mut s2_ok, b"a=p,i=1,p=1,c=1,r=1")
+    for id in 2..9 {
+        let cmd = "a=p,i=1,p=${id},P=1,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut s2_ok, cmd[0..cmd.len()])) == "\x1b_Gi=1,p=${id};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut s2_ok, b"a=p,i=2,p=1,c=1,r=1")
+    assert kg_test_reply(kg_test_exec(mut s2_ok, b"a=p,i=2,p=2,P=1,Q=7")) == "\x1b_Gi=2,p=2;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s2_ok, b"a=p,i=2,p=3,c=1,r=1")) == "\x1b_Gi=2,p=3;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s2_ok, b"a=p,i=3,p=1,P=2,Q=0")) == "\x1b_Gi=3,p=1;OK\x1b\\"
+    assert kg_test_exec(mut s2_ok, b"a=d,d=i,i=2,p=1").dirty
+    assert kg_test_reply(kg_test_exec(mut s2_ok, b"a=p,i=2,p=3,P=1,Q=8")) == "\x1b_Gi=2,p=3;OK\x1b\\"
+    let _ = kg_test_exec_at(mut s2_ok, b"a=p,i=1,p=99,c=1,r=1", 0, 0, 0, true)
+    assert kg_test_exec_at(mut s2_ok, b"a=d,d=i,i=1,p=99", 0, 0, 0, true).dirty
+    let kept_3_1 = for i in 0..s2_ok.placements.len() {
+        if s2_ok.placements[i].image_id == 3 { break true }
+    } else {
+        false
+    }
+    assert kept_3_1
+
+    // Single-batch cascade: when (1,2) is cascade-removed with its parent (3,1), (2,1)->(1,0)
+    // drops with its active parent instead of re-probing later root (1,3).
+    let s3 = KittyGraphicsStore.new()
+    for id in 1..4 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut s3, cmd)
+    }
+    assert kg_test_reply(kg_test_exec(mut s3, b"a=p,i=3,p=1,c=1,r=1")) == "\x1b_Gi=3,p=1;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s3, b"a=p,i=1,p=2,P=3,Q=1")) == "\x1b_Gi=1,p=2;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s3, b"a=p,i=1,p=3,c=1,r=1")) == "\x1b_Gi=1,p=3;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut s3, b"a=p,i=2,p=1,P=1,Q=0")) == "\x1b_Gi=2,p=1;OK\x1b\\"
+    assert s3.placement_count() == 4
+    assert kg_test_exec(mut s3, b"a=d,d=i,i=3,p=1").dirty
+    assert s3.placement_count() == 1 && s3.placements[0].image_id == 1 && s3.placements[0].placement_id == 3
+}
+
+test "wildcard Q=0 second sibling owns first when first is a same-image wildcard child" {
+    let st = KittyGraphicsStore.new()
+    for id in 1..4 {
+        let cmd = "a=t,i=${id},f=32,s=1,v=1"
+        let _ = kg_test_put_1x1(mut st, cmd)
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=2,P=1,Q=0")
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=3,c=1,r=1", 4, 0, 4, false)
+    let _ = kg_test_exec(mut st, b"a=p,i=2,p=1,P=1,Q=2")
+    for id in 2..8 {
+        let cmd = "a=p,i=2,p=${id},P=2,Q=${id - 1}"
+        assert kg_test_reply(kg_test_exec(mut st, cmd[0..cmd.len()])) == "\x1b_Gi=2,p=${id};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=3,p=1,c=1,r=1")
+    // Deleting (1,1) leaves (1,2)->(1,0) resolving to second sibling (1,3) (subtree height 8).
+    let _ = kg_test_exec(mut st, b"a=d,d=i,i=1,p=1")
+    let over = kg_test_exec(mut st, b"a=p,i=1,p=3,P=3,Q=1")
+    assert kg_test_starts_with(kg_test_reply(over), "\x1b_Gi=1,p=3;ETOODEEP:") && !over.dirty
+    let kept_1_3 = for i in 0..st.placements.len() {
+        let p = st.placements[i]
+        if p.image_id == 1 && p.placement_id == 3 && p.anchor is .Absolute { abs_row: 4, .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    assert kept_1_3
+    let _ = kg_test_exec(mut st, b"a=d,d=i,i=2,p=7")
+    assert kg_test_reply(kg_test_exec(mut st, b"a=p,i=1,p=3,P=3,Q=1")) == "\x1b_Gi=1,p=3;OK\x1b\\"
+}
+
+test "wildcard Q=0 ancestor walk skips self, removal prunes unreachable cycles, and large fan-out cascades" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1")
+    // Deleting (1,1) compacts [(1,2)->(1,0), (1,3) abs].
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=1,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=2,P=1,Q=0")
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=3,c=1,r=1")
+    let _ = kg_test_exec(mut st, b"a=d,d=i,i=1,p=1")
+    let anon_exact = kg_test_exec(mut st, b"a=p,i=1,P=1,Q=2")
+    assert kg_test_reply(anon_exact) == "\x1b_Gi=1;OK\x1b\\" && anon_exact.dirty
+    let anon_wild = kg_test_exec(mut st, b"a=p,i=1,P=1,Q=0")
+    assert kg_test_reply(anon_wild) == "\x1b_Gi=1;OK\x1b\\" && anon_wild.dirty
+    let cyc = kg_test_exec(mut st, b"a=p,i=1,p=3,P=1,Q=2")
+    assert kg_test_starts_with(kg_test_reply(cyc), "\x1b_Gi=1,p=3;ECYCLE:") && !cyc.dirty
+
+    // Mutual wildcard cycle [(2,2)->(3,0), (3,2)->(2,0)] with a later root (3,3) is unreachable
+    // under first-non-self resolution and is pruned once (2,1) and (3,1) are deleted.
+    let s2 = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=2,p=1,f=32,s=1,v=1")
+    let _ = kg_test_put_1x1(mut s2, "a=T,i=3,p=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut s2, b"a=p,i=2,p=2,P=3,Q=0")
+    let _ = kg_test_exec(mut s2, b"a=p,i=3,p=2,P=2,Q=0")
+    let _ = kg_test_exec(mut s2, b"a=p,i=3,p=3,c=1,r=1")
+    let _ = kg_test_exec(mut s2, b"a=d,d=i,i=2,p=1")
+    assert s2.placement_count() == 4
+    let _ = kg_test_exec(mut s2, b"a=d,d=i,i=3,p=1")
+    assert s2.placement_count() == 1 && s2.placements[0].image_id == 3 && s2.placements[0].placement_id == 3
+
+    // 300-child same-image wildcard fan-out stays alive while sibling (1,2) survives, then drops.
+    let big = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut big, "a=T,i=1,p=1,f=32,s=1,v=1")
+    let _ = kg_test_exec(mut big, b"a=p,i=1,p=2,c=1,r=1")
+    let _ = kg_test_put_1x1(mut big, "a=T,i=2,p=1,f=32,s=1,v=1")
+    for _ in 0..300 {
+        assert kg_test_reply(kg_test_exec(mut big, b"a=p,i=1,P=1,Q=0")) == "\x1b_Gi=1;OK\x1b\\"
+    }
+    assert big.placement_count() == 303
+    assert kg_test_exec(mut big, b"a=d,d=i,i=1,p=1").dirty
+    assert big.placement_count() == 302
+    assert kg_test_exec(mut big, b"a=d,d=i,i=1,p=2").dirty
+    assert big.placement_count() == 1
+}
+
+test "place_rgba stays silent across ok, eviction, and silent result helpers" {
+    let st = KittyGraphicsStore.with_limit(4)
+    let px1 = kg_test_solid_rgba(1, 255, 0, 0, 255)
+    let r1 = st.place_rgba(1, 1, std.bytes.Bytes.into_vec(move px1), 0, 0, RowId.new(1), false, kg_test_grid(), kg_test_px())
+    assert r1.reply is .None && r1.dirty && st.image_count() == 1 && st.placement_count() == 1
+
+    let px2 = kg_test_solid_rgba(1, 0, 255, 0, 255)
+    let r2 = st.place_rgba(1, 1, std.bytes.Bytes.into_vec(move px2), 0, 1, RowId.new(2), false, kg_test_grid(), kg_test_px())
+    assert r2.reply is .None && r2.dirty && st.image_count() == 1 && st.placement_count() == 1
+
+    let silent_cmd = KittyCommand { quiet: .Silent, image_id: 7, placement_id: 3, ..kg_default_command() }
+    let ok_res = kg_make_ok_result(silent_cmd, KgOutcome { reply_id: 7, reply_number: 0, frame: 0, cursor_dx: 2, cursor_dy: 1, dirty: true })
+    assert ok_res.reply is .None && ok_res.cursor_dx == 2 && ok_res.cursor_dy == 1 && ok_res.dirty
+
+    let err_res = kg_make_err_result(silent_cmd, .NoSpace)
+    assert err_res.reply is .None && err_res.cursor_dx == 0 && err_res.cursor_dy == 0 && !err_res.dirty
+}
+
+test "relative parent resolution isolates screens and skips empty/all-absolute sets" {
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=T,i=1,p=1,f=32,s=1,v=1")
+    assert kg_test_exec(mut st, b"a=d,d=i,i=1,p=1").dirty && st.placement_count() == 0
+
+    // Primary screen holds a full KG_PARENT_DEPTH_LIMIT chain rooted at p=101, plus extra root p=100.
+    let limit = KG_PARENT_DEPTH_LIMIT
+    let primary_count = limit + 2
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=101,c=1,r=1")
+    for k in 2..(limit + 2) {
+        let cmd = "a=p,i=1,p=${100 + k},P=1,Q=${99 + k}"
+        let cb: [u8] = cmd
+        assert kg_test_reply(kg_test_exec(mut st, cb)) == "\x1b_Gi=1,p=${100 + k};OK\x1b\\"
+    }
+    let _ = kg_test_exec(mut st, b"a=p,i=1,p=100,c=1,r=1")
+    let too_deep = kg_test_exec(mut st, b"a=p,i=1,p=101,P=1,Q=100")
+    assert kg_test_starts_with(kg_test_reply(too_deep), "\x1b_Gi=1,p=101;ETOODEEP:") && !too_deep.dirty
+
+    // Alt screen starts with only absolute and virtual placements while primary has a full relative chain.
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=10,c=1,r=1", 0, 0, 10, true)
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=11,c=1,r=1", 0, 0, 11, true)
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=12,U=1,c=1,r=1", 0, 0, 12, true)
+    let alt_rep = kg_test_exec_at(mut st, b"a=p,i=1,p=10,P=1,Q=11", 0, 0, 10, true)
+    assert kg_test_reply(alt_rep) == "\x1b_Gi=1,p=10;OK\x1b\\" && alt_rep.dirty
+
+    assert kg_test_exec_at(mut st, b"a=d,d=i,i=1,p=10", 0, 0, 10, true).dirty
+    assert st.placement_count() == primary_count + 2
+
+    let _ = kg_test_exec_at(mut st, b"a=p,i=1,p=10,P=1,Q=11", 0, 0, 10, true)
+    assert st.placement_count() == primary_count + 3
+    assert kg_test_exec_at(mut st, b"a=d,d=i,i=1,p=11", 0, 0, 11, true).dirty
+    assert st.placement_count() == primary_count + 1
+}
+
+priv fn KittyPlacement.test_raw(placement_id: u32, anchor: KittyPlacementAnchor) -> KittyPlacement {
+    KittyPlacement {
+        image_id: 1,
+        placement_id,
+        alt_screen: false,
+        anchor,
+        src_x: 0,
+        src_y: 0,
+        src_w: 1,
+        src_h: 1,
+        cell_x_off: 0,
+        cell_y_off: 0,
+        cols: 1,
+        rows: 1,
+        req_cols: 0,
+        req_rows: 0,
+        z_index: 0,
+    }
+}
+
+test "relative parent resolution avoids full-table allocation at KITTY_MAX_PLACEMENTS" {
+    let n = KITTY_MAX_PLACEMENTS
+    let st = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut st, "a=t,i=1,f=32,s=1,v=1,q=2")
+    for k in 0..n {
+        let anchor: KittyPlacementAnchor = if k == n - 1 {
+            .Relative { parent_image_id: 1, parent_placement_id: 1, offset_col: 0, offset_row: 0 }
+        } else {
+            .Absolute { row_id: RowId.new(k), abs_row: k, col: 0 }
+        }
+        st.placements.push(KittyPlacement.test_raw((k + 1).to_u32(), anchor))
+    }
+
+    // Replacing a leaf with an unrelated relative present allocates nothing.
+    let leaf_allocs = std.perf.heap_allocs()
+    let leaf_bytes = std.perf.heap_bytes()
+    assert kg_test_exec(mut st, b"a=p,i=1,p=3,P=1,Q=2,q=2").dirty
+    assert std.perf.heap_allocs() - leaf_allocs == 0
+    assert std.perf.heap_bytes() - leaf_bytes == 0
+
+    // Replacing a parent with one child indexes only the referenced keys, not all n placements.
+    let one_bytes = std.perf.heap_bytes()
+    assert kg_test_exec(mut st, b"a=p,i=1,p=1,P=1,Q=2,q=2").dirty
+    assert std.perf.heap_bytes() - one_bytes < 4096
+
+    // Deleting an unrelated leaf allocates only the removal mask plus the tiny key/hit index.
+    let del_bytes = std.perf.heap_bytes()
+    assert kg_test_exec(mut st, b"a=d,d=i,i=1,p=10,q=2").dirty
+    assert std.perf.heap_bytes() - del_bytes < n + 4096
+    assert st.placement_count() == n - 1
+}
+
+test "relative parent resolution keeps duplicate exact keys and drops self or missing chains" {
+    let dup = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut dup, "a=t,i=1,f=32,s=1,v=1,q=2")
+    dup.placements.push(KittyPlacement.test_raw(5, .Relative { parent_image_id: 1, parent_placement_id: 5, offset_col: 0, offset_row: 0 }))
+    dup.placements.push(KittyPlacement.test_raw(5, .Absolute { row_id: RowId.new(1), abs_row: 1, col: 0 }))
+    dup.placements.push(KittyPlacement.test_raw(7, .Relative { parent_image_id: 1, parent_placement_id: 7, offset_col: 0, offset_row: 0 }))
+    dup.placements.push(KittyPlacement.test_raw(6, .Relative { parent_image_id: 1, parent_placement_id: 99, offset_col: 0, offset_row: 0 }))
+    dup.placements.push(KittyPlacement.test_raw(8, .Relative { parent_image_id: 1, parent_placement_id: 6, offset_col: 0, offset_row: 0 }))
+    dup.placements.push(KittyPlacement.test_raw(9, .Absolute { row_id: RowId.new(2), abs_row: 2, col: 0 }))
+    assert kg_test_exec(mut dup, b"a=d,d=i,i=1,p=9,q=2").dirty
+    assert dup.placement_count() == 2
+    assert dup.placements[0].placement_id == 5 && dup.placements[1].placement_id == 5
+}
+
+test "wildcard relative child blocks deepening active sibling but not shadowed sibling" {
+    let wc = KittyGraphicsStore.new()
+    let _ = kg_test_put_1x1(mut wc, "a=t,i=1,f=32,s=1,v=1,q=2")
+    let _ = kg_test_put_1x1(mut wc, "a=t,i=2,f=32,s=1,v=1,q=2")
+    let limit = KG_PARENT_DEPTH_LIMIT
+    assert kg_test_exec(mut wc, b"a=p,i=2,p=1,c=1,r=1,q=2").dirty
+    for k in 2..=limit {
+        let cmd = "a=p,i=2,p=${k},P=2,Q=${k - 1},q=2"
+        let cb: [u8] = cmd
+        assert kg_test_exec(mut wc, cb).dirty
+    }
+    assert kg_test_exec(mut wc, b"a=p,i=1,p=1,c=1,r=1,q=2").dirty
+    assert kg_test_exec(mut wc, b"a=p,i=1,p=2,c=1,r=1,q=2").dirty
+    assert kg_test_exec(mut wc, b"a=p,i=1,p=3,P=1,Q=0,q=2").dirty
+    let bad_cmd = "a=p,i=1,p=1,P=2,Q=${limit}"
+    let bad_b: [u8] = bad_cmd
+    let bad = kg_test_exec(mut wc, bad_b)
+    assert kg_test_starts_with(kg_test_reply(bad), "\x1b_Gi=1,p=1;ETOODEEP:") && !bad.dirty
+    let ok_cmd = "a=p,i=1,p=2,P=2,Q=${limit},q=2"
+    let ok_b: [u8] = ok_cmd
+    assert kg_test_exec(mut wc, ok_b).dirty
+}
+
+test "non-ASCII bytes in Kitty base64 payloads are ignored across feed and chunk boundaries" {
+    let t = Terminal.with_config(Config {
+        size: GridSize.new(3, 10),
+        scrollback: .Bytes(1048576),
+        color_scheme: .Dark,
+    })
+
+    // Exact #4344 repro: UTF-8 `é` embedded inside a direct RGB base64 payload.
+    t.feed_str("\x1b_Ga=t,f=24,s=1,v=1,i=1,q=2;AAéAA\x1b\\")
+    assert t.sink.kitty.images.len() == 1
+
+    // Raw invalid UTF-8 bytes (0x80, 0xFF) are skipped while preserving decoded pixel bytes.
+    t.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=2,q=2;A\x80Q\xFFID\x1b\\")
+    assert t.sink.kitty.images.len() == 2
+    if t.sink.kitty.get_image(2) is .Some(idx) {
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 0) == 1
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 1) == 2
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 2) == 3
+    } else {
+        assert false
+    }
+
+    // Two-byte UTF-8 sequence (0xC3 0xA9) split across consecutive `feed` calls.
+    t.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=3,q=2;AA\xC3")
+    t.feed(b"\xA9AA\x1b\\")
+    assert t.sink.kitty.images.len() == 3
+
+    // Multi-chunk (`m=1`) transfer with non-ASCII bytes in both chunks and split across them.
+    t.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=4,m=1,q=2;A\xC3\xA9Q\xC3\x1b\\")
+    assert t.sink.kitty.has_pending_transmission()
+    t.feed(b"\x1b_Gm=0;\xA9I\xFFD\x1b\\")
+    assert !t.sink.kitty.has_pending_transmission()
+    assert t.sink.kitty.images.len() == 4
+    if t.sink.kitty.get_image(4) is .Some(idx) {
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 0) == 1
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 1) == 2
+        assert kg_test_rgba_byte(t.sink.kitty.images[idx].root, 2) == 3
+    } else {
+        assert false
+    }
+
+    // Non-ASCII bytes in the key=value header remain strictly rejected.
+    t.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=5\xC3\xA9,q=2;AAAA\x1b\\")
+    assert t.sink.kitty.images.len() == 4
+}
+
+test "non-ASCII bytes around base64 padding, queries, and invalid ASCII rejection" {
+    let st = KittyGraphicsStore.new()
+
+    // Non-ASCII bytes before, between, and after `=` padding on a 1x1 RGBA payload (AQIDBA==).
+    let before = kg_test_exec(mut st, b"a=t,i=1,f=32,s=1,v=1;AQIDBA\xC3\xA9==")
+    assert kg_test_reply(before) == "\x1b_Gi=1;OK\x1b\\"
+    let between = kg_test_exec(mut st, b"a=t,i=2,f=32,s=1,v=1;AQIDBA=\xC3\xA9=")
+    assert kg_test_reply(between) == "\x1b_Gi=2;OK\x1b\\"
+    let after = kg_test_exec(mut st, b"a=t,i=3,f=32,s=1,v=1;AQIDBA==\xC3\xA9")
+    assert kg_test_reply(after) == "\x1b_Gi=3;OK\x1b\\"
+    assert st.image_count() == 3
+
+    // Single-byte padded forms and all-non-ASCII input through `kg_base64_valid`.
+    assert kg_base64_valid(b"AA\xC3\xA9==")
+    assert kg_base64_valid(b"AA=\xC3\xA9=")
+    assert kg_base64_valid(b"AA==\xC3\xA9")
+    assert kg_base64_valid(b"\x80\xFF")
+
+    // Query (`a=q`) and non-transmission (`a=d`) paths ignore non-ASCII payload bytes.
+    let query = kg_test_exec(mut st, b"a=q,i=9,f=24,s=1,v=1;AA\xC3\xA9AA")
+    assert kg_test_reply(query) == "\x1b_Gi=9;OK\x1b\\"
+    let del_one = kg_test_exec(mut st, b"a=d,d=I,i=1;AA\xC3\xA9AA")
+    assert del_one.dirty && st.image_count() == 2
+
+    // Invalid ASCII base64 and invalid padding after stripping remain rejected.
+    let bad_bang = kg_test_exec(mut st, b"a=t,i=10,f=24,s=1,v=1;A!\xC3\xA9AA")
+    assert kg_test_starts_with(kg_test_reply(bad_bang), "\x1b_Gi=10;EINVAL:")
+    let bad_mid = kg_test_exec(mut st, b"a=t,i=10,f=24,s=1,v=1;AB=\xC3\xA9C")
+    assert kg_test_starts_with(kg_test_reply(bad_mid), "\x1b_Gi=10;EINVAL:")
+    let bad_pct = kg_test_exec(mut st, b"a=t,i=10,f=24,s=1,v=1;%%%\x80")
+    assert kg_test_starts_with(kg_test_reply(bad_pct), "\x1b_Gi=10;EINVAL:")
+    let bad_space = kg_test_exec(mut st, b"a=t,i=10,f=24,s=1,v=1;AA AA")
+    assert kg_test_starts_with(kg_test_reply(bad_space), "\x1b_Gi=10;EINVAL:")
+    assert !kg_base64_valid(b"A!AA")
+    assert !kg_base64_valid(b"AB=C")
+    assert !kg_base64_valid(b"%%%")
+    assert !kg_base64_valid(b"AB=\xC3\xA9C")
+    assert !kg_base64_valid(b"AA=\xC3\xA9==")
+    assert !kg_base64_valid(b"A\xC3\xA9=")
+    assert !kg_base64_valid(b"\xC3\xA9=")
+
+    // Invalid base64 after stripping on non-transmission `a=d` leaves the store unchanged.
+    let bad_del = kg_test_exec(mut st, b"a=d,d=I,i=2;AB=\xC3\xA9C")
+    assert kg_test_starts_with(kg_test_reply(bad_del), "\x1b_Gi=2;EINVAL:") && !bad_del.dirty
+    assert st.image_count() == 2
+
+    // Delete during a pending `m=1` transfer also skips non-ASCII bytes in its payload.
+    let _ = kg_test_exec(mut st, b"a=t,i=11,f=24,s=1,v=1,m=1,q=2;AA")
+    assert st.has_pending_transmission()
+    let del_pending = kg_test_exec(mut st, b"a=d,d=A;AA=\xC3\xA9=")
+    assert del_pending.dirty && !st.has_pending_transmission() && st.image_count() == 0
+}
+
+test "spatial deletes d=c/p/q/x/y resolve relative placement origins without altering Q=0 fallback" {
+    // Parent (1,1) at abs_row=12, col=5 (1x1); viewport top_abs_row=10 (24x80).
+    let store = KittyGraphicsStore.new()
+    assert kg_test_reply(kg_test_exec_at(mut store, b"a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1;AAAAAA==", 2, 5, 12, false)) == "\x1b_Gi=1,p=1;OK\x1b\\"
+    // Negative-offset child (1,2) spans rows [11, 13), cols [3, 5), z=3.
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=2,P=1,Q=1,H=-2,V=-1,c=2,r=2,z=3")) == "\x1b_Gi=1,p=2;OK\x1b\\"
+    // Positive-offset child (1,3) spans rows [15, 16), cols [10, 11), z=-1.
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=3,P=1,Q=1,H=5,V=3,c=1,r=1,z=-1")) == "\x1b_Gi=1,p=3;OK\x1b\\"
+    // Child (1,4) at row 18, col 12.
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=4,P=1,Q=1,H=7,V=6,c=1,r=1")) == "\x1b_Gi=1,p=4;OK\x1b\\"
+    // Child (1,5) at row 20, col 14; child (1,6) at row 8 (above viewport top=10), col 14.
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=5,P=1,Q=1,H=9,V=8,c=1,r=1")) == "\x1b_Gi=1,p=5;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=6,P=1,Q=1,H=9,V=-4,c=1,r=1")) == "\x1b_Gi=1,p=6;OK\x1b\\"
+    // Child (1,7) at row 22, col 16.
+    assert kg_test_reply(kg_test_exec(mut store, b"a=p,i=1,p=7,P=1,Q=1,H=11,V=10,c=1,r=1")) == "\x1b_Gi=1,p=7;OK\x1b\\"
+    assert store.placement_count() == 7
+
+    // d=c hits (1,2) at (abs_row=11, col=4) and leaves parent (1,1) intact.
+    assert kg_test_exec_at(mut store, b"a=d,d=c", 1, 4, 11, false).dirty
+    assert store.placement_count() == 6
+
+    // d=q misses (1,3) on wrong z, then hits on z=-1 (1-based x=11, y=6 -> col=10, abs_row=15).
+    assert !kg_test_exec_at(mut store, b"a=d,d=q,x=11,y=6,z=0", 0, 0, 10, false).dirty
+    assert kg_test_exec_at(mut store, b"a=d,d=q,x=11,y=6,z=-1", 0, 0, 10, false).dirty
+    assert store.placement_count() == 5
+
+    // d=p hits (1,4) at 1-based x=13, y=9 (col=12, abs_row=18).
+    assert kg_test_exec_at(mut store, b"a=d,d=p,x=13,y=9", 0, 0, 10, false).dirty
+    assert store.placement_count() == 4
+
+    // d=x hits visible (1,5) at col=14 (x=15) while keeping off-screen (1,6) at abs_row=8.
+    assert kg_test_exec_at(mut store, b"a=d,d=x,x=15", 0, 0, 10, false).dirty
+    assert store.placement_count() == 3
+
+    // d=y hits (1,7) at abs_row=22 (y=13), leaving only parent (1,1) and off-screen (1,6).
+    assert kg_test_exec_at(mut store, b"a=d,d=y,y=13", 0, 0, 10, false).dirty
+    let kept = store.placements_sorted(false)
+    assert kept.len() == 2
+    assert kept[0].placement_id == 1
+    assert kept[1].placement_id == 6
+
+    // Non-.All spatial delete keeps Q=0 fallback to a surviving sibling (unlike d=a/A).
+    let sibling = KittyGraphicsStore.new()
+    assert kg_test_reply(kg_test_exec_at(mut sibling, b"a=T,i=1,p=1,f=32,s=1,v=1,c=1,r=1;AAAAAA==", 0, 0, 0, false)) == "\x1b_Gi=1,p=1;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec_at(mut sibling, b"a=p,i=1,p=2,c=1,r=1", 0, 5, 0, false)) == "\x1b_Gi=1,p=2;OK\x1b\\"
+    assert kg_test_reply(kg_test_exec(mut sibling, b"a=p,i=1,p=3,P=1,Q=0,H=2,V=2,c=1,r=1")) == "\x1b_Gi=1,p=3;OK\x1b\\"
+    assert kg_test_exec_at(mut sibling, b"a=d,d=p,x=1,y=1", 0, 0, 0, false).dirty
+    let after = sibling.placements_sorted(false)
+    assert after.len() == 2
+    assert after[0].placement_id == 2
+    assert after[1].placement_id == 3
+}
+
+test "Kitty queries enforce shared payload byte limit across RGB, RGBA, PNG, and external transfers" {
+    // Default store (64 MiB) caps raw queries at KITTY_MAX_CHUNK_BYTES (32 MiB) before inflating.
+    let def = KittyGraphicsStore.new()
+    let bad_z: [u8; 4] = [0x78u8, 0x9Cu8, 0xFFu8, 0x00u8]
+    let over_rgba = kg_test_cmd_with_b64("a=q,i=1,f=32,o=z,s=4096,v=2049", bad_z)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut def, over_rgba.view_of())), "\x1b_Gi=1;ENOSPC:")
+    let over_rgb = kg_test_cmd_with_b64("a=q,i=2,f=24,o=z,s=4096,v=2731", bad_z)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut def, over_rgb.view_of())), "\x1b_Gi=2;ENOSPC:")
+    // Exact 32 MiB boundary passes the pre-check and reaches zlib decoding.
+    let exact_rgba = kg_test_cmd_with_b64("a=q,i=3,f=32,o=z,s=4096,v=2048", bad_z)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut def, exact_rgba.view_of())), "\x1b_Gi=3;EINVAL:")
+    // PNG query whose charged RGBA size exceeds max_bytes is rejected; within max_bytes succeeds.
+    let p_over = kg_test_png_header(4096u32, 4097u32)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut def, kg_test_cmd_with_b64("a=q,i=4,f=100", p_over.view_of()).view_of())), "\x1b_Gi=4;ENOSPC:")
+    let p_fit = kg_test_png_header(4096u32, 3000u32)
+    assert kg_test_reply(kg_test_exec(mut def, kg_test_cmd_with_b64("a=q,i=5,f=100", p_fit.view_of()).view_of())) == "\x1b_Gi=5;OK\x1b\\"
+    assert def.image_count() == 0
+
+    // Smaller store caps queries at max_bytes for RGB, RGBA, and PNG without storing images.
+    let small = KittyGraphicsStore.with_limit(64)
+    let rgba_ok = kg_test_solid_rgba(16, 1, 2, 3, 4)
+    let rgba_big = kg_test_solid_rgba(20, 1, 2, 3, 4)
+    let rgb_ok = kg_test_solid_rgb(20, 1, 2, 3)
+    let rgb_big = kg_test_solid_rgb(24, 1, 2, 3)
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=1,f=32,o=z,s=4,v=4", rgba_ok.view_of()).view_of())) == "\x1b_Gi=1;OK\x1b\\"
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=2,f=32,o=z,s=5,v=4", rgba_big.view_of()).view_of())), "\x1b_Gi=2;ENOSPC:")
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=3,f=24,o=z,s=5,v=4", rgb_ok.view_of()).view_of())) == "\x1b_Gi=3;OK\x1b\\"
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=4,f=24,o=z,s=6,v=4", rgb_big.view_of()).view_of())), "\x1b_Gi=4;ENOSPC:")
+    let p2 = kg_test_png_header(2u32, 2u32)
+    assert kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=5,f=100,o=z", p2.view_of()).view_of())) == "\x1b_Gi=5;OK\x1b\\"
+    let p_pad = kg_test_png_header(2u32, 2u32)
+    for _ in 0..47 { p_pad.push_byte(0u8) }
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_zlib("a=q,i=6,f=100,o=z", p_pad.view_of()).view_of())), "\x1b_Gi=6;ENOSPC:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_b64("a=q,i=7,f=100", p_pad.view_of()).view_of())), "\x1b_Gi=7;ENOSPC:")
+    let p16 = kg_test_png_header(16u32, 16u32)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut small, kg_test_cmd_with_b64("a=q,i=8,f=100", p16.view_of()).view_of())), "\x1b_Gi=8;ENOSPC:")
+    assert small.image_count() == 0
+
+    // Zero-limit store rejects both raw and zlib PNG queries.
+    let zero = KittyGraphicsStore.with_limit(0)
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut zero, b"a=q,i=1,f=24,s=1,v=1;AAAA")), "\x1b_Gi=1;ENOSPC:")
+    assert kg_test_starts_with(kg_test_reply(kg_test_exec(mut zero, kg_test_cmd_with_zlib("a=q,i=2,f=100,o=z", p2.view_of()).view_of())), "\x1b_Gi=2;ENOSPC:")
+
+    // External transfer query budget also clamps to the store's max_bytes.
+    let t = kg_test_ext_term()
+    t.sink.kitty = KittyGraphicsStore.with_limit(64)
+    let apc = kg_test_ext_apc("a=q,t=t,i=9,f=32,s=1,v=1", b"/tmp/tty-graphics-protocol-q")
+    let step = t.feed_until_kitty_transfer(apc.view_of())
+    let .Some(req) = step.request else { assert false; return }
+    assert req.is_query && req.max_bytes == 64
+}

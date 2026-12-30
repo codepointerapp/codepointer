@@ -1,0 +1,140 @@
+/// Find in Files (section M9): the text files of a folder, line by line, a few at a time.
+namespace codepointer.search
+
+pub const MAX_HITS: u64 = 10_000
+/// A regular expression sees this much of a line.
+const MAX_LINE: u64 = 4096
+const SHOWN: u64 = 200
+
+pub struct Query {
+    pub root: str
+    pub pattern: str
+    pub include: str = ""
+    pub exclude: str = ""
+    pub case_sensitive: bool = false
+    pub whole_words: bool = false
+    pub regex: bool = false
+}
+
+/// A line with a match. `line` counts from 0; `from` and `to` are bytes of it.
+pub struct Hit {
+    pub file: u64
+    pub line: u64
+    pub from: u64
+    pub to: u64
+    pub text: str
+}
+
+pub struct Search {
+    query: Query
+    priv matcher: Option<regex.Matcher> = .None
+    priv walk: codepointer.project.Walk
+    priv next: u64 = 0
+    pub files: Vec<str> = []
+    pub hits: Vec<Hit> = []
+    pub searched: u64 = 0
+    pub done: bool = false
+    pub limited: bool = false
+}
+
+pub fn Search.start(move query: Query) -> Result<Search, str> needs { std.sys.Fs } {
+    if query.pattern.is_empty() { return .Err("Type what to search for") }
+    if !codepointer.files.is_dir(query.root) { return .Err("Not a folder: ${query.root}") }
+    let s = Search {
+        walk: codepointer.project.Walk.new(query.root, codepointer.project.Filters.new(query.include, query.exclude), false)
+        query: move query
+    }
+    if s.query.regex {
+        let pattern = if s.query.case_sensitive { s.query.pattern.clone() } else { "(?i)${s.query.pattern}" }
+        let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch { e => return .Err("Not a valid regular expression: ${e.why}") }
+        s.matcher = .Some(move m)
+    }
+    .Ok(move s)
+}
+
+/// Works until `until`, as `std.perf.now_ns` counts, or to the end.
+pub fn Search.step(mut s: Search, until: u64) needs { std.sys.Fs } {
+    while !s.done && std.perf.now_ns() < until {
+        if s.next < s.walk.files.len() {
+            let file = s.walk.files[s.next].clone()
+            s.next += 1
+            s.searched += 1
+            s.read(file)
+            if s.hits.len() >= MAX_HITS {
+                s.limited = true
+                s.done = true
+            }
+        } else if s.walk.done { s.done = true } else {
+            s.walk.files.clear()
+            s.next = 0
+            s.walk.step()
+            s.walk.files.sort()
+        }
+    }
+}
+
+/// No search yet.
+pub fn Search.idle() -> Search {
+    Search { query: Query { root: "", pattern: "" }, walk: codepointer.project.Walk.new("", codepointer.project.Filters {}, false), done: true }
+}
+
+pub fn Search.started(s: Search) -> bool { !s.query.root.is_empty() }
+
+/// The folder that is searched.
+pub fn Search.root(s: Search) -> str { s.query.root.clone() }
+
+fn Search.read(mut s: Search, file: str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(s.walk.root, file)) catch { _ => return }
+    for i in 0..std.num.min(bytes.len(), 8192) { if bytes[i] == 0 { return } }
+    let text = std.text.from_utf8_lossy(bytes)
+    let start: u64 = 0
+    let number: u64 = 0
+    let index: Option<u64> = .None
+    while start <= text.len() {
+        let end = text.find_byte_in(start, text.len(), '\n')
+        let last = if end > start && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        if s.match_in(text[start..last]) is .Some(m) {
+            let at = index ?? s.files.len()
+            if index.is_none() {
+                s.files.push(file.clone())
+                index = .Some(at)
+            }
+            s.hits.push(Hit { file: at, line: number, from: m.0, to: m.1, text: shown(text[start..last]) })
+            if s.hits.len() >= MAX_HITS { return }
+        }
+        start = end + 1
+        number += 1
+    }
+}
+
+fn Search.match_in(s: Search, line: str) -> Option<(u64, u64)> {
+    let from: u64 = 0
+    let hay = line[..line.floor_char_boundary(std.num.min(line.len(), if s.query.regex { MAX_LINE } else { line.len() }))]
+    while from <= hay.len() {
+        let hit: (u64, u64) = if s.matcher is .Some(m) {
+            let all = hay.clone().into_bytes()
+            match m.find_bytes_at(all.view_range(0, all.len()), from) { .Some(f) => (f.lo, f.hi), .None => return .None }
+        } else {
+            let at = if s.query.case_sensitive { hay.find_from(s.query.pattern, from) catch { _ => return .None } } else {
+                hay.find_fold_from(s.query.pattern, from) catch { _ => return .None }
+            }
+            (at, at + s.query.pattern.len())
+        }
+        // An expression may match nothing, as `a*` does at each place.
+        if hit.1 > hit.0 && (!s.query.whole_words || whole(hay, hit.0, hit.1)) { return .Some(hit) }
+        from = std.num.max(hit.0, from) + 1
+    }
+    .None
+}
+
+/// No letter goes on beyond the ends of the match.
+fn whole(line: str, from: u64, to: u64) -> bool {
+    let left = from == 0 || !codepointer.text.is_word(line.byte(from)) || !codepointer.text.is_word(line.byte(from - 1))
+    let right = to >= line.len() || !codepointer.text.is_word(line.byte(to - 1)) || !codepointer.text.is_word(line.byte(to))
+    left && right
+}
+
+fn shown(line: str) -> str {
+    let t = line.trim().replace("\t", " ")
+    if t.len() <= SHOWN { t } else { "${t[..t.floor_char_boundary(SHOWN)]}..." }
+}

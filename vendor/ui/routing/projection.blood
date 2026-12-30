@@ -1,0 +1,1544 @@
+namespace ui.engine
+
+/// A clip is none (`ui.Rect.zero()`), a rect with area, or this empty one, which hides everything;
+/// it is not all-zero, so `shaders.metal.inc`, `metal_mac.m` and `pkg/terminal` read it as a clip.
+@budget(max_heap_allocs: 0)
+pub fn empty_clip() -> ui.Rect { ui.Rect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 } }
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_no_clip(r: ui.Rect) -> bool { r.x == 0.0 && r.y == 0.0 && r.w == 0.0 && r.h == 0.0 }
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn finite_rect(r: ui.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+/// Maximum pixels in one offscreen card (2^24, exact in `f32`; matches `VK_CARD_MAX_PIXELS`).
+priv const CARD_MAX_PIXELS: u64 = 16_777_216u64
+
+/// True when `r` is finite, positive, and fits within `CARD_MAX_PIXELS` both in logical extent
+/// and in ceiled backing pixels at `pixel_scale` (matching `vulkan_android.c`'s finite-positive
+/// scale rule, including sub-unit scales, and falling back to `1.0` otherwise). Bounding logical
+/// `w`/`h` to `2^24` keeps tiny scales from claiming rects whose `-at.{x,y}` shift cancels
+/// `TextRun` coordinates in `f32`.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn card_rect_fits(r: ui.Rect, pixel_scale: f32) -> bool {
+    if !finite_rect(r) || !(r.w > 0.0 && r.h > 0.0) { return false }
+    let max_f = CARD_MAX_PIXELS.to_f32()
+    let s = if std.f32.is_finite(pixel_scale) && pixel_scale > 0.0 { pixel_scale } else { 1.0 }
+    let cw = std.f32.ceil(r.w * s)
+    let ch = std.f32.ceil(r.h * s)
+    r.w <= max_f && r.h <= max_f
+        && cw >= 1.0 && cw <= max_f && ch >= 1.0 && ch <= max_f
+        && cw.to_u64() * ch.to_u64() <= CARD_MAX_PIXELS
+}
+
+@budget(max_heap_allocs: 0)
+fn same_rect_bits(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+        && a.h.to_bits() == b.h.to_bits()
+}
+
+/// `area` cut to `clip` (none, a rect, or empty): the empty clip when nothing of it is left
+/// or either rect has non-finite or non-positive bounds.
+@budget(max_heap_allocs: 0)
+pub fn clip_to(clip: ui.Rect, area: ui.Rect) -> ui.Rect {
+    let a = if is_no_clip(clip) { area } else { clip }
+    if !finite_rect(a) || !finite_rect(area) || !(a.w > 0.0 && a.h > 0.0 && area.w > 0.0 && area.h > 0.0) {
+        empty_clip()
+    } else {
+        let x0 = if a.x > area.x { a.x } else { area.x }
+        let y0 = if a.y > area.y { a.y } else { area.y }
+        let a_r = a.x.to_f64() + a.w.to_f64()
+        let area_r = area.x.to_f64() + area.w.to_f64()
+        let a_b = a.y.to_f64() + a.h.to_f64()
+        let area_b = area.y.to_f64() + area.h.to_f64()
+        let x1 = if a_r < area_r { a_r } else { area_r }
+        let y1 = if a_b < area_b { a_b } else { area_b }
+        let w = (x1 - x0.to_f64()).to_f32()
+        let h = (y1 - y0.to_f64()).to_f32()
+        if std.f32.is_finite(w) && std.f32.is_finite(h) && w > 0.0 && h > 0.0 {
+            ui.Rect { x: x0, y: y0, w, h }
+        } else {
+            empty_clip()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn corner_eff_radius(r: f32, dx: f32, dy: f32) -> f32 {
+    if !(r > 0.01 && r < 1.0e9) || dx >= r || dy >= r { return 0.0 }
+    let rx = r - dx
+    let ry = r - dy
+    if rx * rx + ry * ry <= r * r { return 0.0 }
+    let d = if dx > dy { dx } else { dy }
+    if r > d { r - d } else { 0.0 }
+}
+
+/// Clamps a container's own per-corner radii to `min(w * 0.5, h * 0.5)`, matching `sdf_rrect`'s
+/// surface border clamping (which also keeps adjacent sums within `w` and `h`).
+@budget(max_heap_allocs: 0)
+priv fn clamp_own_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    if !(w > 0.0 && h > 0.0) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let lim = std.num.min<f32>(w, h) * 0.5
+    let c0 = std.num.min<f32>(ui.nonneg_f32(r[0u64]), lim)
+    let c1 = std.num.min<f32>(ui.nonneg_f32(r[1u64]), lim)
+    let c2 = std.num.min<f32>(ui.nonneg_f32(r[2u64]), lim)
+    let c3 = std.num.min<f32>(ui.nonneg_f32(r[3u64]), lim)
+    [c0, c1, c2, c3]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn radii_in_subrect(src: ui.Rect, sr: [f32; 4], sub: ui.Rect) -> [f32; 4] {
+    if !ui.has_clip_radii(sr) { return [0.0, 0.0, 0.0, 0.0] }
+    let sx0 = src.x.to_f64()
+    let sy0 = src.y.to_f64()
+    let sx1 = sx0 + src.w.to_f64()
+    let sy1 = sy0 + src.h.to_f64()
+    let bx0 = sub.x.to_f64()
+    let by0 = sub.y.to_f64()
+    let bx1 = bx0 + sub.w.to_f64()
+    let by1 = by0 + sub.h.to_f64()
+    let dl = if bx0 > sx0 { (bx0 - sx0).to_f32() } else { 0.0 }
+    let dt = if by0 > sy0 { (by0 - sy0).to_f32() } else { 0.0 }
+    let dr = if sx1 > bx1 { (sx1 - bx1).to_f32() } else { 0.0 }
+    let db = if sy1 > by1 { (sy1 - by1).to_f32() } else { 0.0 }
+    [
+        corner_eff_radius(ui.nonneg_f32(sr[0u64]), dl, dt),
+        corner_eff_radius(ui.nonneg_f32(sr[1u64]), dr, dt),
+        corner_eff_radius(ui.nonneg_f32(sr[2u64]), dr, db),
+        corner_eff_radius(ui.nonneg_f32(sr[3u64]), dl, db),
+    ]
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn max_f32_pair(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// Intersects `(parent, parent_radii)` with `(area, area_radii)`.
+/// The returned rect is the exact AABB intersection. The child container's own `area_radii` are
+/// clamped to `min(area.w, area.h) * 0.5` (matching `sdf_rrect`), whereas inherited radii are
+/// intentionally NOT shrunk to the intersected sub-rect `(rect.w, rect.h)` so `clip_coverage` and
+/// `ui.authority.rect_holds` evaluate the exact unshrunk parent corner arc (e.g. a short text line
+/// or small nested box inside a large rounded card) and never expand past it.
+@budget(max_heap_allocs: 0)
+pub fn clip_rounded_to(parent: ui.Rect, parent_radii: [f32; 4], area: ui.Rect, area_radii: [f32; 4]) -> (ui.Rect, [f32; 4]) {
+    let rect = clip_to(parent, area)
+    if !(rect.w > 0.0 && rect.h > 0.0) { return (rect, [0.0, 0.0, 0.0, 0.0]) }
+    let own = clamp_own_radii(area_radii, area.w, area.h)
+    if is_no_clip(parent) { return (rect, own) }
+    if !ui.has_clip_radii(parent_radii) && !ui.has_clip_radii(own) {
+        return (rect, [0.0, 0.0, 0.0, 0.0])
+    }
+    let rp = radii_in_subrect(parent, parent_radii, rect)
+    let ra = radii_in_subrect(area, own, rect)
+    let out = [
+        max_f32_pair(rp[0u64], ra[0u64]),
+        max_f32_pair(rp[1u64], ra[1u64]),
+        max_f32_pair(rp[2u64], ra[2u64]),
+        max_f32_pair(rp[3u64], ra[3u64]),
+    ]
+    (rect, out)
+}
+
+/// Insets `rect` and `style`'s resolved corner radii strictly inward by `style.border_w`
+/// (matching the GPU shaders' inward `d + bw` border ring). This is a deliberate geometric
+/// width-reservation rule independent of paint eligibility (`border`, opacity fades,
+/// shader width/alpha thresholds, `gradient.rim_alpha`, `vibrancy`, `glass`, and non-surface
+/// `Spacer`-backed `View.canvas` nodes), so clipping never jumps with paint state.
+/// Non-finite or non-positive widths leave `rect` unchanged; borders spanning the full width or
+/// height collapse to `empty_clip()` (never `ui.Rect.zero()`, which means unclipped). Outer radii
+/// are clamped to `min(w, h) * 0.5` first, then reduced by `border_w` and clamped at `0.0` for
+/// concentric inner arcs.
+@budget(max_heap_allocs: 0)
+pub fn inner_clip_box(style: ui.Style, rect: ui.Rect) -> (ui.Rect, [f32; 4]) {
+    let bw = ui.nonneg_f32(style.border_w)
+    if bw == 0.0 {
+        return (rect, ui.engine.resolve_corner_radii(style, rect))
+    }
+    if !finite_rect(rect) || !(rect.w > 0.0 && rect.h > 0.0) {
+        return (empty_clip(), [0.0, 0.0, 0.0, 0.0])
+    }
+    let bw64 = bw.to_f64()
+    let two_bw = bw64 + bw64
+    let w64 = rect.w.to_f64() - two_bw
+    let h64 = rect.h.to_f64() - two_bw
+    if !(w64 > 0.0 && h64 > 0.0) {
+        return (empty_clip(), [0.0, 0.0, 0.0, 0.0])
+    }
+    let ix = (rect.x.to_f64() + bw64).to_f32()
+    let iy = (rect.y.to_f64() + bw64).to_f32()
+    let iw = w64.to_f32()
+    let ih = h64.to_f32()
+    let inner = ui.Rect { x: ix, y: iy, w: iw, h: ih }
+    if !finite_rect(inner) || !(inner.w > 0.0 && inner.h > 0.0) {
+        return (empty_clip(), [0.0, 0.0, 0.0, 0.0])
+    }
+    let own_r = clamp_own_radii(ui.engine.resolve_corner_radii(style, rect), rect.w, rect.h)
+    let inner_r: [f32; 4] = [
+        ui.nonneg_f32(own_r[0u64] - bw),
+        ui.nonneg_f32(own_r[1u64] - bw),
+        ui.nonneg_f32(own_r[2u64] - bw),
+        ui.nonneg_f32(own_r[3u64] - bw),
+    ]
+    (inner, inner_r)
+}
+
+priv const PARENT_CACHE_CAP: u64 = 32u64
+
+@derive(Copy)
+priv struct ParentCache {
+    node: u32 = ui.NO_NODE
+    end: u32 = 0u32
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    list_dy: f32 = 0.0
+    alpha: f32 = 1.0
+    clip: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    stretch: f32 = 1.0
+    anchor_y: f32 = 0.0
+    stretch_x: f32 = 1.0
+    anchor_x: f32 = 0.0
+    child_sx: f32 = 1.0
+    child_sy: f32 = 1.0
+    child_ax: f32 = 0.0
+    child_ay: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_fade_backdrop(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64, is_btn: bool) -> (bool, f32) {
+    let n = shown.style.len()
+    let start: u32 = if is_btn { i.to_u32() } else { decl.parent[i] }
+    loop (cur: u32 = start, steps: u64 = 0u64) {
+        if cur == ui.NO_NODE || steps >= n { break (false, 0.0) }
+        let p = cur.to_u64()
+        if p >= n || p >= decl.len() { break (false, 0.0) }
+        let pk = shown.kind[p]
+        if is_quad_kind(pk) {
+            let pa = shown.alpha[p]
+            let st = shown.style[p]
+            if !st.vibrancy {
+                if st.gradient is .Some(g) {
+                    if 0.5 * (g.from.a + g.to.a) * pa >= 0.5 {
+                        break (true, 0.5 * (lin_y(g.from) + lin_y(g.to)))
+                    }
+                } else if st.bg is .Some(fc) {
+                    if fc.a * pa >= 0.5 { break (true, lin_y(fc)) }
+                } else if pk is ui.engine.Kind.Button && pa >= 0.5 {
+                    break (false, 0.0)
+                }
+            }
+        }
+        continue(decl.parent[p], steps + 1u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_icon_spec(icons: Vec<ui.engine.IconAt>, node: u64, mut cursor: u64) -> Option<ui.IconSpec> {
+    let n = icons.len()
+    if n == 0u64 { return .None }
+    if cursor > 0u64 && (cursor >= n || icons[cursor].node.to_u64() > node) { cursor = 0u64 }
+    while cursor < n && icons[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < n && icons[cursor].node.to_u64() == node { .Some(icons[cursor].spec) } else { .None }
+}
+
+/// Returns the uploaded (non-empty, non-external) `ImageId` attached to `node`, advancing
+/// `cursor` through `images`. Requires `images` sorted by ascending `node` and callers visiting
+/// `node` in non-decreasing order for a given `cursor`.
+priv fn find_image_id(
+    images: Vec<ui.engine.ImageAt>,
+    node: u64,
+    mut cursor: u64,
+) -> Option<ui.ImageId> {
+    let n = images.len()
+    while cursor < n && images[cursor].node.to_u64() < node { cursor += 1 }
+    if cursor < n && images[cursor].node.to_u64() == node {
+        let image = images[cursor].image
+        if !image.is_none() && !image.is_external() { return .Some(image) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_text_slide(slides: Vec<ui.engine.TextSlide>, node: u64, mut cursor: u64) -> (f32, f32, f32) {
+    let n = slides.len()
+    if n == 0u64 { return (0.0, 0.0, 0.0) }
+    if cursor > 0u64 && (cursor >= n || slides[cursor].node.to_u64() > node) { cursor = 0u64 }
+    while cursor < n && slides[cursor].node.to_u64() < node { cursor += 1u64 }
+    if cursor < n && slides[cursor].node.to_u64() == node {
+        let s = slides[cursor]
+        (s.dx, s.dy, s.fade_y)
+    } else {
+        (0.0, 0.0, 0.0)
+    }
+}
+
+/// Captures text/icon bytes and metadata for live `fade_exit` node `i` into `shown` before the next
+/// rebuild overwrites `decl`. Capacity is pre-reserved by `ensure_sidecars`.
+@budget(max_heap_allocs: 0)
+priv fn snapshot_fade_content(decl: ui.engine.Decl, i: u64, mut icon_ix: u64, mut slide_ix: u64, mut shown: ui.engine.Shown) {
+    let tl = decl.text_len[i]
+    let k = decl.kind[i]
+    if k is ui.engine.Kind.Text | ui.engine.Kind.Button {
+        let is_btn = k is ui.engine.Kind.Button
+        let flags: u8 = 0u8
+        let is_field = false
+        if is_btn {
+            let info = field_mark_info(decl, i)
+            is_field = info.any
+            if info.any { flags |= FADE_TEXT_FIELD }
+            if info.placeholder { flags |= FADE_TEXT_PLACEHOLDER }
+            if info.multiline { flags |= FADE_TEXT_MULTILINE }
+        }
+        // Keep a zero-byte snapshot for empty editable fields so `keep_ghosts` retains font,
+        // flags, and backdrop polarity if `prev.field_text` (IME preedit) is active on exit.
+        if tl == 0u32 && !is_field { return }
+        let off: u32 = if tl > 0u32 {
+            let .Some(o) = shown.push_fade_bytes(decl.bytes.view_of(), decl.text_at[i].to_u64(), tl.to_u64()) else { return }
+            o
+        } else { 0u32 }
+        let (has_bg, bg_luma) = resolve_fade_backdrop(decl, shown, i, is_btn)
+        if has_bg { flags |= FADE_TEXT_BACKDROP }
+        let (slide_dx, slide_dy, slide_fade_y) = find_text_slide(decl.slides, i, mut slide_ix)
+        shown.fade_texts.push(FadeText {
+            node: i.to_u32()
+            byte_off: off
+            byte_len: tl
+            font: decl.font[i]
+            flags
+            backdrop_luma: bg_luma
+            slide_dx
+            slide_dy
+            slide_fade_y
+        })
+    } else if tl > 0u32 && k is ui.engine.Kind.Icon {
+        let .Some(spec) = find_icon_spec(decl.icons, i, mut icon_ix) else { return }
+        if spec.kind is ui.IconKind.Prewarm { return }
+        let .Some(off) = shown.push_fade_bytes(decl.bytes.view_of(), decl.text_at[i].to_u64(), tl.to_u64()) else { return }
+        shown.fade_icons.push(FadeIcon { node: i.to_u32(), byte_off: off, byte_len: tl, spec })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_state_opacity(st: ui.Style, state: u8, base: f32) -> f32 {
+    let is_pressed = (state & (ui.engine.PRESS | ui.engine.FOCUS)) != 0u8
+    let is_hovered = (state & ui.engine.HOVER) != 0u8
+    if is_pressed {
+        if st.pressed_opacity is .Some(po) { return ui.clamp01(po) }
+        if st.hover_opacity is .Some(ho) { return ui.clamp01(ho) }
+    } else if is_hovered {
+        if st.hover_opacity is .Some(ho) { return ui.clamp01(ho) }
+    }
+    base
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hover_owner_of(decl: ui.engine.Decl, i: u64, n: u64) -> u64 {
+    let p0 = decl.parent[i]
+    let p0_ix = p0.to_u64()
+    if p0 == ui.NO_NODE || p0_ix >= i || p0_ix >= n { return n }
+    loop (cur: u64 = p0_ix, prev: u64 = i) {
+        if cur >= n || cur >= prev { break p0_ix }
+        if is_clickable(decl, cur, decl.kind[cur]) { break cur }
+        let next = decl.parent[cur]
+        if next == ui.NO_NODE { break p0_ix }
+        continue(next.to_u64(), cur)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_id_ix(decl: ui.engine.Decl, id: ui.Id, n: u64) -> u64 {
+    if id.is_none() || n == 0u64 { return n }
+    match decl.find(id) {
+        .Some(k) => if k.to_u64() < n { k.to_u64() } else { n }
+        .None => n
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn inherit_hover_bits(decl: ui.engine.Decl, i: u64, n: u64, hover_ix: u64, press_ix: u64) -> u8 {
+    let owner = hover_owner_of(decl, i, n)
+    if owner >= n { return 0u8 }
+    let end = std.num.min<u64>(decl.end[owner].to_u64(), n)
+    let bits: u8 = 0u8
+    if hover_ix >= owner && hover_ix < end { bits = bits | ui.engine.HOVER }
+    if press_ix >= owner && press_ix < end { bits = bits | ui.engine.PRESS }
+    bits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn subtree_same_layer(decl: ui.engine.Decl, i: u64, end_i: u64, root_ov: bool, any_overlay: bool) -> bool {
+    if root_ov || !any_overlay { return true }
+    for j in (i + 1u64)..end_i {
+        if decl.is_overlay(j) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui.Style, i: u64, limit: u64,
+    base_op: f32, p_alpha: f32, show_focus: bool, mut hover_ix: u64, mut press_ix: u64) -> (u8, f32, bool, bool) {
+    let inh = st.inherit_hover
+    let has_hop = st.hover_opacity is .Some(_) || st.pressed_opacity is .Some(_)
+    let has_fx = inh || has_hop
+    let node_state = eph.state(decl.id[i])
+    let eff_op = base_op
+    if has_fx {
+        if inh {
+            if hover_ix == std.u64.MAX { hover_ix = resolve_id_ix(decl, eph.hover, limit) }
+            if press_ix == std.u64.MAX { press_ix = resolve_id_ix(decl, eph.press, limit) }
+            node_state = node_state | inherit_hover_bits(decl, i, limit, hover_ix, press_ix)
+        }
+        if has_hop {
+            eff_op = pick_state_opacity(st, paint_state(node_state, show_focus), base_op)
+        }
+    }
+    (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx, has_hop)
+}
+
+/// Up to `MAX_CARDS` disjoint live node indices that will claim a rotation card slot at `t_ns`.
+@derive(Copy)
+priv struct RotationPicks {
+    priv nodes: [u64; 4] = [0u64; 4],
+    priv len: u8 = 0u8,
+}
+
+/// True when a node's resolved rotation angle and pivot anchors can claim a rotation card slot.
+@inline
+priv fn valid_rotation(angle: f32, anchor_x: f32, anchor_y: f32) -> bool {
+    angle != 0.0 && std.f32.is_finite(angle)
+        && std.f32.is_finite(anchor_x)
+        && std.f32.is_finite(anchor_y)
+}
+
+/// Collects up to `MAX_CARDS` disjoint live nodes with a claimable rotation at `t_ns`, skipping
+/// descendants of each picked node so nested rotations are not double-counted. Checks the interned
+/// style palette and active tracks first so unrotated frames skip scanning.
+priv fn collect_rotations(
+    decl: ui.engine.Decl, motion: ui.engine.Tracks, t_ns: u64,
+) -> RotationPicks {
+    let out = RotationPicks {}
+    let has_style_rot: bool = for k in 0..decl.styles.len() {
+        let a = decl.styles[k].rotation
+        if a != 0.0 && std.f32.is_finite(a) { break true }
+    } else { false }
+    let has_track_rot: bool = for k in 0..motion.items.len() {
+        if motion.items[k].prop is .Rotation { break true }
+    } else { false }
+    if !has_style_rot && !has_track_rot { return out }
+    let n = decl.len()
+    let cap = std.num.min<u64>(out.nodes.len(), MAX_CARDS)
+    let j: u64 = 0u64
+    while j < n && out.len.to_u64() < cap {
+        let end_j = decl.end[j].to_u64()
+        if end_j > j && end_j <= n {
+            let si = decl.style[j].to_u64()
+            let angle = decl.styles[si].rotation
+            if has_track_rot { angle = motion.value(decl.id[j], .Rotation, angle, t_ns).x }
+            if valid_rotation(angle, decl.styles[si].anchor_x, decl.styles[si].anchor_y) {
+                let ix = out.len.to_u64()
+                out.nodes[ix] = j
+                out.len = (ix + 1u64).to_u8()
+                j = end_j
+                continue
+            }
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// True when claiming a fallback-capable card over `from..to` would enclose a picked rotation or
+/// leave fewer free slots than the picked rotations starting at or after `to`.
+@inline
+priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count: u64) -> bool {
+    let n = picks.len.to_u64()
+    if n == 0u64 { return false }
+    let after: u64 = 0u64
+    for k in 0u64..n {
+        let r = picks.nodes[k]
+        if r >= from && r < to { return true }
+        if r >= to { after += 1u64 }
+    }
+    card_count + after >= MAX_CARDS
+}
+
+/// Phase 3 seals Shown for both the scheduler and synchronous live resize.
+/// Projection, accessibility and native encoding only borrow the sealed result.
+/// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
+/// `prev`; writes `shown` and the tracks. Propagates parent `(dx, dy, alpha)` and `clip`
+/// rigidly in one pre-order pass. Only a message's new layout animates; a viewport change never does.
+/// `Rebuild` callers clear `Kind.List` residuals first to match residual-baked `prev.laid`.
+@budget(max_heap_allocs: 0)
+pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemera, prev: ui.engine.Shown, mut motion: ui.engine.Tracks, kind: ui.engine.FrameKind, t_ns: u64, mut shown: ui.engine.Shown) {
+    let n = decl.len()
+    // In Instant mode, with no outstanding motion to finish, every target
+    // is already the pose. No previous/current id maps or exit scan needed.
+    let instant = motion.pref is .Instant && motion.items.len() == 0 && motion.handoffs.len() == 0
+        && prev.exiting_from.to_u64() == prev.id.len()
+    let animate = !instant && kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    // Viewport rebuilds do not call start_tracks; dropping live tracks for `.Snap` nodes there is a follow-up.
+    if animate { ui.engine.start_tracks(decl, laid, prev, mut motion, t_ns) }
+    else { motion.revive_returning(decl, prev) }
+    shown.clear()
+    shown.viewport_w = laid.viewport_w
+    shown.viewport_h = laid.viewport_h
+    shown.cell_medium = laid.is_cell_medium()
+    if prev.field_scroll is .Some((scroll_id, _))
+        && eph.focus == scroll_id
+        && eph.caret is .Some(caret)
+        && caret.field == scroll_id
+    {
+        shown.field_scroll = prev.field_scroll
+    }
+    let show_focus = focus_is_visible(decl, eph)
+    shown.focus_visible = show_focus
+    if n > 0u64 { shown.style.reserve(n) }
+    let restoring = motion.morph.pending && !(motion.pref is .Instant)
+    let tracked = motion.items.len() != 0 || restoring
+    let any_overlay = decl.has_overlay
+    let any_scale_xy = eph.scale_xy_len > 0u64
+    let p_stack: [ParentCache; 32] = [ParentCache {}; 32]
+    let p_sp: u64 = 0u64
+    let fade_icon_ix: u64 = 0u64
+    let fade_img_ix: u64 = 0
+    let fade_img_stamp: u64 = 0
+    let fade_slide_ix: u64 = 0u64
+    let hover_ix: u64 = std.u64.MAX
+    let press_ix: u64 = std.u64.MAX
+    let any_hover_fx = false
+    let any_state_opacity = false
+    let rot_picks = if shown.rotation_supported {
+        collect_rotations(decl, motion, t_ns)
+    } else { RotationPicks {} }
+    for i in 0..n {
+        let id = decl.id[i]
+        let l = laid.target[i]
+        let p_node = decl.parent[i]
+        while p_sp > 0u64 && p_stack[p_sp - 1u64].end.to_u64() <= i {
+            p_sp = p_sp - 1u64
+        }
+        let p_dx: f32 = 0.0
+        let p_dy: f32 = 0.0
+        let p_list_dy: f32 = 0.0
+        let p_alpha: f32 = 1.0
+        let p_clip = ui.Rect.zero()
+        let p_clip_radii: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let p_stretch: f32 = 1.0
+        let p_anchor_y: f32 = 0.0
+        let p_stretch_x: f32 = 1.0
+        let p_anchor_x: f32 = 0.0
+        let p_child_sx: f32 = 1.0
+        let p_child_sy: f32 = 1.0
+        let p_child_ax: f32 = 0.0
+        let p_child_ay: f32 = 0.0
+        if p_node != ui.NO_NODE {
+            if p_sp > 0u64 && p_stack[p_sp - 1u64].node == p_node {
+                let pc = p_stack[p_sp - 1u64]
+                p_dx = pc.dx
+                p_dy = pc.dy
+                p_list_dy = pc.list_dy
+                p_alpha = pc.alpha
+                p_clip = pc.clip
+                p_clip_radii = pc.radii
+                p_stretch = pc.stretch
+                p_anchor_y = pc.anchor_y
+                p_stretch_x = pc.stretch_x
+                p_anchor_x = pc.anchor_x
+                p_child_sx = pc.child_sx
+                p_child_sy = pc.child_sy
+                p_child_ax = pc.child_ax
+                p_child_ay = pc.child_ay
+            } else {
+                let p_ix = p_node.to_u64()
+                let p_pres = shown.presented[p_ix]
+                p_dx = p_pres.x - laid.target[p_ix].x
+                p_dy = p_pres.y - laid.target[p_ix].y
+                let prev_list_dy = laid.target[p_ix].y - shown.laid[p_ix].y
+                p_list_dy = if std.f32.is_finite(prev_list_dy) { prev_list_dy } else { 0.0 }
+                let is_scroll = decl.kind[p_ix] is ui.engine.Kind.Scroll
+                let is_list = decl.kind[p_ix] is ui.engine.Kind.List { at: _ }
+                let p_scroll_y: f32 = 0.0
+                if is_scroll || is_list {
+                    p_scroll_y = eph.scroll_at(decl.id[p_ix], t_ns).x
+                    p_dy = p_dy - p_scroll_y
+                    if is_list { p_list_dy = p_list_dy + p_scroll_y }
+                }
+                p_alpha = shown.alpha[p_ix]
+                let clips = decl.clips_children(p_ix) || is_scroll || is_list
+                let p_inner = p_pres
+                if clips {
+                    let (inner, own_r) = inner_clip_box(shown.style[p_ix], p_pres)
+                    p_inner = inner
+                    let (nc, nr) = clip_rounded_to(shown.clip[p_ix], shown.clip_radii_at(p_ix), inner, own_r)
+                    p_clip = nc
+                    p_clip_radii = nr
+                } else {
+                    p_clip = shown.clip[p_ix]
+                    p_clip_radii = shown.clip_radii_at(p_ix)
+                }
+                let wants_stretch = decl.overscroll(p_ix) is ui.Overscroll.Stretch
+                let fade_cap = if is_scroll { decl.scroll_fade_top(p_ix) } else { 0u8 }
+                if wants_stretch || fade_cap > 0u8 {
+                    let st: f32 = if wants_stretch && (is_scroll || is_list) { eph.stretch_at(decl.id[p_ix], t_ns) } else { 0.0 }
+                    let stx: f32 = if wants_stretch && clips { eph.stretch_x_at(decl.id[p_ix], t_ns) } else { 0.0 }
+                    let fade_top: f32 = if fade_cap > 0u8 && std.f32.is_finite(p_scroll_y) && p_scroll_y > 0.001 {
+                        std.num.min<f32>(p_scroll_y, fade_cap.to_f32())
+                    } else {
+                        0.0
+                    }
+                    let (out_top, out_bot) = if st != 0.0 {
+                        let (ot, ob) = eph.stretch_outset_at(decl.id[p_ix])
+                        // card.frag measures scroll_fade_top from pose.rect.y, so keep the top anchored when fading.
+                        (if fade_top > 0.0 { 0.0f32 } else { ot }, ob)
+                    } else {
+                        (0.0f32, 0.0f32)
+                    }
+                    // Keep the bottom edge separately so a huge out_top cannot cancel sy + sh.
+                    let base_bot = p_inner.y + p_inner.h
+                    let (sr, sr_bot) = if out_top > 0.0 || out_bot > 0.0 {
+                        let sy = p_inner.y - out_top
+                        let sh = p_inner.h + out_top + out_bot
+                        let sb = base_bot + out_bot
+                        if std.f32.is_finite(sy) && std.f32.is_finite(sh) && sh > 0.0
+                            && std.f32.is_finite(sb) && std.f32.is_finite(sy + sh)
+                        {
+                            (ui.Rect.new(p_inner.x, sy, p_inner.w, sh), sb)
+                        } else {
+                            (p_inner, base_bot)
+                        }
+                    } else {
+                        (p_inner, base_bot)
+                    }
+                    let use_card = false
+                    if st != 0.0 || stx != 0.0 || fade_top > 0.0 {
+                        let first_child = p_ix + 1u64
+                        let end_child = decl.end[p_ix].to_u64()
+                        if card_at_root(shown, first_child) is .Some(sk)
+                            && shown.card_slots[sk].to == end_child
+                            && shown.card_slots[sk].is_stretch()
+                        {
+                            use_card = true
+                        } else if shown.rotation_supported && p_alpha > 0.0
+                            && i == first_child && first_child < end_child && end_child <= n
+                            && card_can_claim(shown, first_child, end_child)
+                            && !yields_to_rotation(rot_picks, first_child, end_child, shown.card_len.to_u64())
+                            && p_inner.w > 0.0 && p_inner.h > 0.0
+                            && p_clip.w > 0.0 && p_clip.h > 0.0
+                            && std.f32.is_finite(st) && std.f32.is_finite(stx)
+                            && card_rect_fits(sr, eph.pixel_scale)
+                        {
+                            use_card = card_push(mut shown, ui.engine.CardSlot {
+                                from: first_child
+                                to: end_child
+                                key: decl.id[p_ix].bits
+                                stretch_x: stx
+                                stretch_y: st
+                                stretch_fade_top: fade_top
+                                stretch_overlay: shown.style[p_ix].overlay
+                                stretch_rect: sr
+                                stretch_clip: p_clip
+                                stretch_clip_radii: p_clip_radii
+                            })
+                        }
+                    }
+                    if !use_card && wants_stretch {
+                        if st > 0.0 && std.f32.is_finite(st) {
+                            p_stretch = 1.0 + st
+                            p_anchor_y = sr.y
+                        } else if st < 0.0 && std.f32.is_finite(st) {
+                            p_stretch = 1.0 - st
+                            p_anchor_y = sr_bot
+                        }
+                        if stx > 0.0 {
+                            p_stretch_x = 1.0 + stx
+                            p_anchor_x = p_inner.x
+                        } else if stx < 0.0 {
+                            p_stretch_x = 1.0 - stx
+                            p_anchor_x = p_inner.x + p_inner.w
+                        }
+                    }
+                }
+                if any_scale_xy {
+                    if eph.scale_xy_at(decl.id[p_ix]) is .Some(psxy) {
+                        if psxy.child_sx != 1.0 {
+                            p_child_sx = psxy.child_sx
+                            p_child_ax = p_pres.x + p_pres.w * psxy.child_anchor_x
+                        }
+                        if psxy.child_sy != 1.0 {
+                            p_child_sy = psxy.child_sy
+                            p_child_ay = p_pres.y + p_pres.h * psxy.child_anchor_y
+                        }
+                    }
+                }
+                let p_end = decl.end[p_ix]
+                if p_sp < PARENT_CACHE_CAP && p_end.to_u64() > i + 1u64 {
+                    p_stack[p_sp] = ParentCache {
+                        node: p_node
+                        end: p_end
+                        dx: p_dx
+                        dy: p_dy
+                        list_dy: p_list_dy
+                        alpha: p_alpha
+                        clip: p_clip
+                        radii: p_clip_radii
+                        stretch: p_stretch
+                        anchor_y: p_anchor_y
+                        stretch_x: p_stretch_x
+                        anchor_x: p_anchor_x
+                        child_sx: p_child_sx
+                        child_sy: p_child_sy
+                        child_ax: p_child_ax
+                        child_ay: p_child_ay
+                    }
+                    p_sp = p_sp + 1u64
+                }
+            }
+        }
+        if restoring { motion.resume_row(decl, eph, i, l, p_dx, p_dy, t_ns) }
+        let dx = if tracked { decl.style_of(i).direction.horizontal(motion.at(id, ui.Prop.X, t_ns).x) } else { 0.0 }
+        let dy = if tracked { motion.at(id, ui.Prop.Y, t_ns).x } else { 0.0 }
+        shown.id.push(id)
+        shown.kind.push(decl.kind[i])
+        // Bake committed Kind.List residuals into shown.laid so the next Rebuild's FLIP
+        // start_tracks measures from the shifted row once residuals reset to 0 before commit.
+        let shifted_y = l.y - p_list_dy
+        let shown_laid = if p_list_dy != 0.0 && std.f32.is_finite(shifted_y) {
+            ui.Rect { x: l.x, y: shifted_y, w: l.w, h: l.h }
+        } else {
+            l
+        }
+        shown.laid.push(shown_laid)
+        let r = ui.Rect { x: l.x + p_dx + dx, y: l.y + p_dy + dy, w: l.w, h: l.h }
+        if motion.stretching {
+            r.w = ui.nonneg_f32(l.w + motion.at(id, .OffsetW, t_ns).x)
+            r.h = ui.nonneg_f32(l.h + motion.at(id, .OffsetH, t_ns).x)
+        }
+        push_style_reserved(decl, i, mut shown.style)
+        // Transform local offsets (including scroll) around the parent's laid origin.
+        // Descendants inherit the composed scale, but their layout remains untouched.
+        let parent_scale = if p_node == ui.NO_NODE { 1.0f32 } else { shown.scale_at(p_node.to_u64()) }
+        let parent_scale_y = if p_node == ui.NO_NODE { 1.0f32 } else { shown.scale_y_at(p_node.to_u64()) }
+        if parent_scale != 1.0 {
+            r.x += (r.x - shown.presented[p_node.to_u64()].x) * (parent_scale - 1.0)
+        }
+        if parent_scale_y != 1.0 {
+            r.y += (r.y - shown.presented[p_node.to_u64()].y) * (parent_scale_y - 1.0)
+        }
+        if p_stretch_x != 1.0 {
+            // Pin the pulled horizontal viewport edge and keep the container's own clip fixed.
+            r.x = p_anchor_x + (r.x - p_anchor_x) * p_stretch_x
+            parent_scale *= p_stretch_x
+        }
+        if p_stretch != 1.0 {
+            // Pin the pulled viewport edge and keep the scroll container's own clip fixed.
+            let dy_st = (r.y - p_anchor_y) * (p_stretch - 1.0)
+            if std.f32.is_finite(dy_st) && std.f32.is_finite(r.y + dy_st) { r.y += dy_st }
+            parent_scale_y *= p_stretch
+        }
+        if p_child_sx != 1.0 {
+            r.x = p_child_ax + (r.x - p_child_ax) * p_child_sx
+            parent_scale *= p_child_sx
+        }
+        if p_child_sy != 1.0 {
+            r.y = p_child_ay + (r.y - p_child_ay) * p_child_sy
+            parent_scale_y *= p_child_sy
+        }
+        if shown.rotation_supported && shown.card_len.to_u64() < MAX_CARDS {
+            let angle = shown.style[i].rotation
+            if tracked { angle = motion.value(id, .Rotation, angle, t_ns).x }
+            let end_i = decl.end[i].to_u64()
+            if valid_rotation(angle, shown.style[i].anchor_x, shown.style[i].anchor_y)
+                && end_i <= n
+                && card_push(mut shown, ui.engine.CardSlot { from: i, to: end_i, key: id.bits })
+            {
+                shown.style[i].rotation = angle
+            } else {
+                shown.style[i].rotation = 0.0
+            }
+        } else {
+            shown.style[i].rotation = 0.0
+        }
+        let local = shown.style[i].scale
+        let scale = if tracked { ui.nonneg_f32(motion.value(id, .Scale, local, t_ns).x) } else { local }
+        let total = parent_scale * scale
+        let total_y = parent_scale_y * scale
+        if scale != 1.0 {
+            r.x += r.w * parent_scale * (1.0 - scale) * shown.style[i].anchor_x
+            r.y += r.h * parent_scale_y * (1.0 - scale) * shown.style[i].anchor_y
+        }
+        if any_scale_xy {
+            if eph.scale_xy_at(id) is .Some(sxy) {
+                if sxy.sx != 1.0 {
+                    r.x += r.w * total * (1.0 - sxy.sx) * sxy.anchor_x
+                    total *= sxy.sx
+                }
+                if sxy.sy != 1.0 {
+                    r.y += r.h * total_y * (1.0 - sxy.sy) * sxy.anchor_y
+                    total_y *= sxy.sy
+                }
+                record_scale_origin(mut shown, i.to_u32(), scale, sxy)
+            }
+        }
+        r.w *= total
+        r.h *= total_y
+        shown.scales.push(total)
+        shown.scales_y.push(total_y)
+        shown.presented.push(r)
+        shown.clip.push(p_clip)
+        shown.clip_radii.push(p_clip_radii)
+        let op = shown.style[i].opacity
+        let cur_fade = shown.style[i].fade_exit
+        let own_tr = shown.style[i].transition
+        let snap_fade = own_tr is .Snap
+        let inherit_ov = false
+        let next_fade = if snap_fade { false } else { cur_fade }
+        // Resolve the layer once, in tree order. Only a declared overlay
+        // owns a backdrop or frosts the content underneath it.
+        if p_node != ui.NO_NODE {
+            let p_ix = p_node.to_u64()
+            if any_overlay && !shown.style[i].overlay && shown.style[p_ix].overlay {
+                inherit_ov = true
+            }
+            if !snap_fade && (cur_fade || shown.style[p_ix].fade_exit) {
+                next_fade = !decl.snaps_children(p_ix)
+            }
+        }
+        let exit_tr = ui.Transition.Inherit
+        if next_fade {
+            exit_tr = own_tr
+            if own_tr is .Inherit && p_node != ui.NO_NODE {
+                exit_tr = shown.exit_transition[p_node.to_u64()]
+            }
+        } else if cur_fade && snap_fade {
+            exit_tr = ui.Transition.Snap
+        }
+        shown.exit_transition.push(exit_tr)
+        let has_pad = decl.pad[i].specified
+        if tracked || motion.styling || inherit_ov || next_fade != cur_fade || has_pad
+            || total != 1.0 || total_y != 1.0
+        {
+            let st = std.buf.slice_mut<ui.Style>(mut shown.style.items, i, i + 1u64)
+            if tracked {
+                op = motion.opacity(id, op, t_ns).x
+                st[0u64].opacity = op
+            }
+            if has_pad { st[0u64].pad = decl.pad[i] }
+            if motion.styling { motion.surface_at(id, mut st[0u64], t_ns) }
+            if total != 1.0 {
+                st[0u64].shadow_blur *= total
+                st[0u64].radius *= total
+                st[0u64].border_w *= total
+                if st[0u64].radii is .Some(c) {
+                    st[0u64].radii = .Some(ui.CornerRadii.new(c.tl * total, c.tr * total, c.br * total, c.bl * total))
+                }
+                st[0u64].pad.left *= total
+                st[0u64].pad.right *= total
+            }
+            if total_y != 1.0 {
+                st[0u64].shadow_dy *= total_y
+                st[0u64].pad.top *= total_y
+                st[0u64].pad.bottom *= total_y
+            }
+            if inherit_ov {
+                st[0u64].overlay = true
+                st[0u64].frost = 0.0
+            }
+            if next_fade != cur_fade { st[0u64].fade_exit = next_fade }
+        }
+        let (node_state, alpha, has_fx, has_hop) = resolve_hover_node(decl, eph, shown.style[i], i, n, op, p_alpha, show_focus, mut hover_ix, mut press_ix)
+        if has_fx { any_hover_fx = true }
+        if has_hop { any_state_opacity = true }
+        let pushed_alpha = alpha
+        if shown.rotation_supported && shown.style[i].group_opacity
+            && alpha > 0.001 && alpha < 0.999
+        {
+            let end_i = decl.end[i].to_u64()
+            let share_k: Option<u64> = if card_at_root(shown, i) is .Some(ek)
+                && !shown.card_slots[ek].is_stretch()
+            {
+                .Some(ek)
+            } else {
+                .None
+            }
+            if (share_k is .Some(_) || (card_can_claim(shown, i, end_i)
+                    && !yields_to_rotation(rot_picks, i, end_i, shown.card_len.to_u64())))
+                && end_i > i + 1u64 && end_i <= n
+                && card_rect_fits(r, eph.pixel_scale)
+                && std.f32.is_finite(shown.style[i].anchor_x)
+                && std.f32.is_finite(shown.style[i].anchor_y)
+                && (is_no_clip(p_clip) || (p_clip.w > 0.0 && p_clip.h > 0.0))
+                && subtree_same_layer(decl, i, end_i, shown.style[i].overlay, any_overlay)
+            {
+                if share_k is .Some(ek) {
+                    card_set_group_alpha(mut shown, ek, alpha)
+                    pushed_alpha = 1.0
+                } else if card_push(mut shown, ui.engine.CardSlot { from: i, to: end_i, key: id.bits, group_alpha: alpha }) {
+                    pushed_alpha = 1.0
+                }
+            }
+        }
+        shown.alpha.push(pushed_alpha)
+        shown.state.push(node_state)
+        if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
+            shown.focus_anchor = i.to_u32()
+        }
+        if next_fade {
+            if is_ghostable_kind(decl.kind[i]) {
+                shown.fade_exit_count = shown.fade_exit_count + 1
+                snapshot_fade_content(decl, i, mut fade_icon_ix, mut fade_slide_ix, mut shown)
+            } else if decl.kind[i] is .Spacer {
+                if find_image_id(decl.images, i, mut fade_img_ix) is .Some(image) {
+                    if fade_img_stamp == 0 { fade_img_stamp = next_image_stamp() }
+                    shown.fade_exit_count = shown.fade_exit_count + 1
+                    shown.fade_images.push(FadeImage {
+                        node: i.to_u32(),
+                        image,
+                        stamp: fade_img_stamp,
+                    })
+                }
+            }
+        }
+    }
+    shown.has_hover_effects = any_hover_fx
+    shown.has_state_opacity = any_state_opacity
+    for s in decl.shares { shown.tags.push(s) }
+    ui.engine.hand_off(decl, motion, t_ns, mut shown)
+    ui.engine.keep_ghosts(decl, prev, mut motion, animate, t_ns, mut shown)
+    motion.morph.pending = false
+    paint_live(decl, t_ns, mut shown)
+    collect_surfaces(decl, mut shown)
+    resolve_tris(decl, mut shown)
+    shown.cancel_ime = eph.cancel_ime
+    // Sweep retires completed tracks after presentation. Observe each
+    // completion now: another animation can keep the window busy indefinitely.
+    shown.scrolling = eph.scroll_busy(t_ns)
+    shown.moving = shown.scrolling
+    for track in motion.items {
+        if track.s.busy(t_ns) { shown.moving = true }
+        else if !track.pin.is_settled()
+            && track.prop is .X | .Y | .Shared | .Width | .Height | .OffsetW | .OffsetH | .Scale {
+            shown.bounds_settled = true
+        }
+    }
+    if shown.focus_anchor != ui.NO_NODE && !ring_visible(decl, shown, eph.focus) {
+        shown.focus_anchor = ui.NO_NODE
+    }
+}
+
+/// Intersects `parent` with a node-local `raw` clip scaled by `(sx, sy)` and shifted to `at`.
+/// Checks `is_no_clip(raw)` before scaling so a zero scale never collapses a finite or empty
+/// local clip into `Rect.zero()` (the no-clip sentinel).
+@inline
+priv fn clip_local_scaled(
+    parent: ui.Rect,
+    parent_r: [f32; 4],
+    raw: ui.Rect,
+    at: ui.Rect,
+    sx: f32,
+    sy: f32,
+) -> (ui.Rect, [f32; 4]) {
+    if is_no_clip(raw) {
+        (parent, parent_r)
+    } else {
+        let local = scale_rect_xy(raw, sx, sy).offset(at.x, at.y)
+        clip_rounded_to(parent, parent_r, local, [0.0, 0.0, 0.0, 0.0])
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_canvas_rec(decl: ui.engine.Decl, rec: ui.canvas.Rec, t_ns: u64, node_ov: bool, rec_ov: bool, mut shown: ui.engine.Shown) {
+    let node = rec.node.to_u64()
+    if node >= shown.presented.len() { return }
+    let at = shown.presented[node]
+    let has_style = node < shown.style.len()
+    let own_clip = decl.clips_children(node) || (has_style && shown.style[node].clip_children)
+    let base_r = shown.clip_radii_at(node)
+    let (clip, clip_r) = if own_clip {
+        if has_style {
+            let (inner, own_r) = inner_clip_box(shown.style[node], at)
+            clip_rounded_to(shown.clip[node], base_r, inner, own_r)
+        } else {
+            clip_rounded_to(shown.clip[node], base_r, at, [0.0, 0.0, 0.0, 0.0])
+        }
+    } else {
+        (shown.clip[node], base_r)
+    }
+    let alpha = ui.clamp01(shown.alpha[node])
+    let from = shown.live.len().to_u32()
+    let scale = shown.scale_at(node)
+    let scale_y = shown.scale_y_at(node)
+    let visible = alpha > 0.0
+        && (is_no_clip(clip) || (clip.w > 0.0 && clip.h > 0.0))
+        && std.f32.is_finite(scale) && std.f32.is_finite(scale_y)
+    let clip_ix: u32 = if visible {
+        shown.push_rounded_clip(clip, clip_r)
+    } else {
+        ui.engine.NO_CLIP
+    }
+    if visible {
+        for i in rec.from.to_u64()..rec.to.to_u64() {
+            let moved = if rec.drifts { ui.canvas.drifted(decl.strokes[i], decl.drift[i], t_ns) } else { decl.strokes[i] }
+            if scale != 1.0 || scale_y != 1.0 { moved = scale_stroke(moved, scale, scale_y) }
+            let raw_clip = decl.canvas_clip[i]
+            let no_local = is_no_clip(raw_clip)
+            let (eff, eff_r) = clip_local_scaled(clip, clip_r, raw_clip, at, scale, scale_y)
+            if ui.canvas.in_clip(moved, at.x, at.y, eff) {
+                let ix: u32 = if no_local {
+                    clip_ix
+                } else if is_no_clip(eff) || (eff.w > 0.0 && eff.h > 0.0) {
+                    shown.push_rounded_clip(eff, eff_r)
+                } else {
+                    ui.engine.NO_CLIP
+                }
+                shown.live.push(ui.canvas.styled(moved, ix, alpha, node_ov))
+            }
+        }
+    }
+    shown.lives.push(ui.canvas.Rec {
+        node: rec.node
+        from
+        to: shown.live.len().to_u32()
+        live: true
+        drifts: rec.drifts
+        clip
+        clip_ix
+        alpha
+        overlay: rec_ov
+        dropped: rec.dropped
+    })
+}
+
+/// Phase 3b: resolves every declared canvas into `shown.live` / `shown.lives` (in each box's own
+/// coordinates), advancing any `Drift` at `t_ns`, scaling premultiplied ink by `shown.alpha`,
+/// interning and culling against `shown.clip` (plus the canvas's own `clip_children`), stamping
+/// `STROKE_OVERLAY`, and ordering base canvases strictly before overlay canvases.
+@budget(max_heap_allocs: 0)
+pub fn paint_live(decl: ui.engine.Decl, t_ns: u64, mut shown: ui.engine.Shown) {
+    if decl.canvases.len() == 0u64 { return }
+    let any_ov = false
+    for rec in decl.canvases {
+        let node = rec.node.to_u64()
+        if node < shown.presented.len() {
+            let node_ov = shown.style[node].overlay
+            let rec_ov = node_ov || rec.overlay
+            if rec_ov {
+                any_ov = true
+            } else {
+                emit_canvas_rec(decl, rec, t_ns, false, false, mut shown)
+            }
+        }
+    }
+    if any_ov {
+        for rec in decl.canvases {
+            let node = rec.node.to_u64()
+            if node < shown.presented.len() {
+                let node_ov = shown.style[node].overlay
+                let rec_ov = node_ov || rec.overlay
+                if rec_ov {
+                    emit_canvas_rec(decl, rec, t_ns, node_ov, true, mut shown)
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn has_any_disabled(decl: ui.engine.Decl) -> bool {
+    for mk in decl.marks { if (mk.flags & ui.DISABLED) != 0u8 { break true } } else { false }
+}
+
+pub fn has_any_right_click(decl: ui.engine.Decl) -> bool {
+    for mk in decl.marks { if mk.right_click is .Some(_) { return true } }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_disabled_node(decl: ui.engine.Decl, node: u64) -> bool {
+    let n = decl.len()
+    loop (cur: u64 = node, steps: u64 = 0u64) {
+        if cur >= n || steps >= n { break false }
+        if has_node_mark(decl, cur, .Flag(ui.DISABLED)) { break true }
+        let p = decl.parent[cur]
+        if p == ui.NO_NODE { break false } else { continue(p.to_u64(), steps + 1u64) }
+    }
+}
+
+@inline
+priv fn is_quad_kind(k: ui.engine.Kind) -> bool {
+    !(k is .Text | .Spacer | .Icon | .Surface)
+}
+
+@budget(max_heap_allocs: 0)
+fn is_container(k: ui.engine.Kind) -> bool {
+    !(k is ui.engine.Kind.Text | ui.engine.Kind.Button | ui.engine.Kind.Spacer | ui.engine.Kind.Icon | ui.engine.Kind.Surface { slot: _ })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
+    !(k is .Scroll) && ((k is .Button && !(decl.has_routes && is_secondary_only_node(decl, i)))
+        || (decl.has_routes && (decl.msg[i] is .Some(_) || is_draggable_node(decl, i) || is_input_handler_node(decl, i))))
+}
+
+/// Point hits already stop at backdrops. Remove buttons hidden entirely behind
+/// one as well, so Tab, direct activation and host targets see the same scene.
+/// Partly visible buttons remain usable. No extra pass without an overlay.
+@budget(max_heap_allocs: 0)
+priv fn remove_covered(d: Decl, s: Shown, mut hits: Vec<ui.engine.Hit>, vp: ui.Rect) {
+    // One scan per backdrop, not per button. Clip to zero first so blocker
+    // indices are stable, then compact once in declaration order.
+    let span = FrameSpan {}
+    for i in 0..hits.len() {
+        let block = hits[i]
+        if !block.blocks { continue }
+        for j in 0..hits.len() {
+            let h = hits[j]
+            let covered = h.kind is .Button && (!h.overlay || i > j)
+                && backdrop_covers(d, s, h.node.to_u64(), block.at, h.at, vp, mut span)
+            if covered {
+                hits[j].at = empty_clip()
+            }
+        }
+    }
+    let kept: u64 = 0
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.at.w > 0.0 {
+            if kept != i { hits[kept] = h }
+            kept += 1
+        }
+    }
+    hits.truncate(kept)
+}
+
+/// Phase 3c: the shell's quads, text runs and hit targets. Reads `decl` and `shown`; writes `out`.
+/// Ghosts draw their quads only: they are out of hit testing, and their text left with their frame.
+/// A hit target is cut to its accumulated clip, so a widget a scroll view or a clipping ancestor
+/// has hidden keeps no click: what a pointer reaches is what the frame painted there.
+///
+/// Hits are always built (input routing reads them); quads and runs only when `paint`, from
+/// `Shell.projects_paint`, says this shell reads them.
+@budget(max_heap_allocs: 0)
+pub fn project(decl: ui.engine.Decl, shown: ui.engine.Shown, paint: bool, mut out: ui.engine.Projected) {
+    project_frame(decl, shown, if paint { Projection.Paint } else { Projection.Input }, mut out)
+}
+
+@derive(Copy)
+enum Projection { Paint, Input, Accessibility }
+
+namespace ui
+
+/// Mirror controls without turning disabled controls into input targets.
+/// Most views just reuse the committed list. When disabled controls or routed
+/// right-click controls are present, project into host-owned scratch under
+/// `Projection.Accessibility`: that lifts the enablement filter while still
+/// excluding right-click-only hits. Never mutate the window's hit list.
+@budget(max_heap_allocs: 0)
+pub fn Scene.project_controls<Msg>(w: ui.Scene<Msg>, mut out: ui.engine.Projected) {
+    if ui.engine.has_any_disabled(w.slab.v.decl) || (w.slab.v.decl.has_routes && ui.engine.has_any_right_click(w.slab.v.decl)) {
+        ui.engine.project_frame(w.slab.v.decl, w.slab.shown, ui.engine.Projection.Accessibility, mut out)
+    } else {
+        out.hits.clear()
+        out.quads.clear()
+        out.runs.clear()
+        for h in w.slab.out.hits { out.hits.push(h) }
+    }
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Projection, mut out: ui.engine.Projected) {
+    let paint = mode is .Paint
+    out.hits.clear()
+    out.quads.clear()
+    out.runs.clear()
+    let n = decl.len()
+    let any_overlay = decl.has_overlay
+    let has_backdrop = false
+    // Marks and declarations share preorder. A disabled subtree ends at
+    // its root's exclusive end; nested marks must not shorten that span.
+    let filter = !(mode is .Accessibility) && has_any_disabled(decl)
+    let any_right_click = decl.has_routes && has_any_right_click(decl)
+    let disabled_until: u64 = 0
+    let mark: u64 = 0
+    for i in 0..shown.id.len() {
+        let at = shown.presented[i]
+        let clip = shown.clip[i]
+        let alpha = shown.alpha[i]
+        let k = shown.kind[i]
+        let live = i < n
+        if filter && live {
+            while mark < decl.marks.len() && decl.marks[mark].node.to_u64() == i {
+                if i >= disabled_until && (decl.marks[mark].flags & ui.DISABLED) != 0 {
+                    disabled_until = decl.end[i].to_u64()
+                }
+                mark += 1
+            }
+        }
+        let quad = is_quad_kind(k)
+        let run = live && (k is ui.engine.Kind.Text || k is ui.engine.Kind.Button)
+        if live && std.f32.is_finite(alpha) && alpha > 0.0 {
+            let secondary_only = any_right_click && is_secondary_only_node(decl, i)
+            let clickable = !secondary_only && (k is .Button || is_clickable(decl, i, k))
+            let right_only = !(mode is .Accessibility) && secondary_only
+            let interactive = clickable || right_only || k is .Scroll
+            let backdrop = any_overlay && is_modal_backdrop(decl, i)
+            if interactive || backdrop {
+                let clipped = clip_to(clip, at)
+                if clipped.w > 0.0 && clipped.h > 0.0 {
+                    let disabled = i < disabled_until
+                    let overlay = any_overlay && shown.style[i].overlay
+                    if backdrop { has_backdrop = true }
+                    let cr = shown.clip_radii_at(i)
+                    let hit_clip = if ui.has_clip_radii(cr) { clip } else { ui.Rect.zero() }
+                    let hit_radii = if ui.has_clip_radii(cr) { ui.CornerRadii.from_array(cr) } else { ui.CornerRadii.zero() }
+                    if interactive && !disabled {
+                        let hit_kind: ui.engine.Kind = if clickable || right_only { .Button } else { k }
+                        out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: hit_kind, overlay, blocks: backdrop, clip: hit_clip, clip_radii: hit_radii })
+                    } else if backdrop {
+                        out.hits.push(ui.engine.Hit { id: shown.id[i], node: i.to_u32(), at: clipped, kind: ui.engine.Kind.Col { align: ui.Align.Start }, overlay: true, blocks: true, clip: hit_clip, clip_radii: hit_radii })
+                    }
+                }
+            }
+        }
+        if paint && quad { out.quads.push(ui.engine.Quad { at, clip, state: shown.state[i], alpha }) }
+        if paint && run { out.runs.push(ui.engine.Run { at, clip, text_at: decl.text_at[i], text_len: decl.text_len[i], alpha }) }
+    }
+    if has_backdrop { remove_covered(decl, shown, mut out.hits, backdrop_viewport(shown)) }
+}
+
+/// Whether declared node `k` is a modal backdrop candidate: an overlay container that blocks input.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn is_modal_backdrop(d: Decl, k: u64) -> bool {
+    d.has_overlay && d.is_overlay(k) && d.styles[d.style[k].to_u64()].blocks_input && is_container(d.kind[k])
+}
+
+/// Effective screen bounds of an active modal backdrop at node `k` (finite positive alpha and
+/// non-empty clipped area), or `.None` when `k` is out of bounds for `d` or `s.live_row_len()`,
+/// does not match `s.id[k]`, or is not an active backdrop.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn modal_backdrop_cover(d: Decl, s: Shown, k: u64) -> Option<ui.Rect> {
+    if k >= d.len() || !is_modal_backdrop(d, k) { return .None }
+    if k >= s.live_row_len() || s.id[k] != d.id[k] { return .None }
+    if !std.f32.is_finite(s.alpha[k]) || !(s.alpha[k] > 0.0) { return .None }
+    let cover = clip_to(s.clip[k], s.presented[k])
+    if cover.w > 0.0 && cover.h > 0.0 { .Some(cover) } else { .None }
+}
+
+/// Effective screen footprint of node `i` for modal backdrop coverage: clips `area` to any
+/// enclosing `Scroll`/`List`/`clip_children` viewport (`s.clip[i]`), falling back to that
+/// viewport itself when `i` is an offscreen row inside a scroll/list.
+@budget(max_heap_allocs: 0)
+fn backdrop_area(s: Shown, i: u64, area: ui.Rect) -> ui.Rect {
+    let clip = s.clip[i]
+    if is_no_clip(clip) { return area }
+    let vis = clip_to(clip, area)
+    if vis.w > 0.0 && vis.h > 0.0 { vis } else { clip }
+}
+
+/// Committed window viewport rect when finite and positive, or `ui.Rect.zero()` (unclipped).
+priv fn backdrop_viewport(s: Shown) -> ui.Rect {
+    let w = s.viewport_w
+    let h = s.viewport_h
+    if std.f32.is_finite(w) && std.f32.is_finite(h) && w > 0.0 && h > 0.0 {
+        ui.Rect.new(0.0, 0.0, w, h)
+    } else {
+        ui.Rect.zero()
+    }
+}
+
+/// Cached `backdrop_frame` for a subtree `[from, until)` whose root `from` is the highest ancestor
+/// with an off-viewport `Shown.clip` (monotone under `commit`).
+@derive(Copy)
+priv struct FrameSpan {
+    priv from: u64 = 0
+    priv until: u64 = 0
+    priv frame: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Nearest enclosing clip of node `i` that intersects `vp`, or `vp` when none does.
+/// Reuses `cache` across preorder walks so nested off-viewport subtrees take O(N) amortized steps.
+priv fn backdrop_frame(d: Decl, s: Shown, i: u64, vp: ui.Rect, mut cache: FrameSpan) -> ui.Rect {
+    if i >= cache.from && i < cache.until { return cache.frame }
+    let cur = i
+    let top = std.u64.MAX
+    let frame = vp
+    while cur < d.parent.len() && cur < s.clip.len() {
+        let clip = s.clip[cur]
+        if is_no_clip(clip) { break }
+        let vc = clip_to(vp, clip)
+        if vc.w > 0.0 && vc.h > 0.0 {
+            frame = vc
+            break
+        }
+        top = cur
+        let p = d.parent[cur]
+        if p == ui.NO_NODE || p.to_u64() >= cur { break }
+        cur = p.to_u64()
+    }
+    if top < d.end.len() {
+        cache = FrameSpan { from: top, until: d.end[top].to_u64(), frame }
+    }
+    frame
+}
+
+/// Effective finite positive backdrop footprint of node `i`: `backdrop_area(s, i, area)` when
+/// finite and non-empty, else `backdrop_frame` (nearest visible enclosing clip, or `vp`) when `vp`
+/// is committed. Returns `.None` when clipped empty or non-finite without a committed `vp`.
+priv fn backdrop_test_area(
+    d: Decl, s: Shown, i: u64, area: ui.Rect, vp: ui.Rect, mut span: FrameSpan,
+) -> Option<ui.Rect> {
+    let test_area = backdrop_area(s, i, area)
+    if finite_rect(test_area) && test_area.w > 0.0 && test_area.h > 0.0 {
+        .Some(test_area)
+    } else if !is_no_clip(vp) {
+        .Some(backdrop_frame(d, s, i, vp, mut span))
+    } else {
+        .None
+    }
+}
+
+/// Whether modal backdrop `cover` covers `area` (node `i`) within the committed viewport `vp`.
+/// Edge-crossing controls are tested on their visible slice; controls wholly outside `vp` are
+/// covered when `cover` spans `area` directly or spans the nearest visible enclosing clip
+/// (else `vp`).
+priv fn backdrop_covers(
+    d: Decl, s: Shown, i: u64, cover: ui.Rect, area: ui.Rect, vp: ui.Rect, mut span: FrameSpan,
+) -> bool {
+    if is_no_clip(vp) { return clip_to(cover, area) == area }
+    let vis = clip_to(vp, area)
+    if vis.w > 0.0 && vis.h > 0.0 {
+        clip_to(cover, vis) == vis
+    } else if clip_to(cover, area) == area {
+        true
+    } else {
+        let frame = backdrop_frame(d, s, i, vp, mut span)
+        clip_to(cover, frame) == frame
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
+    if !d.has_overlay { return false }
+    let vp = backdrop_viewport(s)
+    let span = FrameSpan {}
+    for k in 0..d.len() {
+        if s.style[i].overlay && k <= i { continue }
+        let .Some(cover) = modal_backdrop_cover(d, s, k) else { continue }
+        if backdrop_covers(d, s, i, cover, at, vp, mut span) { return true }
+    }
+    false
+}
+
+/// Choose a focus ring against the same clipped button and modal rules as
+/// projection. Do this before exposing the pose to any downstream reader.
+@budget(max_heap_allocs: 0)
+fn ring_visible(d: Decl, s: Shown, focus: ui.Id) -> bool {
+    let .Some(node) = d.find(focus) else { return false }
+    let i = node.to_u64()
+    if !is_clickable(d, i, d.kind[i]) || !(s.alpha[i] > 0.0) || !std.f32.is_finite(s.alpha[i]) {
+        return false
+    }
+    if has_any_disabled(d) && is_disabled_node(d, i) { return false }
+    let at = clip_to(s.clip[i], s.presented[i])
+    if !(at.w > 0.0 && at.h > 0.0) { return false }
+    !button_covered(d, s, i, at)
+}
+
+/// Returns `Some(node)` when `focus` is a live, enabled, unclipped, non-occluded focusable node
+/// currently hidden only by zero alpha (for example on the first frame of `fade_enter`).
+@budget(max_heap_allocs: 0)
+fn focus_zero_alpha_node(d: Decl, s: Shown, focus: ui.Id) -> Option<u64> {
+    let .Some(node) = d.find(focus) else { return .None }
+    let i = node.to_u64()
+    if !is_clickable(d, i, d.kind[i]) || s.alpha[i] != 0.0 { return .None }
+    if has_any_disabled(d) && is_disabled_node(d, i) { return .None }
+    let at = clip_to(s.clip[i], s.presented[i])
+    if !(at.w > 0.0 && at.h > 0.0) || button_covered(d, s, i, at) { return .None }
+    .Some(i)
+}
+
+/// True when `eph.focus` should display visible focus chrome (outset ring and focused
+/// fill): always for keyboard/programmatic focus, and for pointer focus only on enabled
+/// editable fields.
+@budget(max_heap_allocs: 0)
+fn focus_is_visible(decl: Decl, eph: Ephemera) -> bool {
+    if eph.focus.is_none() { return false }
+    if !eph.pointer_focus { return true }
+    let .Some(node) = decl.find(eph.focus) else { return false }
+    let i = node.to_u64()
+    if i >= decl.len() || !(decl.kind[i] is .Button) { return false }
+    if has_any_disabled(decl) && is_disabled_node(decl, i) { return false }
+    if has_node_mark(decl, i, .Flag(ui.READ_ONLY)) { return false }
+    field_flags(decl, i).1
+}
+
+/// Updates `shown.state` focus bits, `focus_visible`, `focus_anchor` (via `ring_visible`),
+/// and `cancel_ime` together after post-commit focus resolution or occlusion release,
+/// before field chrome, accessibility, and encoding read `shown`.
+@budget(max_heap_allocs: 0)
+fn sync_focus_shown(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+    let keep_bits: u8 = 255u8 ^ ui.engine.FOCUS
+    let live_end = decl.len()
+    let show_focus = focus_is_visible(decl, eph)
+    shown.focus_visible = show_focus
+    shown.focus_anchor = ui.NO_NODE
+    if shown.has_hover_effects {
+        for i in live_end..shown.state.len() {
+            shown.state[i] = shown.state[i] & keep_bits
+        }
+        sync_hover_effects(decl, eph, mut shown)
+        shown.cancel_ime = shown.cancel_ime || eph.cancel_ime
+        return
+    }
+    for i in 0..shown.state.len() {
+        let is_focus = i < live_end && !eph.focus.is_none() && shown.id[i] == eph.focus
+        shown.state[i] = (shown.state[i] & keep_bits) | (if is_focus { ui.engine.FOCUS } else { 0u8 })
+        if i < live_end && show_focus
+            && shown.style[i].focus_for == eph.focus && shown.alpha[i] > 0.0 {
+            shown.focus_anchor = i.to_u32()
+        }
+    }
+    if shown.focus_anchor != ui.NO_NODE && !ring_visible(decl, shown, eph.focus) {
+        shown.focus_anchor = ui.NO_NODE
+    }
+    shown.cancel_ime = shown.cancel_ime || eph.cancel_ime
+}
+
+/// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
+/// Recomputes `shown.state` (preserving `FOCUS` from `eph.focus` / existing `focus_visible`),
+/// `shown.alpha` (from `shown.style[i].opacity`, `hover_opacity`/`pressed_opacity`,
+/// `opacity_window`, and parent `shown.alpha`), and `shown.focus_anchor` for live nodes when
+/// `shown.has_hover_effects` is true.
+@budget(max_heap_allocs: 0)
+fn sync_hover_effects(decl: ui.engine.Decl, eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+    if !shown.has_hover_effects { return }
+    let n = decl.len()
+    let show_focus = shown.focus_visible
+    let hover_ix: u64 = std.u64.MAX
+    let press_ix: u64 = std.u64.MAX
+    shown.focus_anchor = ui.NO_NODE
+    let limit = std.num.min<u64>(n, std.num.min<u64>(shown.state.len(), std.num.min<u64>(shown.alpha.len(), shown.style.len())))
+    for i in 0u64..limit {
+        let p_node = decl.parent[i]
+        let p_alpha: f32 = if p_node != ui.NO_NODE && p_node.to_u64() < i { shown.alpha[p_node.to_u64()] } else { 1.0 }
+        let (node_state, alpha, _, _) = resolve_hover_node(decl, eph, shown.style[i], i, limit, shown.style[i].opacity, p_alpha, show_focus, mut hover_ix, mut press_ix)
+        shown.state[i] = node_state
+        if card_at_root(shown, i) is .Some(ck)
+            && shown.card_slots[ck].group_alpha < 1.0
+            && !shown.card_slots[ck].is_stretch()
+        {
+            if alpha > 0.001 && alpha < 0.999 {
+                card_set_group_alpha(mut shown, ck, alpha)
+                shown.alpha[i] = 1.0
+            } else {
+                card_set_group_alpha(mut shown, ck, 1.0)
+                shown.alpha[i] = alpha
+            }
+        } else {
+            shown.alpha[i] = alpha
+        }
+        if show_focus && alpha > 0.0 && shown.style[i].focus_for == eph.focus {
+            shown.focus_anchor = i.to_u32()
+        }
+    }
+    if shown.focus_anchor != ui.NO_NODE && !ring_visible(decl, shown, eph.focus) {
+        shown.focus_anchor = ui.NO_NODE
+    }
+}
+
+/// Internal to pkg/ui (bare Vis.Public only because priv is file-scoped in Blood; do not call outside pkg/ui).
+/// Rebuilds alpha-dependent `shown` sidecars (`clips`, `live`, `tris`, and `surfaces`) after
+/// post-commit `sync_hover_effects` / `sync_focus_shown` updates `shown.alpha`.
+@budget(max_heap_allocs: 0)
+fn refresh_hover_sidecars(decl: ui.engine.Decl, now_ns: u64, mut shown: ui.engine.Shown) {
+    if decl.canvases.len() > 0u64 || decl.tris.len() > 0u64 {
+        shown.clips.clear()
+        shown.clip_slot_radii.clear()
+        shown.live.clear()
+        shown.lives.clear()
+        shown.tris.clear()
+        shown.tri_nodes.clear()
+        paint_live(decl, now_ns, mut shown)
+        resolve_tris(decl, mut shown)
+    }
+    if decl.surfaces.len() > 0u64 {
+        shown.surfaces.clear()
+        collect_surfaces(decl, mut shown)
+    }
+}
+
+/// Refreshes live image snapshot stamps on a rotated-in fast-hover `shown` buffer so an in-place
+/// replacement drawn live on this hover frame is not discarded on unmount, matching a full
+/// `commit`. Exiting ghosts (`ghost_images_from..`) keep their original snapshot stamps.
+priv fn refresh_live_image_stamps(mut shown: ui.engine.Shown) {
+    let limit = std.num.min<u64>(shown.ghost_images_from.to_u64(), shown.fade_images.len())
+    if limit == 0 { return }
+    let stamp = next_image_stamp()
+    for i in 0..limit {
+        shown.fade_images[i].stamp = stamp
+    }
+}
+
+namespace ui
+
+/// Bridge for `step.blood`'s fast-hover buffer rotation without adding `ui.engine` exports.
+priv fn sync_hover_image_stamps(mut shown: ui.engine.Shown) {
+    ui.engine.refresh_live_image_stamps(mut shown)
+}
+
+/// Rewrites only the `HOVER` bit on `shown.state` (preserving `PRESS`, including inherited
+/// `PRESS`, and `FOCUS`) and, when `paint` is true, mirrors it into `out.quads`. Propagates
+/// `Style.inherit_hover` when `shown.has_hover_effects` is set; callers must ensure
+/// `!shown.has_state_opacity` so `shown.alpha`, hits, and sidecars stay unchanged.
+/// Lives in `namespace ui` so `step.blood` shares one owner without adding `ui.engine` exports.
+@budget(max_heap_allocs: 0)
+priv fn sync_hover_state(
+    decl: ui.engine.Decl,
+    mut shown: ui.engine.Shown,
+    mut out: ui.engine.Projected,
+    paint: bool,
+    hover: ui.Id,
+) {
+    let clear_hover: u8 = 255 ^ ui.engine.HOVER
+    let live_end = shown.exiting_from.to_u64()
+    let inherit_limit: u64 = if shown.has_hover_effects && !hover.is_none() {
+        std.num.min<u64>(live_end, std.num.min<u64>(decl.len(), shown.style.len()))
+    } else {
+        0
+    }
+    let hover_ix: u64 = if inherit_limit > 0 {
+        ui.engine.resolve_id_ix(decl, hover, inherit_limit)
+    } else {
+        0
+    }
+    let inherit = hover_ix < inherit_limit
+    let qi: u64 = 0
+    for i in 0..shown.id.len() {
+        let is_hover = !hover.is_none() && i < live_end && shown.id[i] == hover
+        let hover_bit: u8 = if is_hover {
+            ui.engine.HOVER
+        } else if inherit && i < inherit_limit && shown.style[i].inherit_hover {
+            ui.engine.inherit_hover_bits(decl, i, inherit_limit, hover_ix, inherit_limit)
+        } else {
+            0
+        }
+        let st = (shown.state[i] & clear_hover) | hover_bit
+        shown.state[i] = st
+        if paint && ui.engine.is_quad_kind(shown.kind[i]) {
+            if qi < out.quads.len() { out.quads[qi].state = st }
+            qi += 1
+        }
+    }
+}

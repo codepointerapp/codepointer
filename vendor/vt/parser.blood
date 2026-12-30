@@ -1,0 +1,373 @@
+/// Paul Williams VT500/xterm state machine state, capped CSI parameter buffer,
+/// and streaming UTF-8 decoder (strict RFC 3629 maximal-subpart replacement).
+namespace vt
+
+pub const MAX_CSI_PARAMS: u64 = 32u64
+pub const MAX_INTERMEDIATES: u64 = 4u64
+pub const MAX_PARAM_VALUE: u16 = 65535u16
+
+/// Terminator that ended an OSC sequence (used when echoing color-query replies).
+@derive(Copy, Eq, Hash, Show)
+pub enum OscTerminator {
+    Bel,
+    St,
+}
+
+/// Parser states matching Paul Williams' VT500 model (OSC dispatches on `BEL` or
+/// exit via `ESC`, matching `libghostty-vt` 1.1.0; `CAN`/`SUB` cancels without dispatch).
+@derive(Copy, Eq, Hash, Show)
+pub enum ParserState {
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    CsiEntry,
+    CsiParam,
+    CsiIntermediate,
+    CsiIgnore,
+    OscString,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsPassthrough,
+    DcsIgnore,
+    DcsEsc,
+    SosPmApcString,
+    SosPmApcEsc,
+}
+
+/// Fixed-size, zero-allocation CSI parameter and intermediate accumulator.
+pub struct CsiParams {
+    pub params: [u16; 32],
+    pub len: u8,
+    /// Bit `k` is 1 when `params[k]` was preceded by `:` (a subparameter).
+    pub sub_mask: u32,
+    /// Bit `k` is 1 when at least one digit was seen for `params[k]`.
+    pub has_val_mask: u32,
+    /// Leading private marker (`?`, `>`, `=`, `<`), or `0` when absent.
+    pub private_prefix: u8,
+    pub intermediates: [u8; 4],
+    pub inter_len: u8,
+    pub overflow: bool,
+}
+
+pub fn CsiParams.empty() -> CsiParams {
+    CsiParams {
+        params: [0u16; 32],
+        len: 0u8,
+        sub_mask: 0u32,
+        has_val_mask: 0u32,
+        private_prefix: 0u8,
+        intermediates: [0u8; 4],
+        inter_len: 0u8,
+        overflow: false,
+    }
+}
+
+@inline(always)
+pub fn CsiParams.clear(mut p: CsiParams) {
+    p.len = 0u8
+    p.sub_mask = 0u32
+    p.has_val_mask = 0u32
+    p.private_prefix = 0u8
+    p.inter_len = 0u8
+    p.overflow = false
+}
+
+@inline(always)
+pub fn CsiParams.push_digit(mut p: CsiParams, d: u8) {
+    if p.overflow { return }
+    if p.len == 0u8 {
+        p.len = 1u8
+        p.params[0u64] = d.to_u16()
+        p.has_val_mask = 1u32
+        return
+    }
+    let idx: u64 = (p.len - 1u8).to_u64()
+    let cur: u32 = p.params[idx].to_u32() * 10u32 + d.to_u32()
+    p.params[idx] = if cur > 65535u32 { 65535u16 } else { cur.to_u16() }
+    p.has_val_mask = p.has_val_mask | (1u32 << (p.len - 1u8).to_u32())
+}
+
+@inline(always)
+pub fn CsiParams.push_sep(mut p: CsiParams, is_sub: bool) {
+    if p.overflow { return }
+    if p.len == 0u8 {
+        p.params[0u64] = 0u16
+        p.params[1u64] = 0u16
+        p.len = 2u8
+        if is_sub { p.sub_mask = 2u32 }
+        return
+    }
+    let next: u64 = p.len.to_u64()
+    if next >= MAX_CSI_PARAMS {
+        p.overflow = true
+        return
+    }
+    p.params[next] = 0u16
+    if is_sub {
+        p.sub_mask = p.sub_mask | (1u32 << p.len.to_u32())
+    }
+    p.len += 1u8
+}
+
+@inline(always)
+pub fn CsiParams.push_intermediate(mut p: CsiParams, b: u8) {
+    let n: u64 = p.inter_len.to_u64()
+    if n < MAX_INTERMEDIATES {
+        p.intermediates[n] = b
+        p.inter_len += 1u8
+    }
+}
+
+@inline(always)
+pub fn CsiParams.is_sub(p: CsiParams, idx: u64) -> bool {
+    idx < MAX_CSI_PARAMS && (p.sub_mask & (1u32 << idx.to_u32())) != 0u32
+}
+
+@inline(always)
+pub fn CsiParams.has_value(p: CsiParams, idx: u64) -> bool {
+    idx < p.len.to_u64() && (p.has_val_mask & (1u32 << idx.to_u32())) != 0u32
+}
+
+/// Return parameter `idx`, or `default_val` when omitted (or `0` when `zero_is_default`).
+@inline(always)
+pub fn CsiParams.param(p: CsiParams, idx: u64, default_val: u64) -> u64 {
+    if idx >= p.len.to_u64() || !p.has_value(idx) {
+        default_val
+    } else {
+        p.params[idx].to_u64()
+    }
+}
+
+@inline(always)
+pub fn CsiParams.param_nz(p: CsiParams, idx: u64, default_val: u64) -> u64 {
+    let v: u64 = p.param(idx, default_val)
+    if v == 0u64 { default_val } else { v }
+}
+
+/// Return the `n`-th `;`-delimited top-level parameter index, skipping `:` subparameters.
+pub fn CsiParams.primary_val(p: CsiParams, nth: u64, default_val: u64) -> u64 {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = p.len.to_u64()
+    while i < n {
+        if !p.is_sub(i) {
+            if seen == nth {
+                return p.param(i, default_val)
+            }
+            seen += 1u64
+        }
+        i += 1u64
+    }
+    default_val
+}
+
+@inline(always)
+pub fn CsiParams.primary_nz(p: CsiParams, nth: u64, default_val: u64) -> u64 {
+    let v: u64 = p.primary_val(nth, default_val)
+    if v == 0u64 { default_val } else { v }
+}
+
+/// Persistent parser state carried across arbitrary `feed()` chunk boundaries.
+pub struct Parser {
+    pub state: ParserState,
+    pub csi: CsiParams,
+    pub osc_buf: std.bytes.Bytes,
+    pub osc_overflow: bool,
+    /// Shared lazy payload buffer for active DCS/APC sequences (zero allocation when idle).
+    pub str_buf: std.bytes.Bytes,
+    pub str_overflow: bool,
+    /// APC dispatch state: `0`=ignore, `1`=await byte 0, `2`=Kitty `G`, `3..=6`=`5a1;`, `7`=Glyph.
+    pub str_kind: u8,
+    pub dcs_kind: DcsKind,
+    pub tmux_exited: bool,
+    /// In-flight UTF-8 multibyte accumulator (`utf8_need == 0` when idle).
+    pub utf8_cp: u32,
+    pub utf8_need: u8,
+    pub utf8_lo: u8,
+    pub utf8_hi: u8,
+}
+
+pub fn Parser.new() -> Parser {
+    Parser {
+        state: .Ground,
+        csi: CsiParams.empty(),
+        osc_buf: std.bytes.Bytes.new(),
+        osc_overflow: false,
+        str_buf: std.bytes.Bytes.new(),
+        str_overflow: false,
+        str_kind: 0u8,
+        dcs_kind: .Ignore,
+        tmux_exited: false,
+        utf8_cp: 0u32,
+        utf8_need: 0u8,
+        utf8_lo: 0x80u8,
+        utf8_hi: 0xBFu8,
+    }
+}
+
+pub fn Parser.reset(mut p: Parser) {
+    p.state = .Ground
+    p.csi.clear()
+    p.osc_buf.clear()
+    p.osc_overflow = false
+    p.str_clear()
+    p.utf8_cp = 0u32
+    p.utf8_need = 0u8
+    p.utf8_lo = 0x80u8
+    p.utf8_hi = 0xBFu8
+}
+
+/// Push one byte into the capped OSC buffer; oversized payloads remain synchronized
+/// until `BEL`/`ST` and mark `osc_overflow` so truncated payloads are ignored.
+@inline(always)
+pub fn Parser.osc_push(mut p: Parser, b: u8) {
+    if p.osc_overflow { return }
+    if p.osc_buf.len() >= MAX_OSC_BYTES {
+        p.osc_overflow = true
+        p.osc_buf.clear()
+        return
+    }
+    p.osc_buf.push_byte(b)
+}
+
+priv const PARSER_STR_SHRINK_CAP: u64 = 65_536u64
+
+/// Clear `p.str_buf`, releasing backing storage above 64 KiB.
+@inline(always)
+priv fn parser_reset_str_buf(mut p: Parser) {
+    if p.str_buf.cap() > PARSER_STR_SHRINK_CAP {
+        p.str_buf = std.bytes.Bytes.new()
+    } else {
+        p.str_buf.clear()
+    }
+}
+
+@inline(always)
+priv fn Parser.mark_str_overflow(mut p: Parser) {
+    p.str_overflow = true
+    parser_reset_str_buf(mut p)
+}
+
+/// Reset shared DCS/APC capture state, releasing backing storage above 64 KiB.
+@inline(always)
+pub fn Parser.str_clear(mut p: Parser) {
+    parser_reset_str_buf(mut p)
+    p.str_overflow = false
+    p.str_kind = 0u8
+    p.dcs_kind = .Ignore
+    p.tmux_exited = false
+}
+
+/// Append one byte into the shared DCS/APC buffer, latching `str_overflow` at `limit`.
+@inline(always)
+pub fn Parser.str_push(mut p: Parser, b: u8, limit: u64) {
+    if p.str_overflow { return }
+    if p.str_buf.len() >= limit {
+        p.mark_str_overflow()
+        return
+    }
+    p.str_buf.push_byte(b)
+}
+
+/// Append `chunk` into `p.str_buf`, latching `str_overflow` without copying if it would exceed `limit`.
+@inline(always)
+priv fn parser_str_push_bytes(mut p: Parser, chunk: [u8], limit: u64) {
+    if p.str_overflow { return }
+    let clen = chunk.len()
+    if clen > limit || p.str_buf.len() > limit - clen {
+        p.mark_str_overflow()
+        return
+    }
+    p.str_buf.push_bytes(chunk)
+}
+
+/// Map a byte in `0x60..=0x7E` through DEC Special Graphics when active.
+pub fn map_dec_graphics(cp: u32) -> u32 {
+    match cp {
+        0x5Fu32 => 0x0020u32,
+        0x60u32 => 0x25C6u32,
+        0x61u32 => 0x2592u32,
+        0x62u32 => 0x2409u32,
+        0x63u32 => 0x240Cu32,
+        0x64u32 => 0x240Du32,
+        0x65u32 => 0x240Au32,
+        0x66u32 => 0x00B0u32,
+        0x67u32 => 0x00B1u32,
+        0x68u32 => 0x2424u32,
+        0x69u32 => 0x240Bu32,
+        0x6Au32 => 0x2518u32,
+        0x6Bu32 => 0x2510u32,
+        0x6Cu32 => 0x250Cu32,
+        0x6Du32 => 0x2514u32,
+        0x6Eu32 => 0x253Cu32,
+        0x6Fu32 => 0x23BAu32,
+        0x70u32 => 0x23BBu32,
+        0x71u32 => 0x2500u32,
+        0x72u32 => 0x23BCu32,
+        0x73u32 => 0x23BDu32,
+        0x74u32 => 0x251Cu32,
+        0x75u32 => 0x2524u32,
+        0x76u32 => 0x2534u32,
+        0x77u32 => 0x252Cu32,
+        0x78u32 => 0x2502u32,
+        0x79u32 => 0x2264u32,
+        0x7Au32 => 0x2265u32,
+        0x7Bu32 => 0x03C0u32,
+        0x7Cu32 => 0x2260u32,
+        0x7Du32 => 0x00A3u32,
+        0x7Eu32 => 0x00B7u32,
+        _ => cp,
+    }
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u64`, rejecting signs, trailing non-digits,
+/// and values above `std.u64.MAX`.
+priv fn parse_ascii_u64(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let value = try {
+        std.bytes.parse_u64(bytes, 10, mut at)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if at != bytes.len() { return .None }
+    .Some(value)
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u32`, rejecting signs, trailing non-digits,
+/// and values above `std.u32.MAX`.
+priv fn parse_ascii_u32(bytes: [u8]) -> Option<u32> {
+    let value = parse_ascii_u64(bytes)?
+    if value > std.u32.MAX.to_u64() { .None } else { .Some(value.to_u32()) }
+}
+
+/// Parses a non-empty ASCII decimal byte slice as `u8` bounded by `max_value`.
+priv fn parse_ascii_u8_max(bytes: [u8], max_value: u8) -> Option<u8> {
+    let value = parse_ascii_u64(bytes)?
+    if value > max_value.to_u64() { .None } else { .Some(value.to_u8()) }
+}
+
+/// Parses a non-empty ASCII decimal byte slice with an optional leading `'-'` as `i32`,
+/// rejecting leading `'+'`, trailing non-digits, and values outside `std.i32.MIN..=std.i32.MAX`.
+priv fn parse_ascii_i32(bytes: [u8]) -> Option<i32> {
+    if bytes.is_empty() || bytes[0] == '+' {
+        return .None
+    }
+    let value = try {
+        std.num.parse_i64_bytes(bytes)?
+    } catch {
+        std.Malformed | std.Overflow => return .None,
+    }
+    if value < std.i32.MIN.to_i64() || value > std.i32.MAX.to_i64() {
+        return .None
+    }
+    .Some(value.to_i32())
+}
+
+/// Returns the first index `>= start` where `bytes[index] == needle`, or `bytes.len()` if absent.
+@inline(always)
+priv fn find_byte(bytes: [u8], start: u64, needle: u8) -> u64 {
+    let len = bytes.len()
+    if start >= len { return len }
+    std.bytes.find_byte(bytes, start, len, needle)
+}

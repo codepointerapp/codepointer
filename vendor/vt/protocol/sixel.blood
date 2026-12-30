@@ -1,0 +1,895 @@
+/// Pure-Blood DEC Sixel graphics decoder (VT340 / xterm compatible).
+///
+/// Decodes the body of a `DCS P1 ; P2 ; P3 q <payload> ST` sequence into a tightly
+/// packed row-major RGBA8888 buffer using a two-pass scan-and-render pipeline so the
+/// output allocation happens at most once (zero heap allocations on empty payloads or
+/// rejected inputs).
+///
+/// Pure, zero-FFI, and zero-`unsafe`. Drawn pixels that extend past the capped
+/// `(max_width, max_height)` bounds are clipped cleanly; explicit raster attributes
+/// (`" Pan ; Pad ; Ph ; Pv`) exceeding those bounds, non-empty payloads decoded with
+/// a zero dimension bound, decoded RGBA size exceeding a non-zero `options.max_bytes`,
+/// or streams exceeding `MAX_SIXEL_PIXEL_WRITES` fail with
+/// `SixelTooLarge`.
+namespace vt
+
+/// Maximum supported image width or height in pixels (`4096`).
+pub const MAX_SIXEL_DIM: u32 = 4096u32
+
+/// Number of addressable color registers (indices wrap modulo `MAX_SIXEL_COLORS`).
+pub const MAX_SIXEL_COLORS: u64 = 1024u64
+
+/// Maximum per-command repeat count honored for `!Pn` graphics repeat introducers.
+pub const MAX_SIXEL_REPEAT: u32 = 4096u32
+
+/// Maximum cumulative visible pixel writes permitted across a single decoded stream.
+pub const MAX_SIXEL_PIXEL_WRITES: u64 = 67_108_864u64
+
+/// Maximum buffered raw byte budget for a single `DCS ... q` Sixel payload (32 MiB; larger than
+/// `DCS_MAX_BYTES` to leave room for large Sixel payloads, which can exceed 1 MiB).
+pub const MAX_SIXEL_DCS_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+priv const SX_U64_MAX_DIV10: u64 = 1_844_674_407_370_955_161u64
+priv const SX_U64_MAX_MOD10: u64 = 5u64
+
+/// Classic DEC VT340 16-color default palette packed as `0x00RRGGBB`.
+priv const SX_VT340_PALETTE: [u32; 16] = [
+    0x000000u32,
+    0x3333CCu32,
+    0xCC2121u32,
+    0x33CC33u32,
+    0xCC33CCu32,
+    0x33CCCCu32,
+    0xCCCC33u32,
+    0x878787u32,
+    0x424242u32,
+    0x545499u32,
+    0x994242u32,
+    0x549954u32,
+    0x995499u32,
+    0x549999u32,
+    0x999954u32,
+    0xCCCCCCu32,
+]
+
+/// Background fill policy selected by DCS parameter `P2`.
+///
+/// - `Opaque` (`P2 == 0`, `2`, or omitted): unset pixels are filled with register `0`
+///   at alpha `255`.
+/// - `Transparent` (`P2 == 1`): unset pixels remain `rgba(0, 0, 0, 0)`.
+@derive(Copy, Eq, Show)
+pub enum SixelBgMode {
+    Opaque,
+    Transparent,
+}
+
+/// Caller-supplied bounds, background mode, and default pixel aspect ratio for
+/// `sixel_decode`.
+///
+/// `max_width` and `max_height` are capped at `MAX_SIXEL_DIM`. When both `aspect_pan`
+/// (numerator) and `aspect_pad` (denominator) are non-zero, they seed
+/// `SixelImage.aspect_num` and `SixelImage.aspect_den` before any raster attributes
+/// (`" Pan ; Pad ; Ph ; Pv`) override them; leaving `aspect_pan`/`aspect_pad` as `0/0`
+/// defaults to `1:1` (matching xterm) unless the caller sets them from
+/// `sixel_aspect_from_p1`. When `max_bytes` is non-zero, decoding also fails with
+/// `SixelTooLarge` before allocating the RGBA buffer whenever `width * height * 4 > max_bytes`.
+@derive(Copy, Eq, Show)
+pub struct SixelOptions {
+    pub max_width: u32 = MAX_SIXEL_DIM,
+    pub max_height: u32 = MAX_SIXEL_DIM,
+    pub max_bytes: u64 = 0u64,
+    pub bg_mode: SixelBgMode = .Opaque,
+    pub aspect_pad: u16 = 0u16,
+    pub aspect_pan: u16 = 0u16,
+}
+
+/// Decoded Sixel image stored as tightly packed `width * height * 4` row-major RGBA8888.
+pub struct SixelImage {
+    pub width: u32,
+    pub height: u32,
+    pub aspect_num: u16,
+    pub aspect_den: u16,
+    pub rgba: Vec<u8>,
+}
+
+/// Failure raised by `sixel_decode` when declared dimensions, zero bounds on non-empty
+/// input, decoded RGBA byte size (`options.max_bytes`), or cumulative visible pixel writes
+/// exceed the allowed limit.
+@derive(Copy, Eq, Show)
+pub struct SixelTooLarge {
+    pub have: u64,
+    pub max: u64,
+}
+
+/// Map the DCS `P1` macro (pixel aspect ratio) parameter to `(pan, pad)` using the
+/// DEC VT340 table.
+///
+/// Returns `(2, 1)` for `0`, `1`, `5`, or `6`; `(5, 1)` for `2`; `(3, 1)` for `3` or
+/// `4`; and `(1, 1)` for any other value.
+@inline(always)
+pub fn sixel_aspect_from_p1(p1: u16) -> (u16, u16) {
+    match p1 {
+        0u16 | 1u16 => (2u16, 1u16),
+        2u16 => (5u16, 1u16),
+        3u16 | 4u16 => (3u16, 1u16),
+        5u16 | 6u16 => (2u16, 1u16),
+        _ => (1u16, 1u16),
+    }
+}
+
+/// Map the DCS `P2` background-select parameter to `SixelBgMode`.
+///
+/// Returns `.Transparent` when `p2 == 1`, and `.Opaque` for `0`, `2`, or any other value.
+@inline(always)
+pub fn sixel_bg_mode_from_p2(p2: u16) -> SixelBgMode {
+    if p2 == 1u16 {
+        .Transparent
+    } else {
+        .Opaque
+    }
+}
+
+/// Return the standard DEC VT340 16-color palette as packed `0x00RRGGBB` entries.
+pub fn sixel_default_palette() -> [u32; 16] {
+    SX_VT340_PALETTE
+}
+
+/// Convert a DEC VT340 HLS triple `(h_deg, l_pct, s_pct)` to 8-bit `(r, g, b)`.
+///
+/// DEC Sixel rotates hue by `+240` degrees relative to standard CSS HSL:
+/// `H=0` is blue, `H=120` is red, and `H=240` is green. `h_deg` wraps modulo `360`
+/// without overflow; `l_pct` and `s_pct` are clamped to `0..=100`. Computed with exact
+/// integer arithmetic and half-up rounding.
+pub fn sixel_hls_to_rgb(h_deg: u32, l_pct: u32, s_pct: u32) -> (u8, u8, u8) {
+    let h_std: u32 = ((h_deg % 360u32) + 240u32) % 360u32
+    let l: u32 = if l_pct > 100u32 { 100u32 } else { l_pct }
+    let s: u32 = if s_pct > 100u32 { 100u32 } else { s_pct }
+    let abs_2l_m1: u32 = if l >= 50u32 { 2u32 * l - 100u32 } else { 100u32 - 2u32 * l }
+    let c_num: u32 = (100u32 - abs_2l_m1) * s
+    let h_mod_120: u32 = h_std % 120u32
+    let dist_60: u32 = if h_mod_120 >= 60u32 { h_mod_120 - 60u32 } else { 60u32 - h_mod_120 }
+    let c60: u32 = c_num * 60u32
+    let x60: u32 = c_num * (60u32 - dist_60)
+    let m60: u32 = l * 6000u32 - c_num * 30u32
+    let sector: u32 = h_std / 60u32
+    let (r1, g1, b1): (u32, u32, u32) = if sector == 0u32 {
+        (c60, x60, 0u32)
+    } else if sector == 1u32 {
+        (x60, c60, 0u32)
+    } else if sector == 2u32 {
+        (0u32, c60, x60)
+    } else if sector == 3u32 {
+        (0u32, x60, c60)
+    } else if sector == 4u32 {
+        (x60, 0u32, c60)
+    } else {
+        (c60, 0u32, x60)
+    }
+    (
+        sx_hls_channel_to_u8(m60 + r1),
+        sx_hls_channel_to_u8(m60 + g1),
+        sx_hls_channel_to_u8(m60 + b1),
+    )
+}
+
+/// Decode a raw DEC Sixel `payload` (the bytes after `DCS ... q` and before `ST`).
+///
+/// - Pass 1 scans the stream without allocating to determine raster attributes (only the
+///   first `"` encountered before any sixel data byte takes effect), aspect ratio,
+///   drawn extents, and cumulative visible non-empty pixel writes.
+/// - Returns a `0x0` image with an empty `rgba` buffer when the payload contains neither
+///   sixel data bytes nor non-zero declared raster dimensions.
+/// - Fails with `SixelTooLarge` before allocating `rgba` when a non-empty payload has
+///   `max_width == 0` or `max_height == 0`, when declared raster attributes `Ph`/`Pv`
+///   exceed the capped bounds, when `options.max_bytes > 0` and
+///   `width * height * 4 > options.max_bytes`, or when cumulative visible pixel writes exceed
+///   `MAX_SIXEL_PIXEL_WRITES`.
+/// - Drawn sixels extending past the capped bounds are clipped cleanly.
+/// - The active foreground color register starts at `3` (matching xterm) so uncolored
+///   sixel data is not invisible against an opaque register `0` background.
+/// - In `Opaque` mode, the background color is captured from register `0` immediately
+///   before the first sixel data byte is emitted (or from register `0` at end of input
+///   when raster dimensions were declared without sixel bytes).
+pub fn sixel_decode(payload: [u8], options: SixelOptions) -> SixelImage fails { SixelTooLarge } {
+    let max_w: u64 = if options.max_width > MAX_SIXEL_DIM {
+        MAX_SIXEL_DIM.to_u64()
+    } else {
+        options.max_width.to_u64()
+    }
+    let max_h: u64 = if options.max_height > MAX_SIXEL_DIM {
+        MAX_SIXEL_DIM.to_u64()
+    } else {
+        options.max_height.to_u64()
+    }
+    let init_num: u16 = if options.aspect_pan > 0u16 && options.aspect_pad > 0u16 {
+        options.aspect_pan
+    } else {
+        1u16
+    }
+    let init_den: u16 = if options.aspect_pan > 0u16 && options.aspect_pad > 0u16 {
+        options.aspect_pad
+    } else {
+        1u16
+    }
+
+    let scan: SxScan = sx_scan(payload, max_w, max_h, init_num, init_den)?
+    let has_content: bool = scan.saw_sixel || scan.declared_ph > 0u64 || scan.declared_pv > 0u64
+    if !has_content {
+        return sx_empty_image(0u32, 0u32, scan.aspect_num, scan.aspect_den)
+    }
+    if max_w == 0u64 {
+        let have_w: u64 = if scan.declared_ph > scan.max_drawn_x {
+            scan.declared_ph
+        } else {
+            scan.max_drawn_x
+        }
+        fail SixelTooLarge { have: if have_w > 0u64 { have_w } else { 1u64 }, max: 0u64 }
+    }
+    if max_h == 0u64 {
+        let have_h: u64 = if scan.declared_pv > scan.max_drawn_y {
+            scan.declared_pv
+        } else {
+            scan.max_drawn_y
+        }
+        fail SixelTooLarge { have: if have_h > 0u64 { have_h } else { 1u64 }, max: 0u64 }
+    }
+    if scan.declared_ph > max_w {
+        fail SixelTooLarge { have: scan.declared_ph, max: max_w }
+    }
+    if scan.declared_pv > max_h {
+        fail SixelTooLarge { have: scan.declared_pv, max: max_h }
+    }
+
+    let raw_w: u64 = if scan.declared_ph > scan.max_drawn_x {
+        scan.declared_ph
+    } else {
+        scan.max_drawn_x
+    }
+    let raw_h: u64 = if scan.declared_pv > scan.max_drawn_y {
+        scan.declared_pv
+    } else {
+        scan.max_drawn_y
+    }
+    let width: u64 = if raw_w > max_w { max_w } else { raw_w }
+    let height: u64 = if raw_h > max_h { max_h } else { raw_h }
+    let pixels: u64 = width * height
+    if pixels == 0u64 {
+        return sx_empty_image(width.to_u32(), height.to_u32(), scan.aspect_num, scan.aspect_den)
+    }
+
+    let total: u64 = pixels * 4u64
+    if options.max_bytes > 0u64 && total > options.max_bytes {
+        fail SixelTooLarge { have: total, max: options.max_bytes }
+    }
+    let rgba: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let pal: [u32; 1024] = [0u32; 1024]
+    sx_init_palette(mut pal)
+    sx_render_into(payload, width, height, options.bg_mode, mut pal, mut rgba, total)
+    SixelImage {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        aspect_num: scan.aspect_num,
+        aspect_den: scan.aspect_den,
+        rgba: move rgba,
+    }
+}
+
+// ============================================================================
+// Private helpers
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SxParams {
+    priv values: [u64; 5],
+    priv count: u64,
+    priv next: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SxRepeat {
+    priv has_sixel: bool,
+    priv bits: u8,
+    priv count: u64,
+    priv next: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SxScan {
+    priv max_drawn_x: u64,
+    priv max_drawn_y: u64,
+    priv declared_ph: u64,
+    priv declared_pv: u64,
+    priv aspect_num: u16,
+    priv aspect_den: u16,
+    priv saw_sixel: bool,
+}
+
+@inline(always)
+priv fn sx_empty_image(width: u32, height: u32, aspect_num: u16, aspect_den: u16) -> SixelImage {
+    SixelImage { width, height, aspect_num, aspect_den, rgba: Vec.new<u8>() }
+}
+
+@inline(always)
+priv fn sx_pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+/// Unpacks a `0x00RRGGBB` palette entry into `(r, g, b)` channels.
+@inline(always)
+priv fn sx_unpack_rgb(rgb: u32) -> (u8, u8, u8) {
+    (((rgb >> 16) & 0xFF).to_u8(), ((rgb >> 8) & 0xFF).to_u8(), (rgb & 0xFF).to_u8())
+}
+
+@inline(always)
+priv fn sx_hls_channel_to_u8(v: u32) -> u8 {
+    ((v * 255u32 + 300_000u32) / 600_000u32).to_u8()
+}
+
+@inline(always)
+priv fn sx_pct_to_u8(pct: u64) -> u8 {
+    let clamped: u64 = if pct > 100u64 { 100u64 } else { pct }
+    ((clamped * 255u64 + 50u64) / 100u64).to_u8()
+}
+
+@inline(always)
+priv fn sx_clamp_u32_100(v: u64) -> u32 {
+    if v > 100u64 { 100u32 } else { v.to_u32() }
+}
+
+@inline(always)
+priv fn sx_clamp_u16(v: u64) -> u16 {
+    if v > std.u16.MAX.to_u64() { std.u16.MAX } else { v.to_u16() }
+}
+
+@inline(always)
+priv fn sx_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+@inline(always)
+priv fn sx_sat_mul10_add(acc: u64, d: u64) -> u64 {
+    if acc > SX_U64_MAX_DIV10 || (acc == SX_U64_MAX_DIV10 && d > SX_U64_MAX_MOD10) {
+        std.u64.MAX
+    } else {
+        acc * 10u64 + d
+    }
+}
+
+@inline(always)
+priv fn sx_is_ignorable(b: u8) -> bool {
+    b <= 0x20u8 || b == 0x7Fu8
+}
+
+@inline(always)
+priv fn sx_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn sx_is_sixel(b: u8) -> bool {
+    b >= '?' && b <= '~'
+}
+
+/// Returns the number of visible rows (`0..=6`) in the 6-row band starting at `y`.
+@inline(always)
+priv fn sx_band_rows(y: u64, height: u64) -> u64 {
+    if y >= height { return 0 }
+    let avail = height - y
+    if avail < 6 { avail } else { 6 }
+}
+
+/// Returns the exclusive index of visible columns from `start`; caller ensures `start <= payload_len`.
+@inline(always)
+@overflow(trap)
+priv fn sx_raw_vis_end(payload_len: u64, start: u64, cur_x: u64, max_w: u64, rows: u64) -> u64 {
+    if rows == 0 || cur_x >= max_w { return start }
+    let avail = max_w - cur_x
+    if avail < payload_len - start { start + avail } else { payload_len }
+}
+
+/// Advances past consecutive raw sixel bytes in `payload` starting at `start`.
+@inline(always)
+priv fn sx_skip_raw_run(payload: [u8], start: u64) -> u64 {
+    let i = start
+    while i < payload.len() && sx_is_sixel(payload[i]) {
+        i += 1
+    }
+    i
+}
+
+@inline(always)
+priv fn sx_skip_ignorable(payload: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    while i < n && sx_is_ignorable(payload[i]) {
+        i += 1u64
+    }
+    i
+}
+
+@inline(always)
+priv fn sx_add_pixel_writes(
+    pixel_writes: u64,
+    bits: u8,
+    count: u64,
+    cur_x: u64,
+    cur_y: u64,
+    max_w: u64,
+    max_h: u64,
+) -> u64 fails { SixelTooLarge } {
+    if bits == 0u8 || count == 0u64 || cur_x >= max_w {
+        return pixel_writes
+    }
+    let rows = sx_band_rows(cur_y, max_h)
+    if rows == 0 {
+        return pixel_writes
+    }
+    let avail_x: u64 = max_w - cur_x
+    let vis: u64 = if count < avail_x { count } else { avail_x }
+    let next: u64 = sx_sat_add_u64(pixel_writes, vis * rows)
+    if next > MAX_SIXEL_PIXEL_WRITES {
+        fail SixelTooLarge { have: next, max: MAX_SIXEL_PIXEL_WRITES }
+    }
+    next
+}
+
+priv fn sx_parse_params(payload: [u8], start: u64, n: u64, mod_first: u64) -> SxParams {
+    let vals: [u64; 5] = [0u64; 5]
+    let count: u64 = 0u64
+    let i: u64 = sx_skip_ignorable(payload, start, n)
+    if i < n && (sx_is_digit(payload[i]) || payload[i] == ';') {
+        let more: bool = true
+        while more {
+            let acc: u64 = 0u64
+            let wrap_mod: bool = count == 0u64 && mod_first > 0u64
+            while i < n {
+                let b: u8 = payload[i]
+                if sx_is_digit(b) {
+                    let d: u64 = (b - '0').to_u64()
+                    if wrap_mod {
+                        acc = (acc * 10u64 + d) % mod_first
+                    } else {
+                        acc = sx_sat_mul10_add(acc, d)
+                    }
+                    i += 1u64
+                } else if sx_is_ignorable(b) {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if count < 5u64 {
+                vals[count] = acc
+                count += 1u64
+            }
+            if i < n && payload[i] == ';' {
+                i += 1u64
+                i = sx_skip_ignorable(payload, i, n)
+            } else {
+                more = false
+            }
+        }
+    }
+    SxParams { values: vals, count, next: i }
+}
+
+priv fn sx_parse_repeat(payload: [u8], start: u64, n: u64) -> SxRepeat {
+    let i: u64 = start
+    let raw: u64 = 0u64
+    while i < n {
+        let b: u8 = payload[i]
+        if sx_is_digit(b) {
+            raw = sx_sat_mul10_add(raw, (b - '0').to_u64())
+            i += 1u64
+        } else if sx_is_ignorable(b) {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let max_rep: u64 = MAX_SIXEL_REPEAT.to_u64()
+    let count: u64 = if raw == 0u64 {
+        1u64
+    } else if raw > max_rep {
+        max_rep
+    } else {
+        raw
+    }
+    if i < n && sx_is_sixel(payload[i]) {
+        SxRepeat { has_sixel: true, bits: payload[i] - '?', count, next: i + 1u64 }
+    } else {
+        SxRepeat { has_sixel: false, bits: 0u8, count: 0u64, next: i }
+    }
+}
+
+/// Scans consecutive raw sixel bytes from `start`, returning `(next_i, non_empty)` where
+/// `non_empty` counts visible bytes with at least one set bit when `rows > 0`.
+@overflow(wrap)
+priv fn sx_scan_raw_run(payload: [u8], start: u64, cur_x: u64, max_w: u64, rows: u64) -> (u64, u64) {
+    let vis_lim = sx_raw_vis_end(payload.len(), start, cur_x, max_w, rows)
+    let i = start
+    let non_empty: u64 = 0
+    while i < vis_lim {
+        let b = payload[i]
+        if !sx_is_sixel(b) { return (i, non_empty) }
+        if b != '?' { non_empty += 1 }
+        i += 1
+    }
+    (sx_skip_raw_run(payload, i), non_empty)
+}
+
+priv fn sx_scan(
+    payload: [u8],
+    max_w: u64,
+    max_h: u64,
+    init_num: u16,
+    init_den: u16,
+) -> SxScan fails { SixelTooLarge } {
+    let n: u64 = payload.len()
+    let i: u64 = 0u64
+    let cur_x: u64 = 0u64
+    let cur_y: u64 = 0u64
+    let max_drawn_x: u64 = 0u64
+    let max_drawn_y: u64 = 0u64
+    let declared_ph: u64 = 0u64
+    let declared_pv: u64 = 0u64
+    let aspect_num: u16 = init_num
+    let aspect_den: u16 = init_den
+    let pixel_writes: u64 = 0u64
+    let saw_raster: bool = false
+    let saw_sixel: bool = false
+
+    while i < n {
+        let b: u8 = payload[i]
+        if sx_is_sixel(b) {
+            let rows = sx_band_rows(cur_y, max_h)
+            let (next_i, non_empty) = sx_scan_raw_run(payload, i, cur_x, max_w, rows)
+            if non_empty > 0 {
+                let room = MAX_SIXEL_PIXEL_WRITES - pixel_writes
+                let fit = room / rows
+                if non_empty > fit {
+                    // Report the first crossing byte's total to match per-byte `sx_add_pixel_writes`.
+                    fail SixelTooLarge {
+                        have: pixel_writes + (fit + 1) * rows,
+                        max: MAX_SIXEL_PIXEL_WRITES,
+                    }
+                }
+                pixel_writes += non_empty * rows
+            }
+            saw_sixel = true
+            cur_x = sx_sat_add_u64(cur_x, next_i - i)
+            if cur_x > max_drawn_x { max_drawn_x = cur_x }
+            let band_end: u64 = sx_sat_add_u64(cur_y, 6u64)
+            if band_end > max_drawn_y { max_drawn_y = band_end }
+            i = next_i
+        } else if b == '!' {
+            let rep: SxRepeat = sx_parse_repeat(payload, i + 1u64, n)
+            if rep.has_sixel {
+                pixel_writes = sx_add_pixel_writes(
+                    pixel_writes,
+                    rep.bits,
+                    rep.count,
+                    cur_x,
+                    cur_y,
+                    max_w,
+                    max_h,
+                )?
+                saw_sixel = true
+                cur_x = sx_sat_add_u64(cur_x, rep.count)
+                if cur_x > max_drawn_x { max_drawn_x = cur_x }
+                let band_end: u64 = sx_sat_add_u64(cur_y, 6u64)
+                if band_end > max_drawn_y { max_drawn_y = band_end }
+            }
+            i = rep.next
+        } else if b == '$' {
+            cur_x = 0u64
+            i += 1u64
+        } else if b == '-' {
+            cur_x = 0u64
+            cur_y = sx_sat_add_u64(cur_y, 6u64)
+            i += 1u64
+        } else if b == '#' {
+            let params: SxParams = sx_parse_params(payload, i + 1u64, n, MAX_SIXEL_COLORS)
+            i = params.next
+        } else if b == '"' {
+            let params: SxParams = sx_parse_params(payload, i + 1u64, n, 0u64)
+            if !saw_raster && !saw_sixel {
+                saw_raster = true
+                aspect_num = if params.count >= 1u64 && params.values[0u64] > 0u64 {
+                    sx_clamp_u16(params.values[0u64])
+                } else {
+                    1u16
+                }
+                aspect_den = if params.count >= 2u64 && params.values[1u64] > 0u64 {
+                    sx_clamp_u16(params.values[1u64])
+                } else {
+                    1u16
+                }
+                if params.count >= 3u64 {
+                    declared_ph = params.values[2u64]
+                }
+                if params.count >= 4u64 {
+                    declared_pv = params.values[3u64]
+                }
+            }
+            i = params.next
+        } else {
+            i += 1u64
+        }
+    }
+
+    SxScan {
+        max_drawn_x,
+        max_drawn_y,
+        declared_ph,
+        declared_pv,
+        aspect_num,
+        aspect_den,
+        saw_sixel,
+    }
+}
+
+priv fn sx_init_palette(mut pal: [u32; 1024]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        pal[i] = SX_VT340_PALETTE[i]
+        i += 1u64
+    }
+    while i < 256u64 {
+        let rgb: Rgb = default_palette_rgb(DEFAULT_ANSI_COLORS, i.to_u8())
+        pal[i] = sx_pack_rgb(rgb.r, rgb.g, rgb.b)
+        i += 1u64
+    }
+}
+
+priv fn sx_apply_color(params: SxParams, mut pal: [u32; 1024]) -> u64 {
+    let reg: u64 = if params.count > 0u64 {
+        params.values[0u64] % MAX_SIXEL_COLORS
+    } else {
+        0u64
+    }
+    if params.count >= 5u64 {
+        let pu: u64 = params.values[1u64]
+        if pu == 1u64 {
+            let h: u32 = (params.values[2u64] % 360u64).to_u32()
+            let l: u32 = sx_clamp_u32_100(params.values[3u64])
+            let s: u32 = sx_clamp_u32_100(params.values[4u64])
+            let (r, g, b): (u8, u8, u8) = sixel_hls_to_rgb(h, l, s)
+            pal[reg] = sx_pack_rgb(r, g, b)
+        } else if pu == 2u64 {
+            let r: u8 = sx_pct_to_u8(params.values[2u64])
+            let g: u8 = sx_pct_to_u8(params.values[3u64])
+            let b: u8 = sx_pct_to_u8(params.values[4u64])
+            pal[reg] = sx_pack_rgb(r, g, b)
+        }
+    }
+    reg
+}
+
+/// Writes one opaque `(r, g, b, 255)` pixel at `off`; caller guarantees `off + 4 <= dst.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn sx_put_px(mut dst: [u8], off: u64, r: u8, g: u8, b: u8) {
+    dst[off] = r
+    dst[off + 1] = g
+    dst[off + 2] = b
+    dst[off + 3] = 255
+}
+
+/// Fills whole 4-byte pixels in `dst[start..end]` with opaque `(r, g, b, 255)` using SIMD stores;
+/// caller guarantees `start <= end && end <= dst.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn sx_fill_rgba(mut dst: [u8], start: u64, end: u64, r: u8, g: u8, b: u8) {
+    let off = start
+    if end - off >= 32 {
+        let v32 = std.simd.u8x32.from_array([
+            r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255,
+            r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255,
+        ])
+        while end - off >= 32 {
+            std.simd.u8x32.store(v32, mut dst, off)
+            off += 32
+        }
+    }
+    if end - off >= 16 {
+        let v16 = std.simd.u8x16.from_array([
+            r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255,
+        ])
+        std.simd.u8x16.store(v16, mut dst, off)
+        off += 16
+    }
+    while end - off >= 4 {
+        sx_put_px(mut dst, off, r, g, b)
+        off += 4
+    }
+}
+
+/// Paints a repeated sixel column (`count` wide) using `sx_fill_rgba` per active bit row.
+@inline(always)
+@overflow(wrap)
+priv fn sx_paint_sixel(
+    mut dst: [u8],
+    width: u64,
+    x: u64,
+    band_base: u64,
+    rows: u64,
+    count: u64,
+    bits: u8,
+    rgb: u32,
+) {
+    if bits == 0 || count == 0 || x >= width || rows == 0 {
+        return
+    }
+    let avail_x = width - x
+    let span = if count < avail_x { count } else { avail_x }
+    let (r, g, b) = sx_unpack_rgb(rgb)
+    let row_stride = width * 4
+    let span_bytes = span * 4
+    let row_off = band_base + x * 4
+    let bit: u64 = 0
+    while bit < rows {
+        if (bits & (1u8 << bit.to_u8())) != 0 {
+            sx_fill_rgba(mut dst, row_off, row_off + span_bytes, r, g, b)
+        }
+        row_off += row_stride
+        bit += 1
+    }
+}
+
+/// Paints consecutive raw sixel bytes from `start`, returning the first non-sixel index.
+@overflow(wrap)
+priv fn sx_paint_raw_run(
+    payload: [u8],
+    start: u64,
+    mut dst: [u8],
+    width: u64,
+    cur_x: u64,
+    band_base: u64,
+    rows: u64,
+    rgb: u32,
+) -> u64 {
+    let vis_lim = sx_raw_vis_end(payload.len(), start, cur_x, width, rows)
+    let i = start
+    if i < vis_lim {
+        let (r, g, b) = sx_unpack_rgb(rgb)
+        let row_stride = width * 4
+        if rows == 6 {
+            let p0 = band_base + cur_x * 4
+            let p1 = p0 + row_stride
+            let p2 = p1 + row_stride
+            let p3 = p2 + row_stride
+            let p4 = p3 + row_stride
+            let p5 = p4 + row_stride
+            while i < vis_lim {
+                let byte = payload[i]
+                if !sx_is_sixel(byte) { return i }
+                let bits = byte - '?'
+                if bits != 0 {
+                    if (bits & 1) != 0 { sx_put_px(mut dst, p0, r, g, b) }
+                    if (bits & 2) != 0 { sx_put_px(mut dst, p1, r, g, b) }
+                    if (bits & 4) != 0 { sx_put_px(mut dst, p2, r, g, b) }
+                    if (bits & 8) != 0 { sx_put_px(mut dst, p3, r, g, b) }
+                    if (bits & 16) != 0 { sx_put_px(mut dst, p4, r, g, b) }
+                    if (bits & 32) != 0 { sx_put_px(mut dst, p5, r, g, b) }
+                }
+                p0 += 4
+                p1 += 4
+                p2 += 4
+                p3 += 4
+                p4 += 4
+                p5 += 4
+                i += 1
+            }
+        } else {
+            let p0 = band_base + cur_x * 4
+            while i < vis_lim {
+                let byte = payload[i]
+                if !sx_is_sixel(byte) { return i }
+                let bits = byte - '?'
+                if bits != 0 {
+                    let ro = p0
+                    let bit: u64 = 0
+                    while bit < rows {
+                        if (bits & (1u8 << bit.to_u8())) != 0 {
+                            sx_put_px(mut dst, ro, r, g, b)
+                        }
+                        ro += row_stride
+                        bit += 1
+                    }
+                }
+                p0 += 4
+                i += 1
+            }
+        }
+    }
+    sx_skip_raw_run(payload, i)
+}
+
+/// Pre-fills `dst[0..total]` with `rgb` when `bg_mode` is `.Opaque`. Because sixel painting writes
+/// only alpha `255` and skips unset bits, filling before the first sixel preserves the initial
+/// register `0` color for all unpainted pixels.
+@inline(always)
+priv fn sx_fill_opaque_bg(mut dst: [u8], total: u64, rgb: u32, bg_mode: SixelBgMode) {
+    if bg_mode == .Opaque {
+        let (r, g, b) = sx_unpack_rgb(rgb)
+        sx_fill_rgba(mut dst, 0, total, r, g, b)
+    }
+}
+
+priv fn sx_render_into(
+    payload: [u8],
+    width: u64,
+    height: u64,
+    bg_mode: SixelBgMode,
+    mut pal: [u32; 1024],
+    mut rgba: Vec<u8>,
+    total: u64,
+) {
+    let dst: [u8] = std.buf.slice_u8_mut(mut rgba.items, 0u64, total)
+    sx_render(payload, width, height, bg_mode, mut pal, mut dst, total)
+}
+
+priv fn sx_render(
+    payload: [u8],
+    width: u64,
+    height: u64,
+    bg_mode: SixelBgMode,
+    mut pal: [u32; 1024],
+    mut dst: [u8],
+    total: u64,
+) {
+    let n: u64 = payload.len()
+    let i: u64 = 0u64
+    let cur_x: u64 = 0u64
+    let cur_y: u64 = 0u64
+    let rows = sx_band_rows(0, height)
+    let band_base: u64 = 0
+    let cur_rgb = pal[3]
+    let bg_captured: bool = false
+
+    while i < n {
+        let b: u8 = payload[i]
+        if sx_is_sixel(b) {
+            if !bg_captured {
+                bg_captured = true
+                sx_fill_opaque_bg(mut dst, total, pal[0], bg_mode)
+            }
+            let next_i = sx_paint_raw_run(payload, i, mut dst, width, cur_x, band_base, rows, cur_rgb)
+            cur_x = sx_sat_add_u64(cur_x, next_i - i)
+            i = next_i
+        } else if b == '!' {
+            let rep: SxRepeat = sx_parse_repeat(payload, i + 1u64, n)
+            if rep.has_sixel {
+                if !bg_captured {
+                    bg_captured = true
+                    sx_fill_opaque_bg(mut dst, total, pal[0], bg_mode)
+                }
+                sx_paint_sixel(mut dst, width, cur_x, band_base, rows, rep.count, rep.bits, cur_rgb)
+                cur_x = sx_sat_add_u64(cur_x, rep.count)
+            }
+            i = rep.next
+        } else if b == '$' {
+            cur_x = 0u64
+            i += 1u64
+        } else if b == '-' {
+            cur_x = 0u64
+            cur_y = sx_sat_add_u64(cur_y, 6u64)
+            rows = sx_band_rows(cur_y, height)
+            band_base = if rows > 0 { cur_y * width * 4 } else { 0 }
+            i += 1u64
+        } else if b == '#' {
+            let params: SxParams = sx_parse_params(payload, i + 1u64, n, MAX_SIXEL_COLORS)
+            cur_rgb = pal[sx_apply_color(params, mut pal)]
+            i = params.next
+        } else if b == '"' {
+            let params: SxParams = sx_parse_params(payload, i + 1u64, n, 0u64)
+            i = params.next
+        } else {
+            i += 1u64
+        }
+    }
+
+    if !bg_captured {
+        sx_fill_opaque_bg(mut dst, total, pal[0], bg_mode)
+    }
+}

@@ -1,0 +1,922 @@
+namespace ui
+
+fn field_key_event(k: i32, mods: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: k, b: 0, t_ns: 1 }
+}
+
+test "replacement undo restores direction, groups typing and forks on the next edit" {
+    let f = ui.TextField {}
+    f.set("hello there")
+    f.select(11, 6)
+    assert f.commit("Y", 20) is .Changed
+    assert f.commit("o", 40) is .Changed
+    assert f.value == "hello Yo"
+    assert f.key(field_key_event('z', 1)) is .Changed
+    assert f.selected() == "there" && f.selection.caret == 6
+    assert f.key(field_key_event('z', 3)) is .Changed
+    assert f.value == "hello Yo" && f.selection.caret == 8
+    assert f.commit("!", 900_000_000) is .Changed
+    assert f.key(field_key_event('z', 1)) is .Changed
+    assert f.value == "hello Yo"
+    assert f.paste("?") is .Changed
+    assert f.key(field_key_event('z', 3)) is .Handled
+    assert f.value == "hello Yo?"
+    f.set("other")
+    assert f.key(field_key_event('z', 1)) is .Handled
+    assert f.value == "other"
+}
+
+test "arrows and both delete directions respect flags, accents, ZWJ and skin tones" {
+    let f = ui.TextField {}
+    f.set("🇯🇵é👩🏽‍💻!")
+    assert f.key(field_key_event(0xf702, 0)) is .Handled
+    assert f.key(field_key_event(127, 0)) is .Changed
+    assert f.value == "🇯🇵é!"
+    assert f.key(field_key_event(0xf702, 2)) is .Handled
+    assert f.selected() == "é"
+    assert f.key(field_key_event(0xf702, 0)) is .Handled
+    assert f.selection.is_empty() && f.selection.caret == 8
+    f.select(4, 4)
+    assert f.selection.caret == 0
+    assert f.key(field_key_event(0xf728, 0)) is .Changed
+    assert f.value == "é!"
+    f.set("👩💻")
+    f.select(4, 4)
+    assert f.commit("‍", 1) is .Changed
+    assert f.selection.caret == f.value.len
+    assert f.key(field_key_event(127, 0)) is .Changed && f.value == ""
+}
+
+test "clipboard intent never erases on failure and multiline paste is one undo step" {
+    let f = ui.TextField {}
+    f.set("keep")
+    assert f.key(field_key_event('a', 1)) is .Handled
+    assert f.key(field_key_event('x', 1)) is .Cut
+    assert f.key(field_key_event('c', 1)) is .Copy
+    assert f.key(field_key_event('v', 1)) is .Paste
+    assert f.paste("") is .Handled && f.selected() == "keep"
+    assert f.paste("a\r\nb\tc d") is .Changed
+    assert f.value == "a b c d"
+    assert f.key(field_key_event('z', 1)) is .Changed && f.selected() == "keep"
+    assert f.cut() is .Changed && f.value.len == 0
+}
+
+test "word selection excludes trailing punctuation and word drag is reversible" {
+    let f = ui.TextField {}
+    f.set("we don't, go")
+    f.press(5, 32.0, false, 1)
+    f.release()
+    f.press(5, 32.0, false, 2)
+    assert f.selected() == "don't"
+    f.drag(0)
+    assert f.selected() == "we don't" && f.selection.caret == 0
+    f.drag(12)
+    assert f.selected() == "don't, go"
+    f.drag(5)
+    assert f.selected() == "don't"
+    f.release()
+    f.press(5, 32.0, false, 3)
+    assert f.selected() == "we don't, go"
+    f.release()
+    assert f.key(field_key_event(0xf729, 0)) is .Handled
+    assert f.key(field_key_event(0xf703, 4)) is .Handled && f.selection.caret == 2
+    assert f.key(field_key_event(0xf703, 6)) is .Handled && f.selected() == " don't"
+    assert f.key(field_key_event(0xf72b, 0)) is .Handled
+    assert f.key(field_key_event(127, 4)) is .Changed && f.value == "we don't, "
+}
+
+test "marked text is provisional and candidate location uses UTF-16, not UTF-8" {
+    let f = ui.TextField {}
+    f.set("🍐ab")
+    f.select(5, 4)
+    f.preedit("に", 3, 3)
+    assert f.marked_line == "🍐にb" && f.value == "🍐ab"
+    let c = f.ime_cursor(ui.Rect.new(12.0, 34.0, 86.0, 17.0))
+    assert c.sel_start == 2 && c.sel_end == 3
+    f.blur()
+    assert f.marked_line.len == 0 && f.selected() == "a"
+    f.preedit("にほん", 0, 9)
+    assert f.commit("日本", 3) is .Changed
+    assert f.value == "🍐日本b" && f.marked_line.len == 0
+    assert f.key(field_key_event('z', 1)) is .Changed && f.selected() == "a"
+}
+
+test "proportional stops round trip and the viewport reveals either end without ellipsis" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("iW🍐")
+        let font = ui.FieldFont {}
+        f.layout(0, font, 100.0)
+        f.line.x = [0.0, 3.0, 19.0, 33.0]
+        f.line.width = 33.0
+        assert f.hit(1.0) == 0 && f.hit(2.0) == 1
+        assert f.hit(10.0) == 1 && f.hit(12.0) == 2
+        assert f.hit(30.0) == 6
+        f.layout(0, font, 20.0)
+        assert f.caret_x() == 18.5 && f.hit(f.caret_x()) == 6
+        let fb = ui.engine.FrameBuffers.new()
+        let bytes: Vec<u8> = []
+        let r = ui.Rect.new(10.0, 12.0, 20.0, 17.0)
+        let ink = ui.Color.srgb(255, 255, 255, 1.0)
+        let style = ui.FieldInk { text: ink, placeholder: ink, selection: ink, caret: ink }
+        f.paint(mut fb, mut bytes, r, "Search", style, .Visible)
+        assert fb.runs.len() == 1 && fb.quads.len() == 1
+        assert std.simd.f32x4.lane(fb.runs[0].rect, 2) > r.w && std.simd.f32x4.lane(fb.runs[0].clip, 2) == r.w
+        assert std.simd.f32x4.lane(fb.runs[0].rect, 0) < r.x
+        f.select(6, 0)
+        f.layout(0, font, 20.0)
+        assert f.caret_x() == 0.0 && f.hit(0.0) == 0
+        f.paint(mut fb, mut bytes, r, "Search", style, .Visible)
+        assert fb.quads.len() == 2
+        f.layout(0, font, 100.0)
+        assert f.hit(30.0) == 6
+    }
+}
+
+test "TextField.byte_x maps shaped bytes with scroll, clamps past value.len, and hides dirty or IME lines" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("abcd")
+        // Unshaped/dirty line reports no byte offsets.
+        assert f.byte_x(0) is .None
+        assert f.byte_x(4) is .None
+        let font = ui.FieldFont {}
+        f.select(2, 2)
+        f.layout(0, font, 100.0)
+        let .Some(x_caret_mid) = f.byte_x(2) else { assert false; return }
+        assert x_caret_mid == f.caret_x()
+
+        // Narrow layout scrolls; offsets match caret_x, stay monotonic, and include scroll.
+        f.select(4, 4)
+        f.layout(0, font, 20.0)
+        assert f.line.scroll > 0.0
+        let .Some(x0) = f.byte_x(0) else { assert false; return }
+        let .Some(x1) = f.byte_x(1) else { assert false; return }
+        let .Some(x2) = f.byte_x(2) else { assert false; return }
+        let .Some(x3) = f.byte_x(3) else { assert false; return }
+        let .Some(x4) = f.byte_x(4) else { assert false; return }
+        assert x0 < x1 && x1 < x2 && x2 < x3 && x3 < x4
+        assert x4 == f.caret_x()
+        assert std.f32.abs(x0 + f.line.scroll) < 0.001
+        let .Some(x_clamped) = f.byte_x(99) else { assert false; return }
+        assert x_clamped == x4
+
+        // Dirty line and active IME preedit report no offsets.
+        assert f.commit("e", 1) is .Changed
+        assert f.byte_x(0) is .None && f.byte_x(4) is .None
+        f.layout(0, font, 100.0)
+        assert f.byte_x(0) is .Some(_)
+        f.preedit("x", 0, 1)
+        assert f.line.dirty
+        assert f.byte_x(0) is .None && f.byte_x(2) is .None
+        // A freshly shaped preedit line still hides byte offsets through the IME guard.
+        f.layout(0, font, 100.0)
+        assert !f.line.dirty && f.marked_line.len() > 0
+        assert f.byte_x(0) is .None && f.byte_x(2) is .None
+        // Clearing the preedit and reshaping restores committed byte offsets.
+        f.unmark()
+        f.layout(0, font, 100.0)
+        assert f.marked_line.len() == 0
+        assert f.byte_x(0) is .Some(_) && f.byte_x(2) is .Some(_)
+    }
+}
+
+test "a huge paste paints only the graphemes around the viewport, including its last character" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        let text = "word ".repeat(20000)
+        text.push("尾")
+        f.set(text)
+        let r = ui.Rect.new(10.0, 12.0, 112.0, 17.0)
+        f.layout(0, ui.FieldFont {}, r.w)
+        let fb = ui.engine.FrameBuffers.new()
+        let bytes: Vec<u8> = []
+        let ink = ui.Color.srgb(255, 255, 255, 1.0)
+        let style = ui.FieldInk { text: ink, placeholder: ink, selection: ink, caret: ink }
+        f.paint(mut fb, mut bytes, r, "", style, .Visible)
+        assert bytes.len() < 128
+        let visible = std.text.from_utf8_lossy(bytes.view_of())
+        assert visible.ends_with("尾") && f.hit(f.caret_x()) == text.len
+        assert f.key(field_key_event(0xf729, 0)) is .Handled
+        f.layout(0, ui.FieldFont {}, r.w)
+        assert f.caret_x() == 0.0
+        bytes.clear()
+        f.paint(mut fb, mut bytes, r, "", style, .Visible)
+        assert bytes.len() < 128 && std.text.from_utf8_lossy(bytes.view_of()).starts_with("word ")
+    }
+}
+
+test "shift press extends the original anchor; blink invalidates only on edges" {
+    let f = ui.TextField {}
+    f.set("abcdef")
+    f.press(3, 30.0, false, 5)
+    f.release()
+    f.press(1, 10.0, true, 6)
+    f.drag(5)
+    assert f.selected() == "de" && f.selection.anchor == 3
+    f.blur()
+    f.drag(0)
+    assert f.selected() == "de"
+    let blink = ui.FieldBlink {}
+    assert !blink.tick(1) && !blink.tick(510_000_000)
+    assert blink.tick(550_000_000) && blink.focus(true) is .BlinkingOff
+    blink.wake()
+    assert blink.focus(true) is .Visible && blink.focus(false) is .Inactive
+    blink.period_ns = 0
+    assert !blink.tick(900_000_000) && !blink.tick(4_000_000_000)
+}
+
+test "a read-only value supports selection and copy but rejects mutations and preedit" {
+    let f = ui.TextField { read_only: true }
+    f.set("reference")
+    assert f.key(field_key_event('a', 1)) is .Handled
+    assert f.key(field_key_event('c', 1)) is .Copy
+    assert f.key(field_key_event('x', 1)) is .Handled
+    assert f.key(field_key_event('v', 1)) is .Handled
+    assert f.key(field_key_event(127, 0)) is .Handled
+    f.preedit("に", 0, 3)
+    assert f.commit("字", 10) is .Handled
+    assert f.paste("other") is .Handled
+    assert f.selected() == "reference" && f.marked_line.len == 0
+}
+
+test "an IME that clears preedit before committing still gets its own undo step" {
+    let f = ui.TextField {}
+    f.preedit("に", 3, 3)
+    f.preedit("", 0, 0)
+    assert f.commit("日", 100) is .Changed
+    assert f.commit("x", 101) is .Changed
+    assert f.key(field_key_event('z', 1)) is .Changed
+    assert f.value == "日"
+    assert f.key(field_key_event('z', 1)) is .Changed
+    assert f.value == ""
+}
+
+test "host empty-preedit cancellation clears ended_preedit so ordinary typing coalesces while COMMIT_COMPOSED stays separate" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.preedit("に", 3, 3)
+        assert f.marked_line == "に"
+        assert f.handle(0, ui.engine.HostEvent { kind: ui.engine.EV_PREEDIT, mods: 0, a: 0, b: 0, t_ns: 10 }) is .Handled
+        assert f.marked_line.len == 0 && !f.ended_preedit
+        assert f.handle(0, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 'a', t_ns: 20 }) is .Changed
+        assert f.handle(0, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0, a: 0, b: 'b', t_ns: 30 }) is .Changed
+        assert f.value == "ab"
+        assert f.handle(0, field_key_event('z', 1)) is .Changed
+        assert f.value == ""
+
+        f.preedit("に", 3, 3)
+        assert f.handle(0, ui.engine.HostEvent { kind: ui.engine.EV_PREEDIT, mods: 0, a: 0, b: 0, t_ns: 40 }) is .Handled
+        assert f.commit("a", 50) is .Changed
+        assert f.commit("b", 60) is .Changed
+        assert f.value == "ab"
+        assert f.handle(0, field_key_event('z', 1)) is .Changed
+        assert f.value == ""
+
+        f.preedit("に", 3, 3)
+        assert f.handle(0, ui.engine.HostEvent { kind: ui.engine.EV_PREEDIT, mods: 0, a: 0, b: 0, t_ns: 70 }) is .Handled
+        assert f.commit_ime("日", 80) is .Changed
+        assert f.commit("x", 90) is .Changed
+        assert f.handle(0, field_key_event('z', 1)) is .Changed
+        assert f.value == "日"
+        assert f.handle(0, field_key_event('z', 1)) is .Changed
+        assert f.value == ""
+    }
+}
+
+test "hostless pointer events pick the glyph under a double click even after its midpoint" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("iW two")
+        let r = ui.Rect.new(10.0, 12.0, 112.0, 17.0)
+        f.layout(0, ui.FieldFont {}, r.w)
+        let down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 0, t_ns: 8 }
+        assert f.pointer_event(r, down) && f.selection.caret == 2
+        f.release()
+        down.t_ns = 10
+        assert f.pointer_event(r, down) && f.selected() == "iW"
+        f.release()
+        down.t_ns = 12
+        down.mods = 2
+        down.a = 1600
+        assert f.pointer_event(r, down) && f.selected() == "iW two"
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        f.describe(mut sh, 40, "Example", r, true)
+        assert sh.a11y_nodes.len() == 1 && sh.a11y_nodes[0].role == 8
+        assert sh.a11y_focus == 40 && sh.a11y_nodes[0].value_len == 6
+    }
+}
+
+priv fn ignore_field_change(move change: ui.FieldChange) -> u8 {
+    let _ = change
+    0u8
+}
+
+priv fn decl_node_text_eq(decl: ui.engine.Decl, node: u64, expected: str) -> bool {
+    if decl.text_len[node].to_u64() != expected.len { return false }
+    let off = decl.text_at[node].to_u64()
+    if off + expected.len > decl.bytes.len() { return false }
+    for i in 0..expected.len {
+        if decl.bytes[off + i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+test "declare_field avoids heap-copying >23-byte strings on warm frames" {
+    let long_text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let long_label = "placeholder-label-exceeding-twenty-three-byte-inline-sso-cap-064"
+    assert long_text.len == 64 && long_label.len == 64
+
+    // Materialize a heap-backed label (static literals are not heap-copied on local binding).
+    let label = ui.field_single_line(long_label)
+    let filled = ui.TextField {}
+    filled.set(long_text)
+    let empty_edit = ui.TextField {}
+    let empty_ro = ui.TextField { read_only: true }
+
+    let doc_text = ui.field_single_line(long_text)
+    let .Some(doc_filled) = ui.SharedDocument.new(ui.key("doc-filled"), move doc_text, ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_filled) = doc_filled.mount(ui.key("pane-filled"), 1) else { assert false; return }
+    let .Some(doc_empty) = ui.SharedDocument.new(ui.key("doc-empty"), "", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_empty) = doc_empty.mount(ui.key("pane-empty"), 1) else { assert false; return }
+
+    let v = ui.View.new<u8>(32, 400.0, 200.0)
+    // Warm up every declaration buffer before measuring.
+    v.begin()
+    v.text_field("f", label, filled, ui.FieldSpec {}, ignore_field_change)
+    v.text_field("fi", label, filled, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(ui.Font.body()) }, ignore_field_change)
+    v.editor_in("ed", label, .Fill, .Fixed(64.0), ui.Font.body(), doc_filled, pane_filled)
+    v.finish_build()
+
+    // 1. Non-empty >23-byte text via View.field, View.field_in, and View.editor_in.
+    v.begin()
+    let a0 = std.perf.heap_allocs()
+    v.text_field("f", label, filled, ui.FieldSpec {}, ignore_field_change)
+    let d_field_text = std.perf.heap_allocs() - a0
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_text) && d_field_text == 0
+
+    v.begin()
+    let a1 = std.perf.heap_allocs()
+    v.text_field("fi", label, filled, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(ui.Font.body()) }, ignore_field_change)
+    let d_field_in_text = std.perf.heap_allocs() - a1
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_text) && d_field_in_text == 0
+
+    v.begin()
+    let a2 = std.perf.heap_allocs()
+    v.editor_in("ed", label, .Fill, .Fixed(64.0), ui.Font.body(), doc_filled, pane_filled)
+    let d_editor_text = std.perf.heap_allocs() - a2
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_text) && d_editor_text == 0
+
+    // 2. Empty text with >23-byte label (read_only: false) displays label with zero heap allocs.
+    v.begin()
+    let a3 = std.perf.heap_allocs()
+    v.text_field("f", label, empty_edit, ui.FieldSpec {}, ignore_field_change)
+    let d_field_label = std.perf.heap_allocs() - a3
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_label) && d_field_label == 0
+
+    v.begin()
+    let a4 = std.perf.heap_allocs()
+    v.text_field("fi", label, empty_edit, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(ui.Font.body()) }, ignore_field_change)
+    let d_field_in_label = std.perf.heap_allocs() - a4
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_label) && d_field_in_label == 0
+
+    v.begin()
+    let a5 = std.perf.heap_allocs()
+    v.editor_in("ed", label, .Fill, .Fixed(64.0), ui.Font.body(), doc_empty, pane_empty)
+    let d_editor_label = std.perf.heap_allocs() - a5
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, long_label) && d_editor_label == 0
+
+    // 3. Empty text with >23-byte label (read_only: true) stays blank with zero heap allocs.
+    v.begin()
+    let a6 = std.perf.heap_allocs()
+    v.text_field("f", label, empty_ro, ui.FieldSpec {}, ignore_field_change)
+    let d_field_ro = std.perf.heap_allocs() - a6
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, "") && d_field_ro == 0
+
+    v.begin()
+    let a7 = std.perf.heap_allocs()
+    v.text_field("fi", label, empty_ro, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(ui.Font.body()) }, ignore_field_change)
+    let d_field_in_ro = std.perf.heap_allocs() - a7
+    v.finish_build()
+    assert decl_node_text_eq(v.decl, 0, "") && d_field_in_ro == 0
+}
+
+test "committed edit while dragging resets pointer origin so subsequent drag stays in bounds" {
+    let f = ui.TextField {}
+    f.set("abc")
+    f.press(3, 24.0, false, 10)
+    f.drag(0)
+    assert f.selected() == "abc"
+    // Backspace empties the value while the mouse button is still held.
+    assert f.key(field_key_event(127, 0)) is .Changed
+    assert f.value == "" && !f.pointer.down
+    // A subsequent drag must not restore the stale byte-3 press anchor.
+    f.drag(0)
+    assert f.selection.start() == 0 && f.selection.end() == 0
+    assert f.selected() == ""
+}
+
+priv struct DeadDocDetachApp {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+}
+
+impl ui.App<u64> for DeadDocDetachApp {
+    fn draw(s: DeadDocDetachApp, mut v: ui.View<u64>) {
+        v.col("detach-root", ui.Box {}, |mut v| {
+            v.editor("pane", "Pane", s.book, s.pane)
+        })
+    }
+
+    fn on(mut _s: DeadDocDetachApp, _msg: u64, mut _cmds: ui.Cmds<u64>) {}
+}
+
+test "SharedDocument.new returns None when cap exceeds u32 registry slot limits" {
+    let max_panes: u64 = (std.u32.MAX_U64 - 1u64) / 2u64
+    assert ui.SharedDocument.new(ui.key("doc-over-1"), "x", ui.doc.HistoryLimit {}, max_panes + 1u64) is .None
+    assert ui.SharedDocument.new(ui.key("doc-over-2"), "x", ui.doc.HistoryLimit {}, std.u32.MAX_U64) is .None
+    assert ui.SharedDocument.new(ui.key("doc-over-3"), "x", ui.doc.HistoryLimit {}, (std.u64.MAX - 1u64) / 2u64) is .None
+    assert ui.SharedDocument.new(ui.key("doc-over-4"), "x", ui.doc.HistoryLimit {}, (std.u64.MAX - 1u64) / 2u64 + 1u64) is .None
+    assert ui.SharedDocument.new(ui.key("doc-over-5"), "x", ui.doc.HistoryLimit {}, std.u64.MAX) is .None
+    let .Some(zero_doc) = ui.SharedDocument.new(ui.key("doc-zero"), "ok", ui.doc.HistoryLimit {}, 0u64) else {
+        assert false
+        return
+    }
+    assert zero_doc.mount(ui.key("p0"), 1u64) is .None
+    let .Some(one_doc) = ui.SharedDocument.new(ui.key("doc-one"), "ok", ui.doc.HistoryLimit {}, 1u64) else {
+        assert false
+        return
+    }
+    assert one_doc.mount(ui.key("p1"), 1u64) is .Some(_)
+}
+
+test "Scene.detach_editor rejects a pane whose SharedDocument owner is retired" {
+    let first = ui.Scene.open_in<u64>(1u64, 16u64, 320.0, 96.0)
+    let second = ui.Scene.open_in<u64>(2u64, 16u64, 320.0, 96.0)
+    let sh1 = ui.Window.headless(.Dark)
+    let sh2 = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("dead-doc"), "hello", ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("dead-pane"), 1u64) else { assert false; return }
+    let app = DeadDocDetachApp { book: move book, pane }
+    let field = ui.key("detach-root").child("pane")
+    let _ = first.step(app, mut sh1, text)
+    let _ = second.step(app, mut sh2, text)
+    assert first.control(field) is .Some(_)
+    let pane_before = app.book.lifetimes.right(pane.key)
+    assert pane_before is .Some(_)
+
+    // Retiring the document owner leaves the parentless pane entry admissible in lifetimes,
+    // yet pane_live becomes false; detach_editor must refuse and leave both scenes untouched.
+    assert app.book.lifetimes.retire(app.book.owner)
+    assert !app.book.pane_live(pane)
+    assert !first.detach_editor(mut second, mut app.book, field)
+    assert first.control(field) is .Some(_)
+    assert app.book.lifetimes.right(pane.key) == pane_before
+    assert !(second.pending is .Rebuild(_))
+    let composing = std.bytes.of_str("a")
+    assert !first.mark_document(app.book, field, composing.view_of(), 0u32, 1u32)
+    assert first.edit_document(mut app.book, field, 0u64, .Undo) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assert_sso_text_paths() {
+    assert ui.field_single_line("") == ""
+    assert ui.field_single_line("a") == "a"
+    assert ui.field_single_line("0123456789abcdefghijklm") == "0123456789abcdefghijklm"
+    assert ui.field_single_line("ab\r\ncd\tef") == "ab cd ef"
+    assert ui.field_single_line("caf\u{00E9}\u{0}") == "caf\u{00E9}"
+    let buf: str = ""
+    std.text.reserve(mut buf, 23u64)
+    buf.push("0123456789abcdefghijklm")
+    assert buf == "0123456789abcdefghijklm"
+    let f = ui.TextField {}
+    f.set("hello")
+    assert f.value == "hello"
+    assert ui.field_splice("hello", 5u64, 5u64, "!") == "hello!"
+    let doc = ui.doc.Document.new("hello", ui.doc.HistoryLimit { edits: 0u64, bytes: 0u64 })
+    let _ = doc.apply(0u64, ui.doc.Edit.Replace {
+        selection: ui.doc.Selection { anchor: 5u64, caret: 5u64 },
+        text: "!",
+    })
+    assert doc.to_str() == "hello!"
+}
+
+test "field_single_line, field_splice, TextField.set, Document.apply, and Odometer.label stay zero-alloc within 23-byte SSO" {
+    assert_sso_text_paths()
+    let spill: str = ""
+    std.text.reserve(mut spill, 23u64)
+    spill.push("0123456789abcdefghijklm")
+    spill.push("n")
+    assert spill == "0123456789abcdefghijklmn" && spill.len == 24u64
+    let s24 = "0123456789abcdefghijklmn"
+    assert s24.len == 24u64
+    assert ui.field_single_line(s24) == s24
+    assert ui.field_single_line("0123456789\r\nabcdefghijklm") == "0123456789 abcdefghijklm"
+    let f = ui.TextField {}
+    f.set("hello")
+    f.preedit("x", 0u64, 1u64)
+    assert f.marked_line == "hellox"
+    f.unmark()
+    f.commit(" world", 1)
+    assert f.value == "hello world"
+    let a0 = std.perf.heap_allocs()
+    let .Some(odo) = motion.Odometer.new(18446744073709551615u64, 20u64, 0.25) else {
+        assert false
+        return
+    }
+    assert std.perf.heap_allocs() - a0 == 1u64
+    assert odo.label() == "18446744073709551615"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn commit_tail_zero_alloc(mut field: ui.TextField, text: str, ns: u64) -> ui.FieldAction {
+    field.commit(text, ns)
+}
+
+test "grouped tail appends into spare TextField capacity allocate nothing" {
+    let seed = std.text.repeat("0123456789abcdef", 256u64)
+    assert seed.len() == 4096u64
+    let field = ui.TextField {}
+    field.set(seed)
+    std.text.reserve(mut field.value, 1024u64)
+    // Open the typing group first so undo_stack records the pre-group snapshot once.
+    assert field.commit("x", 100u64) is .Changed
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    let copies_before = std.perf.buffer_copies()
+    for i in 0u64..64u64 {
+        let action = commit_tail_zero_alloc(mut field, "a", 200u64 + i * 10u64)
+        assert action is .Changed
+    }
+    assert std.perf.heap_allocs() == allocs_before
+    assert std.perf.heap_bytes() == bytes_before
+    assert std.perf.buffer_copies() == copies_before
+    assert field.value.len() == 4161u64
+    assert field.selection.anchor == 4161u64
+    assert field.selection.caret == 4161u64
+    assert field.value[4096u64..4100u64] == "xaaa"
+    assert field.key(field_key_event('z', 1)) is .Changed
+    assert field.value == seed
+}
+
+test "repeated single-byte tail appends grow TextField geometrically and handle edge edits" {
+    let field = ui.TextField {}
+    assert field.commit("a", 1u64) is .Changed
+    let allocs_before = std.perf.heap_allocs()
+    for i in 1u64..4096u64 {
+        assert field.commit("a", 1u64 + i) is .Changed
+    }
+    let allocs = std.perf.heap_allocs() - allocs_before
+    assert allocs <= 16u64
+    assert field.value.len() == 4096u64
+    assert field.selection.caret == 4096u64
+
+    // Static literal longer than the 23-byte inline limit promotes cleanly on tail append.
+    let literal = "0123456789abcdef0123456789abcdef"
+    let literal_len = literal.len()
+    let promoted = ui.TextField {
+        value: literal,
+        selection: ui.doc.Selection { anchor: literal_len, caret: literal_len },
+    }
+    assert promoted.commit("!", 10u64) is .Changed
+    assert promoted.value == "0123456789abcdef0123456789abcdef!"
+    assert promoted.selection.caret == 33u64
+
+    // Combining marks, CRLF normalization, leading and middle insertion, tail replace, full clear.
+    let mixed = ui.TextField {}
+    mixed.set("cafe")
+    assert mixed.commit("\u{0301}", 10u64) is .Changed
+    assert mixed.value == "cafe\u{0301}"
+    assert mixed.selection.caret == 6u64
+    assert mixed.paste("\r\nok") is .Changed
+    assert mixed.value == "cafe\u{0301} ok"
+    mixed.select(0u64, 0u64)
+    assert mixed.commit(">", 20u64) is .Changed
+    assert mixed.value == ">cafe\u{0301} ok"
+    mixed.select(7u64, 7u64)
+    assert mixed.commit(",", 25u64) is .Changed
+    assert mixed.value == ">cafe\u{0301}, ok"
+    mixed.select(9u64, 11u64)
+    assert mixed.commit("!", 30u64) is .Changed
+    assert mixed.value == ">cafe\u{0301}, !"
+    mixed.select(0u64, mixed.value.len())
+    assert mixed.cut() is .Changed
+    assert mixed.value == ""
+    assert mixed.selection.caret == 0u64
+}
+
+test "FieldLine.shape clears failed host offsets and falls back to deterministic stops" {
+    provide { ui.WindowHost } {
+        let field = ui.TextField {}
+        field.set("abc")
+        // An unmapped non-zero handle returns 0 from field_offsets and 0.0 from measure_text, so
+        // bidi_offsets writes placeholder zeros into line.x before returning 0.
+        field.layout(std.u64.MAX, ui.FieldFont { size: 20.0 }, 100.0)
+        assert field.line.x.len() == 4u64
+        assert field.line.width == 33.0
+        assert field.line.ordered
+        assert field.byte_x(0) == .Some(0.0)
+        assert field.byte_x(2) == .Some(22.0)
+        assert field.byte_x(3) == .Some(33.0)
+
+        // Pre-warm a 512-byte line, then re-shape: line.x is reused with no temporary Vec<f32>.
+        let long_text = std.text.repeat("a", 512u64)
+        let warm = ui.TextField {}
+        warm.set(long_text)
+        warm.layout(std.u64.MAX, ui.FieldFont { size: 12.0 }, 400.0)
+        let width_12 = warm.line.width
+        let allocs_before = std.perf.heap_allocs()
+        warm.layout(std.u64.MAX, ui.FieldFont { size: 14.0 }, 400.0)
+        let allocs = std.perf.heap_allocs() - allocs_before
+        // Only std.bytes.of_str charges heap_allocs (host_field_offsets writes straight into out
+        // via out.view_of_mut()); a fresh Vec<f32> growing to 513 entries adds 9 allocations
+        // (10 total), and with_capacity adds 1.
+        assert allocs == 1u64
+        assert warm.line.x.len() == 513u64
+        assert warm.line.width > width_12
+    }
+}
+
+test "tracking changes grapheme stops, selection width and hit testing on a cached line" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("abc")
+        f.layout(0, ui.FieldFont { size: 20.0 }, 100.0)
+        assert f.line.width == 33.0
+        f.layout(0, ui.FieldFont { size: 20.0, letter_spacing: -1.0 }, 100.0)
+        assert f.line.width == 30.0
+        assert f.byte_x(2) == .Some(20.0)
+        assert f.hit(15.5) == 2
+    }
+}
+
+test "pointer_event ignores right and middle button presses and releases" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("hello")
+        let r = ui.Rect.new(10.0, 12.0, 112.0, 17.0)
+        f.layout(0, ui.FieldFont {}, r.w)
+        f.select(2, 2)
+        let right_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 10 }
+        assert !f.pointer_event(r, right_down)
+        assert f.selection.caret == 2 && f.selection.is_empty() && !f.pointer.down && f.pointer.clicks == 0u32
+        let middle_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 20 }
+        assert !f.pointer_event(r, middle_down)
+        assert f.selection.caret == 2 && f.selection.is_empty() && !f.pointer.down && f.pointer.clicks == 0u32
+
+        let left_down = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, a: 358, b: 204, mods: 0u32, t_ns: 30 }
+        assert f.pointer_event(r, left_down)
+        assert f.pointer.down
+        f.drag(0)
+        assert f.selected() != ""
+
+        let right_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 1u32 << ui.engine.BUTTON_SHIFT, t_ns: 40 }
+        assert !f.pointer_event(r, right_up)
+        assert f.pointer.down
+        let middle_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 2u32 << ui.engine.BUTTON_SHIFT, t_ns: 50 }
+        assert !f.pointer_event(r, middle_up)
+        assert f.pointer.down
+        let left_up = ui.engine.HostEvent { kind: ui.engine.EV_UP, a: 358, b: 204, mods: 0u32, t_ns: 60 }
+        assert f.pointer_event(r, left_up)
+        assert !f.pointer.down
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CaretBandMsg { Noop }
+
+priv struct CaretBandApp {
+    priv h: f32 = 38.0
+    priv pad_top: f32 = 2.0
+    priv pad_bottom: f32 = 2.0
+    priv default_pad: bool = false
+    priv size_pt: f32 = 13.0
+    priv scale: f32 = 1.0
+    priv field: ui.TextField = ui.TextField {}
+}
+
+priv fn caret_band_draw(s: CaretBandApp, mut v: ui.View<CaretBandMsg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        let pad = if s.default_pad {
+            ui.Insets.unset()
+        } else {
+            ui.Insets { left: 8.0, top: s.pad_top, right: 8.0, bottom: s.pad_bottom }
+        }
+        let st = v.style(ui.Style { pad, scale: s.scale })
+        let spec = ui.FieldSpec {
+            w: .Fixed(200.0)
+            h: .Fixed(s.h)
+            font: .Some(ui.Font.sized(s.size_pt, ui.FACE_REGULAR))
+            style: st
+        }
+        v.text_field("f", "Input", s.field, spec) { move _c => .Noop }
+    }
+}
+
+priv fn caret_band_on(
+    mut _s: CaretBandApp, move _msg: CaretBandMsg, move cmds: ui.Cmds<CaretBandMsg>,
+) -> ui.Cmds<CaretBandMsg> {
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_line_band_zero_alloc(box_y: f32, box_h: f32, line_h: f32) -> (f32, f32) {
+    field_line_band(box_y, box_h, line_h)
+}
+
+test "single-line field chrome clamps and centers caret, selection, preedit, and IME cursor to line height" {
+    // Direct helper bounds and zero-allocation check.
+    assert field_line_band_zero_alloc(2.0, 34.0, 16.0) == (11.0, 16.0)
+    assert field_line_band_zero_alloc(2.0, 12.0, 16.0) == (2.0, 12.0)
+    assert field_line_band_zero_alloc(2.0, 34.0, 0.0) == (2.0, 34.0)
+    assert field_line_band_zero_alloc(2.0, 34.0, std.f32.NAN) == (2.0, 34.0)
+    assert field_line_band_zero_alloc(2.0, 34.0, std.f32.INFINITY) == (2.0, 34.0)
+
+    // Tall empty field (38 pt, asymmetric 2/10 pt pad -> tr = 2..28, h = 26; 13 pt OutlineText line_h = 16).
+    let app = CaretBandApp { h: 38.0, pad_top: 2.0, pad_bottom: 10.0 }
+    let w = ui.Scene.open<CaretBandMsg>(16, 300.0, 160.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let fid = ui.key("root").child("f")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_band_draw)
+    w.input_with(mut app, .Focus { id: fid }, caret_band_draw, caret_band_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_band_draw)
+    assert w.slab.shown.field_paints.len() == 1u64
+    let caret = w.slab.shown.field_paints[0].mark.at
+    assert caret.y == 7.0 && caret.h == 16.0
+    assert sh.core.ime_cursor.y == 7.0 && sh.core.ime_cursor.h == 16.0
+
+    // Selection and caret share the centered 16 pt band (38 pt, 2/2 pad -> tr = 2..36 -> y = 11, h = 16).
+    app.pad_bottom = 2.0
+    app.field.set("hello")
+    app.field.select(1, 4)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_band_draw)
+    assert w.slab.shown.field_paints.len() == 2u64
+    let sel = w.slab.shown.field_paints[0].mark.at
+    let sel_caret = w.slab.shown.field_paints[1].mark.at
+    assert sel.y == 11.0 && sel.h == 16.0
+    assert sel_caret.y == 11.0 && sel_caret.h == 16.0
+
+    // Preedit clause highlight, underline, and IME cursor anchor to the same 16 pt line band.
+    w.input_with(mut app, .Preedit { text: "abc", cursor_start: 1u32, cursor_end: 2u32 },
+        caret_band_draw, caret_band_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_band_draw)
+    assert w.slab.shown.field_paints.len() == 2u64
+    let clause = w.slab.shown.field_paints[0].mark.at
+    let underline = w.slab.shown.field_paints[1].mark.at
+    assert clause.y == 11.0 && clause.h == 16.0
+    assert underline.y == 25.5 && underline.h == 1.5
+    assert sh.core.ime_cursor.y == 11.0 && sh.core.ime_cursor.h == 16.0
+    w.input_with(mut app, .Preedit { text: "" }, caret_band_draw, caret_band_on)
+
+    // Compact field shorter than line_h (26 pt font -> line_h = 32, tr.h = 20) clamps to tr.h.
+    app.h = 24.0
+    app.size_pt = 26.0
+    app.field.select(0, 0)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_band_draw)
+    assert w.slab.shown.field_paints.len() == 1u64
+    let tight = w.slab.shown.field_paints[0].mark.at
+    assert tight.y == 2.0 && tight.h == 20.0
+
+    // Presentation scale 2.0: emit_paint_rect scales local mark once, matching presented ime_cursor.
+    let sapp = CaretBandApp { h: 34.0, pad_top: 0.0, pad_bottom: 0.0, size_pt: 13.0, scale: 2.0 }
+    let sw = ui.Scene.open<CaretBandMsg>(16, 400.0, 200.0)
+    sw.prefer(.Instant)
+    let ssh = ui.Window.headless(.Dark)
+    let _ = sw.step_with(sapp, mut ssh, ui.OutlineText {}, caret_band_draw)
+    sw.input_with(mut sapp, .Focus { id: fid }, caret_band_draw, caret_band_on)
+    let _ = sw.step_with(sapp, mut ssh, ui.OutlineText {}, caret_band_draw)
+    let .Some(fix) = sw.slab.v.decl.find(fid) else { assert false; return }
+    let sat = sw.slab.shown.presented[fix.to_u64()]
+    assert sw.slab.shown.field_paints.len() == 1u64
+    let smark = sw.slab.shown.field_paints[0].mark.at
+    assert smark.y == 9.0 && smark.h == 16.0
+    assert ssh.core.ime_cursor.y == sat.y + 18.0 && ssh.core.ime_cursor.h == 32.0
+    let found_quad = false
+    for q in ssh.core.fb.quads {
+        if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 {
+            assert std.simd.f32x4.lane(q.rect, 1) == sat.y + 18.0
+            assert std.simd.f32x4.lane(q.rect, 3) == 32.0
+            found_quad = true
+        }
+    }
+    assert found_quad
+
+    // Collapsed text rect (tr.h == 0) keeps the full fallback band and unscales marks once.
+    sapp.field.set("hello")
+    sapp.field.select(1, 4)
+    let collapsed: [(f32, f32, f32, bool, f32, f32, f32); 3] = [
+        // Explicit padding (scaled with the node) consuming height at sy = 2.0 and sy = 0.5.
+        (24.0, 10.0, 18.0, false, 2.0, 10.0, 24.0),
+        (24.0, 10.0, 18.0, false, 0.5, 10.0, 24.0),
+        // Default padding (4 pt top/bottom) consuming presented height during scale-down.
+        (24.0, 0.0, 0.0, true, 0.25, 16.0, 24.0),
+    ]
+    for (ch, pt, pb, def_pad, sc, want_y, want_h) in collapsed {
+        sapp.h = ch
+        sapp.pad_top = pt
+        sapp.pad_bottom = pb
+        sapp.default_pad = def_pad
+        sapp.scale = sc
+        sw.invalidate()
+        let _ = sw.step_with(sapp, mut ssh, ui.OutlineText {}, caret_band_draw)
+        let .Some(cix) = sw.slab.v.decl.find(fid) else { assert false; return }
+        let cat = sw.slab.shown.presented[cix.to_u64()]
+        let ime_y = cat.y + want_y * sc
+        let ime_h = want_h * sc
+        assert sw.slab.shown.field_paints.len() == 2u64
+        for p in sw.slab.shown.field_paints {
+            assert p.mark.at.y == want_y && p.mark.at.h == want_h
+        }
+        assert ssh.core.ime_cursor.y == ime_y && ssh.core.ime_cursor.h == ime_h
+        let quads = 0u64
+        for q in ssh.core.fb.quads {
+            if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 {
+                assert std.simd.f32x4.lane(q.rect, 1) == ime_y
+                assert std.simd.f32x4.lane(q.rect, 3) == ime_h
+                quads += 1u64
+            }
+        }
+        assert quads == 2u64
+    }
+}
+
+test "TextField.paint and ime_cursor center marks on line height and keep tall runs single-line" {
+    provide { ui.WindowHost } {
+        let f = ui.TextField {}
+        f.set("hello")
+        let vp = ui.Rect.new(10.0, 20.0, 120.0, 40.0)
+        f.layout(0, ui.FieldFont { size: 13.0 }, vp.w)
+        let ink = ui.Color.srgb(255, 255, 255, 1.0)
+        let style = ui.FieldInk { text: ink, placeholder: ink, selection: ink, caret: ink }
+
+        // 13 pt fallback line_h = 16 centered in y = 20..60 -> 32..48; run rect capped at 2 * 13 = 26 (27..53).
+        let fb = ui.engine.FrameBuffers.new()
+        let bytes: Vec<u8> = []
+        f.paint(mut fb, mut bytes, vp, "Hint", style, .Visible)
+        assert fb.quads.len() == 1u64 && fb.runs.len() == 1u64
+        assert std.simd.f32x4.lane(fb.quads[0].rect, 1) == 32.0
+        assert std.simd.f32x4.lane(fb.quads[0].rect, 3) == 16.0
+        assert std.simd.f32x4.lane(fb.runs[0].rect, 1) == 27.0
+        assert std.simd.f32x4.lane(fb.runs[0].rect, 3) == 26.0
+        assert std.simd.f32x4.lane(fb.runs[0].clip, 3) == 40.0
+        let cur = f.ime_cursor(vp)
+        assert cur.y == 32.0 && cur.h == 16.0
+
+        // Selection and marked-text underline also follow the centered 16 pt band.
+        f.select(1, 4)
+        let fb_sel = ui.engine.FrameBuffers.new()
+        f.paint(mut fb_sel, mut bytes, vp, "Hint", style, .Visible)
+        assert fb_sel.quads.len() == 1u64
+        assert std.simd.f32x4.lane(fb_sel.quads[0].rect, 1) == 32.0
+        assert std.simd.f32x4.lane(fb_sel.quads[0].rect, 3) == 16.0
+
+        f.preedit("xy", 0, 2)
+        f.layout(0, ui.FieldFont { size: 13.0 }, vp.w)
+        let fb_pre = ui.engine.FrameBuffers.new()
+        f.paint(mut fb_pre, mut bytes, vp, "Hint", style, .Visible)
+        assert fb_pre.quads.len() == 2u64
+        assert std.simd.f32x4.lane(fb_pre.quads[0].rect, 1) == 32.0
+        assert std.simd.f32x4.lane(fb_pre.quads[0].rect, 3) == 16.0
+        assert std.simd.f32x4.lane(fb_pre.quads[1].rect, 1) == 47.0
+        assert std.simd.f32x4.lane(fb_pre.quads[1].rect, 3) == 1.0
+
+        // Compact viewport shorter than line_h clamps to viewport.h.
+        let short_vp = ui.Rect.new(10.0, 20.0, 120.0, 10.0)
+        let short_cur = f.ime_cursor(short_vp)
+        assert short_cur.y == 20.0 && short_cur.h == 10.0
+    }
+}
+
+namespace ui.engine
+
+test "field_chrome_vspan handles collapsed text rects and non-finite scales" {
+    let at = ui.Rect.new(0.0, 10.0, 100.0, 20.0)
+    let zero = ui.Rect.new(8.0, 14.0, 84.0, 0.0)
+    let neg = ui.Rect.new(8.0, 14.0, 84.0, -2.0)
+    let nan_h = ui.Rect.new(8.0, 14.0, 84.0, std.f32.NAN)
+    assert field_chrome_vspan(at, zero, 16.0, 2.0) == (2.0, 10.0, 4.0, 20.0)
+    assert field_chrome_vspan(at, neg, 16.0, 0.5) == (8.0, 40.0, 4.0, 20.0)
+    assert field_chrome_vspan(at, nan_h, 16.0, 2.0) == (2.0, 10.0, 4.0, 20.0)
+    assert field_chrome_vspan(at, zero, 16.0, 0.0) == (4.0, 20.0, 4.0, 20.0)
+    assert field_chrome_vspan(at, zero, 16.0, std.f32.NAN) == (4.0, 20.0, 4.0, 20.0)
+    assert field_chrome_vspan(at, zero, 16.0, std.f32.INFINITY) == (4.0, 20.0, 4.0, 20.0)
+    // Subnormal positive scale overflows box_h / sy and falls back to presented values.
+    let tiny = std.f32.from_bits(1u32)
+    assert field_chrome_vspan(at, zero, 16.0, tiny) == (4.0, 20.0, 4.0, 20.0)
+    let flat = ui.Rect.new(0.0, 10.0, 100.0, 0.0)
+    assert field_chrome_vspan(flat, zero, 16.0, 2.0) == (2.0, 0.0, 4.0, 0.0)
+}

@@ -1,0 +1,858 @@
+/// Tests for pruned scratch event probe draws in `pkg/ui`: `on_input`, `on_drag`, and
+/// single-line field probes skip container `body` closures outside the target's ancestor trail
+/// (and trailing containers/memos once answered), while falling back to an unpruned probe for
+/// missing, duplicated, or unnamed targets and preserving warm zero-allocation behavior.
+namespace ui.probe_prune_tests
+
+@derive(Copy, Eq)
+priv enum HitMsg {
+    Hit
+}
+
+@derive(Copy)
+priv struct HitApp {
+    hits: u64 = 0u64
+    probe_draws: u64 = 0u64
+}
+
+priv fn hit_on(mut s: HitApp, move msg: HitMsg, move cmds: ui.Cmds<HitMsg>) -> ui.Cmds<HitMsg> {
+    match msg {
+        .Hit => { s.hits += 1u64 }
+    }
+    cmds
+}
+
+priv fn make_wheel_ev(t_ns: u64) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: .Wheel { dx: 0.0, dy: 24.0, precise: false }
+        x: 4.0
+        y: 5.0
+        rect: ui.Rect.zero()
+        mods: ui.Mods {}
+        time_ns: t_ns
+    }
+}
+
+priv const BODY_ROWS: u64 = 200u64
+
+priv fn filler_rows<Msg>(mut v: ui.View<Msg>, count: u64, row_height: f32) {
+    for i in 0..count {
+        v.row_ix(i, ui.Box { h: .Fixed(row_height) }) { mut v =>
+            v.text("t", "x", ui.StyleId.none())
+        }
+    }
+}
+
+priv fn filler_col<Msg>(mut v: ui.View<Msg>, name: str, b: ui.Box, count: u64, row_height: f32) {
+    v.col(name, b) { mut v =>
+        filler_rows(mut v, count, row_height)
+    }
+}
+
+priv fn text_col(mut v: ui.View<HitMsg>, name: str, b: ui.Box, count: u64) {
+    v.col(name, b) { mut v =>
+        for _ in 0..count {
+            v.text("t", "x", ui.StyleId.none())
+        }
+    }
+}
+
+priv fn on_wheel_hit(mut v: ui.View<HitMsg>) {
+    v.on_input { move e => if e.kind is .Wheel { .Send(HitMsg.Hit) } else { .Pass } }
+}
+
+priv fn on_wheel_take(mut v: ui.View<HitMsg>) {
+    v.on_input { move e => if e.kind is .Wheel { .Take } else { .Pass } }
+}
+
+priv fn open_stepped<A, Msg: std.Storable>(
+    cap: u64,
+    width: f32,
+    height: f32,
+    app: A,
+    draw: (A, mut ui.View<Msg>) -> (),
+) -> ui.Scene<Msg> {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let w = ui.Scene.open<Msg>(cap, width, height)
+    w.prefer(ui.MotionPref.Instant)
+    let _ = w.step_with(app, mut sh, text, draw)
+    w
+}
+
+priv fn bump_box(slot: u64) {
+    let n = std.hot.box_take<u64>(slot)
+    std.hot.box_put<u64>(slot, n + 1u64)
+}
+
+priv fn read_box(slot: u64) -> u64 {
+    let n = std.hot.box_take<u64>(slot)
+    std.hot.box_put<u64>(slot, n)
+    n
+}
+
+priv fn wheel_body_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "bar", ui.Box { h: .Fixed(40.0) }, 24u64, 1.0)
+        filler_col(mut v, "body", ui.Box { w: .Fill, h: .Fill }, BODY_ROWS, 1.0)
+        on_wheel_hit(mut v)
+    })
+}
+
+priv fn wheel_root_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    filler_col(mut v, "root", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, 50u64, 2.0)
+    on_wheel_hit(mut v)
+}
+
+priv fn wheel_memo_root_draw(s: HitApp, mut v: ui.View<HitMsg>) {
+    if v.begin_memo("wrap", 1u64) is .Some(mg) {
+        wheel_root_draw(s, mut v)
+        v.end_memo(move mg)
+    }
+}
+
+test "on_input wheel probes prune sibling and target container bodies, including root and memo roots" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+
+    let app_b = HitApp {}
+    let wb = ui.Scene.open<HitMsg>(512u64, 400.0, 300.0)
+    wb.prefer(ui.MotionPref.Instant)
+    let _ = wb.step_with(app_b, mut sh, text, wheel_body_draw)
+    assert wb.slab.v.decl.len() > 200u64
+    wb.input_with(mut app_b, ui.Input.Wheel { x: 100.0, y: 100.0, dy: 24.0 }, wheel_body_draw, hit_on)
+    assert app_b.hits == 1u64
+    assert wb.last_probe_nodes == 3u64
+    let _ = wb.step_with(app_b, mut sh, text, wheel_body_draw)
+
+    let app_r = HitApp {}
+    let wr = open_stepped(256u64, 300.0, 200.0, app_r, wheel_root_draw)
+    assert wr.slab.v.decl.len() == 101u64
+    wr.input_with(mut app_r, ui.Input.Wheel { x: 50.0, y: 50.0, dy: 24.0 }, wheel_root_draw, hit_on)
+    assert app_r.hits == 1u64
+    assert wr.last_probe_nodes == 1u64
+
+    let app_m = HitApp {}
+    let wm = open_stepped(256u64, 300.0, 200.0, app_m, wheel_memo_root_draw)
+    assert wm.slab.v.decl.len() == 101u64
+    wm.input_with(mut app_m, ui.Input.Wheel { x: 50.0, y: 50.0, dy: 24.0 }, wheel_memo_root_draw, hit_on)
+    assert app_m.hits == 1u64
+    assert wm.last_probe_nodes == 1u64
+}
+
+@derive(Copy, Eq)
+priv enum DragMsg {
+    Start
+    Move
+}
+
+@derive(Copy)
+priv struct DragApp {
+    starts: u64 = 0u64
+    moves: u64 = 0u64
+}
+
+priv fn drag_on(mut s: DragApp, move msg: DragMsg, move cmds: ui.Cmds<DragMsg>) -> ui.Cmds<DragMsg> {
+    match msg {
+        .Start => { s.starts += 1u64 }
+        .Move => { s.moves += 1u64 }
+    }
+    cmds
+}
+
+priv fn on_drag_msg(mut v: ui.View<DragMsg>) {
+    v.on_drag { ev =>
+        if ev.kind is .Start { .Some(DragMsg.Start) }
+        else if ev.kind is .Move { .Some(DragMsg.Move) }
+        else { .None }
+    }
+}
+
+priv fn assert_drag_probe(
+    cap: u64,
+    draw: (DragApp, mut ui.View<DragMsg>) -> (),
+    handle_name: str,
+    expected_decl: Option<u64>,
+    expected_probe_nodes: u64,
+) {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let app = DragApp {}
+    let w = ui.Scene.open<DragMsg>(cap, 400.0, 300.0)
+    w.prefer(ui.MotionPref.Instant)
+    let _ = w.step_with(app, mut sh, text, draw)
+    if expected_decl is .Some(len) {
+        assert w.slab.v.decl.len() == len
+    }
+    let handle_id = ui.key("shell").child(handle_name)
+    let .Some(hr) = w.rect_of(handle_id) else {
+        assert false
+        return
+    }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+
+    w.input_with(mut app, ui.Input.Down { x: hx, y: hy }, draw, drag_on)
+    assert w.is_dragging() && w.drag_id() == handle_id
+    assert app.starts == 1u64 && app.moves == 0u64
+    assert w.last_probe_nodes == expected_probe_nodes
+    let _ = w.step_with(app, mut sh, text, draw)
+
+    w.input_with(mut app, ui.Input.Move { x: hx + 10.0, y: hy }, draw, drag_on)
+    assert app.starts == 1u64 && app.moves == 1u64
+    assert w.is_dragging()
+    assert w.last_probe_nodes == expected_probe_nodes
+}
+
+priv fn drag_probe_draw(_s: DragApp, mut v: ui.View<DragMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "left", ui.Box { w: .Fixed(80.0), h: .Fixed(60.0) }, 20u64, 1.0)
+        v.col("handle_box", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) }, |mut v| {
+            on_drag_msg(mut v)
+            filler_col(mut v, "inner_box", ui.Box { w: .Fixed(60.0), h: .Fixed(20.0) }, 30u64, 1.0)
+        })
+        filler_col(mut v, "right", ui.Box { w: .Fixed(80.0), h: .Fixed(60.0) }, 20u64, 1.0)
+    })
+}
+
+test "on_drag probes keep the target container body and skip sibling and inner subtrees" {
+    assert_drag_probe(256u64, drag_probe_draw, "handle_box", .Some(145u64), 5u64)
+}
+
+priv fn drag_post_close_draw(_s: DragApp, mut v: ui.View<DragMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }) { mut v =>
+        filler_col(mut v, "sibling", ui.Box { w: .Fixed(80.0), h: .Fixed(60.0) }, 20u64, 1.0)
+        v.col("post_box", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) }) { mut v =>
+            v.text("lbl", "hi", ui.StyleId.none())
+        }
+        on_drag_msg(mut v)
+    }
+}
+
+test "post-close on_drag fires Start and Move and skips a 20-child sibling container body" {
+    assert_drag_probe(256u64, drag_post_close_draw, "post_box", .Some(44u64), 4u64)
+}
+
+priv enum FieldProbeMsg {
+    Change(ui.FieldChange)
+    Set { value: str }
+}
+
+priv struct FieldProbeApp {
+    search: ui.TextField = ui.TextField {}
+    text: str = ""
+    edits: u64 = 0u64
+}
+
+priv fn field_probe_on(mut s: FieldProbeApp, move msg: FieldProbeMsg, move cmds: ui.Cmds<FieldProbeMsg>) -> ui.Cmds<FieldProbeMsg> {
+    match msg {
+        .Change(change) => {
+            let _ = s.search.apply_change(change)
+            s.edits += 1u64
+        }
+        .Set { value } => {
+            s.text = value.clone()
+            s.edits += 1u64
+        }
+    }
+    cmds
+}
+
+priv fn text_field_probe_draw(s: FieldProbeApp, mut v: ui.View<FieldProbeMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "before", ui.Box { h: .Fixed(100.0) }, 30u64, 2.0)
+        v.col("form", ui.Box { h: .Fixed(40.0) }, |mut v| {
+            v.text_field("search", "Search", s.search, ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(24.0) }, |move ch| FieldProbeMsg.Change(move ch))
+        })
+        filler_col(mut v, "after", ui.Box { h: .Fixed(100.0) }, 30u64, 2.0)
+    })
+}
+
+priv fn simple_field_probe_draw(s: FieldProbeApp, mut v: ui.View<FieldProbeMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "before", ui.Box { h: .Fixed(100.0) }, 30u64, 2.0)
+        v.col("form", ui.Box { h: .Fixed(40.0) }, |mut v| {
+            v.field("search", "Search", s.text, ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(24.0) }, |move value| FieldProbeMsg.Set { value: move value })
+        })
+        filler_col(mut v, "after", ui.Box { h: .Fixed(100.0) }, 30u64, 2.0)
+    })
+}
+
+test "text_field and simple_field probes skip sibling subtrees and stop after reply or selection-only edits" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let search_id = ui.key("shell").child("form").child("search")
+
+    let tapp = FieldProbeApp {}
+    let tw = open_stepped(256u64, 400.0, 300.0, tapp, text_field_probe_draw)
+    assert tw.slab.v.decl.len() == 125u64
+    tw.input_with(mut tapp, ui.Input.Focus { id: search_id }, text_field_probe_draw, field_probe_on)
+    assert tw.eph.focus == search_id
+    tw.input_with(mut tapp, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods {} }, text_field_probe_draw, field_probe_on)
+    assert tapp.search.value == "a" && tapp.edits == 1u64
+    assert tw.last_probe_nodes == 5u64
+    tw.input_with(mut tapp, ui.Input.Key { key: ui.KeyIn.Char { ch: 'b' }, mods: ui.Mods {} }, text_field_probe_draw, field_probe_on)
+    assert tapp.search.value == "ab" && tapp.edits == 2u64
+    assert tw.last_probe_nodes == 5u64
+
+    let sapp = FieldProbeApp {}
+    let sw = ui.Scene.open<FieldProbeMsg>(256u64, 400.0, 300.0)
+    sw.prefer(ui.MotionPref.Instant)
+    let _ = sw.step_with(sapp, mut sh, text, simple_field_probe_draw)
+    assert sw.slab.v.decl.len() == 125u64
+    sw.input_with(mut sapp, ui.Input.Focus { id: search_id }, simple_field_probe_draw, field_probe_on)
+    assert sw.eph.focus == search_id
+    sw.input_with(mut sapp, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' }, mods: ui.Mods {} }, simple_field_probe_draw, field_probe_on)
+    assert sapp.text == "a" && sapp.edits == 1u64
+    assert sw.last_probe_nodes == 5u64
+    let _ = sw.step_with(sapp, mut sh, text, simple_field_probe_draw)
+    assert sw.edit_field_with(mut sapp, search_id, ui.FieldChange {
+        operation: .Select
+        selection: ui.doc.Selection { anchor: 0u64, caret: 1u64 }
+    }, simple_field_probe_draw, field_probe_on)
+    assert sapp.edits == 1u64
+    assert sw.last_probe_nodes == 5u64
+}
+
+priv fn scope_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        v.scope("sub0", |move m: HitMsg| -> HitMsg { match m { .Hit => HitMsg.Hit } }, |mut cv| {
+            filler_col(mut cv, "big", ui.Box { h: .Fixed(60.0) }, 30u64, 1.0)
+        })
+        v.scope("sub1", |move m: HitMsg| -> HitMsg { match m { .Hit => HitMsg.Hit } }, |mut cv| {
+            filler_col(mut cv, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 10u64, 1.0)
+            on_wheel_hit(mut cv)
+        })
+        v.scope("sub2", |move m: HitMsg| -> HitMsg { match m { .Hit => HitMsg.Hit } }, |mut cv| {
+            filler_col(mut cv, "big2", ui.Box { h: .Fixed(60.0) }, 30u64, 1.0)
+            if cv.begin_memo("memo2", 1u64) is .Some(mg) {
+                filler_col(mut cv, "memo_col", ui.Box { h: .Fixed(40.0) }, 20u64, 1.0)
+                cv.end_memo(move mg)
+            }
+        })
+    })
+}
+
+test "scope forwarding, had_reply satisfied skipping, and rollback keep probe trails clean" {
+    let app = HitApp {}
+    let w = open_stepped(256u64, 400.0, 300.0, app, scope_probe_draw)
+    assert w.slab.v.decl.len() == 185u64
+    w.input_with(mut app, ui.Input.Wheel { x: 50.0, y: 80.0, dy: 24.0 }, scope_probe_draw, hit_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 4u64
+}
+
+priv fn auto_stack_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.vstack(2.0, |mut v| {
+        v.hstack(2.0, |mut v| {
+            filler_rows(mut v, 20u64, 1.0)
+        })
+        v.hstack(2.0, |mut v| {
+            filler_rows(mut v, 20u64, 1.0)
+        })
+        v.hstack(2.0, |mut v| {
+            text_col(mut v, "target", ui.Box { w: .Fixed(200.0), h: .Fixed(200.0) }, 1u64)
+            on_wheel_hit(mut v)
+        })
+    })
+}
+
+test "auto-keyed containers keep sibling ordinals when earlier probe bodies are skipped" {
+    let app = HitApp {}
+    let w = open_stepped(256u64, 400.0, 300.0, app, auto_stack_probe_draw)
+    assert w.slab.v.decl.len() == 86u64
+    w.input_with(mut app, ui.Input.Wheel { x: 20.0, y: 100.0, dy: 24.0 }, auto_stack_probe_draw, hit_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 5u64
+}
+
+priv fn escape_hatch_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        let g = v.open_col("esc", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0) })
+        v.text("inside", "x", ui.StyleId.none())
+        v.end(move g)
+        filler_col(mut v, "target", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0) }, 10u64, 1.0)
+        on_wheel_hit(mut v)
+    })
+}
+
+test "explicit open_col/end escape hatch still runs inside a pruned probe" {
+    let app = HitApp {}
+    let w = open_stepped(128u64, 300.0, 200.0, app, escape_hatch_probe_draw)
+    assert w.slab.v.decl.len() == 24u64
+    w.input_with(mut app, ui.Input.Wheel { x: 20.0, y: 45.0, dy: 24.0 }, escape_hatch_probe_draw, hit_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 4u64
+}
+
+priv fn dup_col_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        text_col(mut v, "dup", ui.Box { h: .Fixed(40.0) }, 5u64)
+        text_col(mut v, "dup", ui.Box { h: .Fixed(40.0) }, 5u64)
+        on_wheel_hit(mut v)
+    })
+}
+
+priv fn dup_mixed_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        v.col("x", ui.Box { h: .Fixed(40.0) }, |mut v| {
+            text_col(mut v, "target", ui.Box { h: .Fixed(20.0) }, 5u64)
+        })
+        v.scope("x", |move m: HitMsg| -> HitMsg { match m { .Hit => HitMsg.Hit } }, |mut cv| {
+            text_col(mut cv, "target", ui.Box { h: .Fixed(20.0) }, 5u64)
+            on_wheel_hit(mut cv)
+        })
+    })
+}
+
+@derive(Copy, Eq)
+priv enum StagedProbeMsg {
+    Reveal
+    Hit
+}
+
+@derive(Copy, Eq)
+priv struct StagedProbeApp {
+    late: bool = false
+    hits: u64 = 0u64
+}
+
+priv fn staged_probe_on(mut s: StagedProbeApp, move msg: StagedProbeMsg, move cmds: ui.Cmds<StagedProbeMsg>) -> ui.Cmds<StagedProbeMsg> {
+    match msg {
+        .Reveal => {
+            s.late = true
+            cmds.focus(ui.key("shell").child("late"))
+        }
+        .Hit => { s.hits += 1u64 }
+    }
+    cmds
+}
+
+priv fn staged_probe_draw(s: StagedProbeApp, mut v: ui.View<StagedProbeMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "big", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, 50u64, 1.0)
+        if s.late {
+            v.col("late", ui.Box { w: .Fixed(80.0), h: .Fixed(30.0) }, |mut _v| {})
+            v.on_input { move e =>
+                if e.kind is .Wheel { .Send(StagedProbeMsg.Hit) } else { .Pass }
+            }
+        }
+    })
+}
+
+test "duplicate ids and missing targets fall back to unpruned probes, and staged backups seed from the staged declaration" {
+    let dapp = HitApp {}
+    let dw = open_stepped(64u64, 300.0, 200.0, dapp, dup_col_probe_draw)
+    assert dw.slab.v.decl.len() == 13u64
+    let dup_id = ui.key("shell").child("dup")
+    ui.begin_input_request(mut dw, dup_id.bits, make_wheel_ev(3u64))
+    dup_col_probe_draw(dapp, mut dw.draft)
+    let (dreply, dkind) = ui.finish_input_draft(mut dw)
+    assert dreply is .Some(HitMsg.Hit)
+    assert dkind == ui.engine.INPUT_REPLY_SEND
+    assert dw.last_probe_nodes == 13u64
+
+    let mapp = HitApp {}
+    let mw = open_stepped(64u64, 300.0, 200.0, mapp, dup_mixed_probe_draw)
+    assert mw.slab.v.decl.len() == 14u64
+    let mixed_id = ui.key("shell").child("x").child("target")
+    ui.begin_input_request(mut mw, mixed_id.bits, make_wheel_ev(4u64))
+    dup_mixed_probe_draw(mapp, mut mw.draft)
+    let (mreply, mkind) = ui.finish_input_draft(mut mw)
+    assert mreply is .Some(HitMsg.Hit)
+    assert mkind == ui.engine.INPUT_REPLY_SEND
+    assert mw.last_probe_nodes == 14u64
+
+    let napp = HitApp {}
+    let nw = open_stepped(512u64, 400.0, 300.0, napp, wheel_body_draw)
+    let missing = ui.key("shell").child("missing")
+    ui.begin_input_request(mut nw, missing.bits, make_wheel_ev(1u64))
+    wheel_body_draw(napp, mut nw.draft)
+    let (nreply, nkind) = ui.finish_input_draft(mut nw)
+    assert nreply is .None && nkind == ui.engine.INPUT_REPLY_NONE
+    assert nw.last_probe_nodes == 451u64 && napp.hits == 0u64
+
+    let sapp = StagedProbeApp {}
+    let sw = open_stepped(128u64, 400.0, 300.0, sapp, staged_probe_draw)
+    assert sw.slab.v.decl.len() == 102u64
+    ui.dispatch_with(mut sw, mut sapp, StagedProbeMsg.Reveal, staged_probe_draw, staged_probe_on)
+    assert sw.staged
+    let late_id = ui.key("shell").child("late")
+    ui.begin_input_request(mut sw, late_id.bits, make_wheel_ev(2u64))
+    staged_probe_draw(sapp, mut sw.draft)
+    let (sreply, skind) = ui.finish_input_draft(mut sw)
+    assert sreply is .Some(StagedProbeMsg.Hit)
+    assert skind == ui.engine.INPUT_REPLY_SEND
+    assert sw.last_probe_nodes == 3u64
+}
+
+priv fn memo_trail_body(mut v: ui.View<HitMsg>, _deps: u64) {
+    filler_col(mut v, "memo_b", ui.Box { h: .Fixed(30.0) }, 10u64, 1.0)
+}
+
+priv fn memo_trail_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        filler_col(mut v, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 20u64, 1.0)
+        on_wheel_take(mut v)
+        if v.begin_memo("trail", 1u64) is .Some(mg) {
+            filler_col(mut v, "memo_a", ui.Box { h: .Fixed(30.0) }, 10u64, 1.0)
+            v.end_memo(move mg)
+        }
+        v.memo("trail2", 2u64, memo_trail_body)
+    })
+}
+
+priv fn take_wheel_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "bar", ui.Box { h: .Fixed(40.0) }, 24u64, 1.0)
+        filler_col(mut v, "body", ui.Box { w: .Fill, h: .Fill }, BODY_ROWS, 1.0)
+        on_wheel_take(mut v)
+    })
+}
+
+test "trailing memos stop after probe consumption and warm wheel probes allocate zero heap bytes" {
+    let mapp = HitApp {}
+    let mw = open_stepped(128u64, 300.0, 200.0, mapp, memo_trail_draw)
+    assert mw.slab.v.decl.len() == 84u64
+    mw.input_with(mut mapp, ui.Input.Wheel { x: 30.0, y: 20.0, dy: 24.0 }, memo_trail_draw, hit_on)
+    assert mw.last_probe_nodes == 2u64
+    assert mapp.hits == 0u64
+    assert !(mw.pending is ui.engine.FrameKind.Rebuild { cause: _ })
+
+    let wapp = HitApp {}
+    let w = open_stepped(512u64, 400.0, 300.0, wapp, take_wheel_draw)
+    for _ in 0..2u64 {
+        w.input_with(mut wapp, ui.Input.Wheel { x: 100.0, y: 100.0, dy: 24.0 }, take_wheel_draw, hit_on)
+    }
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    for _ in 0..8u64 {
+        w.input_with(mut wapp, ui.Input.Wheel { x: 100.0, y: 100.0, dy: 24.0 }, take_wheel_draw, hit_on)
+        assert w.last_probe_nodes == 3u64
+    }
+    assert std.perf.heap_allocs() == a0 && std.perf.heap_bytes() == b0
+}
+
+priv fn rev_ctx_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        v.col_rev("left_rev", 1u64, ui.Box { h: .Fixed(60.0) }, |mut v| {
+            filler_rows(mut v, 15u64, 1.0)
+        })
+        v.col_ctx("mid_ctx", ui.Box { h: .Fixed(40.0) }, 7u64) { mut v, _tag =>
+            filler_col(mut v, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 15u64, 1.0)
+            on_wheel_take(mut v)
+        }
+        v.row_rev("right_rev", 1u64, ui.Box { h: .Fixed(60.0) }, |mut v| {
+            filler_rows(mut v, 15u64, 1.0)
+        })
+    })
+}
+
+test "col_rev, row_rev, and *_ctx containers prune sibling bodies and close memos and groups cleanly" {
+    let app = HitApp {}
+    let w = open_stepped(256u64, 400.0, 300.0, app, rev_ctx_probe_draw)
+    assert w.slab.v.decl.len() == 95u64
+    w.input_with(mut app, ui.Input.Wheel { x: 30.0, y: 80.0, dy: 24.0 }, rev_ctx_probe_draw, hit_on)
+    assert w.last_probe_nodes == 4u64
+    assert app.hits == 0u64
+    assert !(w.pending is ui.engine.FrameKind.Rebuild { cause: _ })
+    assert w.draft.open.len() == 0u64
+    assert w.draft.node_count() == 4u64
+    assert !w.draft.is_probe
+}
+
+@derive(Copy)
+priv struct ProbeScopeFail {}
+
+priv fn fail_probe_scope_body(boom: bool) fails { ProbeScopeFail } {
+    if boom { fail ProbeScopeFail {} }
+}
+
+@derive(Copy)
+priv enum FailScopeMode {
+    Consume
+    Satisfied
+}
+
+priv fn fail_scope(mut v: ui.View<HitMsg>, mode: FailScopeMode) fails { ProbeScopeFail } {
+    v.scope("bad", { move m: HitMsg => m }) { mut cv =>
+        if mode is .Consume && cv.is_probe {
+            cv.probe_target_seen = true
+            cv.request_consumed = true
+        }
+        fail_probe_scope_body(true)?
+    }
+}
+
+priv fn run_fail_scope(mut v: ui.View<HitMsg>, mode: FailScopeMode) -> bool {
+    try {
+        fail_scope(mut v, mode)?
+        false
+    } catch {
+        ProbeScopeFail {} => true
+    }
+}
+
+priv fn check_probe(ok: bool) { assert ok }
+
+priv fn fail_scope_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        let failed = run_fail_scope(mut v, .Consume)
+        check_probe(failed)
+        check_probe(!v.probe_target_seen)
+        if v.is_probe { check_probe(!v.request_consumed && v.probe_trail.len() == 1u64) }
+        text_col(mut v, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 1u64)
+        on_wheel_hit(mut v)
+    })
+}
+
+test "failing scope inside probe restores probe trail and does not leak target seen" {
+    let app = HitApp {}
+    let w = open_stepped(128u64, 300.0, 200.0, app, fail_scope_probe_draw)
+    let target = ui.key("shell").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, fail_scope_probe_draw, hit_on)
+    assert app.hits == 1u64
+}
+
+priv fn fail_after_reply_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        text_col(mut v, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 1u64)
+        on_wheel_hit(mut v)
+        let before = v.probe_trail.len()
+        let first = if before > 0u64 { v.probe_trail[0] } else { ui.Id.none() }
+        if v.is_probe {
+            check_probe(before == 1u64)
+            check_probe(v.probe_trail[0] == ui.key("shell"))
+        }
+        let failed = run_fail_scope(mut v, .Satisfied)
+        check_probe(failed)
+        check_probe(v.probe_trail.len() == before)
+        if before > 0u64 { check_probe(v.probe_trail[0] == first) }
+    })
+}
+
+test "failing satisfied child scope retains original probe trail" {
+    let app = HitApp {}
+    let w = open_stepped(128u64, 300.0, 200.0, app, fail_after_reply_probe_draw)
+    let target = ui.key("shell").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, fail_after_reply_probe_draw, hit_on)
+    assert app.hits == 1u64
+}
+
+priv fn assert_seed_probe_off(
+    label: str,
+    mutate: (mut ui.View<HitMsg>) -> (),
+) needs { std.test.Asserts } {
+    let target = ui.key("root").child("target")
+    let v = ui.View.empty<HitMsg>(100.0, 100.0)
+    v.col("root", ui.Box {}) { mut v =>
+        v.col("target", ui.Box {}) { mut _v => }
+    }
+    v.finish_build()
+    std.test.assert_msg(v.decl.len() == 2u64, "${label}: decl len")
+    mutate(mut v)
+    let p = ui.View.empty<HitMsg>(100.0, 100.0)
+    p.seed_probe(v.decl, target, false)
+    std.test.assert_msg(p.probe_prune is ui.engine.ProbePrune.Off, "${label}: probe_prune")
+    std.test.assert_msg(p.probe_trail.is_empty(), "${label}: probe_trail")
+}
+
+test "seed_probe falls back when target ancestor is unnamed or malformed" {
+    assert_seed_probe_off("unnamed root") { mut v => v.decl.id[0u64] = ui.Id.none() }
+    assert_seed_probe_off("self parent") { mut v => v.decl.parent[1u64] = 1u32 }
+    assert_seed_probe_off("oob parent") { mut v => v.decl.parent[1u64] = 99u32 }
+}
+
+priv fn col_rev_drag_probe_draw(_s: DragApp, mut v: ui.View<DragMsg>) {
+    v.col("shell", ui.Box { w: .Fixed(400.0), h: .Fixed(300.0) }, |mut v| {
+        filler_col(mut v, "sibling", ui.Box { w: .Fixed(80.0), h: .Fixed(60.0) }, 20u64, 1.0)
+        v.col_rev("memo_handle", 1u64, ui.Box { w: .Fixed(80.0), h: .Fixed(40.0) }, |mut v| {
+            v.text("lbl", "hi", ui.StyleId.none())
+        })
+        on_drag_msg(mut v)
+    })
+}
+
+test "memoized col_rev post-close on_drag delivers drag start and move on a pruned probe" {
+    assert_drag_probe(128u64, col_rev_drag_probe_draw, "memo_handle", .None, 4u64)
+}
+
+priv fn auto_zstack_probe_draw(_s: HitApp, mut v: ui.View<HitMsg>) {
+    v.zstack(|mut v| {
+        v.zstack(|mut v| {
+            filler_rows(mut v, 20u64, 1.0)
+        })
+        v.zstack(|mut v| {
+            filler_rows(mut v, 20u64, 1.0)
+        })
+        v.zstack(|mut v| {
+            text_col(mut v, "target", ui.Box { w: .Fixed(200.0), h: .Fixed(200.0) }, 1u64)
+            on_wheel_hit(mut v)
+        })
+    })
+}
+
+test "zstack preserves auto-key ordinals when earlier sibling zstack bodies are pruned" {
+    let app = HitApp {}
+    let w = open_stepped(256u64, 400.0, 300.0, app, auto_zstack_probe_draw)
+    assert w.slab.v.decl.len() == 86u64
+    w.input_with(mut app, ui.Input.Wheel { x: 20.0, y: 100.0, dy: 24.0 }, auto_zstack_probe_draw, hit_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 5u64
+}
+
+@derive(Copy)
+priv struct ScopeColApp {
+    as_col: bool = false
+    hits: u64 = 0u64
+    probe_draws: u64 = 0u64
+}
+
+priv fn scope_col_on(mut s: ScopeColApp, move msg: HitMsg, move cmds: ui.Cmds<HitMsg>) -> ui.Cmds<HitMsg> {
+    match msg {
+        .Hit => { s.hits += 1u64 }
+    }
+    cmds
+}
+
+@derive(Copy)
+priv enum ContainerKind {
+    Scope
+    Col
+}
+
+priv fn draw_scope_or_col(mut v: ui.View<HitMsg>, kind: ContainerKind) {
+    let target_box = ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }
+    match kind {
+        .Col => v.col("x", target_box) { mut v =>
+            filler_col(mut v, "target", target_box, 10u64, 1.0)
+            on_wheel_hit(mut v)
+        }
+        .Scope => v.scope("x", { move m: HitMsg => m }) { mut cv =>
+            filler_col(mut cv, "target", target_box, 10u64, 1.0)
+            on_wheel_hit(mut cv)
+        }
+    }
+}
+
+priv fn scope_col_draw(s: ScopeColApp, mut v: ui.View<HitMsg>) {
+    if v.is_probe { bump_box(s.probe_draws) }
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        draw_scope_or_col(mut v, if s.as_col { .Col } else { .Scope })
+    })
+}
+
+test "Scene.invalidate skips pruning for an unpruned scope-to-col transition" {
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = ScopeColApp { probe_draws }
+    let w = open_stepped(128u64, 300.0, 200.0, app, scope_col_draw)
+    assert w.slab.v.decl.len() == 22u64
+    let target = ui.key("shell").child("x").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    app.as_col = true
+    w.invalidate()
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, scope_col_draw, scope_col_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 23u64
+    assert read_box(probe_draws) == 1u64
+}
+
+priv fn hover_scope_col_draw(s: ScopeColApp, mut v: ui.View<HitMsg>) {
+    if v.is_probe { bump_box(s.probe_draws) }
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        let hovered = v.is_hovered(ui.key("shell").child("btn"))
+        draw_scope_or_col(mut v, if hovered { .Col } else { .Scope })
+        v.button("btn", "B", HitMsg.Hit)
+    })
+}
+
+test "stale reads_hover falls back to an unpruned probe for scope-to-col" {
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = ScopeColApp { probe_draws }
+    let w = open_stepped(128u64, 300.0, 200.0, app, hover_scope_col_draw)
+    let target = ui.key("shell").child("x").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    let btn = ui.key("shell").child("btn")
+    let _ = w.eph.hover_to(btn)
+    assert w.slab.v.reads_hover
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, hover_scope_col_draw, scope_col_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 24u64
+    assert read_box(probe_draws) == 1u64
+}
+
+test "unpruned retry rescues an un-invalidated scope-to-col transition" {
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = ScopeColApp { probe_draws }
+    let w = open_stepped(128u64, 300.0, 200.0, app, scope_col_draw)
+    let target = ui.key("shell").child("x").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    app.as_col = true
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, scope_col_draw, scope_col_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 23u64
+    assert read_box(probe_draws) == 2u64
+}
+
+priv fn count_gate_probe_draw(s: HitApp, mut v: ui.View<HitMsg>) {
+    if v.is_probe { bump_box(s.probe_draws) }
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        let before = v.node_count()
+        v.col("box", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, |mut v| {
+            v.text("t", "hi", ui.StyleId.none())
+        })
+        if v.node_count() > before + 1u64 {
+            on_wheel_hit(mut v)
+        }
+    })
+}
+
+test "unpruned retry rescues a node_count gated handler" {
+    let probe_draws = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(probe_draws)
+    let app = HitApp { probe_draws }
+    let w = open_stepped(128u64, 300.0, 200.0, app, count_gate_probe_draw)
+    let box_id = ui.key("shell").child("box")
+    let .Some(br) = w.rect_of(box_id) else { assert false; return }
+    w.input_with(mut app, ui.Input.Wheel { x: br.x + br.w * 0.5, y: br.y + br.h * 0.5, dy: 24.0 }, count_gate_probe_draw, hit_on)
+    assert app.hits == 1u64
+    assert w.last_probe_nodes == 3u64
+    assert read_box(probe_draws) == 2u64
+}
+
+@derive(Copy)
+priv struct AbsentProbeApp {
+    calls: u64 = 0u64
+}
+
+priv fn absent_probe_draw(s: AbsentProbeApp, mut v: ui.View<HitMsg>) {
+    bump_box(s.calls)
+    v.col("shell", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }, |mut v| {
+        text_col(mut v, "target", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }, 1u64)
+        if !v.is_probe {
+            on_wheel_hit(mut v)
+        }
+    })
+}
+
+priv fn absent_probe_on(mut _s: AbsentProbeApp, move _msg: HitMsg, move cmds: ui.Cmds<HitMsg>) -> ui.Cmds<HitMsg> {
+    cmds
+}
+
+test "unpruned retry runs at most once for a genuinely absent probe target" {
+    let calls = std.hot.box_new<u64>(0u64)
+    defer std.hot.box_drop<u64>(calls)
+    let app = AbsentProbeApp { calls }
+    let w = open_stepped(128u64, 300.0, 200.0, app, absent_probe_draw)
+    let target = ui.key("shell").child("target")
+    let .Some(tr) = w.rect_of(target) else { assert false; return }
+    let before = read_box(calls)
+    w.input_with(mut app, ui.Input.Wheel { x: tr.x + tr.w * 0.5, y: tr.y + tr.h * 0.5, dy: 24.0 }, absent_probe_draw, absent_probe_on)
+    let after = read_box(calls)
+    assert after - before == 2u64
+}

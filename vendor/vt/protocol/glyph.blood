@@ -1,0 +1,986 @@
+/// Ghostty / Rio Custom Glyph Protocol (`ESC _ 25a1 ; ... ST`).
+///
+/// Pure parser, TrueType simple-`glyf` outline decoder, 1,024-entry FIFO glossary,
+/// request executor, and APC wire-response formatter matching `libghostty-vt` 1.1.0.
+namespace vt
+
+/// APC identifier prefix (`U+25A1` WHITE SQUARE, lowercase hex).
+pub const GLYPH_APC_PREFIX: str = "25a1"
+
+/// Maximum retained glyph registrations per session glossary (oldest evicted first).
+pub const GLYPH_MAX_ENTRIES: u64 = 1024u64
+
+/// Maximum decoded glyph payload and per-allocation outline size (64 KiB).
+pub const GLYPH_MAX_PAYLOAD_BYTES: u64 = 64u64 * 1024u64
+
+priv const GP_APC_PREFIX_SEMI: str = "25a1;"
+priv const GP_MAX_CODEPOINT: u32 = 0x1F_FFFFu32
+priv const GP_DEFAULT_UPM: u32 = 1000u32
+priv const GP_SPEC_POINT_BYTES: u64 = 12u64
+
+priv const GP_FLAG_ON_CURVE: u8 = 0x01u8
+priv const GP_FLAG_X_SHORT: u8 = 0x02u8
+priv const GP_FLAG_Y_SHORT: u8 = 0x04u8
+priv const GP_FLAG_REPEAT: u8 = 0x08u8
+priv const GP_FLAG_X_SAME_OR_POS: u8 = 0x10u8
+priv const GP_FLAG_Y_SAME_OR_POS: u8 = 0x20u8
+
+/// Payload format declared by `fmt=` in a glyph protocol request.
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphFormat {
+    Glyf,
+    ColrV0,
+    ColrV1,
+}
+
+/// Scale policy declared by `size=`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphSizeMode {
+    Height,
+    Advance,
+    Contain,
+    Cover,
+    Stretch,
+}
+
+/// Horizontal placement within the render span declared by `align=<x>,<y>`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphAlignX {
+    Start,
+    Center,
+    End,
+}
+
+/// Vertical placement within the render span declared by `align=<x>,<y>`.
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphAlignY {
+    Start,
+    Center,
+    End,
+    Baseline,
+}
+
+/// Register reply verbosity declared by `reply=` (`0` = `None`, `1` = `All`, `2` = `ErrorsOnly`).
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphReplyMode {
+    None,
+    All,
+    ErrorsOnly,
+}
+
+/// One decoded point of a TrueType simple-glyph contour in `upm` coordinates (Y-up).
+@derive(Copy, Eq, Hash, Show)
+pub struct GlyphPoint {
+    pub x: i32,
+    pub y: i32,
+    pub on_curve: bool,
+}
+
+/// Decoded TrueType simple-glyph outline and header bounding box.
+@derive(Eq, Show)
+pub struct GlyphOutline {
+    pub x_min: i16,
+    pub y_min: i16,
+    pub x_max: i16,
+    pub y_max: i16,
+    pub contour_ends: Vec<u16>,
+    pub points: Vec<GlyphPoint>,
+}
+
+/// Fractional insets from the render span edges (`top,right,bottom,left`, each in `0.0..=1.0`).
+@derive(Copy, Eq, Hash, Show)
+pub struct GlyphPad {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// Parsed glyph registration request (`r;...;<base64-payload>`).
+///
+/// Any syntactically framed `r;...;<payload>` request parses so `glyph_execute` can
+/// reply `malformed_payload` while honoring `reply=`. When `cp` is `.None` or
+/// `invalid_options` is `true`, `glyph_execute` fails with `malformed_payload` and
+/// echoes `cp` or `0`.
+pub struct GlyphRegister {
+    pub cp: Option<u32>,
+    pub format: GlyphFormat,
+    pub reply: GlyphReplyMode,
+    pub upm: u32,
+    pub advance_width: u32,
+    pub line_height: u32,
+    pub cell_width: u8,
+    pub size: GlyphSizeMode,
+    pub align_x: GlyphAlignX,
+    pub align_y: GlyphAlignY,
+    pub pad: GlyphPad,
+    pub invalid_options: bool,
+    pub raw_payload: std.bytes.Bytes,
+}
+
+/// Target of a glyph clear request (`c` or `c;cp=<hex>`).
+@derive(Copy, Eq, Hash, Show)
+pub enum GlyphClear {
+    /// Clear all registered glyphs (`c` without a `cp=` option).
+    All,
+    /// Clear a single codepoint (`c;cp=<hex>`).
+    One { cp: u32 },
+    /// A `cp=` option was present but could not be parsed as a 21-bit hex codepoint.
+    Malformed,
+}
+
+/// Parsed glyph protocol APC request.
+pub enum GlyphRequest {
+    Support,
+    Query { cp: u32 },
+    Register(GlyphRegister),
+    Clear(GlyphClear),
+}
+
+/// Coverage sources reported in a `q` query response.
+@derive(Copy, Eq, Hash, Show)
+pub struct GlyphCoverage {
+    pub system: bool,
+    pub glossary: bool,
+}
+
+/// Glyph protocol response ready to serialize with `glyph_format_response`.
+@derive(Eq, Show)
+pub enum GlyphResponse {
+    Support { glyf: bool, colrv0: bool, colrv1: bool },
+    Query { cp: u32, coverage: GlyphCoverage },
+    RegisterOk { cp: u32 },
+    RegisterErr { cp: u32, status: u8, reason: str },
+    ClearOk,
+    ClearErr { status: u8, reason: str },
+}
+
+/// Stored glyph registration with authored metrics and validated outline.
+@derive(Eq, Show)
+pub struct GlyphEntry {
+    pub cp: u32,
+    pub format: GlyphFormat,
+    pub upm: u32,
+    pub advance_width: u32,
+    pub line_height: u32,
+    pub cell_width: u8,
+    pub size: GlyphSizeMode,
+    pub align_x: GlyphAlignX,
+    pub align_y: GlyphAlignY,
+    pub pad: GlyphPad,
+    pub outline: GlyphOutline,
+    pub gen: u64 = 0u64,
+}
+
+/// Per-terminal glyph glossary capped at `GLYPH_MAX_ENTRIES` with FIFO eviction.
+/// Allocates no heap memory when constructed empty. Overwriting an existing codepoint
+/// replaces its entry and moves it to the newest FIFO slot (matching Ghostty `Glossary`).
+pub struct GlyphGlossary {
+    pub entries: Vec<GlyphEntry>,
+    priv rev: u64 = 0u64,
+}
+
+@derive(Copy)
+priv struct GpSpan {
+    priv start: u64,
+    priv end: u64,
+}
+
+@derive(Copy)
+priv struct GpAlign {
+    priv x: GlyphAlignX,
+    priv y: GlyphAlignY,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum GpGlyfError {
+    CompositeUnsupported,
+    HintingUnsupported,
+    PayloadTooLarge,
+    Malformed,
+}
+
+@derive(Copy)
+priv enum GpRegReason {
+    OutOfNamespace,
+    CompositeUnsupported,
+    HintingUnsupported,
+    PayloadTooLarge,
+    MalformedPayload,
+}
+
+/// Creates an empty glossary with zero heap allocations.
+pub fn GlyphGlossary.new() -> GlyphGlossary {
+    GlyphGlossary { entries: Vec.new<GlyphEntry>(), rev: 0u64 }
+}
+
+/// Monotonic revision incremented on any glyph registration or removal.
+@inline(always)
+pub fn GlyphGlossary.revision(g: GlyphGlossary) -> u64 {
+    g.rev
+}
+
+/// Returns the number of registered glyphs currently stored.
+@inline(always)
+pub fn GlyphGlossary.len(g: GlyphGlossary) -> u64 {
+    g.entries.len()
+}
+
+/// Returns `true` when `cp` has a registered glyph in `g`.
+pub fn GlyphGlossary.contains(g: GlyphGlossary, cp: u32) -> bool {
+    gp_find_index(g, cp) is .Some(_)
+}
+
+/// Returns the registered cell width (`1` or `2`) for `cp`, or `.None` if absent.
+pub fn GlyphGlossary.width_override(g: GlyphGlossary, cp: u32) -> Option<u8> {
+    if gp_find_index(g, cp) is .Some(idx) {
+        .Some(g.entries[idx].cell_width)
+    } else {
+        .None
+    }
+}
+
+/// Removes the registration for `cp` if present, returning `true` when an entry was removed.
+pub fn GlyphGlossary.clear_one(mut g: GlyphGlossary, cp: u32) -> bool {
+    if gp_find_index(g, cp) is .Some(idx) {
+        let _ = g.entries.try_remove(idx)
+        g.rev += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes all registrations and releases backing storage.
+pub fn GlyphGlossary.clear_all(mut g: GlyphGlossary) {
+    if g.entries.len() > 0u64 {
+        g.rev += 1u64
+    }
+    g.entries = Vec.new<GlyphEntry>()
+}
+
+/// Returns `true` if `cp` lies in one of the three Unicode Private Use Areas
+/// (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, `U+100000..=U+10FFFD`), excluding noncharacters.
+@inline(always)
+pub fn glyph_is_pua(cp: u32) -> bool {
+    (cp >= 0xE000u32 && cp <= 0xF8FFu32)
+        || (cp >= 0xF_0000u32 && cp <= 0xF_FFFDu32)
+        || (cp >= 0x10_0000u32 && cp <= 0x10_FFFDu32)
+}
+
+/// Decodes a TrueType simple-glyph `glyf` record into a `GlyphOutline`.
+/// Rejects composite glyphs (`numberOfContours < 0`), non-zero `instructionLength`,
+/// non-monotonic `endPtsOfContours`, out-of-range flag repeats, truncated payloads,
+/// `i32` coordinate overflow, and outlines whose per-allocation size (using the
+/// spec's 12-byte point) exceeds `GLYPH_MAX_PAYLOAD_BYTES`.
+pub fn glyph_decode_glyf(bytes: [u8]) -> Option<GlyphOutline> {
+    let outline: GlyphOutline = try {
+        gp_decode_glyf_inner(bytes)?
+    } catch {
+        GpGlyfError.CompositeUnsupported => return .None,
+        GpGlyfError.HintingUnsupported => return .None,
+        GpGlyfError.PayloadTooLarge => return .None,
+        GpGlyfError.Malformed => return .None,
+    }
+    .Some(move outline)
+}
+
+/// Parses a glyph protocol APC payload after stripping the leading `25a1;` prefix.
+pub fn glyph_parse_request(after_prefix: [u8]) -> Option<GlyphRequest> {
+    let n: u64 = after_prefix.len()
+    if n == 0u64 { return .None }
+    if n > 1u64 && after_prefix[1u64] != ';' { return .None }
+    let verb: u8 = after_prefix[0u64]
+    if verb == 's' {
+        .Some(GlyphRequest.Support)
+    } else if verb == 'q' {
+        if n < 2u64 { return .None }
+        let opts: [u8] = after_prefix[2u64..n]
+        let .Some(sp) = gp_option_span(opts, "cp") else { return .None }
+        let .Some(cp) = gp_parse_hex_u21(opts[sp.start..sp.end]) else { return .None }
+        .Some(GlyphRequest.Query { cp })
+    } else if verb == 'r' {
+        gp_parse_register(after_prefix)
+    } else if verb == 'c' {
+        if n < 2u64 {
+            return .Some(GlyphRequest.Clear(GlyphClear.All))
+        }
+        let opts: [u8] = after_prefix[2u64..n]
+        let bad_cp: bool = false
+        match gp_opt_parse<u32>(opts, "cp", gp_parse_hex_u21, mut bad_cp) {
+            .Some(cp) => .Some(GlyphRequest.Clear(GlyphClear.One { cp })),
+            .None => .Some(GlyphRequest.Clear(if bad_cp { GlyphClear.Malformed } else { GlyphClear.All })),
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parses a full APC body beginning with `25a1;` (without the enclosing `ESC _` / `ESC \`).
+pub fn glyph_parse_apc(apc_body: [u8]) -> Option<GlyphRequest> {
+    let n: u64 = apc_body.len()
+    if n < 5u64 || !gp_eq_str(apc_body[0u64..5u64], GP_APC_PREFIX_SEMI) {
+        return .None
+    }
+    glyph_parse_request(apc_body[5u64..n])
+}
+
+/// Executes a parsed glyph protocol request against `g`.
+/// Returns `.None` when a `Register` request's `reply` mode suppresses the response.
+pub fn glyph_execute(mut g: GlyphGlossary, req: GlyphRequest, system_covered: bool) -> Option<GlyphResponse> {
+    match req {
+        GlyphRequest.Support => .Some(GlyphResponse.Support {
+            glyf: true,
+            colrv0: false,
+            colrv1: false,
+        }),
+        GlyphRequest.Query { cp } => {
+            let in_glossary: bool = if glyph_is_pua(cp) { g.contains(cp) } else { false }
+            .Some(GlyphResponse.Query {
+                cp,
+                coverage: GlyphCoverage {
+                    system: system_covered,
+                    glossary: in_glossary,
+                },
+            })
+        },
+        GlyphRequest.Register(reg) => gp_execute_register(mut g, reg),
+        GlyphRequest.Clear(target) => gp_execute_clear(mut g, target),
+    }
+}
+
+/// Formats `resp` in the wire APC framing `ESC _ 25a1 ; ... ESC \`.
+pub fn glyph_format_response(resp: GlyphResponse) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("\x1b_25a1;")
+    match resp {
+        GlyphResponse.Support { glyf, colrv0, colrv1 } => {
+            out.push_str("s;fmt=")
+            let first: bool = true
+            if glyf {
+                first = false
+                out.push_str("glyf")
+            }
+            if colrv0 {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("colrv0")
+            }
+            if colrv1 {
+                if !first { out.push_byte(',') }
+                out.push_str("colrv1")
+            }
+        },
+        GlyphResponse.Query { cp, coverage } => {
+            out.push_str("q;cp=")
+            out.push_hex(cp.to_u64(), 0u64, std.enc.Case.Lower)
+            out.push_str(";status=")
+            let first: bool = true
+            if coverage.system {
+                first = false
+                out.push_str("system")
+            }
+            if coverage.glossary {
+                if !first { out.push_byte(',') }
+                out.push_str("glossary")
+            }
+        },
+        GlyphResponse.RegisterOk { cp } => {
+            out.push_str("r;cp=")
+            out.push_hex(cp.to_u64(), 0u64, std.enc.Case.Lower)
+            out.push_str(";status=0")
+        },
+        GlyphResponse.RegisterErr { cp, status, reason } => {
+            out.push_str("r;cp=")
+            out.push_hex(cp.to_u64(), 0u64, std.enc.Case.Lower)
+            out.push_str(";status=")
+            out.push_u64(status.to_u64())
+            if reason.len() > 0u64 {
+                out.push_str(";reason=")
+                out.push_str(reason)
+            }
+        },
+        GlyphResponse.ClearOk => {
+            out.push_str("c;status=0")
+        },
+        GlyphResponse.ClearErr { status, reason } => {
+            out.push_str("c;status=")
+            out.push_u64(status.to_u64())
+            if reason.len() > 0u64 {
+                out.push_str(";reason=")
+                out.push_str(reason)
+            }
+        },
+    }
+    out.push_str("\x1b\\")
+    out
+}
+
+@inline(always)
+priv fn gp_eq_str(bs: [u8], s: str) -> bool {
+    std.bytes.eq(bs, s[0u64..s.len()])
+}
+
+@inline(always)
+priv fn gp_zero_pad() -> GlyphPad {
+    GlyphPad { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+}
+
+priv fn gp_find_index(g: GlyphGlossary, cp: u32) -> Option<u64> {
+    let n: u64 = g.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if g.entries[i].cp == cp { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn gp_glossary_insert(mut g: GlyphGlossary, move entry: GlyphEntry) {
+    let cp: u32 = entry.cp
+    g.rev += 1u64
+    entry.gen = g.rev
+    if gp_find_index(g, cp) is .Some(idx) {
+        let _ = g.entries.try_remove(idx)
+        g.entries.push(move entry)
+        return
+    }
+    if g.entries.len() >= GLYPH_MAX_ENTRIES {
+        let drop_count: u64 = g.entries.len() - GLYPH_MAX_ENTRIES + 1u64
+        g.entries.drop_front(drop_count)
+    }
+    g.entries.push(move entry)
+}
+
+/// Returns the byte range of the value for the last `key=value` segment in `;`-separated `opts`.
+priv fn gp_option_span(opts: [u8], key: str) -> Option<GpSpan> {
+    let n: u64 = opts.len()
+    let pos: u64 = 0u64
+    let found: bool = false
+    let best_start: u64 = 0u64
+    let best_end: u64 = 0u64
+    while pos < n {
+        let seg_end: u64 = std.bytes.find_byte(opts, pos, n, ';')
+        let eq_pos: u64 = std.bytes.find_byte(opts, pos, seg_end, '=')
+        if eq_pos < seg_end && gp_eq_str(opts[pos..eq_pos], key) {
+            found = true
+            best_start = eq_pos + 1u64
+            best_end = seg_end
+        }
+        if seg_end == n { break }
+        pos = seg_end + 1u64
+    }
+    if found {
+        .Some(GpSpan { start: best_start, end: best_end })
+    } else {
+        .None
+    }
+}
+
+priv fn gp_parse_hex_u21(bs: [u8]) -> Option<u32> {
+    let n: u64 = bs.len()
+    if n == 0u64 { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let d: u8 = std.enc.HEX_VALUES[bs[i].to_u64()]
+        if d >= 16u8 { return .None }
+        if acc > (GP_MAX_CODEPOINT >> 4u32) { return .None }
+        let next: u32 = (acc << 4u32) | d.to_u32()
+        if next > GP_MAX_CODEPOINT { return .None }
+        acc = next
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn gp_parse_fraction(bs: [u8]) -> Option<f64> {
+    let n: u64 = bs.len()
+    if n == 0u64 { return .None }
+    let seen_dot: bool = false
+    let digits_before: bool = false
+    let digits_after: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b >= 48u8 && b <= 57u8 {
+            if seen_dot {
+                digits_after = true
+            } else {
+                digits_before = true
+            }
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !digits_before || (seen_dot && !digits_after) { return .None }
+    let v: f64 = std.num.parse_f64_bytes(bs) ?? -1.0f64
+    if !std.f64.is_finite(v) || v < 0.0f64 || v > 1.0f64 { return .None }
+    .Some(v)
+}
+
+priv fn gp_parse_format(bs: [u8]) -> Option<GlyphFormat> {
+    if gp_eq_str(bs, "glyf") {
+        .Some(GlyphFormat.Glyf)
+    } else if gp_eq_str(bs, "colrv0") {
+        .Some(GlyphFormat.ColrV0)
+    } else if gp_eq_str(bs, "colrv1") {
+        .Some(GlyphFormat.ColrV1)
+    } else {
+        .None
+    }
+}
+
+/// Invalid `reply=` values fall back to `GlyphReplyMode.All` (`reply=1`), matching Ghostty.
+priv fn gp_parse_reply(bs: [u8]) -> GlyphReplyMode {
+    if bs.len() != 1u64 { return GlyphReplyMode.All }
+    let b: u8 = bs[0u64]
+    if b == '0' {
+        GlyphReplyMode.None
+    } else if b == '1' {
+        GlyphReplyMode.All
+    } else if b == '2' {
+        GlyphReplyMode.ErrorsOnly
+    } else {
+        GlyphReplyMode.All
+    }
+}
+
+priv fn gp_parse_width(bs: [u8]) -> Option<u8> {
+    if bs.len() != 1u64 { return .None }
+    let b: u8 = bs[0u64]
+    if b == '1' {
+        .Some(1u8)
+    } else if b == '2' {
+        .Some(2u8)
+    } else {
+        .None
+    }
+}
+
+priv fn gp_parse_size(bs: [u8]) -> Option<GlyphSizeMode> {
+    if gp_eq_str(bs, "height") {
+        .Some(GlyphSizeMode.Height)
+    } else if gp_eq_str(bs, "advance") {
+        .Some(GlyphSizeMode.Advance)
+    } else if gp_eq_str(bs, "contain") {
+        .Some(GlyphSizeMode.Contain)
+    } else if gp_eq_str(bs, "cover") {
+        .Some(GlyphSizeMode.Cover)
+    } else if gp_eq_str(bs, "stretch") {
+        .Some(GlyphSizeMode.Stretch)
+    } else {
+        .None
+    }
+}
+
+priv fn gp_parse_align_x(bs: [u8]) -> Option<GlyphAlignX> {
+    if gp_eq_str(bs, "start") {
+        .Some(GlyphAlignX.Start)
+    } else if gp_eq_str(bs, "center") {
+        .Some(GlyphAlignX.Center)
+    } else if gp_eq_str(bs, "end") {
+        .Some(GlyphAlignX.End)
+    } else {
+        .None
+    }
+}
+
+priv fn gp_parse_align_y(bs: [u8]) -> Option<GlyphAlignY> {
+    if gp_eq_str(bs, "start") {
+        .Some(GlyphAlignY.Start)
+    } else if gp_eq_str(bs, "center") {
+        .Some(GlyphAlignY.Center)
+    } else if gp_eq_str(bs, "end") {
+        .Some(GlyphAlignY.End)
+    } else if gp_eq_str(bs, "baseline") {
+        .Some(GlyphAlignY.Baseline)
+    } else {
+        .None
+    }
+}
+
+priv fn gp_parse_align(bs: [u8]) -> Option<GpAlign> {
+    let n: u64 = bs.len()
+    let c: u64 = std.bytes.find_byte(bs, 0u64, n, ',')
+    if c >= n { return .None }
+    if std.bytes.find_byte(bs, c + 1u64, n, ',') < n { return .None }
+    let .Some(x) = gp_parse_align_x(bs[0u64..c]) else { return .None }
+    let .Some(y) = gp_parse_align_y(bs[c + 1u64..n]) else { return .None }
+    .Some(GpAlign { x, y })
+}
+
+priv fn gp_parse_pad(bs: [u8]) -> Option<GlyphPad> {
+    let n: u64 = bs.len()
+    let c1: u64 = std.bytes.find_byte(bs, 0u64, n, ',')
+    if c1 >= n { return .None }
+    let c2: u64 = std.bytes.find_byte(bs, c1 + 1u64, n, ',')
+    if c2 >= n { return .None }
+    let c3: u64 = std.bytes.find_byte(bs, c2 + 1u64, n, ',')
+    if c3 >= n { return .None }
+    if std.bytes.find_byte(bs, c3 + 1u64, n, ',') < n { return .None }
+    let .Some(top) = gp_parse_fraction(bs[0u64..c1]) else { return .None }
+    let .Some(right) = gp_parse_fraction(bs[c1 + 1u64..c2]) else { return .None }
+    let .Some(bottom) = gp_parse_fraction(bs[c2 + 1u64..c3]) else { return .None }
+    let .Some(left) = gp_parse_fraction(bs[c3 + 1u64..n]) else { return .None }
+    if left + right >= 1.0f64 || top + bottom >= 1.0f64 {
+        return .Some(gp_zero_pad())
+    }
+    .Some(GlyphPad {
+        top: top.to_f32(),
+        right: right.to_f32(),
+        bottom: bottom.to_f32(),
+        left: left.to_f32(),
+    })
+}
+
+priv fn gp_normalize_pad(pad: GlyphPad) -> Option<GlyphPad> {
+    if !std.f32.is_finite(pad.top) || pad.top < 0.0f32 || pad.top > 1.0f32 { return .None }
+    if !std.f32.is_finite(pad.right) || pad.right < 0.0f32 || pad.right > 1.0f32 { return .None }
+    if !std.f32.is_finite(pad.bottom) || pad.bottom < 0.0f32 || pad.bottom > 1.0f32 { return .None }
+    if !std.f32.is_finite(pad.left) || pad.left < 0.0f32 || pad.left > 1.0f32 { return .None }
+    if pad.left.to_f64() + pad.right.to_f64() >= 1.0f64 || pad.top.to_f64() + pad.bottom.to_f64() >= 1.0f64 {
+        return .Some(gp_zero_pad())
+    }
+    .Some(pad)
+}
+
+priv fn gp_opt_parse<T>(opts: [u8], key: str, parse: [u8] -> Option<T>, mut invalid: bool) -> Option<T> {
+    let .Some(sp) = gp_option_span(opts, key) else { return .None }
+    let res: Option<T> = parse(opts[sp.start..sp.end])
+    if res is .None { invalid = true }
+    res
+}
+priv fn gp_parse_register(after_prefix: [u8]) -> Option<GlyphRequest> {
+    let n: u64 = after_prefix.len()
+    if n < 2u64 || after_prefix[0u64] != 'r' || after_prefix[1u64] != ';' { return .None }
+    let .Some(payload_idx) = std.bytes.rfind_byte(after_prefix, ';') else { return .None }
+    if payload_idx <= 1u64 { return .None }
+    let opts: [u8] = after_prefix[2u64..payload_idx]
+    let payload_slice: [u8] = after_prefix[payload_idx + 1u64..n]
+
+    let invalid_options: bool = false
+    let cp: Option<u32> = gp_opt_parse<u32>(opts, "cp", gp_parse_hex_u21, mut invalid_options)
+    if cp is .None { invalid_options = true }
+    let format: GlyphFormat = gp_opt_parse<GlyphFormat>(opts, "fmt", gp_parse_format, mut invalid_options) ?? GlyphFormat.Glyf
+    let reply: GlyphReplyMode = if gp_option_span(opts, "reply") is .Some(sp) {
+        gp_parse_reply(opts[sp.start..sp.end])
+    } else {
+        GlyphReplyMode.All
+    }
+    let upm = gp_opt_parse(opts, "upm", parse_ascii_u32, mut invalid_options) ?? GP_DEFAULT_UPM
+    let advance_width = gp_opt_parse(opts, "aw", parse_ascii_u32, mut invalid_options) ?? upm
+    let line_height = gp_opt_parse(opts, "lh", parse_ascii_u32, mut invalid_options) ?? upm
+    let cell_width: u8 = gp_opt_parse<u8>(opts, "width", gp_parse_width, mut invalid_options) ?? 1u8
+    let size: GlyphSizeMode = gp_opt_parse<GlyphSizeMode>(opts, "size", gp_parse_size, mut invalid_options) ?? GlyphSizeMode.Height
+    let align: GpAlign = gp_opt_parse<GpAlign>(opts, "align", gp_parse_align, mut invalid_options) ?? GpAlign { x: GlyphAlignX.Center, y: GlyphAlignY.Center }
+    let pad: GlyphPad = gp_opt_parse<GlyphPad>(opts, "pad", gp_parse_pad, mut invalid_options) ?? gp_zero_pad()
+
+    let plen: u64 = payload_slice.len()
+    let raw_payload: std.bytes.Bytes = if plen == 0u64 {
+        std.bytes.Bytes.new()
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen)
+        b.push_bytes(payload_slice)
+        b
+    }
+
+    let reg: GlyphRegister = GlyphRegister {
+        cp,
+        format,
+        reply,
+        upm,
+        advance_width,
+        line_height,
+        cell_width,
+        size,
+        align_x: align.x,
+        align_y: align.y,
+        pad,
+        invalid_options,
+        raw_payload: move raw_payload,
+    }
+    .Some(GlyphRequest.Register(move reg))
+}
+
+priv fn gp_base64_decoded_len(payload: [u8]) -> Option<u64> {
+    let n: u64 = payload.len()
+    if n == 0u64 { return .Some(0u64) }
+    if (n & 3u64) != 0u64 { return .None }
+    let eq: u64 = if payload[n - 1u64] == '=' {
+        if payload[n - 2u64] == '=' { 2u64 } else { 1u64 }
+    } else {
+        0u64
+    }
+    .Some((n >> 2u64) * 3u64 - eq)
+}
+
+priv fn gp_read_coord_delta(bytes: [u8], mut cursor: u64, is_short: bool, same_or_pos: bool) -> Option<i32> {
+    let n: u64 = bytes.len()
+    if is_short {
+        if cursor >= n { return .None }
+        let mag: i32 = bytes[cursor].to_i32()
+        cursor += 1u64
+        .Some(if same_or_pos { mag } else { 0i32 - mag })
+    } else if !same_or_pos {
+        if cursor > n || n - cursor < 2u64 { return .None }
+        let delta: i32 = std.bytes.load_i16_be(bytes, cursor).to_i32()
+        cursor += 2u64
+        .Some(delta)
+    } else {
+        .Some(0i32)
+    }
+}
+
+@inline(always)
+priv fn gp_checked_add_i32(a: i32, b: i32) -> i32 fails { GpGlyfError } {
+    try {
+        std.i32.checked_add(a, b)?
+    } catch {
+        std.Overflow {} => fail GpGlyfError.Malformed,
+    }
+}
+
+priv fn gp_decode_glyf_inner(bytes: [u8]) -> GlyphOutline fails { GpGlyfError } {
+    let n: u64 = bytes.len()
+    if n < 10u64 { fail GpGlyfError.Malformed }
+    let num_contours_i16: i16 = std.bytes.load_i16_be(bytes, 0u64)
+    let x_min: i16 = std.bytes.load_i16_be(bytes, 2u64)
+    let y_min: i16 = std.bytes.load_i16_be(bytes, 4u64)
+    let x_max: i16 = std.bytes.load_i16_be(bytes, 6u64)
+    let y_max: i16 = std.bytes.load_i16_be(bytes, 8u64)
+    if num_contours_i16 < 0i16 { fail GpGlyfError.CompositeUnsupported }
+
+    let num_contours: u64 = num_contours_i16.to_u64()
+    if num_contours == 0u64 {
+        if n - 10u64 >= 2u64 && std.bytes.load_u16_be(bytes, 10u64) > 0u16 {
+            fail GpGlyfError.HintingUnsupported
+        }
+        return GlyphOutline {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+            contour_ends: Vec.new<u16>(),
+            points: Vec.new<GlyphPoint>(),
+        }
+    }
+
+    let contour_bytes: u64 = num_contours * 2u64
+    if n < 12u64 || contour_bytes > n - 12u64 { fail GpGlyfError.Malformed }
+
+    let prev_end: i64 = -1i64
+    let ci: u64 = 0u64
+    while ci < num_contours {
+        let idx: u16 = std.bytes.load_u16_be(bytes, 10u64 + ci * 2u64)
+        let idx_i64: i64 = idx.to_i64()
+        if idx_i64 <= prev_end { fail GpGlyfError.Malformed }
+        prev_end = idx_i64
+        ci += 1u64
+    }
+    let point_count: u64 = (prev_end + 1i64).to_u64()
+
+    let instr_off: u64 = 10u64 + contour_bytes
+    if std.bytes.load_u16_be(bytes, instr_off) > 0u16 {
+        fail GpGlyfError.HintingUnsupported
+    }
+
+    // Ghostty's LimitedAllocator caps each individual allocation (not cumulative usage) at 64 KiB,
+    // and its Glyf.Outline.Point ({ x: i32, y: i32, on_curve: bool }) is 12 bytes.
+    let point_bytes: u64 = point_count * GP_SPEC_POINT_BYTES
+    if contour_bytes > GLYPH_MAX_PAYLOAD_BYTES || point_bytes > GLYPH_MAX_PAYLOAD_BYTES {
+        fail GpGlyfError.PayloadTooLarge
+    }
+
+    let cursor: u64 = instr_off + 2u64
+    let flags: Vec<u8> = Vec.with_capacity<u8>(point_count)
+    while flags.len() < point_count {
+        if cursor >= n { fail GpGlyfError.Malformed }
+        let flag: u8 = bytes[cursor]
+        cursor += 1u64
+        flags.push(flag)
+        if (flag & GP_FLAG_REPEAT) != 0u8 {
+            if cursor >= n { fail GpGlyfError.Malformed }
+            let rep: u64 = bytes[cursor].to_u64()
+            cursor += 1u64
+            if rep > point_count - flags.len() { fail GpGlyfError.Malformed }
+            let ri: u64 = 0u64
+            while ri < rep {
+                flags.push(flag)
+                ri += 1u64
+            }
+        }
+    }
+
+    let xs: Vec<i32> = Vec.with_capacity<i32>(point_count)
+    let cur_x: i32 = 0i32
+    let xi: u64 = 0u64
+    while xi < point_count {
+        let flag: u8 = flags[xi]
+        let .Some(dx) = gp_read_coord_delta(
+            bytes,
+            mut cursor,
+            (flag & GP_FLAG_X_SHORT) != 0u8,
+            (flag & GP_FLAG_X_SAME_OR_POS) != 0u8,
+        ) else {
+            fail GpGlyfError.Malformed
+        }
+        cur_x = gp_checked_add_i32(cur_x, dx)?
+        xs.push(cur_x)
+        xi += 1u64
+    }
+
+    let points: Vec<GlyphPoint> = Vec.with_capacity<GlyphPoint>(point_count)
+    let cur_y: i32 = 0i32
+    let yi: u64 = 0u64
+    while yi < point_count {
+        let flag: u8 = flags[yi]
+        let .Some(dy) = gp_read_coord_delta(
+            bytes,
+            mut cursor,
+            (flag & GP_FLAG_Y_SHORT) != 0u8,
+            (flag & GP_FLAG_Y_SAME_OR_POS) != 0u8,
+        ) else {
+            fail GpGlyfError.Malformed
+        }
+        cur_y = gp_checked_add_i32(cur_y, dy)?
+        points.push(GlyphPoint {
+            x: xs[yi],
+            y: cur_y,
+            on_curve: (flag & GP_FLAG_ON_CURVE) != 0u8,
+        })
+        yi += 1u64
+    }
+
+    let contour_ends: Vec<u16> = Vec.with_capacity<u16>(num_contours)
+    let ei: u64 = 0u64
+    while ei < num_contours {
+        contour_ends.push(std.bytes.load_u16_be(bytes, 10u64 + ei * 2u64))
+        ei += 1u64
+    }
+
+    GlyphOutline {
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+        contour_ends: move contour_ends,
+        points: move points,
+    }
+}
+
+priv fn gp_reason_str(r: GpRegReason) -> str {
+    match r {
+        GpRegReason.OutOfNamespace => "out_of_namespace",
+        GpRegReason.CompositeUnsupported => "composite_unsupported",
+        GpRegReason.HintingUnsupported => "hinting_unsupported",
+        GpRegReason.PayloadTooLarge => "payload_too_large",
+        GpRegReason.MalformedPayload => "malformed_payload",
+    }
+}
+
+priv fn gp_register_err(reply: GlyphReplyMode, cp: u32, reason: GpRegReason) -> Option<GlyphResponse> {
+    match reply {
+        GlyphReplyMode.None => .None,
+        GlyphReplyMode.All => .Some(GlyphResponse.RegisterErr { cp, status: 1u8, reason: gp_reason_str(reason) }),
+        GlyphReplyMode.ErrorsOnly => .Some(GlyphResponse.RegisterErr { cp, status: 1u8, reason: gp_reason_str(reason) }),
+    }
+}
+
+priv fn gp_execute_clear(mut g: GlyphGlossary, target: GlyphClear) -> Option<GlyphResponse> {
+    match target {
+        GlyphClear.All => {
+            g.clear_all()
+            .Some(GlyphResponse.ClearOk)
+        },
+        GlyphClear.One { cp } => {
+            if !glyph_is_pua(cp) {
+                return .Some(GlyphResponse.ClearErr {
+                    status: 1u8,
+                    reason: "out_of_namespace",
+                })
+            }
+            let _ = g.clear_one(cp)
+            .Some(GlyphResponse.ClearOk)
+        },
+        GlyphClear.Malformed => .Some(GlyphResponse.ClearErr {
+            status: 1u8,
+            reason: "malformed_payload",
+        }),
+    }
+}
+
+priv fn gp_execute_register(mut g: GlyphGlossary, reg: GlyphRegister) -> Option<GlyphResponse> {
+    let reply: GlyphReplyMode = reg.reply
+    let .Some(cp) = reg.cp else {
+        return gp_register_err(reply, 0u32, GpRegReason.MalformedPayload)
+    }
+    if reg.invalid_options {
+        return gp_register_err(reply, cp, GpRegReason.MalformedPayload)
+    }
+    if reg.upm == 0u32 || reg.advance_width == 0u32 || reg.line_height == 0u32 {
+        return gp_register_err(reply, cp, GpRegReason.MalformedPayload)
+    }
+    if reg.cell_width != 1u8 && reg.cell_width != 2u8 {
+        return gp_register_err(reply, cp, GpRegReason.MalformedPayload)
+    }
+    let .Some(pad) = gp_normalize_pad(reg.pad) else {
+        return gp_register_err(reply, cp, GpRegReason.MalformedPayload)
+    }
+    match reg.format {
+        GlyphFormat.Glyf => {},
+        GlyphFormat.ColrV0 => return gp_register_err(reply, cp, GpRegReason.MalformedPayload),
+        GlyphFormat.ColrV1 => return gp_register_err(reply, cp, GpRegReason.MalformedPayload),
+    }
+
+    let payload: [u8] = reg.raw_payload.view_of()
+    let .Some(decoded_len) = gp_base64_decoded_len(payload) else {
+        return gp_register_err(reply, cp, GpRegReason.MalformedPayload)
+    }
+    if decoded_len > GLYPH_MAX_PAYLOAD_BYTES {
+        return gp_register_err(reply, cp, GpRegReason.PayloadTooLarge)
+    }
+
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(payload, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return gp_register_err(reply, cp, GpRegReason.MalformedPayload),
+    }
+
+    let outline: GlyphOutline = try {
+        gp_decode_glyf_inner(decoded.view_of())?
+    } catch {
+        GpGlyfError.CompositeUnsupported => return gp_register_err(reply, cp, GpRegReason.CompositeUnsupported),
+        GpGlyfError.HintingUnsupported => return gp_register_err(reply, cp, GpRegReason.HintingUnsupported),
+        GpGlyfError.PayloadTooLarge => return gp_register_err(reply, cp, GpRegReason.PayloadTooLarge),
+        GpGlyfError.Malformed => return gp_register_err(reply, cp, GpRegReason.MalformedPayload),
+    }
+
+    if !glyph_is_pua(cp) {
+        return gp_register_err(reply, cp, GpRegReason.OutOfNamespace)
+    }
+
+    let entry: GlyphEntry = GlyphEntry {
+        cp,
+        format: reg.format,
+        upm: reg.upm,
+        advance_width: reg.advance_width,
+        line_height: reg.line_height,
+        cell_width: reg.cell_width,
+        size: reg.size,
+        align_x: reg.align_x,
+        align_y: reg.align_y,
+        pad,
+        outline: move outline,
+    }
+    gp_glossary_insert(mut g, move entry)
+
+    match reply {
+        GlyphReplyMode.None => .None,
+        GlyphReplyMode.ErrorsOnly => .None,
+        GlyphReplyMode.All => .Some(GlyphResponse.RegisterOk { cp }),
+    }
+}

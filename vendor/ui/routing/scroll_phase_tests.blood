@@ -1,0 +1,1087 @@
+/// Tests for `ui.ScrollPhase` and `EV_SCROLL` high-bit packing inside `HostEvent.mods`
+/// (`WHEEL_PHASE_*`, `WHEEL_PHASE_SHIFT`, `WHEEL_MOMENTUM_SHIFT`, `WHEEL_PRECISE`).
+namespace ui.scroll_phase_tests
+
+@derive(Eq, Show, Copy)
+pub enum ScrollMsg { Noop }
+
+@derive(Copy)
+pub struct ScrollApp {}
+
+priv fn scroll_app_draw(_s: ScrollApp, mut v: ui.View<ScrollMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.scroll("list", ui.Box { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            v.spacer("tall", ui.Sizing.Fixed { pt: 10.0 }, ui.Sizing.Fixed { pt: 400.0 })
+        })
+    })
+}
+
+priv fn scroll_app_on(mut _s: ScrollApp, move _msg: ScrollMsg, move cmds: ui.Cmds<ScrollMsg>) -> ui.Cmds<ScrollMsg> {
+    cmds
+}
+
+priv fn all_phases() -> [ui.ScrollPhase; 7] {
+    [
+        ui.ScrollPhase.None,
+        ui.ScrollPhase.MayBegin,
+        ui.ScrollPhase.Began,
+        ui.ScrollPhase.Changed,
+        ui.ScrollPhase.Stationary,
+        ui.ScrollPhase.Ended,
+        ui.ScrollPhase.Cancelled,
+    ]
+}
+
+priv fn expect_wheel(
+    ev: ui.engine.HostEvent,
+    px: f32,
+    py: f32,
+    want_dx: f32,
+    want_dy: f32,
+    want_phase: ui.ScrollPhase,
+    want_momentum: ui.ScrollPhase,
+    want_precise: bool,
+) -> bool {
+    let .Some(input) = ev.input(px, py) else { return false }
+    match input {
+        ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => {
+            x == px && y == py && dx == want_dx && dy == want_dy
+                && phase == want_phase && momentum_phase == want_momentum && precise == want_precise
+        }
+        _ => false
+    }
+}
+
+test "EV_SCROLL zero bits and legacy Wheel literals default phase, momentum_phase, and precise" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: -16, b: 48, t_ns: 7u64 }
+    assert expect_wheel(ev, 12.0, 24.0, 1.0, -3.0, .None, .None, false)
+    let zero_ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0, b: 0, t_ns: 8u64 }
+    assert match zero_ev.input(0.0, 0.0) {
+        .Some(ui.Input.Wheel { dx, dy, .. }) => dx.to_bits() == 0u32 && dy.to_bits() == 0u32
+        _ => false
+    }
+    let min_ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: -2147483648, b: -2147483648, t_ns: 9u64 }
+    assert expect_wheel(min_ev, 0.0, 0.0, 134217728.0, 134217728.0, .None, .None, false)
+    assert ui.engine.mac_mods(ev.mods) == ui.Mods {}
+    assert ui.engine.wheel_phase(0u32) == ui.ScrollPhase.None
+    assert ui.engine.wheel_momentum_phase(0u32) == ui.ScrollPhase.None
+    assert !ui.engine.wheel_precise(0u32)
+    assert !ui.engine.wheel_notch(0u32)
+    assert !ui.engine.wheel_page(0u32)
+    let np_mods = ui.engine.WHEEL_NOTCH | ui.engine.WHEEL_PAGE
+    assert (np_mods & (ui.engine.WHEEL_PHASE_MASK | ui.engine.WHEEL_MOMENTUM_MASK | ui.engine.WHEEL_PRECISE | 15u32)) == 0u32
+    assert ui.engine.wheel_notch(np_mods) && ui.engine.wheel_page(np_mods) && !ui.engine.wheel_precise(np_mods)
+    let np_ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: np_mods, a: 0, b: -1600, t_ns: 10u64 }
+    assert match np_ev.input(1.0, 2.0) {
+        .Some(ui.Input.Wheel { dy, precise, notch, page, .. }) => dy == 100.0 && !precise && notch && page
+        _ => false
+    }
+
+    let legacy = ui.Input.Wheel { x: 5.0, y: 6.0, dy: 9.0 }
+    let ok = match legacy {
+        ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => {
+            x == 5.0 && y == 6.0 && dy == 9.0 && dx == 0.0
+                && phase == ui.ScrollPhase.None
+                && momentum_phase == ui.ScrollPhase.None
+                && !precise
+        }
+        _ => false
+    }
+    assert ok
+}
+
+test "pack_wheel_mods and HostEvent.input round-trip every phase, momentum_phase, precise flag, and Mods combination without cross-pollution" {
+    let mod_mask = 15u32
+    let wheel_mask = ui.engine.WHEEL_PHASE_MASK | ui.engine.WHEEL_MOMENTUM_MASK | ui.engine.WHEEL_PRECISE
+    assert (ui.engine.WHEEL_PHASE_MASK & ui.engine.WHEEL_MOMENTUM_MASK) == 0u32
+    assert (ui.engine.WHEEL_PHASE_MASK & ui.engine.WHEEL_PRECISE) == 0u32
+    assert (ui.engine.WHEEL_MOMENTUM_MASK & ui.engine.WHEEL_PRECISE) == 0u32
+    assert (wheel_mask & mod_mask) == 0u32
+
+    let phases = all_phases()
+    for pi in 0..7u64 {
+        let p = phases[pi]
+        assert ui.engine.wheel_phase_raw(p) == pi.to_u32()
+        for mi in 0..7u64 {
+            let m = phases[mi]
+            for prec_i in 0..2u64 {
+                let precise = prec_i == 1u64
+                for mb: u32 in 0u32..16u32 {
+                    let mods = ui.engine.mac_mods(mb)
+                    let packed = ui.engine.pack_wheel_mods(mods, p, m, precise)
+                    assert (packed & (wheel_mask | mod_mask)) == packed
+                    assert (packed & mod_mask) == mb
+                    assert ui.engine.mac_mods(packed) == mods
+                    assert ui.engine.wheel_phase(packed) == p
+                    assert ui.engine.wheel_momentum_phase(packed) == m
+                    assert ui.engine.wheel_precise(packed) == precise
+                    let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: packed, a: 8, b: -24, t_ns: 1u64 }
+                    assert expect_wheel(ev, 2.0, 4.0, -0.5, 1.5, p, m, precise)
+                }
+            }
+        }
+    }
+
+    // Reserved 3-bit code 7 and unrelated upper bits decode safely to None while keeping Mods and precise intact.
+    assert ui.engine.wheel_phase_from_raw(7u32) == ui.ScrollPhase.None
+    assert ui.engine.wheel_phase_from_raw(99u32) == ui.ScrollPhase.None
+    let reserved = (7u32 << ui.engine.WHEEL_PHASE_SHIFT)
+        | (7u32 << ui.engine.WHEEL_MOMENTUM_SHIFT)
+        | ui.engine.WHEEL_PRECISE
+        | ui.engine.mac_mod_bits(ui.Mods { cmd: true, shift: true })
+        | 0x80000000u32
+    assert ui.engine.mac_mods(reserved) == ui.Mods { cmd: true, shift: true }
+    assert ui.engine.wheel_phase(reserved) == ui.ScrollPhase.None
+    assert ui.engine.wheel_momentum_phase(reserved) == ui.ScrollPhase.None
+    assert ui.engine.wheel_precise(reserved)
+
+    // Non-scroll key events ignore upper wheel bits when decoding Mods.
+    let key_ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY
+        mods: ui.engine.pack_wheel_mods(ui.Mods { cmd: true, shift: true }, .Changed, .Began, true)
+        a: ui.engine.HOST_KEY_TAB
+        b: 0
+        t_ns: 2u64
+    }
+    let key_ok = match key_ev.input(0.0, 0.0) {
+        Option.Some { value: ui.Input.Key { key, mods } } => key == ui.KeyIn.Tab && mods == ui.Mods { cmd: true, shift: true }
+        _ => false
+    }
+    assert key_ok
+}
+
+test "trackpad scroll gesture lifecycle preserves existing Scene scroll offset and keeps zero-delta boundary events idle" {
+    let app = ScrollApp {}
+    let w = ui.Scene.open<ScrollMsg>(32, 200.0, 120.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, scroll_app_draw)
+    let list_id = ui.key("root").child("list")
+    let held = ui.Mods { cmd: true, shift: true }
+
+    let steps: [(i32, ui.ScrollPhase, ui.ScrollPhase, bool, f32); 9] = [
+        (0, .MayBegin, .None, true, 0.0),
+        (-12 * 16, .Began, .None, true, 12.0),
+        (-20 * 16, .Changed, .None, true, 32.0),
+        (0, .Stationary, .None, true, 32.0),
+        (0, .Ended, .None, true, 32.0),
+        (-10 * 16, .None, .Began, true, 42.0),
+        (-6 * 16, .None, .Changed, true, 48.0),
+        (0, .None, .Ended, true, 48.0),
+        (0, .Cancelled, .None, true, 48.0),
+    ]
+
+    for i in 0..9u64 {
+        let (raw_dy, phase, mom, precise, want_off) = steps[i]
+        let packed = ui.engine.pack_wheel_mods(held, phase, mom, precise)
+        let ev = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: packed, a: 0, b: raw_dy, t_ns: (i + 1u64) * 16_000_000u64 }
+        assert ui.engine.mac_mods(ev.mods) == held
+        let .Some(input) = ev.input(40.0, 40.0) else { assert false; return }
+        assert expect_wheel(ev, 40.0, 40.0, 0.0, 0.0 - raw_dy.to_f32() / 16.0, phase, mom, precise)
+        w.input_with(mut app, input, scroll_app_draw, scroll_app_on)
+        assert w.eph.scroll_of(list_id) == want_off
+        if raw_dy == 0 {
+            assert w.pending is ui.engine.FrameKind.Idle
+        } else {
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, scroll_app_draw)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FillScrollApp { use_fill: bool = true }
+
+priv fn fill_scroll_app_draw(s: FillScrollApp, mut v: ui.View<ScrollMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.scroll("list", ui.Box { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            if s.use_fill {
+                v.col("inner", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.spacer("tall", ui.Sizing.Fixed { pt: 10.0 }, ui.Sizing.Fixed { pt: 300.0 })
+                })
+            } else {
+                v.spacer("tall", ui.Sizing.Fixed { pt: 10.0 }, ui.Sizing.Fixed { pt: 300.0 })
+            }
+        })
+    })
+}
+
+priv fn fill_scroll_app_on(mut _s: FillScrollApp, move _msg: ScrollMsg, move cmds: ui.Cmds<ScrollMsg>) -> ui.Cmds<ScrollMsg> {
+    cmds
+}
+
+test "ios Surface.frame clamps scroll offset against laid target extent for Fill children" {
+    provide { ui.WindowHost } {
+        let app = FillScrollApp { use_fill: true }
+        let surf = ui.ios.Surface.new<ScrollMsg>(32, ui.tokens.Theme.Dark)
+        surf.window.prefer(.Instant)
+        surf.window.input_with(mut app, ui.Input.Resize { width: 200.0, height: 120.0 }, fill_scroll_app_draw, fill_scroll_app_on)
+        surf.frame_with(app, 0u64, fill_scroll_app_draw)
+
+        let list_id = ui.key("root").child("list")
+        let list_node = surf.window.slab.v.decl.find(list_id) ?? ui.NO_NODE
+        assert list_node != ui.NO_NODE
+        let li = list_node.to_u64()
+        assert ui.engine.content_h(surf.window.slab.v.decl, li, surf.window.slab.laid.nat) > 80.0
+        assert ui.engine.content_h_laid(surf.window.slab.v.decl, li, surf.window.slab.laid.target) == 80.0
+
+        // Inject overshoot below laid.nat - viewport; Fill child is clamped to viewport so scroll clamps to 0.
+        assert surf.window.eph.scroll_by(list_id, 120.0, 300.0, 0u64)
+        assert surf.window.eph.scroll_of(list_id) == 120.0
+        surf.window.pending = .Relayout
+        surf.frame_with(app, 0u64, fill_scroll_app_draw)
+        assert surf.window.eph.scroll_of(list_id) == 0.0
+
+        // A Fixed child still scrolls to laid.target - viewport (300 - 80 = 220).
+        let fixed_app = FillScrollApp { use_fill: false }
+        let fsurf = ui.ios.Surface.new<ScrollMsg>(32, ui.tokens.Theme.Dark)
+        fsurf.window.prefer(.Instant)
+        fsurf.window.input_with(mut fixed_app, ui.Input.Resize { width: 200.0, height: 120.0 }, fill_scroll_app_draw, fill_scroll_app_on)
+        fsurf.frame_with(fixed_app, 0u64, fill_scroll_app_draw)
+        assert fsurf.window.eph.scroll_by(list_id, 280.0, 400.0, 0u64)
+        fsurf.window.pending = .Relayout
+        fsurf.frame_with(fixed_app, 0u64, fill_scroll_app_draw)
+        assert fsurf.window.eph.scroll_of(list_id) == 220.0
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum FlingMsg {
+    Row
+    Footer
+    Fab
+    Back
+    Wrap
+    Wheel
+    Pad
+    Edit
+}
+
+@derive(Copy)
+priv enum PadWheel {
+    Off
+    PassZero
+    TakeAll
+}
+
+priv fn ignore_fling_edit(move _s: str) -> FlingMsg { .Edit }
+
+priv struct FlingPageApp {
+    priv page: u8 = 0
+    priv row_hits: u64 = 0
+    priv footer_hits: u64 = 0
+    priv fab_hits: u64 = 0
+    priv back_hits: u64 = 0
+    priv wrap_hits: u64 = 0
+    priv wheel_hits: u64 = 0
+    priv nested: bool = false
+    priv stacked: bool = false
+    priv inner_tall: f32 = 100.0
+    priv outer_tall: f32 = 300.0
+    priv list_a_tall: f32 = 400.0
+    priv with_outer_row: bool = false
+    priv with_back_btn: bool = false
+    priv back_stretch: bool = false
+    priv with_fab: bool = false
+    priv with_field: bool = false
+    priv wrap_click: bool = false
+    priv stretch: bool = false
+    priv take_wheel: bool = false
+    priv send_wheel: bool = false
+    priv revoke_on_footer: bool = false
+    priv pad_wheel: PadWheel = .Off
+    priv fab_wheel: PadWheel = .Off
+    priv pad_hits: u64 = 0
+}
+
+priv fn pad_wheel_reply(mode: PadWheel, ev: ui.InputEvent) -> ui.Reply<FlingMsg> {
+    if ev.kind is .Wheel { dy, .. } {
+        if mode is .PassZero && dy == 0.0 { .Pass } else { .Send(.Pad) }
+    } else {
+        .Pass
+    }
+}
+
+priv fn fling_page_draw(s: FlingPageApp, mut v: ui.View<FlingMsg>) {
+    let sc_st = if s.stretch {
+        v.style(ui.Style { overscroll: .Stretch })
+    } else {
+        ui.StyleId.none()
+    }
+    let take_wheel = s.take_wheel
+    let send_wheel = s.send_wheel
+    v.col("root", ui.Box {}) { mut v =>
+        if s.stacked {
+            v.stack("stage", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) }) { mut v =>
+                let back_st = if s.back_stretch { sc_st } else { ui.StyleId.none() }
+                v.scroll("back", ui.Box { style: back_st, w: .Fixed(160.0), h: .Fixed(100.0) }) { mut v =>
+                    v.spacer("back_tall", .Fixed(10.0), .Fixed(400.0))
+                }
+                let fb = ui.Box { style: sc_st, w: .Fixed(160.0), h: .Fixed(100.0) }
+                v.scroll("front", fb) { mut v =>
+                    v.spacer("front_tall", .Fixed(10.0), .Fixed(140.0))
+                }
+            }
+        } else if s.nested {
+            v.scroll("outer", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) }) { mut v =>
+                let ib = ui.Box { style: sc_st, w: .Fixed(160.0), h: .Fixed(60.0) }
+                v.scroll("inner", ib) { mut v =>
+                    v.spacer("inner_tall", .Fixed(10.0), .Fixed(s.inner_tall))
+                }
+                if s.with_outer_row {
+                    v.spacer("outer_gap", .Fixed(10.0), .Fixed(40.0))
+                    v.button_box("outer_row", "Outer", .Fixed(160.0), .Fixed(28.0),
+                        ui.StyleId.none(), .Row)
+                }
+                v.spacer("outer_tall", .Fixed(10.0), .Fixed(s.outer_tall))
+            }
+        } else if s.page == 0 {
+            v.stack("stage", ui.Box { w: .Fixed(160.0), h: .Fixed(100.0) }) { mut v =>
+                if s.wrap_click { v.on_click(.Wrap) }
+                if s.with_back_btn {
+                    v.button_box("back_btn", "Back", .Fixed(160.0), .Fixed(100.0),
+                        ui.StyleId.none(), .Back)
+                }
+                let sb = ui.Box { style: sc_st, w: .Fixed(160.0), h: .Fixed(100.0) }
+                v.scroll("list_a", sb) { mut v =>
+                    v.button_box("row_a", "Row A", .Fixed(160.0), .Fixed(28.0),
+                        ui.StyleId.none(), .Row)
+                    if take_wheel || send_wheel {
+                        v.on_input { move ev =>
+                            if ev.kind is .Wheel {
+                                if send_wheel { .Send(.Wheel) } else { .Take }
+                            } else {
+                                .Pass
+                            }
+                        }
+                    }
+                    if s.with_field {
+                        let fs = ui.FieldSpec { w: .Fixed(160.0), h: .Fixed(28.0) }
+                        v.field("note", "Note", "hi", fs, ignore_fling_edit)
+                    }
+                    v.spacer("tall_a", .Fixed(10.0), .Fixed(s.list_a_tall))
+                }
+                if s.with_fab {
+                    v.button_box("fab", "FAB", .Fixed(40.0), .Fixed(28.0),
+                        ui.StyleId.none(), .Fab)
+                    let fab_mode = s.fab_wheel
+                    if !(fab_mode is .Off) {
+                        v.on_input { move ev => pad_wheel_reply(fab_mode, ev) }
+                    }
+                }
+            }
+        } else if s.page == 2 {
+            v.button_box("pad", "Pad", .Fixed(160.0), .Fixed(100.0),
+                ui.StyleId.none(), .Footer)
+            let pad_mode = s.pad_wheel
+            if !(pad_mode is .Off) {
+                v.on_input { move ev => pad_wheel_reply(pad_mode, ev) }
+            }
+        } else {
+            let sb = ui.Box { style: sc_st, w: .Fixed(160.0), h: .Fixed(100.0) }
+            v.scroll("list_b", sb) { mut v =>
+                v.button_box("row_b", "Row B", .Fixed(160.0), .Fixed(28.0),
+                    ui.StyleId.none(), .Row)
+                v.spacer("tall_b", .Fixed(10.0), .Fixed(400.0))
+            }
+        }
+        v.button_box("footer", "Footer", .Fixed(160.0), .Fixed(28.0),
+            ui.StyleId.none(), .Footer)
+        let footer_mode = s.pad_wheel
+        if s.page != 2 && !(footer_mode is .Off) {
+            v.on_input { move ev => pad_wheel_reply(footer_mode, ev) }
+        }
+    }
+}
+
+priv fn fling_page_on(
+    mut s: FlingPageApp,
+    move msg: FlingMsg,
+    move cmds: ui.Cmds<FlingMsg>,
+) -> ui.Cmds<FlingMsg> {
+    match msg {
+        .Row => s.row_hits += 1
+        .Footer => {
+            s.footer_hits += 1
+            if s.revoke_on_footer { cmds.revoke(ui.key("root").child("stage").child("list_a")) }
+        }
+        .Fab => s.fab_hits += 1
+        .Back => s.back_hits += 1
+        .Wrap => s.wrap_hits += 1
+        .Wheel => s.wheel_hits += 1
+        .Pad => s.pad_hits += 1
+        .Edit => ()
+    }
+    cmds
+}
+
+priv fn scroll_host_ev(
+    dy_pt: i32, phase: ui.ScrollPhase, mom: ui.ScrollPhase, t_ns: u64,
+) -> ui.engine.HostEvent {
+    let mods = ui.engine.pack_wheel_mods(ui.Mods {}, phase, mom, true)
+    ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods, a: 0, b: (0 - dy_pt) * 16, t_ns }
+}
+
+priv fn ptr_host_ev(kind: u32, x_pt: i32, y_pt: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods: 0, a: x_pt * 16, b: y_pt * 16, t_ns }
+}
+
+priv fn route_fling(mut w: ui.Scene<FlingMsg>, mut app: FlingPageApp, ev: ui.engine.HostEvent) {
+    ui.ios.route_with(mut w, mut app, ev, fling_page_draw, fling_page_on)
+}
+
+priv fn set_ptr(mut w: ui.Scene<FlingMsg>, x: i32, y: i32) {
+    w.eph.pointer_x = x.to_f32()
+    w.eph.pointer_y = y.to_f32()
+}
+
+priv fn open_fling_scene(
+    app: FlingPageApp, mut sh: ui.FakeShell, pref: ui.MotionPref, px: i32, py: i32,
+) -> ui.Scene<FlingMsg> {
+    let w = ui.Scene.open<FlingMsg>(64, 200.0, 160.0)
+    w.prefer(pref)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    set_ptr(mut w, px, py)
+    w
+}
+
+priv fn redraw_fling(mut w: ui.Scene<FlingMsg>, app: FlingPageApp, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+}
+
+priv fn tap_fling(
+    mut w: ui.Scene<FlingMsg>, mut app: FlingPageApp, x: i32, y: i32, down_ns: u64, up_ns: u64,
+) {
+    route_fling(mut w, mut app, ptr_host_ev(ui.engine.EV_DOWN, x, y, down_ns))
+    route_fling(mut w, mut app, ptr_host_ev(ui.engine.EV_UP, x, y, up_ns))
+}
+
+priv fn cancel_and_tap(
+    mut w: ui.Scene<FlingMsg>, mut app: FlingPageApp, x: i32, y: i32, cancel_ns: u64, up_ns: u64,
+) {
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Cancelled, cancel_ns))
+    tap_fling(mut w, mut app, x, y, cancel_ns, up_ns)
+}
+
+priv fn begin_cancel_tap(
+    mut w: ui.Scene<FlingMsg>, mut app: FlingPageApp, x: i32, y: i32, begin_ns: u64, cancel_ns: u64,
+) {
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, begin_ns))
+    cancel_and_tap(mut w, mut app, x, y, cancel_ns, cancel_ns + 50)
+}
+
+priv fn node_center(w: ui.Scene<FlingMsg>, id: ui.Id) -> (i32, i32) {
+    let .Some(node) = w.slab.v.decl.find(id) else {
+        assert false
+        return (0, 0)
+    }
+    let r = w.slab.shown.presented[node.to_u64()]
+    ((r.x + r.w * 0.5).to_i32(), (r.y + r.h * 0.5).to_i32())
+}
+
+test "fling momentum stays bound across page changes and follows nested parent bubbles" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 1, stretch: true }
+    let w = open_fling_scene(app, mut sh, .Full, 40, 40)
+    let list_a = ui.key("root").child("stage").child("list_a")
+    let list_b = ui.key("root").child("list_b")
+
+    // Start a direct drag and hand off to momentum on page 1 (list_b).
+    route_fling(mut w, mut app, scroll_host_ev(10, .Began, .None, 10))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 20))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 20))
+    route_fling(mut w, mut app, scroll_host_ev(15, .None, .Changed, 30))
+    assert w.eph.scroll_of(list_b) == 25.0
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+
+    // Switch to page 0 (list_a): remaining momentum and absorb_fling must both be ignored.
+    app.page = 0
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(30, .None, .Changed, 40))
+    assert w.eph.scroll_of(list_a) == 0.0
+    assert w.pending is .Idle
+    assert !w.absorb_fling(40.0, 40.0, -3500.0, false)
+    assert !w.eph.stretch_active(list_a)
+
+    // Cancelling a Dropped fling must not swallow a same-timestamp tap on the new page.
+    let (rx, ry) = node_center(w, list_a.child("row_a"))
+    cancel_and_tap(mut w, mut app, rx, ry, 45, 48)
+    assert app.row_hits == 1
+
+    // Direct drag -> page change -> momentum Began is dropped; returning does not revive it.
+    app.page = 1
+    redraw_fling(mut w, app, mut sh)
+    set_ptr(mut w, 40, 40)
+    route_fling(mut w, mut app, scroll_host_ev(10, .Began, .None, 50))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 55))
+    app.page = 0
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Began, 60))
+    assert w.eph.scroll_of(list_a) == 0.0
+    app.page = 1
+    redraw_fling(mut w, app, mut sh)
+    let before_b = w.eph.scroll_of(list_b)
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Ended, 65))
+    assert w.eph.scroll_of(list_b) == before_b
+
+    // Nested scroll: once outer moves inner off the frozen pointer, momentum keeps driving outer.
+    let napp = FlingPageApp { nested: true }
+    let nw = open_fling_scene(napp, mut sh, .Instant, 40, 40)
+    let outer = ui.key("root").child("outer")
+    let inner = outer.child("inner")
+    route_fling(mut nw, mut napp, scroll_host_ev(40, .Began, .None, 10))
+    route_fling(mut nw, mut napp, scroll_host_ev(30, .Changed, .None, 15))
+    let _ = nw.step_with(napp, mut sh, ui.OutlineText {}, fling_page_draw)
+    route_fling(mut nw, mut napp, scroll_host_ev(0, .Ended, .None, 20))
+    route_fling(mut nw, mut napp, scroll_host_ev(25, .None, .Began, 20))
+    let _ = nw.step_with(napp, mut sh, ui.OutlineText {}, fling_page_draw)
+    route_fling(mut nw, mut napp, scroll_host_ev(20, .None, .Changed, 30))
+    assert nw.eph.scroll_of(inner) == 40.0
+    assert nw.eph.scroll_of(outer) == 75.0
+
+    // Partial consume on a Stretch inner hands off leftover delta to outer and continues on outer.
+    let papp = FlingPageApp { nested: true, stretch: true }
+    let pw = open_fling_scene(papp, mut sh, .Instant, 40, 40)
+    route_fling(mut pw, mut papp, scroll_host_ev(70, .None, .Began, 10))
+    let _ = pw.step_with(papp, mut sh, ui.OutlineText {}, fling_page_draw)
+    route_fling(mut pw, mut papp, scroll_host_ev(20, .None, .Changed, 20))
+    assert pw.eph.scroll_of(inner) == 40.0
+    assert pw.eph.scroll_of(outer) == 50.0
+
+    // An f32 rounding residual (50.7 + 20.0) on a nested Stretch inner must not spill or re-anchor.
+    let sapp = FlingPageApp { nested: true, stretch: true, inner_tall: 200.0 }
+    let sw = open_fling_scene(sapp, mut sh, .Instant, 40, 40)
+    assert sw.eph.scroll_by(inner, 50.7, 140.0, 0)
+    route_fling(mut sw, mut sapp, scroll_host_ev(20, .None, .Began, 10))
+    route_fling(mut sw, mut sapp, scroll_host_ev(10, .None, .Changed, 20))
+    assert sw.eph.scroll_of(inner) > 80.0
+    assert sw.eph.scroll_of(outer) == 0.0
+
+    // Stacked sibling scrolls: momentum and absorb_fling must not spill into a back sibling.
+    let kapp = FlingPageApp { stacked: true, stretch: true }
+    let kw = open_fling_scene(kapp, mut sh, .Full, 40, 40)
+    let kstage = ui.key("root").child("stage")
+    route_fling(mut kw, mut kapp, scroll_host_ev(40, .None, .Began, 10))
+    route_fling(mut kw, mut kapp, scroll_host_ev(30, .None, .Changed, 20))
+    assert kw.eph.scroll_of(kstage.child("front")) == 40.0
+    assert kw.eph.scroll_of(kstage.child("back")) == 0.0
+    assert kw.absorb_fling(40.0, 40.0, 800.0, false)
+
+    // Retired momentum must not reach a replacement page's on_input handler.
+    let iapp = FlingPageApp { page: 1 }
+    let iw = open_fling_scene(iapp, mut sh, .Instant, 40, 14)
+    route_fling(mut iw, mut iapp, scroll_host_ev(10, .None, .Began, 10))
+    iapp.page = 0
+    iapp.send_wheel = true
+    redraw_fling(mut iw, iapp, mut sh)
+    route_fling(mut iw, mut iapp, scroll_host_ev(15, .None, .Changed, 20))
+    route_fling(mut iw, mut iapp, scroll_host_ev(0, .None, .Ended, 30))
+    assert iapp.wheel_hits == 0
+    route_fling(mut iw, mut iapp, scroll_host_ev(5, .None, .None, 40))
+    assert iapp.wheel_hits == 1
+}
+
+test "touch cancelling a fling absorbs only descendants at the same timestamp" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0, with_fab: true, with_field: true }
+    // Right half of row_a (x = 120) is clear of the 40 pt stacked FAB at x = 0..40.
+    let rx = 120
+    let ry = 14
+    let w = open_fling_scene(app, mut sh, .Instant, rx, ry)
+    let stage = ui.key("root").child("stage")
+    let note_id = stage.child("list_a").child("note")
+    let (fx, fy) = node_center(w, ui.key("root").child("footer"))
+    let (bx, by) = node_center(w, stage.child("fab"))
+    let (nx, ny) = node_center(w, note_id)
+
+    // Same-timestamp cancel + DOWN on row_a is absorbed; stacked FAB and footer still activate.
+    begin_cancel_tap(mut w, mut app, rx, ry, 100, 200)
+    assert app.row_hits == 0
+    begin_cancel_tap(mut w, mut app, bx, by, 300, 400)
+    assert app.fab_hits == 1
+    set_ptr(mut w, rx, ry)
+    begin_cancel_tap(mut w, mut app, fx, fy, 500, 600)
+    assert app.footer_hits == 1
+
+    // Same-timestamp cancel + DOWN on a text field inside the list must not focus it.
+    set_ptr(mut w, nx, ny)
+    begin_cancel_tap(mut w, mut app, nx, ny, 700, 800)
+    assert w.focused() != note_id
+
+    // Once focused, a stop tap on blank list content must not blur the field.
+    tap_fling(mut w, mut app, nx, ny, 900, 920)
+    assert w.focused() == note_id
+    begin_cancel_tap(mut w, mut app, 120, 80, 1000, 1100)
+    assert w.focused() == note_id
+
+    // Different timestamps <= now_ns (no intervening Tick) still press row_a.
+    set_ptr(mut w, rx, ry)
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 2000))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Cancelled, 1500))
+    tap_fling(mut w, mut app, rx, ry, 1600, 2050)
+    assert app.row_hits == 1
+
+    // An on_input handler consuming momentum Cancelled still arms the stop-tap latch.
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 2100))
+    app.take_wheel = true
+    redraw_fling(mut w, app, mut sh)
+    cancel_and_tap(mut w, mut app, rx, ry, 2200, 2250)
+    assert app.row_hits == 1
+
+    // A scroll inside an on_click wrapper still absorbs a blank-content stop tap.
+    app.take_wheel = false
+    app.wrap_click = true
+    redraw_fling(mut w, app, mut sh)
+    set_ptr(mut w, 120, 80)
+    begin_cancel_tap(mut w, mut app, 120, 80, 2300, 2400)
+    assert app.wrap_hits == 0
+    tap_fling(mut w, mut app, 120, 80, 2500, 2550)
+    assert app.wrap_hits == 1
+
+    // Consumed momentum Began after a direct drag still promotes Direct -> Active for stop-tap.
+    app.wrap_click = false
+    redraw_fling(mut w, app, mut sh)
+    set_ptr(mut w, rx, ry)
+    route_fling(mut w, mut app, scroll_host_ev(0, .Began, .None, 2600))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 2650))
+    app.take_wheel = true
+    redraw_fling(mut w, app, mut sh)
+    begin_cancel_tap(mut w, mut app, rx, ry, 2700, 2800)
+    assert app.row_hits == 1
+}
+
+test "unanchored on_input passing zero-delta momentum Began still receives Changed" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 2, pad_wheel: .PassZero }
+    let w = open_fling_scene(app, mut sh, .Instant, 40, 40)
+
+    // Zero-delta Began returns .Pass with no scroll container; Changed must still reach pad.
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 10))
+    assert app.pad_hits == 0
+    route_fling(mut w, mut app, scroll_host_ev(12, .None, .Changed, 20))
+    assert app.pad_hits == 1
+
+    // A scroll container appearing mid-gesture must not capture the unanchored momentum.
+    app.page = 1
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(15, .None, .Changed, 30))
+    assert w.eph.scroll_of(ui.key("root").child("list_b")) == 0.0
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Ended, 40))
+}
+
+test "handled direct wheel on unrelated on_input clears prior fling state" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0, pad_wheel: .TakeAll }
+    let w = open_fling_scene(app, mut sh, .Instant, 40, 40)
+    let list_a = ui.key("root").child("stage").child("list_a")
+    let (fx, fy) = node_center(w, ui.key("root").child("footer"))
+    let (rx, ry) = node_center(w, list_a.child("row_a"))
+
+    // Direct gesture on list_a ends without momentum, leaving Direct(list_a) armed.
+    route_fling(mut w, mut app, scroll_host_ev(10, .Began, .None, 10))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 20))
+    assert w.eph.scroll_of(list_a) == 10.0
+
+    // Unrelated footer consumes a full direct gesture, then must receive its own momentum.
+    set_ptr(mut w, fx, fy)
+    route_fling(mut w, mut app, scroll_host_ev(0, .MayBegin, .None, 30))
+    route_fling(mut w, mut app, scroll_host_ev(5, .Began, .None, 40))
+    route_fling(mut w, mut app, scroll_host_ev(5, .Changed, .None, 50))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 60))
+    assert app.pad_hits == 4
+    route_fling(mut w, mut app, scroll_host_ev(8, .None, .Began, 70))
+    route_fling(mut w, mut app, scroll_host_ev(6, .None, .Changed, 80))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Ended, 90))
+    assert app.pad_hits == 7
+
+    // Consuming direct Began while Active(list_a) is live resets it (no stale stop-tap).
+    set_ptr(mut w, 40, 40)
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Began, 100))
+    set_ptr(mut w, fx, fy)
+    route_fling(mut w, mut app, scroll_host_ev(4, .Began, .None, 110))
+    route_fling(mut w, mut app, scroll_host_ev(4, .None, .Changed, 120))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Cancelled, 130))
+    assert app.pad_hits == 10
+    tap_fling(mut w, mut app, rx, ry, 130, 140)
+    assert app.row_hits == 1
+
+    // Consuming direct Changed while Dropped also resets cleanly.
+    set_ptr(mut w, 40, 40)
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Began, 200))
+    app.page = 1
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Changed, 210))
+    let (fx2, fy2) = node_center(w, ui.key("root").child("footer"))
+    set_ptr(mut w, fx2, fy2)
+    route_fling(mut w, mut app, scroll_host_ev(4, .Changed, .None, 220))
+    route_fling(mut w, mut app, scroll_host_ev(4, .None, .Changed, 230))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Ended, 240))
+    assert app.pad_hits == 13
+}
+
+test "stacked on_input passing zero-delta momentum Began keeps momentum over list" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0, with_fab: true, fab_wheel: .PassZero }
+    let w = open_fling_scene(app, mut sh, .Instant, 0, 0)
+    let stage = ui.key("root").child("stage")
+    let list_a = stage.child("list_a")
+    let (bx, by) = node_center(w, stage.child("fab"))
+
+    // fab handles direct Began, passes zero-delta Ended and momentum Began, then must still get
+    // momentum Changed without scrolling list_a behind it or arming list_a's stop-tap latch.
+    set_ptr(mut w, bx, by)
+    route_fling(mut w, mut app, scroll_host_ev(5, .Began, .None, 10))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 20))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 30))
+    assert app.pad_hits == 1
+    route_fling(mut w, mut app, scroll_host_ev(12, .None, .Changed, 40))
+    assert app.pad_hits == 2
+    assert w.eph.scroll_of(list_a) == 0.0
+    cancel_and_tap(mut w, mut app, 120, 14, 50, 60)
+    assert app.row_hits == 1
+
+    // Retiring a tentative zero-delta owner still blocks a replacement page's on_input and list.
+    let rapp = FlingPageApp { page: 1 }
+    let rw = open_fling_scene(rapp, mut sh, .Instant, 40, 14)
+    route_fling(mut rw, mut rapp, scroll_host_ev(0, .None, .Began, 10))
+    rapp.page = 0
+    rapp.send_wheel = true
+    redraw_fling(mut rw, rapp, mut sh)
+    route_fling(mut rw, mut rapp, scroll_host_ev(12, .None, .Changed, 20))
+    assert rapp.wheel_hits == 0
+    assert rw.eph.scroll_of(list_a) == 0.0
+    route_fling(mut rw, mut rapp, scroll_host_ev(0, .None, .Ended, 30))
+}
+
+test "stop-tap latch normalizes default input_with time_ns when on_input takes Cancelled" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0 }
+    let w = open_fling_scene(app, mut sh, .Instant, 120, 14)
+    w.now_ns = 5000
+    let began = ui.Input.Wheel { x: 120.0, y: 14.0, dy: 0.0, momentum_phase: .Began, precise: true }
+    w.input_with(mut app, began, fling_page_draw, fling_page_on)
+    app.take_wheel = true
+    redraw_fling(mut w, app, mut sh)
+    let cancel = ui.Input.Wheel {
+        x: 120.0, y: 14.0, dy: 0.0, momentum_phase: .Cancelled, precise: true,
+    }
+    w.input_with(mut app, cancel, fling_page_draw, fling_page_on)
+    w.input_with(mut app, .Down { x: 120.0, y: 14.0 }, fling_page_draw, fling_page_on)
+    w.input_with(mut app, .Up { x: 120.0, y: 14.0 }, fling_page_draw, fling_page_on)
+    assert app.row_hits == 0
+}
+
+test "stop-tap latch survives an intervening newer-timestamp Input.Tick" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0 }
+    let w = open_fling_scene(app, mut sh, .Instant, 80, 14)
+    let (rx, ry) = node_center(w, ui.key("root").child("stage").child("list_a").child("row_a"))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 100))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Cancelled, 200))
+    w.input_with(mut app, .Tick { now_ns: 350 }, fling_page_draw, fling_page_on)
+    tap_fling(mut w, mut app, rx, ry, 200, 400)
+    assert app.row_hits == 0
+}
+
+test "fling drops when anchored scroll is disabled, re-enabled, or revoked" {
+    let sh = ui.FakeShell {}
+    // Disabling nested inner mid-fling must not spill momentum into outer.
+    let napp = FlingPageApp { nested: true }
+    let nw = open_fling_scene(napp, mut sh, .Instant, 40, 40)
+    let outer = ui.key("root").child("outer")
+    let inner = outer.child("inner")
+    route_fling(mut nw, mut napp, scroll_host_ev(10, .None, .Began, 10))
+    assert nw.eph.scroll_of(inner) == 10.0
+    assert ui.engine.authorize(mut nw, .Enable { id: inner, enabled: false })
+    let _ = nw.step_with(napp, mut sh, ui.OutlineText {}, fling_page_draw)
+    route_fling(mut nw, mut napp, scroll_host_ev(20, .None, .Changed, 20))
+    assert nw.eph.scroll_of(inner) == 10.0
+    assert nw.eph.scroll_of(outer) == 0.0
+
+    // Disable + re-enable bumps epoch: stale fling neither scrolls nor swallows taps.
+    let app = FlingPageApp { page: 0, revoke_on_footer: true }
+    let w = open_fling_scene(app, mut sh, .Instant, 80, 14)
+    let list_a = ui.key("root").child("stage").child("list_a")
+    let (rx, ry) = node_center(w, list_a.child("row_a"))
+    let (fx, fy) = node_center(w, ui.key("root").child("footer"))
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Began, 10))
+    assert ui.engine.authorize(mut w, .Enable { id: list_a, enabled: false })
+    assert ui.engine.authorize(mut w, .Enable { id: list_a, enabled: true })
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Changed, 20))
+    assert w.eph.scroll_of(list_a) == 5.0
+    cancel_and_tap(mut w, mut app, rx, ry, 30, 40)
+    assert app.row_hits == 1
+
+    // Cmds.revoke mid-fling blocks both further scrolling and a direct Cancelled stop-tap.
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Began, 50))
+    assert w.eph.scroll_of(list_a) == 10.0
+    tap_fling(mut w, mut app, fx, fy, 60, 65)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    set_ptr(mut w, rx, ry)
+    cancel_and_tap(mut w, mut app, rx, ry, 70, 80)
+    assert app.row_hits == 2
+    route_fling(mut w, mut app, scroll_host_ev(5, .None, .Began, 90))
+    tap_fling(mut w, mut app, fx, fy, 95, 98)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    set_ptr(mut w, rx, ry)
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Changed, 100))
+    assert w.eph.scroll_of(list_a) == 15.0
+}
+
+test "Stretch handoff re-anchors fling to outer and absorbs stop tap on revealed row" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { nested: true, stretch: true, with_outer_row: true }
+    let w = open_fling_scene(app, mut sh, .Instant, 40, 40)
+    let outer = ui.key("root").child("outer")
+    let inner = outer.child("inner")
+    route_fling(mut w, mut app, scroll_host_ev(70, .None, .Began, 10))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    assert w.eph.scroll_of(inner) == 40.0
+    assert w.eph.scroll_of(outer) == 30.0
+    let (ox, oy) = node_center(w, outer.child("outer_row"))
+    cancel_and_tap(mut w, mut app, ox, oy, 20, 30)
+    assert app.row_hits == 0
+
+    // Negative remainder also hands off from inner's top edge into outer.
+    let _ = w.eph.scroll_by(inner, -30.0, 40.0, 0)
+    set_ptr(mut w, 40, 10)
+    route_fling(mut w, mut app, scroll_host_ev(-25, .None, .Began, 40))
+    assert w.eph.scroll_of(inner) == 0.0
+    assert w.eph.scroll_of(outer) == 15.0
+
+    // An interior f32 rounding no-op (64.0 + 1e-6 == 64.0) must not bubble or re-anchor outer.
+    let rapp = FlingPageApp { nested: true, stretch: true, inner_tall: 200.0 }
+    let rw = open_fling_scene(rapp, mut sh, .Instant, 40, 40)
+    assert rw.eph.scroll_by(inner, 64.0, 140.0, 0)
+    let tiny = ui.Input.Wheel {
+        x: 40.0, y: 40.0, dy: 0.000001, momentum_phase: .Began, precise: true,
+    }
+    rw.input_with(mut rapp, tiny, fling_page_draw, fling_page_on)
+    route_fling(mut rw, mut rapp, scroll_host_ev(10, .None, .Changed, 50))
+    assert rw.eph.scroll_of(inner) == 74.0
+    assert rw.eph.scroll_of(outer) == 0.0
+}
+
+test "stop-tap latch skips non-scrollable and edge-pinned flings" {
+    let sh = ui.FakeShell {}
+    // most == 0.0 never anchors a stop-tap latch.
+    let app = FlingPageApp { page: 0, list_a_tall: 20.0 }
+    let w = open_fling_scene(app, mut sh, .Instant, 80, 14)
+    let list_a = ui.key("root").child("stage").child("list_a")
+    let (rx, ry) = node_center(w, list_a.child("row_a"))
+    begin_cancel_tap(mut w, mut app, rx, ry, 100, 200)
+    assert app.row_hits == 1
+
+    // Shrinking to most == 0.0 before Cancelled + DOWN also skips absorption.
+    app.list_a_tall = 80.0
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 300))
+    app.list_a_tall = 20.0
+    redraw_fling(mut w, app, mut sh)
+    cancel_and_tap(mut w, mut app, rx, ry, 350, 400)
+    assert app.row_hits == 2
+
+    // Edge-pinned flick at 0 with negative momentum Changed (tentative and direct-handoff).
+    app.list_a_tall = 80.0
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 500))
+    route_fling(mut w, mut app, scroll_host_ev(-15, .None, .Changed, 520))
+    assert w.eph.scroll_of(list_a) == 0.0
+    cancel_and_tap(mut w, mut app, rx, ry, 550, 600)
+    assert app.row_hits == 3
+
+    route_fling(mut w, mut app, scroll_host_ev(-10, .Began, .None, 610))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 620))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 630))
+    route_fling(mut w, mut app, scroll_host_ev(-15, .None, .Changed, 640))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Stationary, 650))
+    cancel_and_tap(mut w, mut app, rx, ry, 660, 700)
+    assert app.row_hits == 4
+
+    // Edge-pinned at most (28 + 80 - 100 = 8): a further positive Changed disarms stop-tap.
+    route_fling(mut w, mut app, scroll_host_ev(8, .None, .Began, 710))
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, fling_page_draw)
+    assert w.eph.scroll_of(list_a) == 8.0
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Changed, 720))
+    let (rx2, ry2) = node_center(w, list_a.child("row_a"))
+    cancel_and_tap(mut w, mut app, rx2, ry2, 730, 780)
+    assert app.row_hits == 5
+
+    // A nonzero momentum Changed consumed by on_input without scrolling also disarms stop-tap.
+    route_fling(mut w, mut app, scroll_host_ev(-4, .None, .Began, 800))
+    app.take_wheel = true
+    redraw_fling(mut w, app, mut sh)
+    let (rx3, ry3) = node_center(w, list_a.child("row_a"))
+    set_ptr(mut w, rx3, ry3)
+    route_fling(mut w, mut app, scroll_host_ev(20, .None, .Changed, 810))
+    cancel_and_tap(mut w, mut app, rx3, ry3, 820, 860)
+    assert app.row_hits == 6
+
+    // Horizontal-only momentum (dx != 0, dy == 0) over a vertical list also disarms stop-tap.
+    app.take_wheel = false
+    redraw_fling(mut w, app, mut sh)
+    route_fling(mut w, mut app, scroll_host_ev(0, .Began, .None, 900))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 910))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 920))
+    let hmods = ui.engine.pack_wheel_mods(ui.Mods {}, .None, .Changed, true)
+    let hscroll = ui.engine.HostEvent {
+        kind: ui.engine.EV_SCROLL, mods: hmods, a: -160, b: 0, t_ns: 930,
+    }
+    route_fling(mut w, mut app, hscroll)
+    cancel_and_tap(mut w, mut app, rx3, ry3, 940, 980)
+    assert app.row_hits == 7
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fling_zero_alloc_step(
+    mut w: ui.Scene<FlingMsg>,
+    mut app: FlingPageApp,
+    ev: ui.engine.HostEvent,
+) {
+    route_fling(mut w, mut app, ev)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn absorb_fling_zero_alloc(
+    mut w: ui.Scene<FlingMsg>,
+    x: f32,
+    y: f32,
+    vy: f32,
+    pre_fling: bool,
+) -> bool {
+    w.absorb_fling(x, y, vy, pre_fling)
+}
+
+test "pre_fling absorb_fling enforces Direct owner liveness and sibling scoping" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 1, stretch: true }
+    let w = open_fling_scene(app, mut sh, .Full, 40, 40)
+    let list_a = ui.key("root").child("stage").child("list_a")
+
+    // Direct drag anchored on list_b, then replaced by list_a before release: must not stretch list_a.
+    route_fling(mut w, mut app, scroll_host_ev(10, .Began, .None, 10))
+    app.page = 0
+    redraw_fling(mut w, app, mut sh)
+    assert !absorb_fling_zero_alloc(mut w, 40.0, 40.0, -3500.0, true)
+    assert !w.eph.stretch_active(list_a)
+
+    // Disabled, then re-enabled (new epoch, both before and after a frame step) is rejected.
+    route_fling(mut w, mut app, scroll_host_ev(0, .Began, .None, 20))
+    assert ui.engine.authorize(mut w, .Enable { id: list_a, enabled: false })
+    assert !w.absorb_fling(40.0, 40.0, -3500.0, true)
+    assert ui.engine.authorize(mut w, .Enable { id: list_a, enabled: true })
+    assert !w.absorb_fling(40.0, 40.0, -3500.0, true)
+    redraw_fling(mut w, app, mut sh)
+    assert !w.absorb_fling(40.0, 40.0, -3500.0, true)
+    assert !w.eph.stretch_active(list_a)
+
+    // Stacked sibling scrolls: back's room and active stretch do not affect front's pre_fling.
+    let kapp = FlingPageApp { stacked: true, stretch: true, back_stretch: true }
+    let kw = open_fling_scene(kapp, mut sh, .Full, 40, 40)
+    let kstage = ui.key("root").child("stage")
+    let front = kstage.child("front")
+    let back = kstage.child("back")
+    assert kw.eph.stretch_pull(back, -60.0, 100.0, 0)
+    let back_before = kw.eph.stretch_at(back, 0)
+    assert back_before > 0.0
+    route_fling(mut kw, mut kapp, scroll_host_ev(40, .Began, .None, 10))
+    assert kw.eph.scroll_of(front) == 40.0
+    assert absorb_fling_zero_alloc(mut kw, 40.0, 40.0, 200.0, true)
+    assert kw.eph.stretch_active(front)
+    assert kw.eph.stretch_at(back, 0) == back_before
+
+    // Nested scroll: direct drag bubbles from inner to outer (most = 20) then pulls inner's bottom
+    // edge; pre_fling still relaxes inner's active opposing stretch (same mount lineage) even
+    // though outer has room upward.
+    let napp = FlingPageApp { nested: true, stretch: true, outer_tall: 60.0 }
+    let nw = open_fling_scene(napp, mut sh, .Full, 40, 20)
+    let outer = ui.key("root").child("outer")
+    let inner = outer.child("inner")
+    route_fling(mut nw, mut napp, scroll_host_ev(40, .Began, .None, 10))
+    route_fling(mut nw, mut napp, scroll_host_ev(20, .Changed, .None, 20))
+    route_fling(mut nw, mut napp, scroll_host_ev(40, .Changed, .None, 30))
+    assert nw.eph.scroll_of(outer) == 20.0
+    assert nw.eph.stretch_active(inner)
+    assert absorb_fling_zero_alloc(mut nw, 40.0, 20.0, -100.0, true)
+}
+
+test "stop-tap absorbs clickable sibling behind blank scroll space but keeps front sibling live" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0, with_back_btn: true, with_fab: true, with_field: true }
+    let w = open_fling_scene(app, mut sh, .Instant, 120, 80)
+    let stage = ui.key("root").child("stage")
+    let note_id = stage.child("list_a").child("note")
+    let (bx, by) = node_center(w, stage.child("fab"))
+    let (nx, ny) = node_center(w, note_id)
+
+    tap_fling(mut w, mut app, nx, ny, 10, 20)
+    assert w.focused() == note_id
+
+    // Blank area of list_a (120, 80) sits above back_btn: stop-tap absorbs without blurring note.
+    set_ptr(mut w, 120, 80)
+    fling_zero_alloc_step(mut w, mut app, scroll_host_ev(0, .None, .Began, 100))
+    fling_zero_alloc_step(mut w, mut app, scroll_host_ev(0, .None, .Cancelled, 200))
+    fling_zero_alloc_step(mut w, mut app, ptr_host_ev(ui.engine.EV_DOWN, 120, 80, 200))
+    fling_zero_alloc_step(mut w, mut app, ptr_host_ev(ui.engine.EV_UP, 120, 80, 250))
+    assert app.back_hits == 0
+    assert w.focused() == note_id
+
+    // Front sibling (fab) still activates on a same-timestamp stop-tap.
+    begin_cancel_tap(mut w, mut app, bx, by, 300, 400)
+    assert app.fab_hits == 1
+
+    // A normal tap (no cancelled fling) on the same blank spot still reaches back_btn.
+    tap_fling(mut w, mut app, 120, 80, 500, 550)
+    assert app.back_hits == 1
+}
+
+test "on_wheel resets stale fling state on non-precise phased Wheel and non-Direct Ended" {
+    let sh = ui.FakeShell {}
+    let app = FlingPageApp { page: 0 }
+    let w = open_fling_scene(app, mut sh, .Instant, 40, 14)
+    let list_a = ui.key("root").child("stage").child("list_a")
+    let (rx, ry) = node_center(w, list_a.child("row_a"))
+
+    // Default precise: false phased Began/Changed/Stationary clear Active so Cancelled cannot swallow a tap.
+    let phases: [ui.ScrollPhase; 3] = [.Began, .Changed, .Stationary]
+    for i in 0..3u64 {
+        let base = (i + 1) * 100
+        set_ptr(mut w, rx, ry)
+        route_fling(mut w, mut app, scroll_host_ev(0, .Began, .None, base))
+        route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, base + 5))
+        let ev = ui.Input.Wheel { x: rx.to_f32(), y: ry.to_f32(), dy: 0.0, phase: phases[i] }
+        w.input_with(mut app, ev, fling_page_draw, fling_page_on)
+        cancel_and_tap(mut w, mut app, rx, ry, base + 20, base + 40)
+        assert app.row_hits == i + 1
+    }
+
+    // Non-Direct phase: .Ended clears Active (and Dropped) while preserving Direct for handoff.
+    set_ptr(mut w, rx, ry)
+    route_fling(mut w, mut app, scroll_host_ev(0, .Began, .None, 495))
+    route_fling(mut w, mut app, scroll_host_ev(0, .None, .Began, 500))
+    route_fling(mut w, mut app, scroll_host_ev(0, .Ended, .None, 510))
+    cancel_and_tap(mut w, mut app, rx, ry, 520, 540)
+    assert app.row_hits == 4
+
+    let dapp = FlingPageApp { page: 1 }
+    let dw = open_fling_scene(dapp, mut sh, .Instant, 40, 40)
+    route_fling(mut dw, mut dapp, scroll_host_ev(10, .None, .Began, 10))
+    dapp.page = 0
+    redraw_fling(mut dw, dapp, mut sh)
+    route_fling(mut dw, mut dapp, scroll_host_ev(10, .None, .Changed, 20))
+    assert dw.eph.scroll_of(list_a) == 0.0
+    route_fling(mut dw, mut dapp, scroll_host_ev(0, .Ended, .None, 30))
+    route_fling(mut dw, mut dapp, scroll_host_ev(10, .None, .Changed, 40))
+    assert dw.eph.scroll_of(list_a) == 10.0
+
+    // Non-precise Began also clears a stale Direct anchor before momentum Began on a new page.
+    dapp.page = 1
+    redraw_fling(mut dw, dapp, mut sh)
+    route_fling(mut dw, mut dapp, scroll_host_ev(5, .Began, .None, 50))
+    let np = ui.Input.Wheel { x: 40.0, y: 40.0, dy: 0.0, phase: .Began }
+    dw.input_with(mut dapp, np, fling_page_draw, fling_page_on)
+    dapp.page = 0
+    redraw_fling(mut dw, dapp, mut sh)
+    route_fling(mut dw, mut dapp, scroll_host_ev(12, .None, .Began, 60))
+    assert dw.eph.scroll_of(list_a) == 22.0
+}

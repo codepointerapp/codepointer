@@ -1,0 +1,711 @@
+/// Direct unit tests for the Ghostty / Rio custom glyph protocol (`ESC _ 25a1 ; ... ST`).
+namespace vt
+
+priv const GP_T_EMPTY_GLYF_B64: str = "AAAAAAAAAAAAAA=="
+priv const GP_T_TRIANGLE_B64: str = "AAEAZABkA4QDhAACAAABAQEB9P5wAyADhPzgAAA="
+
+priv fn gp_t_parse(s: str) -> Option<GlyphRequest> {
+    glyph_parse_request(s[0u64..s.len()])
+}
+
+priv fn gp_t_parse_apc(s: str) -> Option<GlyphRequest> {
+    glyph_parse_apc(s[0u64..s.len()])
+}
+
+priv fn gp_t_wire(resp: GlyphResponse) -> str {
+    let b: std.bytes.Bytes = glyph_format_response(resp)
+    b.to_str() ?? ""
+}
+
+priv fn gp_t_exec_bytes(mut g: GlyphGlossary, body: [u8], system_covered: bool) -> Option<GlyphResponse> {
+    if glyph_parse_request(body) is .Some(req) {
+        glyph_execute(mut g, req, system_covered)
+    } else {
+        assert false
+        .None
+    }
+}
+
+priv fn gp_t_exec(mut g: GlyphGlossary, body: str, system_covered: bool) -> Option<GlyphResponse> {
+    gp_t_exec_bytes(mut g, body[0u64..body.len()], system_covered)
+}
+
+priv fn gp_t_exec_wire(mut g: GlyphGlossary, body: str, system_covered: bool) -> str {
+    if gp_t_exec(mut g, body, system_covered) is .Some(resp) {
+        gp_t_wire(resp)
+    } else {
+        assert false
+        ""
+    }
+}
+
+priv fn gp_t_push_i16_be(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_be(v.to_u16())
+}
+
+priv fn gp_t_push_header(mut b: std.bytes.Bytes, contours: i16, x_min: i16, y_min: i16, x_max: i16, y_max: i16) {
+    gp_t_push_i16_be(mut b, contours)
+    gp_t_push_i16_be(mut b, x_min)
+    gp_t_push_i16_be(mut b, y_min)
+    gp_t_push_i16_be(mut b, x_max)
+    gp_t_push_i16_be(mut b, y_max)
+}
+
+priv fn gp_t_exec_reg(mut g: GlyphGlossary, prefix: str, b64: str) -> Option<GlyphResponse> {
+    let cmd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + b64.len())
+    cmd.push_str(prefix)
+    cmd.push_str(b64)
+    gp_t_exec_bytes(mut g, cmd.view_of(), false)
+}
+
+priv fn gp_t_rle_glyf(end_points: [u16]) -> std.bytes.Bytes {
+    let nc: u64 = end_points.len()
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64 + nc * 2u64 + 64u64)
+    gp_t_push_header(mut raw, nc.to_i16(), 0i16, 0i16, 0i16, 0i16)
+    let i: u64 = 0u64
+    while i < nc {
+        raw.push_u16_be(end_points[i])
+        i += 1u64
+    }
+    raw.push_u16_be(0u16)
+    if nc == 0u64 { return raw }
+    let rem: u64 = end_points[nc - 1u64].to_u64() + 1u64
+    while rem > 0u64 {
+        let run: u64 = if rem > 256u64 { 256u64 } else { rem }
+        if run == 1u64 {
+            raw.push_byte(0x31u8)
+        } else {
+            raw.push_byte(0x39u8)
+            raw.push_byte((run - 1u64).to_u8())
+        }
+        rem -= run
+    }
+    raw
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gp_t_new_zero_alloc() -> bool {
+    let g: GlyphGlossary = GlyphGlossary.new()
+    g.len() == 0u64 && !g.contains(0xE000u32) && g.width_override(0xE000u32) is .None
+}
+
+test "glyph_is_pua checks all three Unicode PUA ranges and excludes noncharacters" {
+    assert !glyph_is_pua(0x0000u32)
+    assert !glyph_is_pua(0x0041u32)
+    assert !glyph_is_pua(0xDFFFu32)
+    assert glyph_is_pua(0xE000u32)
+    assert glyph_is_pua(0xE0A0u32)
+    assert glyph_is_pua(0xF8FFu32)
+    assert !glyph_is_pua(0xF900u32)
+    assert !glyph_is_pua(0xE_FFFFu32)
+    assert glyph_is_pua(0xF_0000u32)
+    assert glyph_is_pua(0xF_FFFDu32)
+    assert !glyph_is_pua(0xF_FFFEu32)
+    assert !glyph_is_pua(0xF_FFFFu32)
+    assert glyph_is_pua(0x10_0000u32)
+    assert glyph_is_pua(0x10_FFFDu32)
+    assert !glyph_is_pua(0x10_FFFEu32)
+    assert !glyph_is_pua(0x10_FFFFu32)
+    assert !glyph_is_pua(0x20_0000u32)
+}
+
+test "glyph glossary new allocates zero heap and support query formats wire response" {
+    assert GLYPH_APC_PREFIX == "25a1"
+    assert GLYPH_MAX_ENTRIES == 1024u64
+    assert GLYPH_MAX_PAYLOAD_BYTES == 65536u64
+    assert gp_t_new_zero_alloc()
+
+    let g: GlyphGlossary = GlyphGlossary.new()
+    assert gp_t_exec(mut g, "s", false)
+        == .Some(GlyphResponse.Support { glyf: true, colrv0: false, colrv1: false })
+    assert gp_t_exec_wire(mut g, "s", false) == "\x1b_25a1;s;fmt=glyf\x1b\\"
+
+    if gp_t_parse_apc("25a1;s") is .Some(apc_req) {
+        if glyph_execute(mut g, apc_req, false) is .Some(apc_resp) {
+            assert gp_t_wire(apc_resp) == "\x1b_25a1;s;fmt=glyf\x1b\\"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    assert gp_t_parse_apc("25a1") is .None
+    assert gp_t_parse_apc("25A1;s") is .None
+    assert gp_t_parse_apc("9999;s") is .None
+    assert gp_t_parse("") is .None
+    assert gp_t_parse("sx") is .None
+    assert gp_t_parse("x") is .None
+    assert gp_t_parse("s;") is .Some(GlyphRequest.Support)
+
+    assert gp_t_wire(GlyphResponse.Support { glyf: false, colrv0: false, colrv1: false })
+        == "\x1b_25a1;s;fmt=\x1b\\"
+    assert gp_t_wire(GlyphResponse.Support { glyf: true, colrv0: true, colrv1: true })
+        == "\x1b_25a1;s;fmt=glyf,colrv0,colrv1\x1b\\"
+    assert gp_t_wire(GlyphResponse.RegisterErr { cp: 0xE0A0u32, status: 37u8, reason: "payload_too_large" })
+        == "\x1b_25a1;r;cp=e0a0;status=37;reason=payload_too_large\x1b\\"
+}
+
+test "glyph query reports free, system, glossary, system+glossary, and ignores non-PUA glossary" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+    assert gp_t_exec_wire(mut g, "q;cp=e0a0", false) == "\x1b_25a1;q;cp=e0a0;status=\x1b\\"
+    assert gp_t_exec_wire(mut g, "q;cp=E0A0", true) == "\x1b_25a1;q;cp=e0a0;status=system\x1b\\"
+
+    assert gp_t_exec_wire(mut g, "r;cp=e0a0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e0a0;status=0\x1b\\"
+
+    assert gp_t_exec_wire(mut g, "q;cp=e0a0", false) == "\x1b_25a1;q;cp=e0a0;status=glossary\x1b\\"
+    assert gp_t_exec_wire(mut g, "q;cp=e0a0", true) == "\x1b_25a1;q;cp=e0a0;status=system,glossary\x1b\\"
+
+    // Non-PUA queries report only system coverage, even if a glossary entry were forced directly.
+    let rogue: GlyphEntry = GlyphEntry {
+        cp: 0x41u32,
+        format: GlyphFormat.Glyf,
+        upm: 1000u32,
+        advance_width: 1000u32,
+        line_height: 1000u32,
+        cell_width: 1u8,
+        size: GlyphSizeMode.Height,
+        align_x: GlyphAlignX.Center,
+        align_y: GlyphAlignY.Center,
+        pad: GlyphPad { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 },
+        outline: GlyphOutline {
+            x_min: 0i16,
+            y_min: 0i16,
+            x_max: 0i16,
+            y_max: 0i16,
+            contour_ends: Vec.new<u16>(),
+            points: Vec.new<GlyphPoint>(),
+        },
+    }
+    g.entries.push(move rogue)
+    assert gp_t_exec_wire(mut g, "q;cp=41", false) == "\x1b_25a1;q;cp=41;status=\x1b\\"
+    assert gp_t_exec_wire(mut g, "q;cp=41", true) == "\x1b_25a1;q;cp=41;status=system\x1b\\"
+
+    assert gp_t_parse("q") is .None
+    assert gp_t_parse("q;foo=bar") is .None
+    assert gp_t_parse("q;cp=zz") is .None
+    assert gp_t_parse("q;cp=200000") is .None
+}
+
+test "glyph decode_glyf handles triangle, repeat, short signed deltas, same-coord, and multi-contour" {
+    // Ghostty canonical 16-bit delta triangle: (500,900), (100,100), (900,100).
+    let g: GlyphGlossary = GlyphGlossary.new()
+    let cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    cmd.push_str("r;cp=e001;upm=2048;aw=1024;lh=1536;width=2;size=contain;align=end,baseline;pad=0.1,0.2,0.3,0.4;")
+    cmd.push_str(GP_T_TRIANGLE_B64)
+    assert gp_t_exec_bytes(mut g, cmd.view_of(), false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE001u32 })
+    assert g.len() == 1u64
+    assert g.width_override(0xE001u32) == .Some(2u8)
+    assert g.entries[0u64].upm == 2048u32
+    assert g.entries[0u64].advance_width == 1024u32
+    assert g.entries[0u64].line_height == 1536u32
+    assert g.entries[0u64].size == GlyphSizeMode.Contain
+    assert g.entries[0u64].align_x == GlyphAlignX.End
+    assert g.entries[0u64].align_y == GlyphAlignY.Baseline
+    assert g.entries[0u64].pad.top == 0.1f32
+    assert g.entries[0u64].pad.right == 0.2f32
+    assert g.entries[0u64].pad.bottom == 0.3f32
+    assert g.entries[0u64].pad.left == 0.4f32
+    assert g.entries[0u64].outline.x_min == 100i16
+    assert g.entries[0u64].outline.y_min == 100i16
+    assert g.entries[0u64].outline.x_max == 900i16
+    assert g.entries[0u64].outline.y_max == 900i16
+    assert g.entries[0u64].outline.contour_ends.len() == 1u64
+    assert g.entries[0u64].outline.contour_ends[0u64] == 2u16
+    assert g.entries[0u64].outline.points.len() == 3u64
+    assert g.entries[0u64].outline.points[0u64] == GlyphPoint { x: 500i32, y: 900i32, on_curve: true }
+    assert g.entries[0u64].outline.points[1u64] == GlyphPoint { x: 100i32, y: 100i32, on_curve: true }
+    assert g.entries[0u64].outline.points[2u64] == GlyphPoint { x: 900i32, y: 100i32, on_curve: true }
+
+    // Mixed flags: 2 contours, 6 points.
+    // p0: on-curve, 16-bit dx=10, dy=-20 -> (10, -20)
+    // p1: on-curve, repeat=1 (also p2), x_short pos, y_short neg:
+    //     p1 dx=+5, dy=-3 -> (15, -23)
+    //     p2 dx=+7, dy=-4 -> (22, -27)
+    // p3: off-curve, x_same, y_short pos (+12) -> (22, -15)
+    // p4: on-curve, x_short neg (-30), y_same -> (-8, -15)
+    // p5: off-curve, x_same, y_same -> (-8, -15)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut raw, 2i16, -8i16, -27i16, 22i16, -15i16)
+    raw.push_u16_be(3u16)
+    raw.push_u16_be(5u16)
+    raw.push_u16_be(0u16)
+    raw.push_byte(0x01u8)
+    raw.push_byte(0x01u8 | 0x02u8 | 0x04u8 | 0x08u8 | 0x10u8)
+    raw.push_byte(1u8)
+    raw.push_byte(0x10u8 | 0x04u8 | 0x20u8)
+    raw.push_byte(0x01u8 | 0x02u8 | 0x20u8)
+    raw.push_byte(0x10u8 | 0x20u8)
+    gp_t_push_i16_be(mut raw, 10i16)
+    raw.push_byte(5u8)
+    raw.push_byte(7u8)
+    raw.push_byte(30u8)
+    gp_t_push_i16_be(mut raw, -20i16)
+    raw.push_byte(3u8)
+    raw.push_byte(4u8)
+    raw.push_byte(12u8)
+
+    if glyph_decode_glyf(raw.view_of()) is .Some(out) {
+        assert out.contour_ends.len() == 2u64
+        assert out.contour_ends[0u64] == 3u16
+        assert out.contour_ends[1u64] == 5u16
+        assert out.points.len() == 6u64
+        assert out.points[0u64] == GlyphPoint { x: 10i32, y: -20i32, on_curve: true }
+        assert out.points[1u64] == GlyphPoint { x: 15i32, y: -23i32, on_curve: true }
+        assert out.points[2u64] == GlyphPoint { x: 22i32, y: -27i32, on_curve: true }
+        assert out.points[3u64] == GlyphPoint { x: 22i32, y: -15i32, on_curve: false }
+        assert out.points[4u64] == GlyphPoint { x: -8i32, y: -15i32, on_curve: true }
+        assert out.points[5u64] == GlyphPoint { x: -8i32, y: -15i32, on_curve: false }
+
+        let b64: str = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        let cmd2: std.bytes.Bytes = std.bytes.Bytes.new()
+        cmd2.push_str("r;cp=e002;")
+        cmd2.push_str(b64)
+        assert gp_t_exec_bytes(mut g, cmd2.view_of(), false)
+            == .Some(GlyphResponse.RegisterOk { cp: 0xE002u32 })
+        assert g.entries[1u64].outline == out
+    } else {
+        assert false
+    }
+}
+
+test "glyph register defaults, reply modes, duplicate overwrite, and degenerate padding" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+
+    // Defaults: upm=1000, aw=upm, lh=upm, width=1, size=height, align=center,center, pad=0, reply=1.
+    // Invalid reply=9 falls back to reply=1 (All).
+    assert gp_t_exec(mut g, "r;cp=e010;upm=2048;reply=9;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE010u32 })
+    assert g.entries[0u64].upm == 2048u32
+    assert g.entries[0u64].advance_width == 2048u32
+    assert g.entries[0u64].line_height == 2048u32
+    assert g.entries[0u64].cell_width == 1u8
+    assert g.entries[0u64].size == GlyphSizeMode.Height
+    assert g.entries[0u64].align_x == GlyphAlignX.Center
+    assert g.entries[0u64].align_y == GlyphAlignY.Center
+
+    // reply=2 suppresses success, emits errors; duplicate options use last value.
+    assert gp_t_exec(mut g, "r;cp=e011;reply=1;reply=2;width=2;AAAAAAAAAAAAAA==", false) is .None
+    assert g.contains(0xE011u32)
+    assert g.width_override(0xE011u32) == .Some(2u8)
+    assert gp_t_exec_wire(mut g, "r;cp=41;reply=2;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=41;status=1;reason=out_of_namespace\x1b\\"
+
+    // reply=0 suppresses both success and errors.
+    assert gp_t_exec(mut g, "r;cp=e012;reply=0;AAAAAAAAAAAAAA==", false) is .None
+    assert g.contains(0xE012u32)
+    assert gp_t_exec(mut g, "r;cp=41;reply=0;%%%not-base64%%%", false) is .None
+    assert !g.contains(0x41u32)
+
+    // Overwrite duplicate cp updates entry and moves it to newest FIFO slot without growing len.
+    let before_len: u64 = g.len()
+    assert gp_t_exec(mut g, "r;cp=e010;width=2;pad=0.4,0.2,0.6,0.1;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE010u32 })
+    assert g.len() == before_len
+    assert g.width_override(0xE010u32) == .Some(2u8)
+    let last_idx: u64 = g.len() - 1u64
+    assert g.entries[last_idx].cp == 0xE010u32
+    assert g.entries[last_idx].pad == GlyphPad { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+
+    // Left+right >= 1.0 also collapses to zero padding.
+    assert gp_t_exec(mut g, "r;cp=e010;pad=0.1,0.5,0.1,0.5;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE010u32 })
+    assert g.entries[last_idx].pad == GlyphPad { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+
+    // Missing payload separator returns .None from parser (matching Ghostty Request.Register.init).
+    assert gp_t_parse("r") is .None
+    assert gp_t_parse("r;") is .None
+    assert gp_t_parse("r;cp=e000") is .None
+    assert gp_t_parse("r;foo") is .None
+}
+
+test "glyph register rejects non-PUA, composite, hinting, corrupt glyf, colrv0, bad base64, and >64 KiB" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+
+    // Non-PUA.
+    assert gp_t_exec_wire(mut g, "r;cp=41;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=41;status=1;reason=out_of_namespace\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=ffffe;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=ffffe;status=1;reason=out_of_namespace\x1b\\"
+
+    // Unsupported formats map to malformed_payload (matching Ghostty execute.zig).
+    assert gp_t_exec_wire(mut g, "r;cp=e020;fmt=colrv0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=e020;fmt=colrv1;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+
+    // Zero design metrics rejected as malformed_payload.
+    assert gp_t_exec_wire(mut g, "r;cp=e020;upm=0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=e020;aw=0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=e020;lh=0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+
+    // Invalid base64.
+    assert gp_t_exec_wire(mut g, "r;cp=e020;%%%not-base64%%%", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=e020;ABC", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=e020;====", false)
+        == "\x1b_25a1;r;cp=e020;status=1;reason=malformed_payload\x1b\\"
+
+    // Composite glyph (numberOfContours = -1).
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut comp, -1i16, 0i16, 0i16, 10i16, 10i16)
+    assert glyph_decode_glyf(comp.view_of()) is .None
+    let comp_b64: str = std.enc.base64_str(comp.view_of(), std.enc.Base64.Standard)
+    let comp_cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp_cmd.push_str("r;cp=e021;")
+    comp_cmd.push_str(comp_b64)
+    assert gp_t_exec_bytes(mut g, comp_cmd.view_of(), false)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE021u32, status: 1u8, reason: "composite_unsupported" })
+
+    // Hinting instructions (instructionLength = 1) on zero-contour glyph.
+    let hint0: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut hint0, 0i16, 0i16, 0i16, 0i16, 0i16)
+    hint0.push_u16_be(1u16)
+    hint0.push_byte(0u8)
+    assert glyph_decode_glyf(hint0.view_of()) is .None
+    let hint_b64: str = std.enc.base64_str(hint0.view_of(), std.enc.Base64.Standard)
+    let hint_cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    hint_cmd.push_str("r;cp=e022;")
+    hint_cmd.push_str(hint_b64)
+    assert gp_t_exec_bytes(mut g, hint_cmd.view_of(), false)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE022u32, status: 1u8, reason: "hinting_unsupported" })
+
+    // Truncated header, non-monotonic endpoints, repeat overflow, truncated coords.
+    let trunc: [u8; 9] = [0u8; 9]
+    assert glyph_decode_glyf(trunc[0u64..9u64]) is .None
+
+    let bad_ends: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut bad_ends, 2i16, 0i16, 0i16, 0i16, 0i16)
+    bad_ends.push_u16_be(2u16)
+    bad_ends.push_u16_be(2u16)
+    bad_ends.push_u16_be(0u16)
+    assert glyph_decode_glyf(bad_ends.view_of()) is .None
+
+    let bad_rep: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut bad_rep, 1i16, 0i16, 0i16, 0i16, 0i16)
+    bad_rep.push_u16_be(1u16)
+    bad_rep.push_u16_be(0u16)
+    bad_rep.push_byte(0x01u8 | 0x08u8 | 0x10u8 | 0x20u8)
+    bad_rep.push_byte(2u8)
+    assert glyph_decode_glyf(bad_rep.view_of()) is .None
+
+    let bad_coord: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut bad_coord, 1i16, 0i16, 0i16, 10i16, 0i16)
+    bad_coord.push_u16_be(0u16)
+    bad_coord.push_u16_be(0u16)
+    bad_coord.push_byte(0x01u8 | 0x02u8 | 0x10u8 | 0x20u8)
+    assert glyph_decode_glyf(bad_coord.view_of()) is .None
+
+    // Compact RLE outline with 5,462 points (5,462 * 12 = 65,544 > 65,536) -> payload_too_large.
+    let over_ends: [u16; 1] = [5461u16]
+    let rle: std.bytes.Bytes = gp_t_rle_glyf(over_ends[0u64..1u64])
+    let rle_b64: str = std.enc.base64_str(rle.view_of(), std.enc.Base64.Standard)
+    assert gp_t_exec_reg(mut g, "r;cp=e023;", rle_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE023u32, status: 1u8, reason: "payload_too_large" })
+
+    // Decoded base64 payload of exactly 65536 bytes succeeds; 65537 bytes fails payload_too_large.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(87400u64)
+    big.push_str("r;cp=e024;")
+    let bi: u64 = 0u64
+    while bi < 87380u64 {
+        big.push_byte(65u8)
+        bi += 1u64
+    }
+    big.push_str("AA==")
+    assert gp_t_exec_bytes(mut g, big.view_of(), false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE024u32 })
+
+    big.truncate(big.len() - 4u64)
+    big.push_str("AAA=")
+    assert gp_t_exec_bytes(mut g, big.view_of(), false)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE024u32, status: 1u8, reason: "payload_too_large" })
+    assert g.len() == 1u64
+    assert g.contains(0xE024u32)
+}
+
+test "glyph clear single (existing, missing, non-PUA), malformed cp rejection, and clear all" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+    let _ = gp_t_exec(mut g, "r;cp=e030;AAAAAAAAAAAAAA==", false)
+    let _ = gp_t_exec(mut g, "r;cp=e031;AAAAAAAAAAAAAA==", false)
+    assert g.len() == 2u64
+
+    // Malformed cp parses as GlyphClear.Malformed, replies malformed_payload, and keeps glossary intact.
+    assert gp_t_parse("c") is .Some(GlyphRequest.Clear(GlyphClear.All))
+    assert gp_t_parse("c;cp=zz") is .Some(GlyphRequest.Clear(GlyphClear.Malformed))
+    assert gp_t_parse("c;cp=") is .Some(GlyphRequest.Clear(GlyphClear.Malformed))
+    assert gp_t_parse("c;cp=200000") is .Some(GlyphRequest.Clear(GlyphClear.Malformed))
+    if gp_t_parse("c;cp=e030") is .Some(GlyphRequest.Clear(GlyphClear.One { cp })) {
+        assert cp == 0xE030u32
+    } else {
+        assert false
+    }
+    assert gp_t_exec_wire(mut g, "c;cp=zz", false) == "\x1b_25a1;c;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "c;cp=", false) == "\x1b_25a1;c;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "c;cp=200000", false) == "\x1b_25a1;c;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "c;cp=e030;cp=zz", false) == "\x1b_25a1;c;status=1;reason=malformed_payload\x1b\\"
+    assert g.len() == 2u64
+
+    // Non-PUA clear returns status=1;reason=out_of_namespace without echoing cp.
+    assert gp_t_exec(mut g, "c;cp=41", false)
+        == .Some(GlyphResponse.ClearErr { status: 1u8, reason: "out_of_namespace" })
+    assert gp_t_exec_wire(mut g, "c;cp=41", false)
+        == "\x1b_25a1;c;status=1;reason=out_of_namespace\x1b\\"
+    assert g.len() == 2u64
+
+    // Clear existing PUA slot.
+    assert gp_t_exec_wire(mut g, "c;cp=e030", false) == "\x1b_25a1;c;status=0\x1b\\"
+    assert !g.contains(0xE030u32)
+    assert g.contains(0xE031u32)
+    assert g.len() == 1u64
+
+    // Clear missing PUA slot still acks status=0 (while direct clear_one returns false).
+    assert !g.clear_one(0xE030u32)
+    assert gp_t_exec(mut g, "c;cp=e030", false) == .Some(GlyphResponse.ClearOk)
+
+    // Clear all.
+    assert gp_t_exec_wire(mut g, "c", false) == "\x1b_25a1;c;status=0\x1b\\"
+    assert g.len() == 0u64
+    assert !g.contains(0xE031u32)
+
+    // Duplicate cp uses last occurrence; c; and unknown-only options clear all.
+    let _ = gp_t_exec(mut g, "r;cp=e032;AAAAAAAAAAAAAA==", false)
+    let _ = gp_t_exec(mut g, "r;cp=e033;AAAAAAAAAAAAAA==", false)
+    assert gp_t_exec_wire(mut g, "c;cp=zz;cp=e032", false) == "\x1b_25a1;c;status=0\x1b\\"
+    assert !g.contains(0xE032u32)
+    assert g.contains(0xE033u32)
+    assert gp_t_exec_wire(mut g, "c;foo=bar", false) == "\x1b_25a1;c;status=0\x1b\\"
+    assert g.len() == 0u64
+
+    // Reusable after clear all (and trailing semicolon clears all).
+    let _ = gp_t_exec(mut g, "r;cp=e032;AAAAAAAAAAAAAA==", false)
+    assert g.len() == 1u64
+    assert g.contains(0xE032u32)
+    assert gp_t_exec_wire(mut g, "c;", false) == "\x1b_25a1;c;status=0\x1b\\"
+    assert g.len() == 0u64
+}
+
+test "glyph glossary evicts oldest entry in FIFO order at 1025th distinct PUA codepoint" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+    let cmd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i <= GLYPH_MAX_ENTRIES {
+        let cp: u32 = 0xE000u32 + i.to_u32()
+        cmd.clear()
+        cmd.push_str("r;cp=")
+        cmd.push_hex(cp.to_u64(), 0u64, std.enc.Case.Lower)
+        cmd.push_str(";reply=0;")
+        cmd.push_str(GP_T_EMPTY_GLYF_B64)
+        assert gp_t_exec_bytes(mut g, cmd.view_of(), false) is .None
+        i += 1u64
+    }
+    assert g.len() == GLYPH_MAX_ENTRIES
+    assert !g.contains(0xE000u32)
+    assert g.contains(0xE001u32)
+    assert g.contains(0xE000u32 + GLYPH_MAX_ENTRIES.to_u32())
+}
+
+test "glyph register invalid options reply malformed_payload and honor reply mode" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+    let err_zero: str = "\x1b_25a1;r;cp=0;status=1;reason=malformed_payload\x1b\\"
+    let err_e041: str = "\x1b_25a1;r;cp=e041;status=1;reason=malformed_payload\x1b\\"
+
+    // Missing or malformed cp parses with cp=.None and replies cp=0;status=1;reason=malformed_payload.
+    if gp_t_parse("r;cp=zz;reply=0;QQ==") is .Some(GlyphRequest.Register(bad_reg)) {
+        assert bad_reg.cp is .None
+        assert bad_reg.invalid_options
+        assert bad_reg.reply == GlyphReplyMode.None
+    } else {
+        assert false
+    }
+    assert gp_t_exec_wire(mut g, "r;;", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;foo=bar;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=zz;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=200000;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=e000;cp=zz;QQ==", false) == err_zero
+
+    // Explicit cp=0 is distinct from missing/malformed cp and fails out_of_namespace once decoded.
+    assert gp_t_exec_wire(mut g, "r;cp=0;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=0;status=1;reason=out_of_namespace\x1b\\"
+
+    // Every invalid register option reports malformed_payload echoing the parsed cp.
+    assert gp_t_exec_wire(mut g, "r;cp=e041;fmt=bogus;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;upm=abc;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;upm=4294967296;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;upm=abc;aw=500;lh=500;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;aw=abc;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;lh=abc;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;width=0;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;width=3;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;width=12;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;width=;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;size=bogus;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;align=center,middle;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;align=center;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;align=start,center,end;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;pad=0,1.2,0,0;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;pad=-0.1,0,0,0;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;pad=0.1,0.2,0.3;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;pad=0,0,0,0,0;QQ==", false) == err_e041
+
+    // reply=0 suppresses invalid-option replies; reply=2 emits them; invalid reply=9 falls back to All.
+    assert gp_t_exec(mut g, "r;reply=0;QQ==", false) is .None
+    assert gp_t_exec(mut g, "r;cp=zz;reply=0;QQ==", false) is .None
+    assert gp_t_exec(mut g, "r;cp=e041;width=3;reply=0;QQ==", false) is .None
+    assert gp_t_exec_wire(mut g, "r;reply=2;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=zz;reply=2;QQ==", false) == err_zero
+    assert gp_t_exec_wire(mut g, "r;cp=e041;width=3;reply=2;QQ==", false) == err_e041
+    assert gp_t_exec_wire(mut g, "r;cp=e041;reply=9;width=3;QQ==", false) == err_e041
+    assert g.len() == 0u64
+
+    // Duplicate options use the last occurrence; unknown options are ignored.
+    assert gp_t_exec(mut g, "r;cp=zz;cp=e040;unknown=1;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE040u32 })
+    assert gp_t_exec(mut g, "r;cp=e042;width=3;width=2;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE042u32 })
+    assert g.width_override(0xE042u32) == .Some(2u8)
+    assert gp_t_exec(mut g, "r;cp=e043;width=2;width=3;AAAAAAAAAAAAAA==", false)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE043u32, status: 1u8, reason: "malformed_payload" })
+    assert g.len() == 2u64
+}
+
+test "glyph register enforces options then format then payload decode then PUA precedence" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+
+    let comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut comp, -1i16, 0i16, 0i16, 0i16, 0i16)
+    let comp_b64: str = std.enc.base64_str(comp.view_of(), std.enc.Base64.Standard)
+
+    let hint: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut hint, 0i16, 0i16, 0i16, 0i16, 0i16)
+    hint.push_u16_be(1u16)
+    hint.push_byte(0u8)
+    let hint_b64: str = std.enc.base64_str(hint.view_of(), std.enc.Base64.Standard)
+
+    let over_ends: [u16; 1] = [5461u16]
+    let over: std.bytes.Bytes = gp_t_rle_glyf(over_ends[0u64..1u64])
+    let over_b64: str = std.enc.base64_str(over.view_of(), std.enc.Base64.Standard)
+
+    // Options checked before payload decode and PUA.
+    assert gp_t_exec_reg(mut g, "r;cp=zz;", comp_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0u32, status: 1u8, reason: "malformed_payload" })
+    assert gp_t_exec_reg(mut g, "r;cp=41;width=3;", comp_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "malformed_payload" })
+    assert gp_t_exec_reg(mut g, "r;cp=41;upm=0;", comp_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "malformed_payload" })
+
+    // Format checked before payload decode (including oversized base64) and PUA.
+    assert gp_t_exec_reg(mut g, "r;cp=41;fmt=colrv0;", comp_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "malformed_payload" })
+    let huge_cmd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(87420u64)
+    huge_cmd.push_str("r;cp=e050;fmt=colrv1;")
+    let hi: u64 = 0u64
+    while hi < 87380u64 {
+        huge_cmd.push_byte(65u8)
+        hi += 1u64
+    }
+    huge_cmd.push_str("AAA=")
+    assert gp_t_exec_bytes(mut g, huge_cmd.view_of(), false)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE050u32, status: 1u8, reason: "malformed_payload" })
+
+    // Payload decode errors win over non-PUA out_of_namespace.
+    assert gp_t_exec_wire(mut g, "r;cp=41;%%%not-base64%%%", false)
+        == "\x1b_25a1;r;cp=41;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_wire(mut g, "r;cp=41;", false)
+        == "\x1b_25a1;r;cp=41;status=1;reason=malformed_payload\x1b\\"
+    assert gp_t_exec_reg(mut g, "r;cp=41;", comp_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "composite_unsupported" })
+    assert gp_t_exec_reg(mut g, "r;cp=41;", hint_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "hinting_unsupported" })
+    assert gp_t_exec_reg(mut g, "r;cp=41;", over_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0x41u32, status: 1u8, reason: "payload_too_large" })
+
+    // Only a fully valid entry reaches the PUA check.
+    assert gp_t_exec_wire(mut g, "r;cp=41;AAAAAAAAAAAAAA==", false)
+        == "\x1b_25a1;r;cp=41;status=1;reason=out_of_namespace\x1b\\"
+    assert g.len() == 0u64
+}
+
+test "glyph decode_glyf uses i32 coordinates and spec 12-byte per-allocation point cap" {
+    let g: GlyphGlossary = GlyphGlossary.new()
+
+    // Positive deltas summing past i16::MAX are preserved in i32.
+    let pos: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut pos, 1i16, 0i16, 0i16, 32767i16, 32767i16)
+    pos.push_u16_be(1u16)
+    pos.push_u16_be(0u16)
+    pos.push_byte(0x01u8)
+    pos.push_byte(0x01u8)
+    gp_t_push_i16_be(mut pos, 30000i16)
+    gp_t_push_i16_be(mut pos, 5000i16)
+    gp_t_push_i16_be(mut pos, 32767i16)
+    gp_t_push_i16_be(mut pos, 32767i16)
+    if glyph_decode_glyf(pos.view_of()) is .Some(pos_out) {
+        assert pos_out.points.len() == 2u64
+        assert pos_out.points[0u64] == GlyphPoint { x: 30000i32, y: 32767i32, on_curve: true }
+        assert pos_out.points[1u64] == GlyphPoint { x: 35000i32, y: 65534i32, on_curve: true }
+    } else {
+        assert false
+    }
+    let pos_b64: str = std.enc.base64_str(pos.view_of(), std.enc.Base64.Standard)
+    assert gp_t_exec_reg(mut g, "r;cp=e060;", pos_b64)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE060u32 })
+
+    // Negative deltas summing past i16::MIN are preserved in i32.
+    let neg: std.bytes.Bytes = std.bytes.Bytes.new()
+    gp_t_push_header(mut neg, 1i16, std.i16.MIN, std.i16.MIN, 0i16, 0i16)
+    neg.push_u16_be(1u16)
+    neg.push_u16_be(0u16)
+    neg.push_byte(0x01u8)
+    neg.push_byte(0x01u8)
+    gp_t_push_i16_be(mut neg, -30000i16)
+    gp_t_push_i16_be(mut neg, -5000i16)
+    gp_t_push_i16_be(mut neg, std.i16.MIN)
+    gp_t_push_i16_be(mut neg, std.i16.MIN)
+    if glyph_decode_glyf(neg.view_of()) is .Some(neg_out) {
+        assert neg_out.points.len() == 2u64
+        assert neg_out.points[0u64] == GlyphPoint { x: -30000i32, y: -32768i32, on_curve: true }
+        assert neg_out.points[1u64] == GlyphPoint { x: -35000i32, y: -65536i32, on_curve: true }
+    } else {
+        assert false
+    }
+
+    // 5,461 points (5,461 * 12 = 65,532 <= 65,536) with 2 contours is accepted (matches Ghostty Glossary.zig).
+    let max_ends: [u16; 2] = [0u16, 5460u16]
+    let rle_max: std.bytes.Bytes = gp_t_rle_glyf(max_ends[0u64..2u64])
+    let rle_max_b64: str = std.enc.base64_str(rle_max.view_of(), std.enc.Base64.Standard)
+    assert gp_t_exec_reg(mut g, "r;cp=e061;", rle_max_b64)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE061u32 })
+    assert g.entries[1u64].outline.points.len() == 5461u64
+    assert g.entries[1u64].outline.contour_ends.len() == 2u64
+
+    // Per-allocation cap: 5,461 single-point contours (10,922 B contours, 65,532 B points, 5,461 B flags)
+    // stays under 65,536 B per allocation even though the sum exceeds 65,536 B.
+    let many_ends: Vec<u16> = Vec.with_capacity<u16>(5461u64)
+    let ci: u64 = 0u64
+    while ci < 5461u64 {
+        many_ends.push(ci.to_u16())
+        ci += 1u64
+    }
+    let rle_many: std.bytes.Bytes = gp_t_rle_glyf(many_ends.view_of())
+    let rle_many_b64: str = std.enc.base64_str(rle_many.view_of(), std.enc.Base64.Standard)
+    assert gp_t_exec_reg(mut g, "r;cp=e062;", rle_many_b64)
+        == .Some(GlyphResponse.RegisterOk { cp: 0xE062u32 })
+    assert g.entries[2u64].outline.contour_ends.len() == 5461u64
+
+    // 5,462 points (5,462 * 12 = 65,544 > 65,536) is rejected as payload_too_large.
+    let over_ends: [u16; 1] = [5461u16]
+    let rle_over: std.bytes.Bytes = gp_t_rle_glyf(over_ends[0u64..1u64])
+    assert glyph_decode_glyf(rle_over.view_of()) is .None
+    let rle_over_b64: str = std.enc.base64_str(rle_over.view_of(), std.enc.Base64.Standard)
+    assert gp_t_exec_reg(mut g, "r;cp=e063;", rle_over_b64)
+        == .Some(GlyphResponse.RegisterErr { cp: 0xE063u32, status: 1u8, reason: "payload_too_large" })
+    assert g.len() == 3u64
+}

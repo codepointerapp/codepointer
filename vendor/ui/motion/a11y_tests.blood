@@ -1,0 +1,620 @@
+/// Tests for motion ghost revival, A11y visibility/occlusion,
+/// zero-alloc HostText live resize, and live-resize EV_TICK timer/display-link handoff.
+namespace ui.s_tier_motion_a11y_tests
+
+pub const FRAME_NS: u64 = 16666667u64
+
+// ---- Returning ghost never stays on its exit Alpha -> 0 spring ----
+
+@derive(Eq, Show, Copy)
+pub enum GhostMsg { Hide }
+
+@derive(Copy)
+pub struct GhostApp { show: bool = true }
+
+priv fn ghost_app_draw(s: GhostApp, mut v: ui.View<GhostMsg>) {
+    let _ = v.width()
+    v.col("root", ui.Box {}, |mut v| {
+        if s.show {
+            let row_st = v.style(ui.Style { opacity: 1.0, fade_exit: true })
+            v.col("row", ui.Box { h: .Fixed { pt: 20.0 }, style: row_st }, |mut _v| {})
+        }
+    })
+}
+
+priv fn ghost_app_on(mut s: GhostApp, move msg: GhostMsg, move cmds: ui.Cmds<GhostMsg>) -> ui.Cmds<GhostMsg> {
+    match msg { GhostMsg.Hide => { s.show = false } }
+    cmds
+}
+
+test "P0-4: a returning ghost survives a non-animating Viewport rebuild at full opacity with no exit Alpha track" {
+    let app = GhostApp { show: true }
+    let w = ui.Scene.open<GhostMsg>(32, 200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let row = ui.key("root").child("row")
+    w.input_with(mut app, ui.Input.Tick { now_ns: 0u64 }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    // Let the open frame's root fade settle so the row is opaque before hiding it.
+    w.input_with(mut app, ui.Input.Tick { now_ns: 2_000_000_000u64 }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    assert w.slab.shown.alpha[w.slab.shown.find(row) ?? 0u64] == 1.0
+
+    // Hide via a message rebuild: the row becomes a ghost on Alpha -> 0.
+    ui.dispatch_with(mut w, mut app, GhostMsg.Hide, ghost_app_draw, ghost_app_on)
+    let t_hide = 2_000_000_000u64 + FRAME_NS
+    w.input_with(mut app, ui.Input.Tick { now_ns: t_hide }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    assert w.slab.v.decl.find(row) is Option.None
+    assert w.slab.shown.find(row) is Option.Some(_)
+
+    // Step +32ms into the exit fade.
+    let t_fade = t_hide + 32_000_000u64
+    w.input_with(mut app, ui.Input.Tick { now_ns: t_fade }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    let ghost_alpha = w.slab.shown.alpha[w.slab.shown.find(row) ?? 0u64]
+    assert ghost_alpha > 0.0 && ghost_alpha < 1.0
+
+    // Bring the row back through a non-animating Rebuild(Viewport) (no message dispatch).
+    app.show = true
+    w.input_with(mut app, ui.Input.Resize { width: 240.0, height: 100.0 }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    assert w.slab.v.decl.find(row) is Option.Some(_)
+    let live = w.slab.shown.find(row) ?? 1000u64
+    assert live < w.slab.shown.exiting_from.to_u64()
+    assert w.slab.shown.alpha[live] == 1.0
+
+    // Step +500ms to rest: still fully opaque and no Alpha -> 0 exit track remains.
+    w.input_with(mut app, ui.Input.Tick { now_ns: t_fade + 500_000_000u64 }, ghost_app_draw, ghost_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ghost_app_draw)
+    assert w.slab.shown.alpha[w.slab.shown.find(row) ?? 0u64] == 1.0
+    assert w.motion.at(row, ui.Prop.Alpha, t_fade + 500_000_000u64).x == 1.0
+    let has_exit = false
+    for it in w.motion.items {
+        if it.id == row && it.prop == ui.Prop.Alpha && it.s.seg.target == 0.0 { has_exit = true }
+    }
+    assert !has_exit
+}
+
+// ---- A11y drops faded, clipped-out, and modal-occluded nodes ----
+
+@derive(Eq, Show, Copy)
+pub enum A11yMsg { Nop }
+
+@derive(Copy)
+pub struct A11yApp {}
+
+priv fn a11y_app_draw(s: A11yApp, mut v: ui.View<A11yMsg>) {
+    let _ = s
+    v.row("root", ui.Box {}, |mut v| {
+        v.col("left", ui.Box { w: .Fixed { pt: 200.0 } }, |mut v| {
+            let faded_st = v.style(ui.Style { opacity: 0.0 })
+            v.button_styled("faded", "Faded", faded_st, A11yMsg.Nop)
+            let clip_st = v.style(ui.Style { clip_children: true })
+            v.col("clipbox", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 100.0 }, style: clip_st }, |mut v| {
+                v.spacer("above", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 90.0 })
+                v.button_box("partial", "Partial", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 24.0 }, ui.StyleId.none(), A11yMsg.Nop)
+                v.spacer("push", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 40.0 })
+                v.button("clipped", "Clipped", A11yMsg.Nop)
+            })
+        })
+
+        v.col("right", ui.Box { w: .Fixed { pt: 200.0 } }, |mut v| {
+            v.stack("right_stack", ui.Box { w: .Fixed { pt: 200.0 } }, |mut v| {
+                v.col("base", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 150.0 } }, |mut v| {
+                    v.button_box("behind_modal", "Behind", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 24.0 }, ui.StyleId.none(), A11yMsg.Nop)
+                })
+                let modal_st = v.style(ui.Style { overlay: true })
+                v.col("modal", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 150.0 }, style: modal_st }, |mut v| {
+                    v.button_box("modal_confirm", "Confirm", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 24.0 }, ui.StyleId.none(), A11yMsg.Nop)
+                })
+            })
+        })
+    })
+}
+
+priv fn a11y_app_on(mut s: A11yApp, move msg: A11yMsg, move cmds: ui.Cmds<A11yMsg>) -> ui.Cmds<A11yMsg> {
+    let _ = s
+    let _ = msg
+    cmds
+}
+
+test "P0-5: A11y excludes faded, clipped-out and modal-occluded controls, clips partial bounds, and updates on paint fade" {
+    let app = A11yApp {}
+    let w = ui.Scene.open<A11yMsg>(64, 400.0, 300.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, a11y_app_draw)
+
+    let faded = ui.key("root").child("left").child("faded")
+    let clipped = ui.key("root").child("left").child("clipbox").child("clipped")
+    let partial = ui.key("root").child("left").child("clipbox").child("partial")
+    let behind = ui.key("root").child("right").child("right_stack").child("base").child("behind_modal")
+    let confirm = ui.key("root").child("right").child("right_stack").child("modal").child("modal_confirm")
+
+    assert w.a11y.node(faded) is Option.None
+    assert w.a11y.node(clipped) is Option.None
+    assert w.a11y.node(behind) is Option.None
+    assert w.a11y.node(confirm) is Option.Some(_)
+    let .Some { value: partial_sem } = w.a11y.node(partial) else { assert false; return }
+    assert partial_sem.bounds.w == 100.0 && partial_sem.bounds.h == 10.0
+
+    // A paint-only frame that fades modal_confirm to alpha == 0.0 must rebuild the a11y tree.
+    let t0 = w.now_ns
+    w.motion.to(confirm, ui.Prop.Alpha, motion.Pose { x: 1.0, v: 0.0 }, 0.0, t0)
+    let t1 = t0 + 10_000_000_000u64
+    w.input_with(mut app, ui.Input.Tick { now_ns: t1 }, a11y_app_draw, a11y_app_on)
+    let diffs_before = w.a11y.diffs
+    let kind = w.step_with(app, mut shell, ui.OutlineText {}, a11y_app_draw)
+    assert kind is ui.engine.FrameKind.Paint
+    assert w.slab.shown.alpha[w.slab.shown.find(confirm) ?? 0u64] == 0.0
+    assert w.a11y.diffs > diffs_before
+    assert w.a11y.node(confirm) is Option.None
+    assert w.a11y.update.removes(confirm)
+}
+
+@derive(Copy)
+pub struct FullWindowModalApp { second_modal: bool = false }
+
+priv fn full_window_modal_app_draw(s: FullWindowModalApp, mut v: ui.View<A11yMsg>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        v.col("bg", ui.Box {}, |mut v| {
+            v.button_box("bg_btn", "Background", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 28.0 }, ui.StyleId.none(), A11yMsg.Nop)
+        })
+        let modal_st = v.style(ui.Style { overlay: true, bg: .Some(ui.Theme.dark().surface) })
+        v.col("modal", ui.Box.with_style(ui.Box.fill(), modal_st), |mut v| {
+            v.button_box("confirm", "Confirm", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 28.0 }, ui.StyleId.none(), A11yMsg.Nop)
+        })
+        if s.second_modal {
+            let top_modal_st = v.style(ui.Style { overlay: true, bg: .Some(ui.Theme.dark().surface) })
+            v.col("top_modal", ui.Box.with_style(ui.Box.fill(), top_modal_st), |mut v| {
+                v.button_box("top_confirm", "Top Confirm", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 28.0 }, ui.StyleId.none(), A11yMsg.Nop)
+            })
+        }
+    })
+}
+
+priv fn full_window_modal_app_on(mut s: FullWindowModalApp, move msg: A11yMsg, move cmds: ui.Cmds<A11yMsg>) -> ui.Cmds<A11yMsg> {
+    let _ = s
+    let _ = msg
+    cmds
+}
+
+test "Finding 4: a full-window modal culls background controls behind it without hiding its containing ancestors or its own Confirm button" {
+    let app = FullWindowModalApp { second_modal: false }
+    let w = ui.Scene.open<A11yMsg>(32, 400.0, 300.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, full_window_modal_app_draw)
+
+    let root = ui.key("root")
+    let modal = root.child("modal")
+    let bg_btn = root.child("bg").child("bg_btn")
+    let confirm = modal.child("confirm")
+
+    let root_ix = w.slab.shown.find(root) ?? 999u64
+    let modal_ix = w.slab.shown.find(modal) ?? 999u64
+    assert w.slab.shown.presented[root_ix] == ui.Rect.new(0.0, 0.0, 400.0, 300.0)
+    assert w.slab.shown.presented[modal_ix] == ui.Rect.new(0.0, 0.0, 400.0, 300.0)
+
+    assert w.a11y.node(bg_btn) is Option.None
+    let .Some { value: confirm_sem } = w.a11y.node(confirm) else { assert false; return }
+    assert confirm_sem.role == ui.engine.Role.Button
+    assert (confirm_sem.flags & ui.DISABLED) == 0u8
+
+    // Opening a second full-window modal above the first culls the first modal's Confirm once visible while exposing the top modal's Confirm.
+    app.second_modal = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, full_window_modal_app_draw)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 500_000_000u64 }, full_window_modal_app_draw, full_window_modal_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, full_window_modal_app_draw)
+    let top_confirm = root.child("top_modal").child("top_confirm")
+    assert w.a11y.node(bg_btn) is Option.None
+    assert w.a11y.node(confirm) is Option.None
+    let .Some { value: top_sem } = w.a11y.node(top_confirm) else { assert false; return }
+    assert top_sem.role == ui.engine.Role.Button && (top_sem.flags & ui.DISABLED) == 0u8
+}
+
+// ---- Full-window modal culls offscreen Scroll/List descendants with zero orphan A11y roots ----
+
+pub struct ModalScrollListApp {
+    list: ui.VList
+    full_modal: bool = false
+    corner_popover: bool = false
+}
+
+priv fn make_modal_scroll_app() -> ModalScrollListApp {
+    let hs: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _r: u64 in 0..12 {
+        hs.push(ui.engine.units(24.0))
+        heads.push(false)
+    }
+    ModalScrollListApp { list: ui.VList.from(12, 0, hs, heads, 80.0, 48.0) }
+}
+
+priv fn modal_scroll_list_app_draw(s: ModalScrollListApp, mut v: ui.View<A11yMsg>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        v.col("bg", ui.Box {}, |mut v| {
+            v.scroll("sc", ui.Box { h: .Fixed { pt: 120.0 } }, |mut v| {
+                v.button_box("on_btn", "Onscreen", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 40.0 }, ui.StyleId.none(), A11yMsg.Nop)
+                v.spacer("gap", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 60.0 })
+                v.col("straddle", ui.Box { h: .Fixed { pt: 60.0 } }, |mut v| {
+                    v.spacer("sp2", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 30.0 })
+                    v.button_box("straddle_off_btn", "Straddle Off", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 24.0 }, ui.StyleId.none(), A11yMsg.Nop)
+                })
+                v.spacer("deep", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 220.0 })
+                v.button_box("off_btn", "Offscreen", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 40.0 }, ui.StyleId.none(), A11yMsg.Nop)
+            })
+
+            let shown = s.list.shown()
+            v.list("lst", ui.Box { h: .Fixed { pt: 80.0 } }, shown, |mut v| {
+                for r in shown.first..shown.end { v.item(r, "item", ui.Font.body()) }
+            })
+        })
+
+        if s.corner_popover {
+            let popover_st = v.style(ui.Style { overlay: true, bg: .Some(ui.Theme.dark().border) })
+            v.col("popover", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 32.0 }, style: popover_st }, |mut v| {
+                v.button_box("pop_btn", "Pop", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 24.0 }, ui.StyleId.none(), A11yMsg.Nop)
+            })
+        }
+        if s.full_modal {
+            let full_st = v.style(ui.Style { overlay: true, bg: .Some(ui.Theme.dark().surface) })
+            v.col("modal", ui.Box.with_style(ui.Box.fill(), full_st), |mut v| {
+                v.button_box("confirm", "Confirm", ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 28.0 }, ui.StyleId.none(), A11yMsg.Nop)
+            })
+        }
+    })
+}
+
+priv fn modal_scroll_list_app_on(mut s: ModalScrollListApp, move msg: A11yMsg, move cmds: ui.Cmds<A11yMsg>) -> ui.Cmds<A11yMsg> {
+    let _ = s
+    let _ = msg
+    cmds
+}
+
+priv fn assert_no_orphan_a11y_roots(a: ui.engine.Access, root: ui.Id) {
+    for sem in a.curr.nodes {
+        if sem.id == root {
+            assert sem.parent.is_none()
+        } else {
+            assert !sem.parent.is_none()
+            assert a.node(sem.parent) is Option.Some(_)
+        }
+    }
+}
+
+test "Re-review P1-3: full-window modal culls offscreen background Scroll and List descendants without orphan A11y roots while partial popovers keep offscreen scroll rows navigable" {
+    let app = make_modal_scroll_app()
+    let w = ui.Scene.open<A11yMsg>(64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, modal_scroll_list_app_draw)
+
+    let root = ui.key("root")
+    let sc = root.child("bg").child("sc")
+    let on_btn = sc.child("on_btn")
+    let straddle_btn = sc.child("straddle").child("straddle_off_btn")
+    let off_btn = sc.child("off_btn")
+    let lst = root.child("bg").child("lst")
+    let voice_row = lst.index(0)
+    let live_row = lst.index(3)
+
+    // Pin VoiceOver cursor on row 0 (scrolled out since VList offset is 48.0 -> shown.first >= 2).
+    w.input_with(mut app, ui.Input.Voice { id: voice_row }, modal_scroll_list_app_draw, modal_scroll_list_app_on)
+    // Move voice to live_row first, then scroll or test directly: set voice while row 2 is live, then scroll past it.
+    let pinned_row = lst.index(2)
+    w.input_with(mut app, ui.Input.Voice { id: pinned_row }, modal_scroll_list_app_draw, modal_scroll_list_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, modal_scroll_list_app_draw)
+    let _ = app.list.scroll_by(96.0)
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, modal_scroll_list_app_draw)
+
+    // Without full-window modal, offscreen Scroll button and virtualized VoiceOver List row are present with valid parents.
+    assert w.a11y.node(off_btn) is Option.Some(_)
+    assert w.a11y.node(straddle_btn) is Option.Some(_)
+    assert w.a11y.node(pinned_row) is Option.Some(_)
+    let _ = live_row
+    assert_no_orphan_a11y_roots(w.a11y, root)
+
+    // A small partial corner popover must NOT cull offscreen rows of an uncovered Scroll/List.
+    app.corner_popover = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, modal_scroll_list_app_draw)
+    assert w.a11y.node(sc) is Option.Some(_)
+    assert w.a11y.node(off_btn) is Option.Some(_)
+    assert w.a11y.node(pinned_row) is Option.Some(_)
+    assert_no_orphan_a11y_roots(w.a11y, root)
+
+    // Opening a full-window modal culls Scroll, List, onscreen rows, straddling rows, offscreen rows, and virtualized voice row.
+    app.full_modal = true
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, modal_scroll_list_app_draw)
+    let confirm = root.child("modal").child("confirm")
+    assert w.a11y.node(confirm) is Option.Some(_)
+    assert w.a11y.node(sc) is Option.None
+    assert w.a11y.node(on_btn) is Option.None
+    assert w.a11y.node(straddle_btn) is Option.None
+    assert w.a11y.node(off_btn) is Option.None
+    assert w.a11y.node(lst) is Option.None
+    assert w.a11y.node(pinned_row) is Option.None
+    assert_no_orphan_a11y_roots(w.a11y, root)
+}
+
+// ---- Zero-alloc poll_window and HostText live resize ----
+
+@derive(Eq, Show, Copy)
+pub enum LiveMsg { Nop }
+
+@derive(Copy)
+pub struct LiveTextApp {}
+
+priv fn live_text_app_draw(s: LiveTextApp, mut v: ui.View<LiveMsg>) {
+    let _ = s
+    v.col("root", ui.Box {}, |mut v| {
+        v.text("label", "WWWWWWWW", ui.StyleId.none())
+    })
+}
+
+priv fn empty_event() -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+}
+
+test "P1-12b: live-resize relayout uses HostText metrics identical to Window.step_host" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(300.0, 160.0, "s-tier-live", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let app = LiveTextApp {}
+        let w = ui.Scene.open<LiveMsg>(32, 300.0, 160.0)
+        let _ = w.step_host_with(app, mut sh, live_text_app_draw)
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(1, empty_event())
+        assert sh.post_event(ui.engine.EV_RESIZE, 0u32, 360 * 16, 200 * 16)
+        let n = {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+            sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert n == 0u64 && w.slab.v.vw == 360.0 && w.slab.v.vh == 200.0
+
+        let w2 = ui.Scene.open<LiveMsg>(32, 360.0, 200.0)
+        let _ = w2.step_host_with(app, mut sh, live_text_app_draw)
+        let label = ui.key("root").child("label")
+        let i1 = (w.slab.v.decl.find(label) ?? 0u32).to_u64()
+        let i2 = (w2.slab.v.decl.find(label) ?? 0u32).to_u64()
+        assert w.slab.laid.nat[i1].w == w2.slab.laid.nat[i2].w
+        assert w.slab.laid.line[i1] == w2.slab.laid.line[i2]
+        assert w.slab.laid.nat[i1].w != 56.0
+    }
+}
+
+// ---- Live-resize EV_TICK yields pending timers and flushes display link off ----
+
+@derive(Eq, Show, Copy)
+pub enum TimerMsg { Start, Tick }
+
+@derive(Copy)
+pub struct TimedApp { fired: u64 = 0 }
+
+priv fn timed_app_draw(s: TimedApp, mut v: ui.View<TimerMsg>) {
+    let _ = s
+    v.text("timer", "timer", ui.StyleId.none())
+}
+
+priv fn timed_app_on(mut s: TimedApp, move msg: TimerMsg, move cmds: ui.Cmds<TimerMsg>) -> ui.Cmds<TimerMsg> {
+    match msg {
+        TimerMsg.Start => cmds.after(std.time.millis(30), TimerMsg.Tick)
+        TimerMsg.Tick => { s.fired = s.fired + 1u64 }
+    }
+    cmds
+}
+
+test "P1-13: live-resize EV_TICK yields to pending Cmds.after timers and idle flushes the display link inactive" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let src: str = std.sys.Fs.read_text("pkg/ui/window/shell.blood")?
+        let cb_ix = src.find("fn live_relayout_cb(") ?? 0
+        let poll_ix = src.find("fn Window.poll_window<") ?? 0
+        assert cb_ix > 0 && poll_ix > cb_ix
+        let body: str = src[cb_ix..poll_ix].clone()
+        assert body.contains("st.has_later")
+        assert body.contains("return 0u64")
+        assert body.contains("st.sh.flush(st.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false)")
+    }
+    provide { ui.WindowHost } {
+        let app = TimedApp {}
+        let w = ui.Scene.open<TimerMsg>(32, 200.0, 100.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, timed_app_draw)
+        ui.dispatch_with(mut w, mut app, TimerMsg.Start, timed_app_draw, timed_app_on)
+        assert w.later.len() == 1u64 && w.wants_frame()
+        w.input_with(mut app, ui.Input.Tick { now_ns: 40_000_000u64 }, timed_app_draw, timed_app_on)
+        let kind = w.step_with(app, mut sh, ui.OutlineText {}, timed_app_draw)
+        assert app.fired == 1u64 && w.later.len() == 0u64 && !w.wants_frame()
+        assert kind is ui.engine.FrameKind.Rebuild { cause: _ }
+        assert sh.flush(w.slab.v.decl.bytes.view_of(), kind, w.wants_frame()) == 0u64
+assert !w.wants_frame()
+        sh.close()
+    }
+}
+
+// ---- Pinned animation tracks retire when a responsive node leaves on viewport resize ----
+
+@derive(Eq, Show, Copy)
+pub enum ResponsivePinMsg { FadeOut }
+
+@derive(Copy)
+pub struct ResponsivePinApp {}
+
+priv fn responsive_pin_app_draw(_s: ResponsivePinApp, mut v: ui.View<ResponsivePinMsg>) {
+    let vw = v.width()
+    v.col("root", ui.Box {}, |mut v| {
+        if vw >= 200.0 {
+            let pill_st = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface), opacity: 1.0 })
+            v.col("pill", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 24.0 }, style: pill_st }, |mut _v| {})
+        }
+    })
+}
+
+priv fn responsive_pin_app_on(mut s: ResponsivePinApp, move msg: ResponsivePinMsg, move cmds: ui.Cmds<ResponsivePinMsg>) -> ui.Cmds<ResponsivePinMsg> {
+    let _ = s
+    match msg {
+        ResponsivePinMsg.FadeOut => {
+            let pill = ui.key("root").child("pill")
+            cmds.animate(pill, ui.Prop.Alpha, 0.0, motion.SNAP)
+            cmds.animate(pill, ui.Prop.X, 36.0, motion.SNAP)
+        }
+    }
+    cmds
+}
+
+test "Final P1-3: pinned Alpha -> 0 track retires when node hides on viewport resize and returns at alpha == 1.0 with zero leaked tracks" {
+    let app = ResponsivePinApp {}
+    let w = ui.Scene.open<ResponsivePinMsg>(32, 240.0, 100.0)
+    let shell = ui.FakeShell {}
+    let pill = ui.key("root").child("pill")
+
+    w.input_with(mut app, ui.Input.Tick { now_ns: 0u64 }, responsive_pin_app_draw, responsive_pin_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 2_000_000_000u64 }, responsive_pin_app_draw, responsive_pin_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    assert w.slab.shown.alpha[w.slab.shown.find(pill) ?? 0u64] == 1.0
+
+    // Animate Alpha -> 0 (and X -> 36) to rest so both tracks are settled Pinned tracks.
+    ui.dispatch_with(mut w, mut app, ResponsivePinMsg.FadeOut, responsive_pin_app_draw, responsive_pin_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 4_000_000_000u64 }, responsive_pin_app_draw, responsive_pin_app_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    assert w.slab.shown.alpha[w.slab.shown.find(pill) ?? 0u64] == 0.0
+    assert w.motion.is_pinned(pill, ui.Prop.Alpha) && w.motion.is_pinned(pill, ui.Prop.X)
+
+    // Hide on non-instant viewport resize: both pinned tracks must retire with zero leaks.
+    w.input_with(mut app, ui.Input.Resize { width: 120.0, height: 100.0 }, responsive_pin_app_draw, responsive_pin_app_on)
+    let hide_kind = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    assert hide_kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+    assert w.slab.v.decl.find(pill) is Option.None
+    assert !w.motion.has_track(pill, ui.Prop.Alpha) && !w.motion.has_track(pill, ui.Prop.X)
+    assert w.motion.items.len() == 0u64 && !w.wants_frame()
+
+    // Resize back: control returns immediately visible at alpha == 1.0 and unshifted X with zero leaked tracks.
+    w.input_with(mut app, ui.Input.Resize { width: 240.0, height: 100.0 }, responsive_pin_app_draw, responsive_pin_app_on)
+    let show_kind = w.step_with(app, mut shell, ui.OutlineText {}, responsive_pin_app_draw)
+    assert show_kind == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport }
+    let ix = w.slab.shown.find(pill) ?? 999u64
+    assert ix < w.slab.shown.exiting_from.to_u64()
+    assert w.slab.shown.alpha[ix] == 1.0
+    assert w.slab.shown.presented[ix].x == w.slab.shown.laid[ix].x
+    assert w.motion.items.len() == 0u64 && !w.wants_frame()
+}
+
+namespace ui.engine
+
+test "P1-12a: 100 warm poll_window calls reuse one LiveRelayoutBox with zero heap allocations" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless_with(ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {}, ui.Capabilities.from_bits(ui.CAP_MAC_ALL))
+        sh.core.handle = 42u64
+        let app = ui.s_tier_motion_a11y_tests.LiveTextApp {}
+        let w = ui.Scene.open<ui.s_tier_motion_a11y_tests.LiveMsg>(32, 200.0, 100.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.s_tier_motion_a11y_tests.live_text_app_draw)
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(1, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        // Warm up the persistent live relayout slot.
+        {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+            let _ = sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert sh.live_box != 0u64
+        let a0 = std.perf.heap_allocs()
+        for _i in 0..100u64 {
+            let ev_s: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 1u64)
+            let _ = sh.poll_window(0u64, mut ev_s, mut w, ui.OutlineText {})
+        }
+        assert std.perf.heap_allocs() == a0
+        sh.close()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn a11y_node_rect_zero_alloc(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) -> ui.Rect {
+    ui.engine.a11y_node_rect(decl, shown, i)
+}
+
+test "a11y_node_rect rejects out-of-range and non-finite rects and Sem.bounds saturates overflow" {
+    let app = ui.s_tier_motion_a11y_tests.LiveTextApp {}
+    let w = ui.Scene.open<ui.s_tier_motion_a11y_tests.LiveMsg>(16, 200.0, 100.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, ui.s_tier_motion_a11y_tests.live_text_app_draw)
+
+    let root = ui.key("root")
+    let label = root.child("label")
+    let .Some(root_ix) = w.slab.shown.find(root) else {
+        assert false
+        return
+    }
+    let .Some(txt_ix) = w.slab.shown.find(label) else {
+        assert false
+        return
+    }
+    let empty = ui.engine.empty_clip()
+    assert empty != ui.Rect.zero()
+
+    // Valid inset on Kind.Text (zero heap allocations); non-Text ignores Style.pad.
+    let pad = ui.Insets { left: 4.0, top: 6.0, right: 8.0, bottom: 10.0, specified: true }
+    w.slab.shown.presented[root_ix] = ui.Rect.new(10.0, 20.0, 120.0, 40.0)
+    w.slab.shown.style[root_ix].pad = pad
+    w.slab.shown.presented[txt_ix] = ui.Rect.new(10.0, 20.0, 120.0, 40.0)
+    w.slab.shown.style[txt_ix].pad = pad
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, root_ix) == ui.Rect.new(10.0, 20.0, 120.0, 40.0)
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, txt_ix) == ui.Rect.new(14.0, 26.0, 108.0, 24.0)
+
+    // Out-of-range index and truncated live_row_len() return empty_clip() without trapping.
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, w.slab.v.decl.kind.len()) == empty
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, std.u64.MAX) == empty
+    let saved_exiting = w.slab.shown.exiting_from
+    w.slab.shown.exiting_from = txt_ix.to_u32()
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, txt_ix) == empty
+    w.slab.shown.exiting_from = saved_exiting
+
+    // Non-finite x, y, w, or h returns empty_clip() for both Text and non-Text nodes.
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let rects = [
+            ui.Rect.new(bad, 20.0, 120.0, 40.0),
+            ui.Rect.new(10.0, bad, 120.0, 40.0),
+            ui.Rect.new(10.0, 20.0, bad, 40.0),
+            ui.Rect.new(10.0, 20.0, 120.0, bad),
+        ]
+        for r in rects {
+            w.slab.shown.presented[root_ix] = r
+            w.slab.shown.presented[txt_ix] = r
+            assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, root_ix) == empty
+            assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, txt_ix) == empty
+        }
+    }
+
+    // Extreme finite origin with huge padding stays finite (nonneg_f32 caps pad at MAX_LAYOUT_F32).
+    w.slab.shown.presented[txt_ix] = ui.Rect.new(std.f32.MAX, std.f32.MAX, 20.0, 10.0)
+    w.slab.shown.style[txt_ix].pad = ui.Insets {
+        left: std.f32.MAX, top: std.f32.MAX, right: 0.0, bottom: 0.0, specified: true,
+    }
+    let huge = a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, txt_ix)
+    assert huge == ui.Rect.new(std.f32.MAX, std.f32.MAX, 0.0, 0.0)
+
+    // Opposite-sign parent/child origins saturate Sem.bounds instead of overflowing to +/-Inf.
+    w.slab.shown.style[root_ix].pad = ui.Insets {}
+    w.slab.shown.style[txt_ix].pad = ui.Insets {}
+    w.slab.shown.clip[root_ix] = ui.Rect.zero()
+    w.slab.shown.clip[txt_ix] = ui.Rect.zero()
+    w.slab.shown.presented[root_ix] = ui.Rect.new(-2.0e38, 2.0e38, 100.0, 100.0)
+    w.slab.shown.presented[txt_ix] = ui.Rect.new(2.0e38, -2.0e38, 20.0, 10.0)
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, true)
+    let .Some(sem) = w.a11y.node(label) else {
+        assert false
+        return
+    }
+    assert sem.parent == root
+    assert sem.bounds == ui.Rect.new(std.f32.MAX, std.f32.MIN, 20.0, 10.0)
+
+    // Truncated decl.kind shorter than shown.live_row_len() also returns empty_clip().
+    assert txt_ix < w.slab.shown.live_row_len()
+    while w.slab.v.decl.kind.len() > txt_ix {
+        let _ = w.slab.v.decl.kind.pop()?
+    }
+    assert a11y_node_rect_zero_alloc(w.slab.v.decl, w.slab.shown, txt_ix) == empty
+}

@@ -1,0 +1,527 @@
+/// Tests for `@derive(abi.Wgsl)` and `@derive(abi.Hlsl)`, `abi.derive_wgsl`, `abi.derive_hlsl`,
+/// `abi.wgsl_header`, `abi.hlsl_header`, and `abi.Metal` identifier refusals, covering live
+/// derives, layouts, padding, vectors, arrays, wrappers, enums, nested structs, header
+/// preludes, and refusal paths.
+namespace abi
+
+priv fn sh_wgsl(s: std.meta.Schema) -> str { emitted(derive_wgsl(s)) }
+priv fn sh_hlsl(s: std.meta.Schema) -> str { emitted(derive_hlsl(s)) }
+priv fn sh_scalar(k: std.meta.Scalar) -> std.meta.TyNode { std.meta.TyNode.Scalar { kind: k } }
+priv fn sh_simd(k: std.meta.Scalar, width: u32) -> std.meta.TyNode { std.meta.TyNode.Simd { lane: k, width } }
+priv fn sh_arr(len: u32, elem: u64) -> std.meta.TyNode { std.meta.TyNode.Array { len, elem: mty(elem) } }
+priv fn sh_named(def: u64) -> std.meta.TyNode { std.meta.TyNode.Named { def: mdef(def), args: [] } }
+priv fn sh_v3() -> std.meta.TyNode { sh_simd(std.meta.Scalar.F32, 3) }
+
+priv fn sh_one_field_schema(name: str, field_name: str, ty_node: std.meta.TyNode) -> std.meta.Schema {
+    extended(9, [strukt(name, [fld(field_name, 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [ty_node.clone()])
+}
+
+@repr(C, nopad) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderQuad { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@repr(C) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderHalfVec { pub alpha: f16, pub rect: simd<f32, 4>, pub kind: u32 }
+
+@repr(C) @align(16) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderAligned { pub tag: i32, pub count: u32 }
+
+@repr(C, nopad) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderInk { pub rect: simd<f32, 4>, pub fill: simd<f16, 4>, pub pos: simd<f32, 2>, pub uv: [f32; 4] }
+
+@repr(transparent) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderMeters { pub value: f32 }
+
+@repr(u32) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub enum ShaderBlend { Opaque, Alpha }
+
+@repr(i32) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub enum ShaderAxis { Horizontal, Vertical }
+
+@repr(C) @derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct ShaderSprite {
+    pub quad: ShaderQuad,
+    pub blend: ShaderBlend,
+    pub axis: ShaderAxis,
+    pub depth: ShaderMeters,
+    pub flags: u32,
+}
+
+@repr(C) @derive(abi.Hlsl, Copy)
+pub struct ShaderHlslWide {
+    pub flag: u16,
+    pub delta: i16,
+    pub id: u64,
+    pub signed_id: i64,
+    pub val: f64,
+}
+
+@repr(transparent) @derive(abi.Hlsl, Copy)
+pub struct ShaderHlslHandle { pub raw: u64 }
+
+test "live WGSL and HLSL derives emit exact flat and padded struct declarations alongside C and Metal" {
+    let quad: Option<ShaderQuad> = Option.None
+    assert std.mem.size_of<ShaderQuad>() == 16 && std.mem.align_of<ShaderQuad>() == 4
+    let wq: str = abi.Wgsl.wgsl_decl(quad)
+    let hq: str = abi.Hlsl.hlsl_decl(quad)
+    let cq: str = abi.C.c_decl(quad)
+    let mq: str = abi.Metal.metal_decl(quad)
+    assert wq == "// abi: size=16 align=4\nstruct ShaderQuad {\n    x: f32, // offset 0\n    y: f32, // offset 4\n    w: f32, // offset 8\n    h: f32, // offset 12\n};\n"
+    assert hq == "// abi: size=16 align=4\nstruct ShaderQuad {\n    float x; // offset 0\n    float y; // offset 4\n    float w; // offset 8\n    float h; // offset 12\n};\n"
+    assert cq.contains("_Static_assert(sizeof(ShaderQuad) == 16, \"ShaderQuad: size\");")
+    assert mq.contains("static_assert(sizeof(ShaderQuad) == 16, \"ShaderQuad: size\");")
+
+    let hv: Option<ShaderHalfVec> = Option.None
+    assert std.mem.size_of<ShaderHalfVec>() == 48 && std.mem.align_of<ShaderHalfVec>() == 16
+    assert Wgsl.wgsl_decl(hv) == "// abi: size=48 align=16\nstruct ShaderHalfVec {\n    alpha: f16, // offset 0\n    rect: vec4<f32>, // offset 16\n    kind: u32, // offset 32\n};\n"
+    assert Hlsl.hlsl_decl(hv) == "// abi: size=48 align=16\nstruct ShaderHalfVec {\n    float16_t alpha; // offset 0\n    uint16_t _pad_0; // padding at 2\n    uint _pad_1[3]; // padding at 4\n    float4 rect; // offset 16\n    uint kind; // offset 32\n    uint _pad_2[3]; // padding at 36\n};\n"
+}
+
+test "live WGSL and HLSL derives handle struct @align(16), vectors, arrays, wrappers, enums and nesting" {
+    let al: Option<ShaderAligned> = Option.None
+    assert std.mem.size_of<ShaderAligned>() == 16 && std.mem.align_of<ShaderAligned>() == 16
+    assert abi.Wgsl.wgsl_decl(al) == "// abi: size=16 align=16\nstruct ShaderAligned {\n    @align(16) tag: i32, // offset 0\n    count: u32, // offset 4\n};\n"
+    assert abi.Hlsl.hlsl_decl(al) == "// abi: size=16 align=16\nstruct ShaderAligned {\n    int tag; // offset 0\n    uint count; // offset 4\n    uint _pad_0[2]; // padding at 8\n};\n"
+
+    let ink: Option<ShaderInk> = Option.None
+    assert std.mem.size_of<ShaderInk>() == 48 && std.mem.align_of<ShaderInk>() == 16
+    assert abi.Wgsl.wgsl_decl(ink) == "// abi: size=48 align=16\nstruct ShaderInk {\n    rect: vec4<f32>, // offset 0\n    fill: vec4<f16>, // offset 16\n    pos: vec2<f32>, // offset 24\n    uv: array<f32, 4>, // offset 32\n};\n"
+    assert abi.Hlsl.hlsl_decl(ink) == "// abi: size=48 align=16\nstruct ShaderInk {\n    float4 rect; // offset 0\n    float16_t4 fill; // offset 16\n    float2 pos; // offset 24\n    float uv[4]; // offset 32\n};\n"
+
+    let m: Option<ShaderMeters> = Option.None
+    assert abi.Wgsl.wgsl_decl(m) == "alias ShaderMeters = f32;\n"
+    assert abi.Hlsl.hlsl_decl(m) == "typedef float ShaderMeters;\n"
+
+    let b: Option<ShaderBlend> = Option.None
+    assert abi.Wgsl.wgsl_decl(b) == "alias ShaderBlend = u32;\nconst ShaderBlend_Opaque: ShaderBlend = 0u;\nconst ShaderBlend_Alpha: ShaderBlend = 1u;\n"
+    assert abi.Hlsl.hlsl_decl(b) == "typedef uint ShaderBlend;\nstatic const ShaderBlend ShaderBlend_Opaque = (uint)0;\nstatic const ShaderBlend ShaderBlend_Alpha = (uint)1;\n"
+
+    let ax: Option<ShaderAxis> = Option.None
+    assert abi.Wgsl.wgsl_decl(ax) == "alias ShaderAxis = i32;\nconst ShaderAxis_Horizontal: ShaderAxis = 0i;\nconst ShaderAxis_Vertical: ShaderAxis = 1i;\n"
+    assert abi.Hlsl.hlsl_decl(ax) == "typedef int ShaderAxis;\nstatic const ShaderAxis ShaderAxis_Horizontal = (int)0;\nstatic const ShaderAxis ShaderAxis_Vertical = (int)1;\n"
+
+    let sp: Option<ShaderSprite> = Option.None
+    assert std.mem.size_of<ShaderSprite>() == 32 && std.mem.align_of<ShaderSprite>() == 4
+    assert abi.Wgsl.wgsl_decl(sp) == "// abi: size=32 align=4\nstruct ShaderSprite {\n    quad: ShaderQuad, // offset 0\n    blend: ShaderBlend, // offset 16\n    axis: ShaderAxis, // offset 20\n    depth: ShaderMeters, // offset 24\n    flags: u32, // offset 28\n};\n"
+    assert abi.Hlsl.hlsl_decl(sp) == "// abi: size=32 align=4\nstruct ShaderSprite {\n    ShaderQuad quad; // offset 0\n    ShaderBlend blend; // offset 16\n    ShaderAxis axis; // offset 20\n    ShaderMeters depth; // offset 24\n    uint flags; // offset 28\n};\n"
+
+    let wide: Option<ShaderHlslWide> = Option.None
+    assert std.mem.size_of<ShaderHlslWide>() == 32 && std.mem.align_of<ShaderHlslWide>() == 8
+    assert abi.Hlsl.hlsl_decl(wide) == "// abi: size=32 align=8\nstruct ShaderHlslWide {\n    uint16_t flag; // offset 0\n    int16_t delta; // offset 2\n    uint _pad_0; // padding at 4\n    uint64_t id; // offset 8\n    int64_t signed_id; // offset 16\n    double val; // offset 24\n};\n"
+
+    let hh: Option<ShaderHlslHandle> = Option.None
+    assert abi.Hlsl.hlsl_decl(hh) == "typedef uint64_t ShaderHlslHandle;\n"
+}
+
+test "shader headers emit preludes and wgsl_header enables f16 only for real f16 types" {
+    let quad: Option<ShaderQuad> = Option.None
+    let hv: Option<ShaderHalfVec> = Option.None
+    let blend: Option<ShaderBlend> = Option.None
+    let ink: Option<ShaderInk> = Option.None
+    let q_w: str = abi.Wgsl.wgsl_decl(quad)
+    let hv_w: str = abi.Wgsl.wgsl_decl(hv)
+    let b_w: str = abi.Wgsl.wgsl_decl(blend)
+    let ink_w: str = abi.Wgsl.wgsl_decl(ink)
+
+    // A field merely named `f16_val` of type `f32` must not trigger `enable f16;`.
+    let decoy: str = sh_wgsl(sh_one_field_schema("Decoy", "f16_val", sh_scalar(std.meta.Scalar.F32)))
+    let no_f16: str = abi.wgsl_header([b_w.clone(), q_w.clone(), decoy])
+    assert no_f16.starts_with("// Generated by blood abi.Wgsl")
+    assert !no_f16.contains("enable f16;")
+    assert no_f16.contains("alias ShaderBlend = u32;")
+    assert no_f16.contains("struct ShaderQuad")
+
+    // Two f16 declarations emit exactly one `enable f16;` before the first declaration.
+    let with_f16: str = abi.wgsl_header([q_w, hv_w, ink_w])
+    assert std.text.count(with_f16, "enable f16;\n") == 1
+    assert with_f16.contains("enable f16;\n\n// abi: size=16 align=4\nstruct ShaderQuad")
+
+    // A transparent `alias Half = f16;` and `array<f16, 4>` also trigger `enable f16;`.
+    let wrap_f16: str = sh_wgsl(extended(9, [strukt("Half", [fld("v", 16)], lay(std.meta.Repr.Transparent, 0, []))], [sh_scalar(std.meta.Scalar.F16)]))
+    assert wrap_f16 == "alias Half = f16;\n"
+    assert abi.wgsl_header([wrap_f16]).contains("enable f16;\n")
+    let arr_f16: str = sh_wgsl(extended(9, [strukt("HalfArr", [fld("v", 17)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_scalar(std.meta.Scalar.F16), sh_arr(4, 16)]))
+    assert abi.wgsl_header([arr_f16]).contains("enable f16;\n")
+
+    let hh: str = abi.hlsl_header([abi.Hlsl.hlsl_decl(blend), abi.Hlsl.hlsl_decl(quad)])
+    assert hh.starts_with("// Generated by blood abi.Hlsl")
+    assert hh.contains("typedef uint ShaderBlend;")
+    assert hh.contains("struct ShaderQuad")
+}
+
+test "WGSL and HLSL handle field @align, vec3 alignment, arrays, and nested array spelling" {
+    // Field-level `@align(16)` emits `@align(16)` on that field in WGSL and explicit pad in HLSL.
+    let fa = extended(9, [strukt("FieldAlign", [fld("a", U32), fld("b", U32), fld("c", U32)], lay(std.meta.Repr.C { nopad: false }, 0, [0, 16, 0]))], [])
+    assert sh_wgsl(fa) == "// abi: size=32 align=16\nstruct FieldAlign {\n    a: u32, // offset 0\n    @align(16) b: u32, // offset 16\n    c: u32, // offset 20\n};\n"
+    assert sh_hlsl(fa) == "// abi: size=32 align=16\nstruct FieldAlign {\n    uint a; // offset 0\n    uint _pad_0[3]; // padding at 4\n    uint b; // offset 16\n    uint c; // offset 20\n    uint _pad_1[2]; // padding at 24\n};\n"
+
+    // WGSL `vec3<f32>` is size 12, align 16 while Blood `simd<f32, 3>` is size 12, align 4.
+    // Misaligned offset 4: refused in WGSL, accepted in HLSL (float3 scalar align 4).
+    let v3_mis = extended(9, [strukt("V3Mis", [fld("a", F32), fld("v", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_v3()])
+    assert sh_wgsl(v3_mis).starts_with("!v: WGSL `vec3<f32>` requires 16-byte alignment, but Blood places `V3Mis.v` at offset 4")
+    assert sh_hlsl(v3_mis) == "// abi: size=16 align=4\nstruct V3Mis {\n    float a; // offset 0\n    float3 v; // offset 4\n};\n"
+    // Under-aligned struct (Blood align 4, WGSL align 16): refused in WGSL even when size is 16.
+    let v3_under = extended(9, [strukt("V3Under", [fld("v", 16), fld("w", F32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_v3()])
+    assert sh_wgsl(v3_under).starts_with("!: WGSL requires 16-byte alignment for struct `V3Under`, exceeding Blood's 4-byte alignment")
+    assert sh_hlsl(v3_under) == "// abi: size=16 align=4\nstruct V3Under {\n    float3 v; // offset 0\n    float w; // offset 12\n};\n"
+    // Properly aligned struct (`@align(16)`): accepted in both WGSL and HLSL; `w` packs at 12.
+    let v3_ok = extended(9, [strukt("V3Ok", [fld("v", 16), fld("w", F32)], lay(std.meta.Repr.C { nopad: false }, 16, []))], [sh_v3()])
+    assert sh_wgsl(v3_ok) == "// abi: size=16 align=16\nstruct V3Ok {\n    v: vec3<f32>, // offset 0\n    w: f32, // offset 12\n};\n"
+    assert sh_hlsl(v3_ok) == "// abi: size=16 align=16\nstruct V3Ok {\n    float3 v; // offset 0\n    float w; // offset 12\n};\n"
+    // Field `@align(16)` on `vec3<f32>` after `f32`: `a` at 0, `v` at 16, `w` at 28, size 32.
+    let v3_field = extended(9, [strukt("V3Field", [fld("a", F32), fld("v", 16), fld("w", F32)], lay(std.meta.Repr.C { nopad: false }, 0, [0, 16, 0]))], [sh_v3()])
+    assert sh_wgsl(v3_field) == "// abi: size=32 align=16\nstruct V3Field {\n    a: f32, // offset 0\n    v: vec3<f32>, // offset 16\n    w: f32, // offset 28\n};\n"
+    assert sh_hlsl(v3_field).contains("uint _pad_0[3]; // padding at 4\n    float3 v; // offset 16\n")
+
+    // Array of `simd<f32, 3>`: WGSL stride 16 != Blood element size 12 -> refused; HLSL accepted.
+    let v3_arr = extended(9, [strukt("V3Arr", [fld("pts", 17)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_v3(), sh_arr(2, 16)])
+    assert sh_wgsl(v3_arr).starts_with("!pts: WGSL `array<vec3<f32>, 2>` has element stride 16, but Blood lays out element size 12")
+    assert sh_hlsl(v3_arr) == "// abi: size=24 align=4\nstruct V3Arr {\n    float3 pts[2]; // offset 0\n};\n"
+
+    // Transparent wrapper over `simd<f32, 3>`: refused in WGSL (align 16 != 4), accepted in HLSL.
+    let v3_wrap = extended(9, [strukt("V3Wrap", [fld("v", 16)], lay(std.meta.Repr.Transparent, 0, []))], [sh_v3()])
+    assert sh_wgsl(v3_wrap).starts_with("!v: transparent WGSL alias `V3Wrap = vec3<f32>`")
+    assert sh_hlsl(v3_wrap) == "typedef float3 V3Wrap;\n"
+
+    // Nested 2D array: `[[f32; 4]; 2]`.
+    let mat = extended(9, [strukt("Mat2x4", [fld("rows", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_arr(2, F32_4)])
+    assert sh_wgsl(mat) == "// abi: size=32 align=4\nstruct Mat2x4 {\n    rows: array<array<f32, 4>, 2>, // offset 0\n};\n"
+    assert sh_hlsl(mat) == "// abi: size=32 align=4\nstruct Mat2x4 {\n    float rows[2][4]; // offset 0\n};\n"
+
+    // Transparent array wrapper.
+    let aw = extended(9, [strukt("Row4", [fld("v", F32_4)], lay(std.meta.Repr.Transparent, 0, []))], [])
+    assert sh_wgsl(aw) == "alias Row4 = array<f32, 4>;\n"
+    assert sh_hlsl(aw) == "typedef float Row4[4];\n"
+}
+
+test "HLSL supports wide vectors, 16/32/64-bit enums, padding name avoidance, and GPU schema structs" {
+    let d4 = extended(9, [strukt("D4", [fld("a", U32), fld("v", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_simd(std.meta.Scalar.F64, 4)])
+    assert sh_hlsl(d4) == "// abi: size=48 align=16\nstruct D4 {\n    uint a; // offset 0\n    uint _pad_0[3]; // padding at 4\n    double4 v; // offset 16\n};\n"
+    assert sh_wgsl(d4).starts_with("!v: `simd<f64, 4>` has no WGSL vector type")
+
+    let i2 = extended(9, [strukt("I2", [fld("a", 16), fld("b", 17)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_simd(std.meta.Scalar.I32, 2), sh_simd(std.meta.Scalar.U32, 4)])
+    assert sh_wgsl(i2) == "// abi: size=32 align=16\nstruct I2 {\n    a: vec2<i32>, // offset 0\n    b: vec4<u32>, // offset 16\n};\n"
+    assert sh_hlsl(i2) == "// abi: size=32 align=16\nstruct I2 {\n    int2 a; // offset 0\n    uint _pad_0[2]; // padding at 8\n    uint4 b; // offset 16\n};\n"
+
+    // Existing `_pad_0` field does not collide with generated HLSL padding.
+    let col = extended(9, [strukt("PadCol", [fld("_pad_0", F32), fld("v", F32X4)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+    assert sh_hlsl(col) == "// abi: size=32 align=16\nstruct PadCol {\n    float _pad_0; // offset 0\n    uint _pad_1[3]; // padding at 4\n    float4 v; // offset 16\n};\n"
+
+    // Shared `QuadInst` (uses `u16x4`) and `HostHandle` (`u64`) succeed in HLSL, fail in WGSL.
+    let qh: str = sh_hlsl(gpu_schema(4))
+    assert qh.contains("// abi: size=80 align=16\nstruct QuadInst {\n    float4 rect; // offset 0\n")
+    assert qh.contains("    uint16_t4 radii; // offset 40\n")
+    assert sh_wgsl(gpu_schema(4)).starts_with("!radii: `simd<u16, 4>` has no WGSL vector type")
+    assert sh_hlsl(gpu_schema(6)) == "typedef uint64_t HostHandle;\n"
+    assert sh_wgsl(gpu_schema(6)) == "!raw: `u64` has no WGSL type"
+
+    // HLSL accepts 16-, 32-, and 64-bit signed/unsigned fieldless enums.
+    let e_u16 = extended(9, [enum_of("E16", [arm("A", []), arm("B", [])], std.meta.Repr.Int { int: std.meta.Scalar.U16 }, 0)], [])
+    assert sh_hlsl(e_u16) == "typedef uint16_t E16;\nstatic const E16 E16_A = (uint16_t)0;\nstatic const E16 E16_B = (uint16_t)1;\n"
+    let e_i16 = extended(9, [enum_of("S16", [arm("A", [])], std.meta.Repr.Int { int: std.meta.Scalar.I16 }, 0)], [])
+    assert sh_hlsl(e_i16) == "typedef int16_t S16;\nstatic const S16 S16_A = (int16_t)0;\n"
+    let e_u64 = extended(9, [enum_of("E64", [arm("A", [])], std.meta.Repr.Int { int: std.meta.Scalar.U64 }, 0)], [])
+    assert sh_hlsl(e_u64) == "typedef uint64_t E64;\nstatic const E64 E64_A = (uint64_t)0;\n"
+    let e_i64 = extended(9, [enum_of("S64", [arm("A", [])], std.meta.Repr.Int { int: std.meta.Scalar.I64 }, 0)], [])
+    assert sh_hlsl(e_i64) == "typedef int64_t S64;\nstatic const S64 S64_A = (int64_t)0;\n"
+}
+
+test "WGSL and HLSL refuse unsupported scalars, pointers, slices, tagged unions, and invalid names" {
+    // Unsupported WGSL scalars.
+    for k in [std.meta.Scalar.U8, std.meta.Scalar.I8, std.meta.Scalar.U16, std.meta.Scalar.I16, std.meta.Scalar.U64, std.meta.Scalar.I64, std.meta.Scalar.F64] {
+        assert sh_wgsl(sh_one_field_schema("Bad", "x", sh_scalar(k))).starts_with("!x: `")
+    }
+    assert sh_wgsl(sh_one_field_schema("Bad", "x", std.meta.TyNode.Bool)) == "!x: `bool` has no WGSL type"
+
+    // Unsupported HLSL scalars.
+    assert sh_hlsl(sh_one_field_schema("Bad", "x", sh_scalar(std.meta.Scalar.U8))) == "!x: `u8` has no HLSL type"
+    assert sh_hlsl(sh_one_field_schema("Bad", "x", sh_scalar(std.meta.Scalar.I8))) == "!x: `i8` has no HLSL type"
+    assert sh_hlsl(sh_one_field_schema("Bad", "x", std.meta.TyNode.Bool)) == "!x: `bool` has no HLSL type"
+
+    // Pointers, CStr, CFn, slice, str.
+    let s_ptr = ffi_schema(strukt("BadPtr", [fld("p", 41)], lay(std.meta.Repr.C { nopad: false }, 0, [])))
+    assert sh_wgsl(s_ptr) == "!p: `std.ffi.Ptr` is a host pointer type and has no WGSL layout"
+    assert sh_hlsl(s_ptr) == "!p: `std.ffi.Ptr` is a host pointer type and has no HLSL layout"
+    let s_mptr = ffi_schema(strukt("BadMPtr", [fld("p", 42)], lay(std.meta.Repr.C { nopad: false }, 0, [])))
+    assert sh_wgsl(s_mptr) == "!p: `std.ffi.MutPtr` is a host pointer type and has no WGSL layout"
+    assert sh_hlsl(s_mptr) == "!p: `std.ffi.MutPtr` is a host pointer type and has no HLSL layout"
+    let s_cstr = ffi_schema(strukt("BadCStr", [fld("s", 23)], lay(std.meta.Repr.C { nopad: false }, 0, [])))
+    assert sh_wgsl(s_cstr) == "!s: `std.ffi.CStr` is a host pointer type and has no WGSL layout"
+    assert sh_hlsl(s_cstr) == "!s: `std.ffi.CStr` is a host pointer type and has no HLSL layout"
+    let s_cfn = ffi_schema(strukt("BadCFn", [fld("f", 37)], lay(std.meta.Repr.C { nopad: false }, 0, [])))
+    assert sh_wgsl(s_cfn) == "!f: `std.ffi.CFn` is a host pointer type and has no WGSL layout"
+    assert sh_hlsl(s_cfn) == "!f: `std.ffi.CFn` is a host pointer type and has no HLSL layout"
+    let s_slice = ffi_schema(strukt("BadSlice", [fld("xs", 25)], lay(std.meta.Repr.C { nopad: false }, 0, [])))
+    assert sh_wgsl(s_slice).starts_with("!xs: its type has no C layout")
+    assert sh_hlsl(s_slice).starts_with("!xs: its type has no C layout")
+
+    // Services and functions are C-only.
+    assert sh_wgsl(ffi_schema(sample_host_service())).starts_with("!: `Host` is a service; only `abi.C`")
+    assert sh_hlsl(ffi_schema(sample_export_fn())).starts_with("!: `blood_ui_step` is a function; only `abi.C`")
+
+    // Tagged unions are refused both top-level and nested in a struct.
+    let tagged = enum_of("Shape", shape_arms(), std.meta.Repr.CInt { int: std.meta.Scalar.U32 }, 0)
+    assert sh_wgsl(extended(9, [tagged.clone()], [])) == "!: `Shape` is a `@repr(C, u32)` tagged union, which is not supported in WGSL"
+    assert sh_hlsl(extended(9, [tagged.clone()], [])) == "!: `Shape` is a `@repr(C, u32)` tagged union, which is not supported in HLSL"
+    let wrap_tagged = extended(10, [tagged, strukt("Holder", [fld("s", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_named(9)])
+    assert sh_wgsl(wrap_tagged) == "!s: `Shape` is a `@repr(C, u32)` tagged union, which is not supported in WGSL"
+    assert sh_hlsl(wrap_tagged) == "!s: `Shape` is a `@repr(C, u32)` tagged union, which is not supported in HLSL"
+
+    // Unsupported enum reprs (top-level and nested in a struct).
+    for k in [std.meta.Scalar.U8, std.meta.Scalar.I8, std.meta.Scalar.U16, std.meta.Scalar.I16, std.meta.Scalar.U64, std.meta.Scalar.I64] {
+        let e = enum_of("BadE", [arm("A", [])], std.meta.Repr.Int { int: k }, 0)
+        assert sh_wgsl(extended(9, [e], [])).starts_with("!: enum `BadE` has `@repr(")
+    }
+    let e_u8 = enum_of("Small", [arm("A", [])], std.meta.Repr.Int { int: std.meta.Scalar.U8 }, 0)
+    assert sh_hlsl(extended(9, [e_u8.clone()], [])).starts_with("!: enum `Small` has `@repr(u8)`")
+    let nested_e = extended(10, [e_u8, strukt("HasSmall", [fld("e", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [sh_named(9)])
+    assert sh_wgsl(nested_e).starts_with("!e: enum `Small` has `@repr(u8)`")
+    assert sh_hlsl(nested_e).starts_with("!e: enum `Small` has `@repr(u8)`")
+
+    // Fieldless `@repr(C, u32)` enum is accepted as `u32` in both.
+    let cu32 = extended(9, [enum_of("Mode", [arm("Off", []), arm("On", [])], std.meta.Repr.CInt { int: std.meta.Scalar.U32 }, 0)], [])
+    assert sh_wgsl(cu32) == "alias Mode = u32;\nconst Mode_Off: Mode = 0u;\nconst Mode_On: Mode = 1u;\n"
+    assert sh_hlsl(cu32) == "typedef uint Mode;\nstatic const Mode Mode_Off = (uint)0;\nstatic const Mode Mode_On = (uint)1;\n"
+
+    // 1-variant `u64` EnumHandle: refused in WGSL, accepted in HLSL.
+    let eh = extended(9, [enum_of("Opaque", [priv_arm("Raw", [fld("id", U64)])], std.meta.Repr.Default, 0)], [])
+    assert sh_wgsl(eh) == "!: handle enum `Opaque` is `u64`, which has no WGSL type"
+    assert sh_hlsl(eh) == "typedef uint64_t Opaque;\n"
+
+    // Unsupported SIMD lane counts & lane types.
+    for w in [1u32, 8u32, 16u32] {
+        assert sh_wgsl(sh_one_field_schema("BadV", "v", sh_simd(std.meta.Scalar.F32, w))).starts_with("!v: `simd<f32, ")
+        assert sh_hlsl(sh_one_field_schema("BadV", "v", sh_simd(std.meta.Scalar.F32, w))).starts_with("!v: `simd<f32, ")
+    }
+    assert sh_wgsl(sh_one_field_schema("BadVB", "v", sh_simd(std.meta.Scalar.Bool, 4))).starts_with("!v: `simd<bool, 4>` has no WGSL vector type")
+    assert sh_hlsl(sh_one_field_schema("BadVB", "v", sh_simd(std.meta.Scalar.Bool, 4))).starts_with("!v: `simd<bool, 4>` has no HLSL vector type")
+
+    // Nested invalid WGSL struct is caught when deriving the outer struct.
+    let bad_inner = strukt("BadInner", [fld("v", 16)], lay(std.meta.Repr.C { nopad: false }, 0, []))
+    let outer = strukt("Outer", [fld("inner", 17)], lay(std.meta.Repr.C { nopad: false }, 16, []))
+    let nested_bad = extended(10, [bad_inner, outer], [sh_simd(std.meta.Scalar.F32, 3), sh_named(9)])
+    assert sh_wgsl(nested_bad).starts_with("!: WGSL requires 16-byte alignment for struct `BadInner`")
+
+    // Reserved WGSL identifiers and HLSL keywords.
+    for bad_w in ["meta", "fn", "let", "f32", "__priv", "_"] {
+        assert sh_wgsl(extended(9, [strukt("Ok", [fld(bad_w, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])).contains("WGSL identifier")
+    }
+    for bad_h in ["cbuffer", "sample", "matrix", "in", "float4"] {
+        assert sh_hlsl(extended(9, [strukt("Ok", [fld(bad_h, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])).contains("HLSL identifier")
+    }
+}
+
+test "HLSL refuses official HLSL keywords and built-in type names as fields and type names" {
+    let bad: [str; 31] = [
+        "Buffer", "StructuredBuffer", "Texture2D", "RWTexture2D", "SamplerState",
+        "min16float", "float4x4", "asm_fragment", "groupshared", "class", "operator",
+        "float1", "float1x1", "float2", "uint4", "bool1x1", "bool3", "half4", "double4",
+        "dword", "min16float4", "int16_t3", "int32_t", "uint32_t4", "float32_t4x4",
+        "float64_t", "int64_t4x4", "int8_t4_packed", "NULL", "CompileShader", "RayDesc",
+    ]
+    for kw in bad {
+        let as_field = extended(9, [strukt("Ok", [fld(kw, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_hlsl(as_field).contains("HLSL identifier")
+        let as_type = extended(9, [strukt(kw, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_hlsl(as_type).contains("HLSL identifier")
+    }
+    // Near-miss names starting with scalar bases plus contextual field names stay accepted.
+    let ok_names: [str; 18] = [
+        "buf", "tex", "color", "params", "weight",
+        "integer", "interval", "boolean", "halfway", "uint_count",
+        "float5", "int0", "float2x5", "float4x", "float44", "Float4",
+        "indices", "vertices",
+    ]
+    for ok in ok_names {
+        let as_field = extended(9, [strukt("Ok", [fld(ok, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_hlsl(as_field).starts_with("!")
+        let as_type = extended(9, [strukt(ok, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_hlsl(as_type).starts_with("!")
+    }
+    // WGSL stays unaffected for HLSL-only built-ins.
+    assert !sh_wgsl(extended(9, [strukt("Ok", [fld("Buffer", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])).starts_with("!")
+}
+
+test "wgsl_header scans f16 as a standalone identifier token" {
+    let uses_f16: [str; 6] = [
+        "var<private> x: f16;",
+        "fn f(x: f16) -> f16 { return x; }",
+        "struct S { x: f16 }",
+        "struct S { x:f16 }",
+        "f16",
+        "fn g() -> vec2<f16> { return vec2<f16>(f16(1.0)); }",
+    ]
+    for decl in uses_f16 {
+        assert abi.wgsl_header([decl.clone()]).contains("enable f16;\n")
+    }
+    let no_f16: [str; 5] = [
+        "struct S { f16_val: f32, my_f16: f32, af16: f32, f160: f32, f16x4: f32, F16: f32 }",
+        "const H: u32 = 0x0f16u;",
+        "",
+        "f1",
+        "alias F16Alias = f32;",
+    ]
+    for decl in no_f16 {
+        assert !abi.wgsl_header([decl.clone()]).contains("enable f16;")
+    }
+}
+
+test "WGSL refuses predeclared matrix type names and aliases as fields and type names" {
+    let bad: [str; 27] = [
+        "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4", "mat4x2", "mat4x3", "mat4x4",
+        "mat2x2f", "mat2x3f", "mat2x4f", "mat3x2f", "mat3x3f", "mat3x4f", "mat4x2f", "mat4x3f", "mat4x4f",
+        "mat2x2h", "mat2x3h", "mat2x4h", "mat3x2h", "mat3x3h", "mat3x4h", "mat4x2h", "mat4x3h", "mat4x4h",
+    ]
+    for name in bad {
+        let as_field = extended(9, [strukt("Ok", [fld(name, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_wgsl(as_field).contains("WGSL identifier")
+        let as_type = extended(9, [strukt(name, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_wgsl(as_type).contains("WGSL identifier")
+    }
+    let ok_names: [str; 9] = [
+        "mat2x2i", "mat2x2u", "mat5x5", "mat1x1", "mat2x5", "mat2",
+        "my_mat4x4f", "mat4x4_val", "Mat4x4f",
+    ]
+    for ok in ok_names {
+        let as_field = extended(9, [strukt("Ok", [fld(ok, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_wgsl(as_field).starts_with("!")
+        let as_type = extended(9, [strukt(ok, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_wgsl(as_type).starts_with("!")
+    }
+}
+
+test "WGSL refuses predeclared texture handle type names as fields and type names" {
+    let bad: [str; 17] = [
+        "texture_1d", "texture_2d", "texture_2d_array", "texture_3d", "texture_cube",
+        "texture_cube_array", "texture_multisampled_2d", "texture_external",
+        "texture_storage_1d", "texture_storage_2d", "texture_storage_2d_array",
+        "texture_storage_3d", "texture_depth_2d", "texture_depth_2d_array",
+        "texture_depth_cube", "texture_depth_cube_array", "texture_depth_multisampled_2d",
+    ]
+    for name in bad {
+        let as_field = extended(9, [strukt("Ok", [fld(name, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_wgsl(as_field).contains("WGSL identifier")
+        let as_type = extended(9, [strukt(name, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert sh_wgsl(as_type).contains("WGSL identifier")
+    }
+    let ok_names: [str; 4] = ["texture", "texture_4d", "my_texture_2d", "Texture_2d"]
+    for ok in ok_names {
+        let as_field = extended(9, [strukt("Ok", [fld(ok, U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_wgsl(as_field).starts_with("!")
+        let as_type = extended(9, [strukt(ok, [fld("x", U32)], lay(std.meta.Repr.C { nopad: false }, 0, []))], [])
+        assert !sh_wgsl(as_type).starts_with("!")
+    }
+}
+
+test "wgsl_header ignores f16 inside line and nested block comments" {
+    let line_cmt: str = abi.wgsl_header(["// mentions f16 here\nstruct S { x: f32, }\n"])
+    assert !line_cmt.contains("enable f16;")
+    let blk_cmt: str = abi.wgsl_header(["/* f16 */ struct S { x: f32, }\n"])
+    assert !blk_cmt.contains("enable f16;")
+    let nested_cmt: str = abi.wgsl_header(["/* outer /* inner */ still f16 */ struct S { x: f32, }\n"])
+    assert !nested_cmt.contains("enable f16;")
+    let unclosed: str = abi.wgsl_header(["/*/f16"])
+    assert !unclosed.contains("enable f16;")
+    let after_cmt: str = abi.wgsl_header(["/* ok */struct S { x: f16, }\n"])
+    assert after_cmt.contains("enable f16;")
+    let after_line: str = abi.wgsl_header(["// note\nstruct S { x: vec2<f16>, }\n"])
+    assert after_line.contains("enable f16;")
+    for lb in ["\r", "\x0b", "\x0c", "", " ", " "] {
+        let s_after: str = abi.wgsl_header(["// note${lb}f16"])
+        assert s_after.contains("enable f16;")
+        let s_before: str = abi.wgsl_header(["// f16${lb}struct S { x: f32, }"])
+        assert !s_before.contains("enable f16;")
+    }
+    assert !abi.wgsl_header(["// notef16"]).contains("enable f16;")
+}
+
+priv fn metal_refusal(field: str, what: str, name: str) -> str {
+    "!${field}: ${what} `${name}` is not a legal non-keyword Metal identifier"
+}
+
+test "Metal refuses C++14 keywords, MSL qualifiers, and built-in types while C stays unchanged" {
+    let c_lay = lay(std.meta.Repr.C { nopad: false }, 0, [])
+    let bad: [str; 42] = [
+        "class", "namespace", "new", "template", "operator", "decltype", "char16_t",
+        "and", "or", "not_eq", "xor", "xor_eq",
+        "device", "constant", "thread", "threadgroup", "threadgroup_imageblock",
+        "ray_data", "object_data", "coherent", "kernel", "vertex", "fragment",
+        "as_type", "addrspace_cast",
+        "half", "bfloat", "uchar", "ushort", "uint", "ulong",
+        "int2", "bool2", "float4", "uint3", "bfloat4", "packed_float3", "packed_uchar2",
+        "packed_bfloat4", "half2x2", "float2x4", "float4x4",
+    ]
+    for kw in bad {
+        let as_field = extended(9, [strukt("Ok", [fld(kw, U32)], c_lay)], [])
+        assert emitted(derive_metal(as_field)) == metal_refusal(kw, "field name", kw)
+        assert !emitted(derive_c(as_field)).starts_with("!")
+        let as_type = extended(9, [strukt(kw, [fld("x", U32)], c_lay)], [])
+        assert emitted(derive_metal(as_type)) == metal_refusal("", "type name", kw)
+        assert !emitted(derive_c(as_type)).starts_with("!")
+    }
+    let c_int = extended(9, [strukt("Ok", [fld("int", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_int)) == metal_refusal("int", "field name", "int")
+    assert emitted(derive_c(c_int)).ends_with("not a legal non-keyword C identifier")
+    let c_asm = extended(9, [strukt("Ok", [fld("asm", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_asm)) == metal_refusal("asm", "field name", "asm")
+    let c_sz = extended(9, [strukt("size_t", [fld("x", U32)], c_lay)], [])
+    assert emitted(derive_metal(c_sz)) == metal_refusal("", "type name", "size_t")
+    let ok_names: [str; 18] = [
+        "object", "visible", "stitchable", "final", "override", "char8_t", "concept",
+        "float1", "float5", "int2x2", "bfloat2x2", "half1x1", "packed_float", "packed_2",
+        "packed_float2x2", "Float4", "halfway", "uint_count",
+    ]
+    for ok in ok_names {
+        let as_field = extended(9, [strukt("Ok", [fld(ok, U32)], c_lay)], [])
+        assert !emitted(derive_metal(as_field)).starts_with("!")
+        let as_type = extended(9, [strukt(ok, [fld("x", U32)], c_lay)], [])
+        assert !emitted(derive_metal(as_type)).starts_with("!")
+    }
+    let hlsl_cpp20 = extended(9, [strukt("Ok", [fld("co_await", U32)], c_lay)], [])
+    assert sh_hlsl(hlsl_cpp20).contains("HLSL identifier")
+    let hlsl_cpp14 = extended(9, [strukt("Ok", [fld("not_eq", U32)], c_lay)], [])
+    assert sh_hlsl(hlsl_cpp14).contains("HLSL identifier")
+}
+
+test "Metal refuses reserved enum variants, variant fields, nested enums, and joined constants" {
+    let c_lay = lay(std.meta.Repr.C { nopad: false }, 0, [])
+    let u32_r = std.meta.Repr.Int { int: std.meta.Scalar.U32 }
+    let cu32_r = std.meta.Repr.CInt { int: std.meta.Scalar.U32 }
+    for v in ["device", "class", "uint", "int"] {
+        let s = extended(9, [enum_of("Mode", [arm(v, [])], u32_r, 0)], [])
+        assert emitted(derive_metal(s)) == metal_refusal(v, "variant name", v)
+    }
+    let c_unit_dev = extended(9, [enum_of("Mode", [arm("device", [])], u32_r, 0)], [])
+    assert !emitted(derive_c(c_unit_dev)).starts_with("!")
+    let tagged_dev = extended(9, [enum_of("Msg", [arm("device", [fld("z", F32)])], cu32_r, 0)], [])
+    assert emitted(derive_metal(tagged_dev)) == metal_refusal("device", "variant name", "device")
+    assert !emitted(derive_c(tagged_dev)).starts_with("!")
+    let tagged_tup = extended(9, [enum_of("Msg", [arm("kernel", [fld("0", U32)])], cu32_r, 0)], [])
+    assert emitted(derive_metal(tagged_tup)) == metal_refusal("kernel", "variant name", "kernel")
+    let unit_arm = enum_of("Msg", [arm("Ok", [fld("x", U32)]), arm("float4", [])], cu32_r, 0)
+    assert emitted(derive_metal(extended(9, [unit_arm], [])))
+        == metal_refusal("float4", "variant name", "float4")
+    let bad_vf = enum_of("Msg", [arm("Ok", [fld("threadgroup", U32)])], cu32_r, 0)
+    assert emitted(derive_metal(extended(9, [bad_vf], [])))
+        == metal_refusal("threadgroup", "field name", "threadgroup")
+    let inner_tag = enum_of("Inner", [arm("device", [fld("x", U32)])], cu32_r, 0)
+    let outer_tag = extended(10, [inner_tag, strukt("Outer", [fld("e", 16)], c_lay)], [sh_named(9)])
+    assert emitted(derive_metal(outer_tag)) == metal_refusal("device", "variant name", "device")
+    let inner_u = enum_of("InnerU", [arm("device", [])], u32_r, 0)
+    let outer_u = extended(10, [inner_u, strukt("Outer", [fld("e", 16)], c_lay)], [sh_named(9)])
+    assert emitted(derive_metal(outer_u)) == metal_refusal("device", "variant name", "device")
+    let pairs: [(str, str); 3] = [("ray", "data"), ("dynamic", "cast"), ("as", "type")]
+    for pair in pairs {
+        let (en, vn) = pair
+        let want = metal_refusal(vn, "enum constant", "${en}_${vn}")
+        let su = extended(9, [enum_of(en, [arm(vn, [])], u32_r, 0)], [])
+        assert emitted(derive_metal(su)) == want
+        assert !emitted(derive_c(su)).starts_with("!")
+        let st_s = extended(9, [enum_of(en, [arm(vn, [fld("x", U32)])], cu32_r, 0)], [])
+        assert emitted(derive_metal(st_s)) == want
+        assert !emitted(derive_c(st_s)).starts_with("!")
+    }
+    let hlsl_cls = extended(9, [enum_of("Mode", [arm("class", [])], u32_r, 0)], [])
+    assert !sh_hlsl(hlsl_cls).starts_with("!")
+    let ok_e = enum_of("Msg", [arm("Empty", []), arm("Val", [fld("0", U32)])], cu32_r, 0)
+    assert !emitted(derive_metal(extended(9, [ok_e], []))).starts_with("!")
+}

@@ -1,0 +1,552 @@
+/// Generational GPU-resource lease tracking with exact, out-of-order fence completion.
+///
+/// Separates logical slot reuse from physical resource destruction: a retired `ResourceId` can
+/// never enter a new submission, while every submission already holding it keeps its lease until
+/// that exact `(epoch, device_gen, serial)` `Fence` completes. Only `LeaseTracker.new` allocates.
+namespace gpu
+
+priv const LEASE_EMPTY: u32 = std.u32.MAX
+priv const LEASE_TABLE_MAX: u64 = 0x2_0000_0000u64
+
+/// One generation-tagged binding of a logical `slot` on `device_gen` within tracker `epoch`.
+@derive(Copy, Eq, Show)
+pub struct ResourceId {
+    priv slot: u32
+    priv epoch: u64
+    priv gen: u64
+    priv device_gen: u64
+}
+
+/// Logical slot index bound by `id`.
+@inline
+pub fn ResourceId.slot(id: ResourceId) -> u32 { id.slot }
+
+/// Device generation on which `id` was bound.
+@inline
+pub fn ResourceId.device_gen(id: ResourceId) -> u64 { id.device_gen }
+
+/// Exact submission token. Callbacks are matched by equality, never by a high-water mark.
+@derive(Copy, Eq, Show)
+pub struct Fence {
+    priv epoch: u64
+    priv device_gen: u64
+    priv serial: u64
+}
+
+@inline
+priv fn lease_resource_id(slot: u32, epoch: u64, gen: u64, device_gen: u64) -> ResourceId {
+    ResourceId { slot, epoch, gen, device_gen }
+}
+
+@inline
+priv fn lease_fence(epoch: u64, device_gen: u64, serial: u64) -> Fence {
+    Fence { epoch, device_gen, serial }
+}
+
+/// Why `LeaseTracker.submit` refused a submission without altering any tracker state.
+@derive(Copy, Eq, Show)
+pub enum LeaseError {
+    /// A referenced resource is unbound, retired, or belongs to another `epoch` / `device_gen`.
+    StaleResource
+    /// The tracker's fixed flight capacity, `(submission, resource)` capacity, or serial counter is exhausted.
+    Capacity
+}
+
+@derive(Copy, Eq)
+priv struct Binding {
+    priv id: ResourceId
+    priv retired: bool
+    priv held: u64
+}
+
+@derive(Copy, Eq)
+priv struct Flight {
+    priv fence: Fence
+    priv head: u32
+}
+
+@derive(Copy, Eq)
+priv struct Use {
+    priv id: ResourceId
+    priv next: u32
+}
+
+/// Resident across resize and reload. Pre-allocates for `resources` (live + retiring), `flights`
+/// (outstanding submissions), and `uses` (distinct `(submission, resource)` pairs). Pass a fresh
+/// monotonic `epoch` per tracker incarnation so late callbacks from a prior tracker sharing
+/// `device_gen` can never complete a new submission.
+pub struct LeaseTracker {
+    priv epoch: u64
+    priv bindings: Vec<Binding>
+    priv flights: Vec<Flight>
+    priv uses: Vec<Use>
+    priv slot_table: Vec<u32>
+    priv live_slot_table: Vec<u32>
+    priv live_len: u64
+    priv flight_table: Vec<u32>
+    priv ready: Vec<ResourceId>
+    priv ready_head: u64
+    priv ready_len: u64
+    priv seen_stamp: Vec<u64>
+    priv free_head: u32
+    priv use_used: u64
+    priv resource_cap: u64
+    priv flight_cap: u64
+    priv use_cap: u64
+    priv next_gen: u64
+    priv next_serial: u64
+}
+
+priv fn lease_hash(id: ResourceId) -> u64 {
+    let h = std.hash.mix64(id.epoch ^ 0x9e37_79b9_7f4a_7c15u64)
+    let h = std.hash.mix64(h ^ id.device_gen)
+    let h = std.hash.mix64(h ^ id.gen)
+    std.hash.mix64(h ^ id.slot.to_u64())
+}
+
+priv fn fence_hash(fence: Fence) -> u64 {
+    let h = std.hash.mix64(fence.epoch ^ 0xbf58_476d_1ce4_e5b9u64)
+    let h = std.hash.mix64(h ^ fence.device_gen)
+    std.hash.mix64(h ^ fence.serial)
+}
+
+/// Power-of-two table capacity, zero when there are no entries to map. Keeps every stored index
+/// strictly below the empty sentinel; backward-shift deletion never writes a tombstone.
+priv fn lease_table_cap(entries: u64) -> u64 {
+    if entries == 0u64 { return 0u64 }
+    let needed = entries * 2u64
+    let cap: u64 = 4u64
+    while cap < needed && cap < LEASE_TABLE_MAX { cap *= 2u64 }
+    assert cap >= needed && cap <= LEASE_TABLE_MAX
+    cap
+}
+
+pub fn LeaseTracker.new(epoch: u64, resources: u64, flights: u64, uses: u64) -> LeaseTracker {
+    // Table entries are u32 binding/flight/use indices strictly below the sentinel LEASE_EMPTY
+    // (std.u32.MAX).
+    assert resources < LEASE_EMPTY.to_u64() && flights < LEASE_EMPTY.to_u64() && uses < LEASE_EMPTY.to_u64()
+    let resource_cap = resources
+    let flight_cap = flights
+    let use_cap = uses
+    let slot_cap = lease_table_cap(resource_cap)
+    let flight_cap_table = lease_table_cap(flight_cap)
+    LeaseTracker {
+        epoch
+        bindings: Vec.with_capacity<Binding>(resource_cap)
+        flights: Vec.with_capacity<Flight>(flight_cap)
+        uses: Vec.with_capacity<Use>(use_cap)
+        slot_table: Vec.filled<u32>(slot_cap, LEASE_EMPTY)
+        live_slot_table: Vec.filled<u32>(slot_cap, LEASE_EMPTY)
+        live_len: 0u64
+        flight_table: Vec.filled<u32>(flight_cap_table, LEASE_EMPTY)
+        ready: Vec.filled<ResourceId>(resource_cap, lease_resource_id(0u32, 0u64, 0u64, 0u64))
+        ready_head: 0u64
+        ready_len: 0u64
+        seen_stamp: Vec.filled<u64>(resource_cap, 0u64)
+        free_head: LEASE_EMPTY
+        use_used: 0u64
+        resource_cap
+        flight_cap
+        use_cap
+        next_gen: 1u64
+        next_serial: 1u64
+    }
+}
+
+@inline
+pub fn LeaseTracker.epoch(t: LeaseTracker) -> u64 { t.epoch }
+
+priv const LEASE_NOT_FOUND: u64 = std.u64.MAX
+
+/// Statically monomorphized key matching and hashing for `LeaseTracker`'s open-addressing tables
+/// (zero closure dispatch and zero heap allocations).
+priv trait LeaseIndexKey<E, K> {
+    fn matches(p: Self, entry: E, key: K) -> bool
+    fn entry_hash(p: Self, entry: E) -> u64
+}
+
+@derive(Copy) priv struct BindingIdKey {}
+priv impl LeaseIndexKey<Binding, ResourceId> for BindingIdKey {
+    @inline fn matches(_p: Self, entry: Binding, key: ResourceId) -> bool { entry.id == key }
+    @inline fn entry_hash(_p: Self, entry: Binding) -> u64 { lease_hash(entry.id) }
+}
+
+@derive(Copy) priv struct FlightFenceKey {}
+priv impl LeaseIndexKey<Flight, Fence> for FlightFenceKey {
+    @inline fn matches(_p: Self, entry: Flight, key: Fence) -> bool { entry.fence == key }
+    @inline fn entry_hash(_p: Self, entry: Flight) -> u64 { fence_hash(entry.fence) }
+}
+
+@inline
+priv fn live_slot_hash(slot: u32) -> u64 { std.hash.mix64(slot.to_u64()) }
+
+@derive(Copy) priv struct LiveSlotKey {}
+priv impl LeaseIndexKey<Binding, u32> for LiveSlotKey {
+    @inline fn matches(_p: Self, entry: Binding, key: u32) -> bool { entry.id.slot == key }
+    @inline fn entry_hash(_p: Self, entry: Binding) -> u64 { live_slot_hash(entry.id.slot) }
+}
+
+/// Returns the bucket holding `key`, or `LEASE_NOT_FOUND` when absent or the table is empty.
+priv fn lease_table_probe<E, K, P: LeaseIndexKey<E, K>>(
+    table: [u32], entries: [E], key: K, hash: u64, policy: P,
+) -> u64 {
+    let n = table.len
+    if n == 0u64 { return LEASE_NOT_FOUND }
+    let mask = n - 1u64
+    let start = hash & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        let entry = table[bucket]
+        if entry == LEASE_EMPTY { return LEASE_NOT_FOUND }
+        if LeaseIndexKey.matches(policy, entries[entry.to_u64()], key) { return bucket }
+        step += 1u64
+    }
+    LEASE_NOT_FOUND
+}
+
+@inline
+priv fn lease_table_find<E, K, P: LeaseIndexKey<E, K>>(
+    table: [u32], entries: [E], key: K, hash: u64, policy: P,
+) -> u32 {
+    let bucket = lease_table_probe(table, entries, key, hash, policy)
+    if bucket == LEASE_NOT_FOUND { LEASE_EMPTY } else { table[bucket] }
+}
+
+priv fn lease_table_insert(mut table: Vec<u32>, hash: u64, at: u64) {
+    let n = table.len()
+    if n == 0u64 { assert false; return }
+    let mask = n - 1u64
+    let start = hash & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        if table[bucket] == LEASE_EMPTY {
+            table[bucket] = at.to_u32()
+            return
+        }
+        step += 1u64
+    }
+    assert false
+}
+
+priv fn lease_table_set_index<E, K, P: LeaseIndexKey<E, K>>(
+    mut table: Vec<u32>, entries: [E], key: K, hash: u64, at: u64, policy: P,
+) {
+    let bucket = lease_table_probe(table.view_of(), entries, key, hash, policy)
+    if bucket == LEASE_NOT_FOUND { assert false; return }
+    table[bucket] = at.to_u32()
+}
+
+/// Backward-shift deletion for linear probing: closes the hole without tombstones.
+priv fn lease_table_remove<E, K, P: LeaseIndexKey<E, K>>(
+    mut table: Vec<u32>, entries: [E], key: K, hash: u64, policy: P,
+) {
+    let n = table.len()
+    let bucket = lease_table_probe(table.view_of(), entries, key, hash, policy)
+    if bucket == LEASE_NOT_FOUND { assert false; return }
+    let mask = n - 1u64
+    let hole = bucket
+    let scan = (hole + 1u64) & mask
+    let remaining: u64 = 1u64
+    while remaining < n {
+        let entry = table[scan]
+        if entry == LEASE_EMPTY { break }
+        let home = LeaseIndexKey.entry_hash(policy, entries[entry.to_u64()]) & mask
+        let dist_hole = (hole + n - home) & mask
+        let dist_scan = (scan + n - home) & mask
+        if dist_hole < dist_scan {
+            table[hole] = entry
+            hole = scan
+        }
+        scan = (scan + 1u64) & mask
+        remaining += 1u64
+    }
+    table[hole] = LEASE_EMPTY
+}
+
+@inline
+priv fn slot_find(t: LeaseTracker, id: ResourceId) -> u32 {
+    lease_table_find(t.slot_table.view_of(), t.bindings.view_of(), id, lease_hash(id), BindingIdKey {})
+}
+
+@inline
+priv fn slot_insert(mut t: LeaseTracker, id: ResourceId, at: u64) {
+    lease_table_insert(mut t.slot_table, lease_hash(id), at)
+}
+
+@inline
+priv fn slot_set_index(mut t: LeaseTracker, id: ResourceId, at: u64) {
+    lease_table_set_index(mut t.slot_table, t.bindings.view_of(), id, lease_hash(id), at, BindingIdKey {})
+}
+
+@inline
+priv fn slot_remove(mut t: LeaseTracker, id: ResourceId) {
+    lease_table_remove(mut t.slot_table, t.bindings.view_of(), id, lease_hash(id), BindingIdKey {})
+}
+
+@inline
+priv fn flight_find(t: LeaseTracker, fence: Fence) -> u32 {
+    lease_table_find(t.flight_table.view_of(), t.flights.view_of(), fence, fence_hash(fence), FlightFenceKey {})
+}
+
+@inline
+priv fn flight_insert(mut t: LeaseTracker, fence: Fence, at: u64) {
+    lease_table_insert(mut t.flight_table, fence_hash(fence), at)
+}
+
+@inline
+priv fn flight_set_index(mut t: LeaseTracker, fence: Fence, at: u64) {
+    lease_table_set_index(mut t.flight_table, t.flights.view_of(), fence, fence_hash(fence), at, FlightFenceKey {})
+}
+
+@inline
+priv fn flight_remove(mut t: LeaseTracker, fence: Fence) {
+    lease_table_remove(mut t.flight_table, t.flights.view_of(), fence, fence_hash(fence), FlightFenceKey {})
+}
+
+@inline
+priv fn has_live_slot(t: LeaseTracker, slot: u32) -> bool {
+    lease_table_probe(t.live_slot_table.view_of(), t.bindings.view_of(), slot, live_slot_hash(slot), LiveSlotKey {}) != LEASE_NOT_FOUND
+}
+
+@inline
+priv fn live_slot_insert(mut t: LeaseTracker, slot: u32, at: u64) {
+    lease_table_insert(mut t.live_slot_table, live_slot_hash(slot), at)
+}
+
+@inline
+priv fn live_slot_set_index(mut t: LeaseTracker, slot: u32, at: u64) {
+    lease_table_set_index(mut t.live_slot_table, t.bindings.view_of(), slot, live_slot_hash(slot), at, LiveSlotKey {})
+}
+
+@inline
+priv fn live_slot_remove(mut t: LeaseTracker, slot: u32) {
+    lease_table_remove(mut t.live_slot_table, t.bindings.view_of(), slot, live_slot_hash(slot), LiveSlotKey {})
+}
+
+priv fn drop_binding_at(mut t: LeaseTracker, at: u64) {
+    let last = t.bindings.len() - 1u64
+    let removed_b = t.bindings[at]
+    slot_remove(mut t, removed_b.id)
+    if !removed_b.retired {
+        live_slot_remove(mut t, removed_b.id.slot)
+        t.live_len -= 1u64
+    }
+    if at < last {
+        let moved_b = t.bindings[last]
+        slot_set_index(mut t, moved_b.id, at)
+        if !moved_b.retired {
+            live_slot_set_index(mut t, moved_b.id.slot, at)
+        }
+        t.bindings.swap(at, last)
+    }
+    t.bindings.truncate(last)
+}
+
+priv fn drop_flight_at(mut t: LeaseTracker, at: u64) {
+    let last = t.flights.len() - 1u64
+    let removed = t.flights[at].fence
+    flight_remove(mut t, removed)
+    if at < last {
+        let moved = t.flights[last].fence
+        flight_set_index(mut t, moved, at)
+        t.flights.swap(at, last)
+    }
+    t.flights.truncate(last)
+}
+
+priv fn lease_use_alloc(mut t: LeaseTracker, id: ResourceId, next: u32) -> u32 {
+    if t.free_head != LEASE_EMPTY {
+        let node = t.free_head
+        t.free_head = t.uses[node.to_u64()].next
+        t.uses[node.to_u64()] = Use { id, next }
+        t.use_used += 1u64
+        return node
+    }
+    let node = t.uses.len().to_u32()
+    t.uses.push(Use { id, next })
+    t.use_used += 1u64
+    node
+}
+
+priv fn lease_clear_seen(mut t: LeaseTracker, used: [ResourceId], count: u64) {
+    for i in 0..count {
+        let slot = slot_find(t, used[i])
+        if slot != LEASE_EMPTY { t.seen_stamp[slot.to_u64()] = 0u64 }
+    }
+}
+
+/// Appends to the preallocated FIFO ready ring without allocating.
+priv fn lease_ready_push(mut t: LeaseTracker, id: ResourceId) {
+    assert t.ready_len < t.resource_cap
+    let raw = t.ready_head + t.ready_len
+    let at = if raw >= t.resource_cap { raw - t.resource_cap } else { raw }
+    t.ready[at] = id
+    t.ready_len += 1u64
+}
+
+/// Pops the oldest ready binding from the preallocated FIFO ring without allocating.
+priv fn lease_ready_pop(mut t: LeaseTracker) -> Option<ResourceId> {
+    if t.ready_len == 0u64 { return .None }
+    let id = t.ready[t.ready_head]
+    t.ready_head += 1u64
+    if t.ready_head == t.resource_cap { t.ready_head = 0u64 }
+    t.ready_len -= 1u64
+    .Some(id)
+}
+
+/// Mints a fresh generation for `slot` on `device_gen`. Returns `.None` if `slot` already has a
+/// live binding, `resource_cap` is full, or the generation counter is exhausted. Retire the
+/// previous binding before reusing `slot`.
+pub fn LeaseTracker.bind(mut t: LeaseTracker, slot: u32, device_gen: u64) -> Option<ResourceId> {
+    if t.bindings.len() >= t.resource_cap || t.next_gen == std.u64.MAX { return .None }
+    if has_live_slot(t, slot) { return .None }
+    let gen = t.next_gen
+    let id = lease_resource_id(slot, t.epoch, gen, device_gen)
+    let at = t.bindings.len()
+    t.next_gen = gen + 1u64
+    t.bindings.push(Binding { id, retired: false, held: 0u64 })
+    slot_insert(mut t, id, at)
+    live_slot_insert(mut t, slot, at)
+    t.live_len += 1u64
+    .Some(id)
+}
+
+/// Whether `id` is currently bound and not retired in this tracker.
+pub fn LeaseTracker.is_live(t: LeaseTracker, id: ResourceId) -> bool {
+    if id.epoch != t.epoch { return false }
+    let slot = slot_find(t, id)
+    if slot == LEASE_EMPTY { return false }
+    !t.bindings[slot.to_u64()].retired
+}
+
+/// Immediately denies future submissions naming `id`. In-flight submissions retain their leases
+/// until their fences complete. Returns `false` if `id` is unknown or already retired.
+pub fn LeaseTracker.retire(mut t: LeaseTracker, id: ResourceId) -> bool {
+    if id.epoch != t.epoch { return false }
+    let slot = slot_find(t, id)
+    if slot == LEASE_EMPTY { return false }
+    let at = slot.to_u64()
+    let b = t.bindings[at]
+    if b.retired { return false }
+    t.bindings[at] = Binding { id: b.id, retired: true, held: b.held }
+    live_slot_remove(mut t, b.id.slot)
+    t.live_len -= 1u64
+    if b.held == 0u64 { lease_ready_push(mut t, b.id) }
+    true
+}
+
+/// Retires every live binding minted on `device_gen` (for example after device loss) and returns
+/// how many were retired.
+pub fn LeaseTracker.retire_device(mut t: LeaseTracker, device_gen: u64) -> u64 {
+    if t.live_len == 0u64 { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0..t.bindings.len() {
+        let b = t.bindings[i]
+        if !b.retired && b.id.device_gen == device_gen {
+            t.bindings[i] = Binding { id: b.id, retired: true, held: b.held }
+            live_slot_remove(mut t, b.id.slot)
+            t.live_len -= 1u64
+            if b.held == 0u64 { lease_ready_push(mut t, b.id) }
+            count += 1u64
+            if t.live_len == 0u64 { break }
+        }
+    }
+    count
+}
+
+/// Takes the oldest retired, unreferenced binding exactly once for physical device release, in
+/// FIFO ready-queue order.
+pub fn LeaseTracker.reclaim(mut t: LeaseTracker) -> Option<ResourceId> {
+    let .Some(id) = lease_ready_pop(mut t) else { return .None }
+    let slot = slot_find(t, id)
+    assert slot != LEASE_EMPTY
+    let at = slot.to_u64()
+    let b = t.bindings[at]
+    drop_binding_at(mut t, at)
+    .Some(b.id)
+}
+
+/// Atomically validates every entry of `used` is live on `(t.epoch, device_gen)`, checks flight,
+/// unique use, and serial capacities, and records all distinct leases under a fresh `Fence`. On
+/// error, leaves `t` completely unchanged.
+pub fn LeaseTracker.submit(mut t: LeaseTracker, device_gen: u64, used: [ResourceId]) -> Fence fails { LeaseError } {
+    if t.flights.len() >= t.flight_cap || t.next_serial == std.u64.MAX { fail .Capacity }
+    let unique: u64 = 0u64
+    for i in 0..used.len() {
+        let id = used[i]
+        let slot = if id.epoch == t.epoch && id.device_gen == device_gen {
+            slot_find(t, id)
+        } else {
+            LEASE_EMPTY
+        }
+        if slot == LEASE_EMPTY || t.bindings[slot.to_u64()].retired {
+            lease_clear_seen(mut t, used, i)
+            fail .StaleResource
+        }
+        let at = slot.to_u64()
+        if t.seen_stamp[at] == 0u64 {
+            t.seen_stamp[at] = 1u64
+            unique += 1u64
+        }
+    }
+    if unique > t.use_cap - t.use_used {
+        lease_clear_seen(mut t, used, used.len())
+        fail .Capacity
+    }
+    let serial = t.next_serial
+    let fence = lease_fence(t.epoch, device_gen, serial)
+    let flight_at = t.flights.len()
+    t.next_serial = serial + 1u64
+    t.flights.push(Flight { fence, head: LEASE_EMPTY })
+    flight_insert(mut t, fence, flight_at)
+    let head: u32 = LEASE_EMPTY
+    for i in 0..used.len() {
+        let id = used[i]
+        let slot = slot_find(t, id)
+        let at = slot.to_u64()
+        if t.seen_stamp[at] != 0u64 {
+            t.seen_stamp[at] = 0u64
+            let b = t.bindings[at]
+            t.bindings[at] = Binding { id: b.id, retired: b.retired, held: b.held + 1u64 }
+            head = lease_use_alloc(mut t, id, head)
+        }
+    }
+    t.flights[flight_at] = Flight { fence, head }
+    fence
+}
+
+/// Marks the exact `fence` complete, releasing all leases held by it. Returns `true` for a valid
+/// outstanding fence (including out-of-order completions), and `false` without side effects for
+/// unknown, stale, or duplicate fences.
+pub fn LeaseTracker.complete(mut t: LeaseTracker, fence: Fence) -> bool {
+    if fence.epoch != t.epoch { return false }
+    let slot = flight_find(t, fence)
+    if slot == LEASE_EMPTY { return false }
+    let at = slot.to_u64()
+    let node = t.flights[at].head
+    while node != LEASE_EMPTY {
+        let u = t.uses[node.to_u64()]
+        let binding_slot = slot_find(t, u.id)
+        assert binding_slot != LEASE_EMPTY
+        let binding_at = binding_slot.to_u64()
+        let b = t.bindings[binding_at]
+        let held = b.held - 1u64
+        t.bindings[binding_at] = Binding { id: b.id, retired: b.retired, held }
+        if b.retired && held == 0u64 { lease_ready_push(mut t, b.id) }
+        t.uses[node.to_u64()] = Use { id: u.id, next: t.free_head }
+        t.free_head = node
+        t.use_used -= 1u64
+        node = u.next
+    }
+    drop_flight_at(mut t, at)
+    true
+}
+
+@inline
+pub fn LeaseTracker.in_flight(t: LeaseTracker) -> u64 { t.flights.len() }
+
+pub fn LeaseTracker.live_count(t: LeaseTracker) -> u64 { t.live_len }
+
+pub fn LeaseTracker.retired_count(t: LeaseTracker) -> u64 { t.bindings.len() - t.live_len }

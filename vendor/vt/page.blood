@@ -1,0 +1,1406 @@
+/// Fixed 256 KiB paged SoA cell storage with byte-capped ring reuse.
+///
+/// Each `Page` stores `PAGE_CELLS = 32,768` packed 8-byte cells (`262,144` bytes),
+/// a `rows_cap`-length `RowMeta` array (16 bytes per row), and per-page `StyleTable`,
+/// `GraphemePool`, and `LinkPool` (all empty on plain ASCII pages).
+/// Once `PageList` hits `max_pages`, allocating a new page recycles the oldest live
+/// page in place with zero heap allocation and clears only each row as it is assigned.
+namespace vt
+
+pub const PAGE_CELLS: u64 = 32768u64
+pub const PAGE_CELL_BYTES: u64 = PAGE_CELLS * 8u64
+pub const MIN_DIM: u64 = 1u64
+pub const MAX_COLS: u64 = 4096u64
+pub const MAX_ROWS: u64 = 4096u64
+pub const DEFAULT_SCROLLBACK_LINES: u64 = 10000u64
+pub const DEFAULT_SCROLLBACK_LINES_WASM: u64 = 2000u64
+priv const TARGET_OS_WASM: u8 = 3u8
+
+priv fn default_scrollback_lines_for_os(os: u8) -> u64 {
+    if os == TARGET_OS_WASM { DEFAULT_SCROLLBACK_LINES_WASM } else { DEFAULT_SCROLLBACK_LINES }
+}
+
+/// Default primary-screen scrollback line target (`2,000` on `wasm32`, `10,000` elsewhere).
+pub fn default_scrollback_lines() -> u64 {
+    default_scrollback_lines_for_os(std.os.target_os())
+}
+pub const MAX_SCROLLBACK_LINES: u64 = 10_000_000u64
+pub const MAX_SCROLLBACK_BYTES: u64 = 1_073_741_824u64
+
+@inline(always)
+priv fn clamp_dim(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bump_epoch(ep: u64) -> u64 {
+    let next: u64 = ep + 1u64
+    if next == 0u64 { 1u64 } else { next }
+}
+
+/// Exact per-row byte budget (`size_of<RowMeta>() + size_of<Cell>() * cols`), with `cols`
+/// clamped to `MAX_COLS` to avoid overflow.
+@inline(always)
+pub fn row_budget_bytes(cols: u64) -> u64 {
+    let c: u64 = if cols > MAX_COLS { MAX_COLS } else { cols }
+    std.mem.size_of<RowMeta>() + std.mem.size_of<Cell>() * c
+}
+
+/// Compute the scrollback byte budget from `rows`, `cols`, and desired `scrollback_lines`
+/// (clamping width multiplier to `80..=240` and total budget to `MAX_SCROLLBACK_BYTES`).
+pub fn default_scrollback_bytes(rows: u64, cols: u64, scrollback_lines: u64) -> u64 {
+    let r: u64 = clamp_dim(rows, MIN_DIM, MAX_ROWS)
+    let eff_cols: u64 = clamp_dim(cols, 80u64, 240u64)
+    let lines: u64 = if scrollback_lines > MAX_SCROLLBACK_LINES { MAX_SCROLLBACK_LINES } else { scrollback_lines }
+    let row_bytes: u64 = row_budget_bytes(eff_cols)
+    let grid: u64 = row_bytes * (lines + r)
+    let total: u64 = grid + (grid / 24u64) + 2u64 * PAGE_CELL_BYTES
+    if total > MAX_SCROLLBACK_BYTES { MAX_SCROLLBACK_BYTES } else { total }
+}
+
+priv fn next_pow2(n: u64) -> u64 {
+    let p: u64 = 1u64
+    while p < n {
+        p = p << 1u64
+    }
+    p
+}
+
+/// Address of a single row inside `PageList`.
+@derive(Copy, Eq)
+pub struct RowLoc {
+    pub page_id: u32,
+    pub row_in_page: u32,
+    pub cell_off: u64,
+}
+
+/// One 256 KiB cell slab with row headers and per-page side tables.
+pub struct Page {
+    pub cells: buf<u64>,
+    pub meta: buf<RowMeta>,
+    /// Empty when logical `rip` maps 1:1 to physical slot `rip`; otherwise length `rows_cap`.
+    priv row_slots: buf<u16>,
+    pub start_row: u64,
+    pub row_count: u64,
+    /// When `row_slots` is empty, every physical slot `>= high_water` is guaranteed all-zero.
+    priv high_water: u64,
+    pub styles: StyleTable,
+    pub graphemes: GraphemePool,
+    pub links: LinkPool,
+    /// Generation counter bumped (skipping `0` to `1`) by `Page.reset`, cold-page
+    /// retirement, and style or grapheme compaction; `reset_for_foreign_reuse`
+    /// starts it at `1`.
+    pub epoch: u64,
+    pub storage: PageStorage,
+    /// True iff `row_slots` has not permuted since `cells` was zeroed, `meta` was not
+    /// reallocated without zeroing `cells`, and rows did not come from untrusted decode.
+    priv meta_matches_cells: bool,
+    /// True iff every live row's `meta.used_cols` and `ROW_HAS_HYPERLINK` flag are trusted.
+    priv live_used_trusted: bool,
+}
+
+pub fn Page.new(rows_cap: u64) -> Page {
+    Page {
+        cells: std.buf.filled<u64>(PAGE_CELLS, 0u64),
+        meta: std.buf.filled<RowMeta>(rows_cap, RowMeta.empty(0u64)),
+        row_slots: std.buf.new<u16>(),
+        start_row: 0u64,
+        row_count: 0u64,
+        high_water: 0u64,
+        styles: StyleTable.new(),
+        graphemes: GraphemePool.new(),
+        links: LinkPool.new(),
+        epoch: 1u64,
+        storage: .Live,
+        meta_matches_cells: true,
+        live_used_trusted: true,
+    }
+}
+
+/// Zero-capacity hollow `Page` performing zero heap allocations.
+pub fn Page.empty() -> Page {
+    Page {
+        cells: std.buf.new<u64>(),
+        meta: std.buf.new<RowMeta>(),
+        row_slots: std.buf.new<u16>(),
+        start_row: 0u64,
+        row_count: 0u64,
+        high_water: 0u64,
+        styles: StyleTable.new(),
+        graphemes: GraphemePool.new(),
+        links: LinkPool.new(),
+        epoch: 1u64,
+        storage: .Live,
+        meta_matches_cells: true,
+        live_used_trusted: true,
+    }
+}
+
+@inline(always)
+pub fn Page.is_cold(p: Page) -> bool {
+    p.storage is .Cold(_)
+}
+
+@inline(always)
+pub fn Page.has_row_slots(p: Page) -> bool {
+    std.buf.len<u16>(p.row_slots) > 0u64
+}
+
+@inline(always)
+pub fn Page.row_slot(p: Page, rip: u64) -> u64 {
+    if std.buf.len<u16>(p.row_slots) == 0u64 { rip } else { std.buf.get<u16>(p.row_slots, rip).to_u64() }
+}
+
+@inline(always)
+pub fn Page.is_live_used_trusted(p: Page) -> bool {
+    p.live_used_trusted
+}
+
+@inline(always)
+pub fn Page.mark_used_untrusted(mut p: Page) {
+    p.live_used_trusted = false
+    p.meta_matches_cells = false
+}
+
+/// Materialize the identity `row_slots` permutation on first in-page scroll rotation.
+@cold
+@overflow(wrap)
+pub fn Page.ensure_row_slots(mut p: Page, rows_cap: u64) {
+    if std.buf.len<u16>(p.row_slots) == 0u64 {
+        let slots: buf<u16> = std.buf.filled<u16>(rows_cap, 0u16)
+        if rows_cap > 0u64 {
+            let sl: [u16] = std.buf.slice_mut<u16>(mut slots, 0u64, rows_cap)
+            let n: u64 = sl.len()
+            let i: u64 = 0u64
+            while i < n {
+                sl[i] = i.to_u16()
+                i += 1u64
+            }
+        }
+        p.row_slots = move slots
+        p.meta_matches_cells = false
+        if p.high_water < rows_cap {
+            p.high_water = rows_cap
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Page.clear_scroll_slot(mut p: Page, slot: u64, meta: RowMeta, cols: u64, fill_raw: u64) {
+    let off: u64 = slot * cols
+    if p.links.has_bindings && ((meta.flags & ROW_HAS_HYPERLINK) != 0u16 || !p.live_used_trusted) {
+        p.links.unbind_range(off.to_u32(), (off + cols).to_u32())
+    }
+    if fill_raw != 0u64 {
+        fill_u64_range(mut p.cells, off, cols, fill_raw)
+    } else if p.live_used_trusted {
+        let has_wh: bool = (meta.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16
+        let cn: u64 = if has_wh || meta.used_cols.to_u64() > cols { cols } else { meta.used_cols.to_u64() }
+        if cn > 0u64 {
+            fill_u64_range(mut p.cells, off, cn, 0u64)
+        }
+    } else {
+        fill_u64_range(mut p.cells, off, cols, 0u64)
+    }
+}
+
+/// Fast in-page upward scroll by 1 row (`shift > 0`): rotates `row_slots` and shifts `meta`
+/// with single hoisted `slice_mut` borrows, clears the evicted slot, and returns
+/// `(cur_slot, prev_flags)` where `prev_flags` is the new `flags` of `trip + shift - 1`.
+@inline(always)
+@overflow(wrap)
+pub fn Page.scroll_up_one_meta(
+    mut p: Page,
+    rows_cap: u64,
+    cols: u64,
+    trip: u64,
+    shift: u64,
+    fill_raw: u64,
+    bf: u16,
+    bu: u16,
+    cursor_rel: u64,
+) -> (u64, u16) {
+    if std.buf.len<u16>(p.row_slots) == 0u64 {
+        p.ensure_row_slots(rows_cap)
+    }
+    let rlen: u64 = shift + 1u64
+    let (ev_slot, cur_slot, slots_ok): (u16, u64, bool) = {
+        let slots_sl: [u16] = std.buf.slice_mut<u16>(mut p.row_slots, trip, trip + rlen)
+        if shift < slots_sl.len() {
+            let ev: u16 = slots_sl[0u64]
+            let k: u64 = 0u64
+            while k < shift {
+                slots_sl[k] = slots_sl[k + 1u64]
+                k += 1u64
+            }
+            slots_sl[shift] = ev
+            let cs: u64 = if cursor_rel <= shift { slots_sl[cursor_rel].to_u64() } else { 0u64 }
+            (ev, cs, true)
+        } else {
+            (0u16, 0u64, false)
+        }
+    }
+    let (ev_meta, prev_flags, meta_ok): (RowMeta, u16, bool) = {
+        let meta_sl: [RowMeta] = std.buf.slice_mut<RowMeta>(mut p.meta, trip, trip + rlen)
+        if shift < meta_sl.len() {
+            let em: RowMeta = meta_sl[0u64]
+            let cur_m: RowMeta = em
+            let mk: u64 = 0u64
+            while mk < shift {
+                let nxt: RowMeta = meta_sl[mk + 1u64]
+                meta_sl[mk] = RowMeta { id: cur_m.id, gen: cur_m.gen + 2u32, flags: nxt.flags, used_cols: nxt.used_cols }
+                cur_m = nxt
+                mk += 1u64
+            }
+            let pf: u16 = cur_m.flags
+            meta_sl[shift] = RowMeta { id: cur_m.id, gen: cur_m.gen + 1u32, flags: bf, used_cols: bu }
+            (em, pf, true)
+        } else {
+            (RowMeta.empty(0u64), 0u16, false)
+        }
+    }
+    if slots_ok && meta_ok {
+        p.clear_scroll_slot(ev_slot.to_u64(), ev_meta, cols, fill_raw)
+    }
+    (cur_slot, prev_flags)
+}
+
+/// Clear the `n` evicted rows of an in-page scroll region `[trip..trip + n + shift)` and rotate
+/// `row_slots` in place when `shift > 0`. Must run before `p.meta` is shifted.
+@cold
+@overflow(wrap)
+priv fn Page.scroll_clear_and_rotate(
+    mut p: Page,
+    rows_cap: u64,
+    cols: u64,
+    trip: u64,
+    n: u64,
+    shift: u64,
+    fill_raw: u64,
+    up: bool,
+) {
+    if shift == 0u64 {
+        let k: u64 = 0u64
+        while k < n {
+            let rr: u64 = trip + k
+            let slot: u64 = p.row_slot(rr)
+            let em: RowMeta = std.buf.get<RowMeta>(p.meta, rr)
+            p.clear_scroll_slot(slot, em, cols, fill_raw)
+            k += 1u64
+        }
+        return
+    }
+    p.ensure_row_slots(rows_cap)
+    let dst_r: u64 = if up { trip } else { trip + n }
+    let src_r: u64 = if up { trip + n } else { trip }
+    let clr_r: u64 = if up { trip + shift } else { trip }
+    let ev_r: u64 = if up { trip } else { trip + shift }
+    if n == 1u64 {
+        let ev_slot0: u16 = std.buf.get<u16>(p.row_slots, ev_r)
+        let ev_meta0: RowMeta = std.buf.get<RowMeta>(p.meta, ev_r)
+        p.clear_scroll_slot(ev_slot0.to_u64(), ev_meta0, cols, fill_raw)
+        std.buf.copy_within<u16>(mut p.row_slots, dst_r, src_r, shift)
+        std.buf.set<u16>(mut p.row_slots, clr_r, ev_slot0)
+    } else if n <= 64u64 {
+        let ev_slots: [u16; 64] = [0u16; 64]
+        let k: u64 = 0u64
+        while k < n {
+            let es: u16 = std.buf.get<u16>(p.row_slots, ev_r + k)
+            ev_slots[k] = es
+            let em: RowMeta = std.buf.get<RowMeta>(p.meta, ev_r + k)
+            p.clear_scroll_slot(es.to_u64(), em, cols, fill_raw)
+            k += 1u64
+        }
+        std.buf.copy_within<u16>(mut p.row_slots, dst_r, src_r, shift)
+        k = 0u64
+        while k < n {
+            std.buf.set<u16>(mut p.row_slots, clr_r + k, ev_slots[k])
+            k += 1u64
+        }
+    } else {
+        let ev_slots: Vec<u16> = Vec.new<u16>()
+        ev_slots.reserve(n)
+        let k: u64 = 0u64
+        while k < n {
+            let es: u16 = std.buf.get<u16>(p.row_slots, ev_r + k)
+            ev_slots.push(es)
+            let em: RowMeta = std.buf.get<RowMeta>(p.meta, ev_r + k)
+            p.clear_scroll_slot(es.to_u64(), em, cols, fill_raw)
+            k += 1u64
+        }
+        std.buf.copy_within<u16>(mut p.row_slots, dst_r, src_r, shift)
+        k = 0u64
+        while k < n {
+            std.buf.set<u16>(mut p.row_slots, clr_r + k, ev_slots[k])
+            k += 1u64
+        }
+    }
+}
+
+/// General in-page scroll for `n > 1`, `!up`, or `shift == 0`. Rotates `row_slots`, shifts `meta`
+/// with a single hoisted `slice_mut`, clears evicted slots, and returns `(cur_slot, prev_flags)`.
+@cold
+@overflow(wrap)
+pub fn Page.scroll_general_meta(
+    mut p: Page,
+    rows_cap: u64,
+    cols: u64,
+    trip: u64,
+    n: u64,
+    shift: u64,
+    fill_raw: u64,
+    bf: u16,
+    bu: u16,
+    up: bool,
+    cursor_rel: u64,
+) -> (u64, u16) {
+    p.scroll_clear_and_rotate(rows_cap, cols, trip, n, shift, fill_raw, up)
+    let rlen: u64 = n + shift
+    let prev_flags: u16 = {
+        let meta_sl: [RowMeta] = std.buf.slice_mut<RowMeta>(mut p.meta, trip, trip + rlen)
+        if rlen <= meta_sl.len() {
+            if up {
+                let k: u64 = 0u64
+                while k < shift {
+                    let dm: RowMeta = meta_sl[k]
+                    let sm: RowMeta = meta_sl[k + n]
+                    meta_sl[k] = RowMeta { id: dm.id, gen: dm.gen + 2u32, flags: sm.flags, used_cols: sm.used_cols }
+                    k += 1u64
+                }
+                let ck: u64 = 0u64
+                while ck < n {
+                    let dm: RowMeta = meta_sl[shift + ck]
+                    meta_sl[shift + ck] = RowMeta { id: dm.id, gen: dm.gen + 1u32, flags: bf, used_cols: bu }
+                    ck += 1u64
+                }
+                if shift > 0u64 { meta_sl[shift - 1u64].flags } else { 0u16 }
+            } else {
+                let k: u64 = 0u64
+                while k < shift {
+                    let off: u64 = shift - 1u64 - k
+                    let dm: RowMeta = meta_sl[n + off]
+                    let sm: RowMeta = meta_sl[off]
+                    meta_sl[n + off] = RowMeta { id: dm.id, gen: dm.gen + 2u32, flags: sm.flags, used_cols: sm.used_cols }
+                    k += 1u64
+                }
+                let ck: u64 = 0u64
+                while ck < n {
+                    let dm: RowMeta = meta_sl[ck]
+                    meta_sl[ck] = RowMeta { id: dm.id, gen: dm.gen + 1u32, flags: bf, used_cols: bu }
+                    ck += 1u64
+                }
+                0u16
+            }
+        } else {
+            0u16
+        }
+    }
+    let cur_slot: u64 = if cursor_rel < rlen { p.row_slot(trip + cursor_rel) } else { 0u64 }
+    (cur_slot, prev_flags)
+}
+
+/// Replace all resident cell, metadata, and side-table buffers with empty zero-capacity
+/// buffers so their backing allocations return to the runtime allocator immediately.
+/// Preserves `epoch` and monotonically bumps `links.epoch` (matching `LinkPool.clear`)
+/// so cached link bindings cannot ABA-collide when a pruned page slot is reacquired.
+pub fn Page.release_buffers(mut p: Page) {
+    let old_link_epoch: u64 = p.links.epoch
+    p.cells = std.buf.new<u64>()
+    p.meta = std.buf.new<RowMeta>()
+    p.row_slots = std.buf.new<u16>()
+    p.high_water = 0u64
+    p.meta_matches_cells = true
+    p.live_used_trusted = true
+    p.styles = StyleTable.new()
+    p.graphemes = GraphemePool.new()
+    p.links = LinkPool.new()
+    p.links.epoch = bump_link_epoch(old_link_epoch)
+}
+
+pub fn Page.reset(mut p: Page) {
+    if p.row_count > p.high_water {
+        p.high_water = p.row_count
+    }
+    if std.buf.len<u16>(p.row_slots) > 0u64 {
+        p.row_slots = std.buf.new<u16>()
+        p.meta_matches_cells = false
+    }
+    if !p.live_used_trusted {
+        p.meta_matches_cells = false
+    }
+    p.live_used_trusted = true
+    p.start_row = 0u64
+    p.row_count = 0u64
+    p.styles.clear()
+    p.graphemes.clear()
+    p.links.clear()
+    p.storage = .Live
+    p.epoch = bump_epoch(p.epoch)
+}
+
+/// Reset `p` for reuse, dropping any `ColdPage` payload and reallocating `cells`/`meta`
+/// only when `p` was previously released (zero heap allocations on warm live pages).
+pub fn Page.reset_for_cap(mut p: Page, rows_cap: u64) {
+    p.storage = .Live
+    let re_cells: bool = false
+    if p.cells.len() != PAGE_CELLS {
+        p.cells = std.buf.filled<u64>(PAGE_CELLS, 0u64)
+        re_cells = true
+        p.high_water = 0u64
+    }
+    if p.meta.len() != rows_cap {
+        p.meta = std.buf.filled<RowMeta>(rows_cap, RowMeta.empty(0u64))
+        if !re_cells {
+            p.meta_matches_cells = false
+            p.high_water = rows_cap
+        }
+    }
+    p.reset()
+    if re_cells {
+        p.meta_matches_cells = true
+        p.high_water = 0u64
+    }
+}
+
+/// Strip side tables from a `Page` moved out of another `PageList` and invalidate row-stride
+/// zeroing metadata so `PageList.acquire_page` reuses the 256 KiB cell slab without trusting
+/// stale offsets (including when distinct column widths share the same `rows_cap`).
+priv fn Page.reset_for_foreign_reuse(mut p: Page, rows_cap: u64) {
+    p.storage = .Live
+    p.row_slots = std.buf.new<u16>()
+    if p.meta.len() != rows_cap {
+        p.meta = std.buf.new<RowMeta>()
+    }
+    p.styles = StyleTable.new()
+    p.graphemes = GraphemePool.new()
+    p.links = LinkPool.new()
+    p.start_row = 0u64
+    p.row_count = 0u64
+    p.high_water = rows_cap
+    p.meta_matches_cells = false
+    p.live_used_trusted = false
+    p.epoch = 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_u64_range(mut cells: buf<u64>, start: u64, count: u64, val: u64) {
+    if count == 0u64 { return }
+    if count == 1u64 {
+        std.buf.set<u64>(mut cells, start, val)
+        return
+    }
+    let sl: [u64] = std.buf.slice_mut<u64>(mut cells, start, start + count)
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    while i < n {
+        sl[i] = val
+        i += 1u64
+    }
+}
+
+/// Intern `s` into `p.styles`, compacting live cell style ids on this single page if
+/// all 65,535 entries were exhausted by repeated in-place overwrites.
+@inline(always)
+pub fn Page.intern_style(mut p: Page, s: Style, cols: u64) -> u16 {
+    if p.styles.try_intern(s) is .Some(id) {
+        return id
+    }
+    p.compact_styles(cols)
+    match p.styles.try_intern(s) {
+        .Some(id) => id,
+        .None => 0u16,
+    }
+}
+
+@cold
+priv fn Page.compact_styles(mut p: Page, cols: u64) {
+    let old_entries: Vec<Style> = std.mem.replace(mut p.styles.entries, Vec.new<Style>())
+    p.styles.buckets.clear()
+    let remap: Vec<u16> = Vec.filled<u16>(old_entries.len(), 0u16)
+    let sr: u64 = if p.start_row > p.row_count { p.row_count } else { p.start_row }
+    let rc: u64 = p.row_count
+    let r: u64 = sr
+    while r < rc {
+        let base: u64 = p.row_slot(r) * cols
+        let c: u64 = 0u64
+        while c < cols {
+            let i: u64 = base + c
+            let raw: u64 = std.buf.get<u64>(p.cells, i)
+            let old_id: u64 = (raw >> CELL_STYLE_SHIFT) & CELL_STYLE_MASK
+            if old_id != 0u64 && old_id < old_entries.len() {
+                let mapped: u16 = remap[old_id]
+                if mapped == 0u16 {
+                    let st: Style = old_entries[old_id]
+                    let nid: u16 = match p.styles.try_intern(st) {
+                        .Some(v) => v,
+                        .None => 0u16,
+                    }
+                    remap[old_id] = nid
+                    mapped = nid
+                }
+                let updated: u64 = (raw & ~(CELL_STYLE_MASK << CELL_STYLE_SHIFT))
+                    | (mapped.to_u64() << CELL_STYLE_SHIFT)
+                std.buf.set<u64>(mut p.cells, i, updated)
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    p.epoch = bump_epoch(p.epoch)
+}
+
+/// Insert a scalar slice on `p`, compacting live entries if `MAX_PAGE_GRAPHEMES` is full.
+pub fn Page.push_grapheme_slice(mut p: Page, src: [u32], cols: u64) -> Option<u32> {
+    if src.len() == 0u64 {
+        return .None
+    }
+    if p.graphemes.push_slice(src) is .Some(idx) {
+        return .Some(idx)
+    }
+    let _ = p.compact_graphemes(cols, 0xFFFF_FFFFu32)
+    p.graphemes.push_slice(src)
+}
+
+/// Insert a 2-scalar grapheme on `p`, compacting live entries if `MAX_PAGE_GRAPHEMES` is full.
+@inline
+pub fn Page.push_grapheme_pair(mut p: Page, base: u32, extra: u32, cols: u64) -> Option<u32> {
+    if p.graphemes.push_pair(base, extra) is .Some(idx) {
+        return .Some(idx)
+    }
+    p.push_grapheme_pair_slow(base, extra, cols)
+}
+
+@cold
+priv fn Page.push_grapheme_pair_slow(mut p: Page, base: u32, extra: u32, cols: u64) -> Option<u32> {
+    let _ = p.compact_graphemes(cols, 0xFFFF_FFFFu32)
+    p.graphemes.push_pair(base, extra)
+}
+
+/// Append one scalar to an existing grapheme entry on `p`, compacting if full.
+@inline
+pub fn Page.append_grapheme(mut p: Page, idx: u32, extra: u32, cols: u64) -> u32 {
+    if p.graphemes.len() < MAX_PAGE_GRAPHEMES {
+        return p.graphemes.append(idx, extra)
+    }
+    p.append_grapheme_slow(idx, extra, cols)
+}
+
+@cold
+priv fn Page.append_grapheme_slow(mut p: Page, idx: u32, extra: u32, cols: u64) -> u32 {
+    let remapped: u32 = p.compact_graphemes(cols, idx)
+    if remapped == 0xFFFF_FFFFu32 { return idx }
+    p.graphemes.append(remapped, extra)
+}
+
+@cold
+priv fn Page.compact_graphemes(mut p: Page, cols: u64, track_old: u32) -> u32 {
+    let old_pool: GraphemePool = std.mem.replace(mut p.graphemes, GraphemePool.new())
+    let old_n: u64 = old_pool.len()
+    let remap: Vec<u32> = Vec.filled<u32>(old_n, 0xFFFF_FFFFu32)
+    let tracked_new: u32 = 0xFFFF_FFFFu32
+    let sr: u64 = if p.start_row > p.row_count { p.row_count } else { p.start_row }
+    let rc: u64 = p.row_count
+    let r: u64 = sr
+    while r < rc {
+        let base: u64 = p.row_slot(r) * cols
+        let col: u64 = 0u64
+        while col < cols {
+            let i: u64 = base + col
+            let raw: u64 = std.buf.get<u64>(p.cells, i)
+            let c: Cell = Cell.from_raw(raw)
+            if c.tag_bits() == TAG_GRAPHEME {
+                let oid: u32 = c.grapheme_index()
+                let oidx: u64 = oid.to_u64()
+                if oidx < old_n {
+                    let mapped: u32 = remap[oidx]
+                    if mapped == 0xFFFF_FFFFu32 {
+                        let sc: [u32] = old_pool.get(oid)
+                        if p.graphemes.push_slice(sc) is .Some(nid) {
+                            remap[oidx] = nid
+                            mapped = nid
+                        }
+                    }
+                    if mapped != 0xFFFF_FFFFu32 {
+                        let updated: u64 = (raw & ~CELL_SCALAR_MASK) | (mapped.to_u64() & CELL_SCALAR_MASK)
+                        std.buf.set<u64>(mut p.cells, i, updated)
+                        if oid == track_old { tracked_new = mapped }
+                    }
+                }
+            }
+            col += 1u64
+        }
+        r += 1u64
+    }
+    p.epoch = bump_epoch(p.epoch)
+    tracked_new
+}
+
+/// Ordered ring of fixed-size `Page`s holding contiguous logical lines
+/// (`0` = oldest retained scrollback line, `total_rows - 1` = newest line).
+pub struct PageList {
+    pub pages: Vec<Page>,
+    pub ring: Vec<u32>,
+    pub free: Vec<u32>,
+    pub ring_head: u64,
+    pub ring_count: u64,
+    pub ring_mask: u64,
+    pub cols: u64,
+    pub rows_cap: u64,
+    pub max_pages: u64,
+    /// When non-zero, enforces a logical total-row limit smaller than `max_pages * rows_cap`.
+    pub max_total_rows: u64,
+    pub head_skip: u64,
+    pub total_rows: u64,
+    pub next_row_id: u64,
+    pub row_id_stride: u64,
+    pub cold_count: u64,
+    pub decode_failures: u64,
+    pub has_permuted: bool,
+    pub deferred_scroll: u64,
+    pub defer_top: u64,
+    pub defer_len: u64,
+    priv defer_head: u64,
+    priv defer_bot: u64,
+    priv bot_write_gen: u32,
+    priv saved_ids: Vec<u64>,
+    priv saved_gens: Vec<u32>,
+}
+
+/// Compute `(rows_cap, max_pages, max_total_rows)` for a `PageList`.
+/// Callers must pass already-clamped `viewport_rows` (`MIN_DIM..=MAX_ROWS`) and `cols`
+/// (`MIN_DIM..=MAX_COLS`). Shared by `PageList.new` and `screen_resize_with_scroll`.
+priv fn page_list_limits(
+    viewport_rows: u64,
+    cols: u64,
+    max_bytes: u64,
+    has_scrollback: bool,
+) -> (u64, u64, u64) {
+    let mb: u64 = if max_bytes > MAX_SCROLLBACK_BYTES { MAX_SCROLLBACK_BYTES } else { max_bytes }
+    let rows_cap: u64 = PAGE_CELLS / cols
+    let min_pages: u64 = ((viewport_rows + rows_cap - 1u64) / rows_cap) + 2u64
+    let req_pages: u64 = if has_scrollback { mb / PAGE_CELL_BYTES } else { 0u64 }
+    let max_pages: u64 = if req_pages < min_pages { min_pages } else { req_pages }
+    let max_total_rows: u64 = if has_scrollback && req_pages < min_pages {
+        viewport_rows + (mb / row_budget_bytes(cols))
+    } else {
+        0u64
+    }
+    (rows_cap, max_pages, max_total_rows)
+}
+
+pub fn PageList.new(
+    viewport_rows: u64,
+    cols: u64,
+    max_bytes: u64,
+    has_scrollback: bool,
+    initial_row_id: u64,
+) -> PageList {
+    let c: u64 = clamp_dim(cols, MIN_DIM, MAX_COLS)
+    let r: u64 = clamp_dim(viewport_rows, MIN_DIM, MAX_ROWS)
+    let (rows_cap, max_pages, max_total_rows) = page_list_limits(r, c, max_bytes, has_scrollback)
+    let ring_cap: u64 = next_pow2(max_pages)
+    let pl: PageList = PageList {
+        pages: Vec.new<Page>(),
+        ring: Vec.filled<u32>(ring_cap, 0u32),
+        free: Vec.new<u32>(),
+        ring_head: 0u64,
+        ring_count: 0u64,
+        ring_mask: ring_cap - 1u64,
+        cols: c,
+        rows_cap,
+        max_pages,
+        max_total_rows,
+        head_skip: 0u64,
+        total_rows: 0u64,
+        next_row_id: initial_row_id,
+        row_id_stride: 2u64,
+        cold_count: 0u64,
+        decode_failures: 0u64,
+        has_permuted: false,
+        deferred_scroll: 0u64,
+        defer_top: 0u64,
+        defer_len: 0u64,
+        defer_head: 0u64,
+        defer_bot: 0u64,
+        bot_write_gen: 0u32,
+        saved_ids: Vec.new<u64>(),
+        saved_gens: Vec.new<u32>(),
+    }
+    let i: u64 = 0u64
+    while i < r {
+        let _ = pl.append_blank_row(0u64)
+        i += 1u64
+    }
+    pl
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn PageList.locate(pl: PageList, abs_row: u64) -> RowLoc {
+    let adj: u64 = pl.head_skip + abs_row
+    let tail_rel: u64 = pl.ring_count - 1u64
+    let tail_base: u64 = tail_rel * pl.rows_cap
+    let (page_rel, rip): (u64, u64) = if adj >= tail_base {
+        (tail_rel, adj - tail_base)
+    } else {
+        let pr: u64 = adj / pl.rows_cap
+        (pr, adj - pr * pl.rows_cap)
+    }
+    let pid: u32 = pl.ring[(pl.ring_head + page_rel) & pl.ring_mask]
+    let slot: u64 = if pl.has_permuted { pl.pages[pid.to_u64()].row_slot(rip) } else { rip }
+    RowLoc { page_id: pid, row_in_page: rip.to_u32(), cell_off: slot * pl.cols }
+}
+
+@cold
+@overflow(wrap)
+priv fn page_capture_sb0_saved(p: Page, top: u64, len: u64, mut ids: Vec<u64>, mut gens: Vec<u32>) {
+    ids.clear()
+    gens.clear()
+    let mlen: u64 = std.buf.len<RowMeta>(p.meta)
+    if top >= mlen || len == 0u64 { return }
+    let n: u64 = if len < mlen - top { len } else { mlen - top }
+    ids.reserve(n)
+    gens.reserve(n)
+    let k: u64 = 0u64
+    while k < n {
+        let m: RowMeta = std.buf.get<RowMeta>(p.meta, top + k)
+        ids.push(m.id)
+        gens.push(m.gen)
+        k += 1u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn page_flush_sb0_ring(
+    mut p: Page,
+    rows_cap: u64,
+    d: u64,
+    top: u64,
+    len: u64,
+    rot: u64,
+    saved_ids: Vec<u64>,
+    saved_gens: Vec<u32>,
+    bot_write_gen: u32,
+) -> bool {
+    let end: u64 = top + len
+    let rotated: bool = false
+    if rot > 0u64 && rot < len {
+        p.ensure_row_slots(rows_cap)
+        if end <= std.buf.len<u16>(p.row_slots) {
+            let rsl: [u16] = std.buf.slice_mut<u16>(mut p.row_slots, top, end)
+            if len <= rsl.len() {
+                rsl.rotate(0, rot, len)
+                rotated = true
+            }
+        }
+    }
+    let d32: u32 = d.to_u32()
+    let gen_delta: u32 = d32 * 2u32
+    if len > 0u64 && saved_ids.len() >= len && saved_gens.len() >= len && end <= std.buf.len<RowMeta>(p.meta) && (rot == 0u64 || rotated) {
+        let meta_sl: [RowMeta] = std.buf.slice_mut<RowMeta>(mut p.meta, top, end)
+        if len <= meta_sl.len() {
+            if rotated {
+                meta_sl.rotate(0, rot, len)
+            }
+            let last: u64 = len - 1u64
+            let k: u64 = 0u64
+            while k < len {
+                let lm: RowMeta = meta_sl[k]
+                let next_gen: u32 = if k == last {
+                    saved_gens[k] + d32 + bot_write_gen + (lm.gen - 1u32)
+                } else {
+                    saved_gens[k] + gen_delta
+                }
+                meta_sl[k] = RowMeta {
+                    id: saved_ids[k],
+                    gen: next_gen,
+                    flags: lm.flags,
+                    used_cols: lm.used_cols,
+                }
+                k += 1u64
+            }
+        }
+    }
+    rotated
+}
+
+/// Compact deferred single-page non-scrollback ring scrolls in place over `[top .. top + len)`,
+/// rotating `row_slots[top..end]` left by `defer_head` and restoring saved `RowMeta.id`s with
+/// bumped `RowMeta.gen`s. `start_row` and `row_count` stay untouched.
+@cold
+pub fn PageList.flush_sb0_ring(mut pl: PageList) {
+    let d: u64 = pl.deferred_scroll
+    if d == 0u64 { return }
+    if pl.ring_count > 0u64 {
+        let pid: u64 = pl.ring[pl.ring_head & pl.ring_mask].to_u64()
+        if page_flush_sb0_ring(mut pl.pages[pid], pl.rows_cap, d, pl.defer_top, pl.defer_len, pl.defer_head, pl.saved_ids, pl.saved_gens, pl.bot_write_gen) {
+            pl.has_permuted = true
+        }
+    }
+    pl.deferred_scroll = 0u64
+    pl.defer_top = 0u64
+    pl.defer_len = 0u64
+    pl.defer_head = 0u64
+    pl.defer_bot = 0u64
+    pl.bot_write_gen = 0u32
+}
+
+/// Amortized O(1) in-place modulo scroll by 1 row over `[top .. top + len)` on a single-page
+/// non-scrollback screen. Returns `(page_id, evicted_row_in_page, evicted_cell_off, prev_flags)`.
+@inline(always)
+@overflow(wrap)
+pub fn PageList.sb0_defer_scroll_up_one(
+    mut pl: PageList,
+    top: u64,
+    len: u64,
+    fill_raw: u64,
+    bf: u16,
+    bu: u16,
+) -> (u32, u32, u64, u16) {
+    let pid_u32: u32 = pl.ring[pl.ring_head & pl.ring_mask]
+    let pid: u64 = pid_u32.to_u64()
+    if pl.deferred_scroll == 0u64 {
+        page_capture_sb0_saved(pl.pages[pid], top, len, mut pl.saved_ids, mut pl.saved_gens)
+        pl.defer_top = top
+        pl.defer_len = len
+        pl.defer_head = 0u64
+        pl.defer_bot = len - 1u64
+        pl.bot_write_gen = 0u32
+    }
+    let h: u64 = pl.defer_head
+    let prev_idx: u64 = top + pl.defer_bot
+    let prev_m: RowMeta = std.buf.get<RowMeta>(pl.pages[pid].meta, prev_idx)
+    let prev_flags: u16 = prev_m.flags
+    if pl.deferred_scroll > 0u64 {
+        pl.bot_write_gen += prev_m.gen - 1u32
+    }
+    let ev_idx: u64 = top + h
+    let ev_m: RowMeta = std.buf.get<RowMeta>(pl.pages[pid].meta, ev_idx)
+    let cols: u64 = pl.cols
+    let slot: u64 = if pl.has_permuted { pl.pages[pid].row_slot(ev_idx) } else { ev_idx }
+    pl.pages[pid].clear_scroll_slot(slot, ev_m, cols, fill_raw)
+    std.buf.set<RowMeta>(mut pl.pages[pid].meta, ev_idx, RowMeta { id: 0u64, gen: 1u32, flags: bf, used_cols: bu })
+    pl.defer_bot = h
+    let nh: u64 = h + 1u64
+    pl.defer_head = if nh == len { 0u64 } else { nh }
+    pl.deferred_scroll += 1u64
+    (pid_u32, ev_idx.to_u32(), slot * cols, prev_flags)
+}
+
+@cold
+priv fn PageList.acquire_page(mut pl: PageList) -> u64 {
+    let evicted: u64 = 0u64
+    let pid: u32 = if pl.free.len() > 0u64 {
+        let flast: u64 = pl.free.len() - 1u64
+        let fid: u32 = pl.free[flast]
+        pl.free.truncate(flast)
+        pl.pages[fid.to_u64()].reset_for_cap(pl.rows_cap)
+        fid
+    } else if pl.pages.len() < pl.max_pages {
+        let nid: u32 = pl.pages.len().to_u32()
+        pl.pages.push(Page.new(pl.rows_cap))
+        nid
+    } else {
+        // Recycle the oldest page in place (zero allocation when already live).
+        let old_id: u32 = pl.ring[pl.ring_head & pl.ring_mask]
+        let old_idx: u64 = old_id.to_u64()
+        let dropped: u64 = pl.rows_cap - pl.head_skip
+        pl.ring_head = (pl.ring_head + 1u64) & pl.ring_mask
+        pl.ring_count -= 1u64
+        pl.head_skip = 0u64
+        pl.total_rows -= dropped
+        evicted = dropped
+        if pl.pages[old_idx].is_cold() && pl.cold_count > 0u64 {
+            pl.cold_count -= 1u64
+        }
+        pl.pages[old_idx].reset_for_cap(pl.rows_cap)
+        old_id
+    }
+    let tail_slot: u64 = (pl.ring_head + pl.ring_count) & pl.ring_mask
+    pl.ring[tail_slot] = pid
+    pl.ring_count += 1u64
+    evicted
+}
+
+/// Donate one resident `Page` from a retiring `PageList` onto `pl.free` when `pl` has no warm
+/// free slab yet and remains below `max_pages`; otherwise drop `p` immediately to cap peak RSS.
+priv fn page_list_donate_page(mut pl: PageList, move p: Page) {
+    if pl.free.len() != 0u64 || pl.pages.len() >= pl.max_pages || p.cells.len() != PAGE_CELLS {
+        return
+    }
+    p.reset_for_foreign_reuse(pl.rows_cap)
+    let nid: u32 = pl.pages.len().to_u32()
+    pl.pages.push(move p)
+    pl.free.push(nid)
+}
+
+@cold
+@overflow(wrap)
+priv fn page_list_append_blank_slow(mut pl: PageList, fill_raw: u64) -> (u64, RowLoc) {
+    let evicted: u64 = 0u64
+    let pid: u64 = if pl.ring_count == 0u64 {
+        evicted = pl.acquire_page()
+        pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64()
+    } else {
+        let tid: u64 = pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64()
+        if pl.pages[tid].row_count >= pl.rows_cap { evicted = pl.acquire_page(); pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64() } else { tid }
+    }
+    let r: u64 = pl.pages[pid].row_count
+    pl.pages[pid].row_count = r + 1u64
+    let rid: u64 = pl.next_row_id
+    pl.next_row_id = rid + pl.row_id_stride
+    let slot: u64 = if pl.has_permuted { pl.pages[pid].row_slot(r) } else { r }
+    let off: u64 = slot * pl.cols
+    if fill_raw != 0u64 {
+        fill_u64_range(mut pl.pages[pid].cells, off, pl.cols, fill_raw)
+    } else if pl.has_permuted && pl.pages[pid].has_row_slots() {
+        fill_u64_range(mut pl.pages[pid].cells, off, pl.cols, 0u64)
+    } else if r < pl.pages[pid].high_water {
+        let cn: u64 = if pl.pages[pid].meta_matches_cells {
+            let old_m: RowMeta = std.buf.get<RowMeta>(pl.pages[pid].meta, r)
+            let has_wh: bool = (old_m.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16
+            if has_wh || old_m.used_cols.to_u64() > pl.cols { pl.cols } else { old_m.used_cols.to_u64() }
+        } else {
+            pl.cols
+        }
+        if cn > 0u64 {
+            fill_u64_range(mut pl.pages[pid].cells, off, cn, 0u64)
+        }
+    }
+    if r + 1u64 > pl.pages[pid].high_water {
+        pl.pages[pid].high_water = r + 1u64
+    }
+    let row_meta: RowMeta = if fill_raw != 0u64 {
+        RowMeta { id: rid, gen: 1u32, flags: ROW_STYLED, used_cols: pl.cols.to_u16() }
+    } else {
+        RowMeta.empty(rid)
+    }
+    std.buf.set<RowMeta>(mut pl.pages[pid].meta, r, row_meta)
+    pl.total_rows += 1u64
+    if pl.max_total_rows > 0u64 && pl.total_rows > pl.max_total_rows {
+        let extra_drop: u64 = pl.total_rows - pl.max_total_rows
+        pl.drop_oldest(pl.max_total_rows)
+        evicted += extra_drop
+    }
+    (evicted, RowLoc { page_id: pid.to_u32(), row_in_page: r.to_u32(), cell_off: off })
+}
+
+/// Append one freshly blanked row (filled with `fill_raw`) and return `(evicted, loc)`.
+@inline(always)
+@overflow(wrap)
+priv fn page_list_append_blank_loc(mut pl: PageList, fill_raw: u64) -> (u64, RowLoc) {
+    if pl.ring_count == 0u64 || fill_raw != 0u64 || pl.has_permuted {
+        return page_list_append_blank_slow(mut pl, fill_raw)
+    }
+    let drop_one: bool = false
+    if pl.max_total_rows != 0u64 {
+        if pl.total_rows == pl.max_total_rows && pl.ring_count > 1u64 && pl.head_skip + 1u64 < pl.rows_cap {
+            drop_one = true
+        } else if pl.total_rows >= pl.max_total_rows {
+            return page_list_append_blank_slow(mut pl, fill_raw)
+        }
+    }
+    let pid: u64 = pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64()
+    let r: u64 = pl.pages[pid].row_count
+    if r >= pl.rows_cap {
+        return page_list_append_blank_slow(mut pl, fill_raw)
+    }
+    let off: u64 = r * pl.cols
+    if r < pl.pages[pid].high_water {
+        let cn: u64 = if pl.pages[pid].meta_matches_cells {
+            let old_m: RowMeta = std.buf.get<RowMeta>(pl.pages[pid].meta, r)
+            let has_wh: bool = (old_m.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16
+            if has_wh || old_m.used_cols.to_u64() > pl.cols { pl.cols } else { old_m.used_cols.to_u64() }
+        } else {
+            pl.cols
+        }
+        if cn > 0u64 {
+            fill_u64_range(mut pl.pages[pid].cells, off, cn, 0u64)
+        }
+    } else {
+        pl.pages[pid].high_water = r + 1u64
+    }
+    pl.pages[pid].row_count = r + 1u64
+    let rid: u64 = pl.next_row_id
+    pl.next_row_id = rid + pl.row_id_stride
+    std.buf.set<RowMeta>(mut pl.pages[pid].meta, r, RowMeta.empty(rid))
+    if drop_one {
+        let hid: u64 = pl.ring[pl.ring_head & pl.ring_mask].to_u64()
+        let old_hs: u64 = pl.head_skip
+        if pl.pages[hid].links.has_bindings {
+            pl.pages[hid].links.unbind_range((old_hs * pl.cols).to_u32(), ((old_hs + 1u64) * pl.cols).to_u32())
+        }
+        pl.head_skip = old_hs + 1u64
+        pl.pages[hid].start_row = old_hs + 1u64
+        return (1u64, RowLoc { page_id: pid.to_u32(), row_in_page: r.to_u32(), cell_off: off })
+    }
+    pl.total_rows += 1u64
+    (0u64, RowLoc { page_id: pid.to_u32(), row_in_page: r.to_u32(), cell_off: off })
+}
+
+/// Append one freshly blanked row (filled with `fill_raw`) at the end of `pl`.
+/// Returns the number of oldest rows evicted if a page was recycled (else `0`).
+pub fn PageList.append_blank_row(mut pl: PageList, fill_raw: u64) -> u64 {
+    let (evicted, _loc): (u64, RowLoc) = page_list_append_blank_loc(mut pl, fill_raw)
+    evicted
+}
+
+priv fn page_list_is_row_cold(pl: PageList, abs_row: u64) -> bool {
+    if pl.cold_count == 0u64 {
+        return false
+    }
+    let loc: RowLoc = pl.locate(abs_row)
+    pl.pages[loc.page_id.to_u64()].is_cold()
+}
+
+priv fn page_list_ensure_row_live(mut pl: PageList, abs_row: u64) {
+    if pl.cold_count == 0u64 {
+        return
+    }
+    let loc: RowLoc = pl.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    if pl.pages[pid].is_cold() {
+        pl.materialize_page(pid)
+    }
+}
+
+priv fn page_list_retire_to_free(mut pl: PageList, page_id: u32) {
+    let idx: u64 = page_id.to_u64()
+    if pl.pages[idx].is_cold() {
+        pl.pages[idx].storage = .Live
+        pl.pages[idx].start_row = 0u64
+        pl.pages[idx].row_count = 0u64
+        pl.pages[idx].epoch = bump_epoch(pl.pages[idx].epoch)
+        if pl.cold_count > 0u64 {
+            pl.cold_count -= 1u64
+        }
+    } else {
+        pl.pages[idx].links.clear()
+    }
+    pl.free.push(page_id)
+}
+
+priv fn page_list_unbind_rows(mut pl: PageList, idx: u64, start_r: u64, end_r: u64) {
+    if !pl.pages[idx].links.has_bindings || end_r <= start_r {
+        return
+    }
+    if pl.has_permuted && pl.pages[idx].has_row_slots() {
+        let rr: u64 = start_r
+        while rr < end_r {
+            let s0: u64 = pl.pages[idx].row_slot(rr) * pl.cols
+            pl.pages[idx].links.unbind_range(s0.to_u32(), (s0 + pl.cols).to_u32())
+            rr += 1u64
+        }
+    } else {
+        pl.pages[idx].links.unbind_range((start_r * pl.cols).to_u32(), (end_r * pl.cols).to_u32())
+    }
+}
+
+priv fn page_list_refresh_permuted(mut pl: PageList) {
+    if !pl.has_permuted {
+        return
+    }
+    let rel: u64 = 0u64
+    while rel < pl.ring_count {
+        let pid: u64 = pl.ring[(pl.ring_head + rel) & pl.ring_mask].to_u64()
+        if pl.pages[pid].has_row_slots() {
+            return
+        }
+        rel += 1u64
+    }
+    pl.has_permuted = false
+}
+
+/// Discard all rows before the last `keep_rows` rows (used by `ED 3` and same-width resize).
+pub fn PageList.drop_oldest(mut pl: PageList, keep_rows: u64) {
+    if pl.total_rows <= keep_rows {
+        return
+    }
+    let rem: u64 = pl.total_rows - keep_rows
+    while rem > 0u64 && pl.ring_count > 1u64 {
+        let avail: u64 = pl.rows_cap - pl.head_skip
+        if rem >= avail {
+            let old_id: u32 = pl.ring[pl.ring_head & pl.ring_mask]
+            pl.ring_head = (pl.ring_head + 1u64) & pl.ring_mask
+            pl.ring_count -= 1u64
+            pl.head_skip = 0u64
+            page_list_retire_to_free(mut pl, old_id)
+            rem -= avail
+        } else {
+            pl.head_skip += rem
+            rem = 0u64
+        }
+    }
+    if rem > 0u64 {
+        pl.head_skip += rem
+    }
+    pl.total_rows = keep_rows
+    if pl.ring_count > 0u64 {
+        let hid: u64 = pl.ring[pl.ring_head & pl.ring_mask].to_u64()
+        let old_sr: u64 = pl.pages[hid].start_row
+        page_list_unbind_rows(mut pl, hid, old_sr, pl.head_skip)
+        pl.pages[hid].start_row = pl.head_skip
+    }
+}
+
+/// Discard all rows after the first `keep_rows` rows (used by same-width height resize).
+/// Retires whole cold tail pages directly without decoding; materializes only a partially trimmed
+/// cold tail page so hyperlinks and `high_water` stay consistent.
+priv fn page_list_drop_newest(mut pl: PageList, keep_rows: u64) {
+    if pl.total_rows <= keep_rows {
+        return
+    }
+    let rem: u64 = pl.total_rows - keep_rows
+    while rem > 0u64 && pl.ring_count > 1u64 {
+        let tid_u32: u32 = pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask]
+        let avail: u64 = pl.pages[tid_u32.to_u64()].row_count
+        if rem >= avail {
+            pl.ring_count -= 1u64
+            page_list_retire_to_free(mut pl, tid_u32)
+            rem -= avail
+        } else {
+            break
+        }
+    }
+    if rem > 0u64 && pl.ring_count > 0u64 {
+        let tid: u64 = pl.ring[(pl.ring_head + pl.ring_count - 1u64) & pl.ring_mask].to_u64()
+        if pl.pages[tid].is_cold() {
+            pl.materialize_page(tid)
+        }
+        let old_rc: u64 = pl.pages[tid].row_count
+        let new_rc: u64 = if rem >= old_rc { 0u64 } else { old_rc - rem }
+        page_list_unbind_rows(mut pl, tid, new_rc, old_rc)
+        pl.pages[tid].row_count = new_rc
+    }
+    pl.total_rows = keep_rows
+}
+
+priv fn copy_row_meta_cells(
+    mut dst_page: Page, src_page: Page, d_off: u64, s_off: u64, copy_cols: u64, dst_cols: u64,
+) -> (u16, bool) {
+    let extra_flags: u16 = 0u16
+    let dropped_meta: bool = false
+    let last_src_lid: u16 = 0u16
+    let last_dst_lid: u16 = 0u16
+    let last_link_ep: u64 = 0u64
+    let k: u64 = 0u64
+    while k < copy_cols {
+        let raw: u64 = std.buf.get<u64>(src_page.cells, s_off + k)
+        let cell: Cell = Cell.from_raw(raw)
+        let tag: u64 = cell.tag_bits()
+        let sid: u16 = cell.style_id()
+        let new_raw: u64 = raw
+        if sid != 0u16 && (tag == TAG_CODEPOINT || tag == TAG_GRAPHEME) {
+            let nid: u16 = dst_page.intern_style(src_page.styles.get(sid), dst_cols)
+            new_raw = (new_raw & ~(CELL_STYLE_MASK << CELL_STYLE_SHIFT)) | (nid.to_u64() << CELL_STYLE_SHIFT)
+            if nid != 0u16 { extra_flags = extra_flags | ROW_STYLED } else { dropped_meta = true }
+        } else if tag == TAG_BG_PALETTE || tag == TAG_BG_RGB {
+            extra_flags = extra_flags | ROW_STYLED
+        }
+        if tag == TAG_GRAPHEME {
+            let sc: [u32] = src_page.graphemes.get(cell.grapheme_index())
+            if dst_page.push_grapheme_slice(sc, dst_cols) is .Some(ng) {
+                new_raw = (new_raw & ~CELL_SCALAR_MASK) | (ng.to_u64() & CELL_SCALAR_MASK)
+                extra_flags = extra_flags | ROW_HAS_GRAPHEME
+            } else {
+                let fb: u64 = if sc.len() > 0u64 { sc[0u64].to_u64() } else { 0xFFFDu64 }
+                new_raw = (new_raw & ~(CELL_SCALAR_MASK | (CELL_TAG_MASK << CELL_TAG_SHIFT))) | fb
+                dropped_meta = true
+            }
+        }
+        if cell.has_hyperlink() {
+            let slid: u16 = src_page.links.get_id_for_cell((s_off + k).to_u32())
+            let doff_k: u32 = (d_off + k).to_u32()
+            let bound: bool = if slid == 0u16 {
+                false
+            } else if slid == last_src_lid && dst_page.links.epoch == last_link_ep && last_dst_lid != 0u16 {
+                dst_page.links.bind(doff_k, last_dst_lid)
+                true
+            } else if src_page.links.get_for_cell((s_off + k).to_u32()) is .Some(hl) {
+                if dst_page.links.intern_and_bind(doff_k, hl.id, hl.uri) is .Some(nlid) {
+                    last_src_lid = slid
+                    last_dst_lid = nlid
+                    last_link_ep = dst_page.links.epoch
+                    true
+                } else { false }
+            } else { false }
+            if bound {
+                extra_flags = extra_flags | ROW_HAS_HYPERLINK
+            } else {
+                new_raw = new_raw & ~CELL_HYPERLINK_BIT
+                dropped_meta = true
+            }
+        }
+        std.buf.set<u64>(mut dst_page.cells, d_off + k, new_raw)
+        k += 1u64
+    }
+    (extra_flags, dropped_meta)
+}
+priv fn copy_row_from_page(
+    mut dst: PageList,
+    dl: RowLoc,
+    src_page: Page,
+    sl: RowLoc,
+    copy_cols: u64,
+    fill_raw: u64,
+    bump_gen: bool,
+) {
+    let dp: u64 = dl.page_id.to_u64()
+    let d_off: u64 = dl.cell_off
+    let s_off: u64 = sl.cell_off
+    let dm_old: RowMeta = std.buf.get<RowMeta>(dst.pages[dp].meta, dl.row_in_page.to_u64())
+    if (dm_old.flags & ROW_HAS_HYPERLINK) != 0u16 {
+        dst.pages[dp].links.unbind_range(d_off.to_u32(), (d_off + dst.cols).to_u32())
+    }
+    if !src_page.is_live_used_trusted() {
+        dst.pages[dp].mark_used_untrusted()
+    }
+    let sm: RowMeta = std.buf.get<RowMeta>(src_page.meta, sl.row_in_page.to_u64())
+    let has_pad_fill: bool = copy_cols < dst.cols && fill_raw != 0u64
+    let pad_flags: u16 = 0u16
+    if has_pad_fill {
+        let ftag: u64 = (fill_raw >> CELL_TAG_SHIFT) & CELL_TAG_MASK
+        if ((fill_raw >> CELL_STYLE_SHIFT) & CELL_STYLE_MASK) != 0u64 || ftag == TAG_BG_PALETTE || ftag == TAG_BG_RGB {
+            pad_flags = pad_flags | ROW_STYLED
+        }
+        if (fill_raw & CELL_HYPERLINK_BIT) != 0u64 { pad_flags = pad_flags | ROW_HAS_HYPERLINK }
+        if ftag == TAG_GRAPHEME { pad_flags = pad_flags | ROW_HAS_GRAPHEME }
+        if ((fill_raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK) != WIDE_NARROW { pad_flags = pad_flags | ROW_HAS_WIDE }
+    }
+    let out_uc: u16 = if has_pad_fill { dst.cols.to_u16() } else if sm.used_cols.to_u64() > copy_cols { copy_cols.to_u16() } else { sm.used_cols }
+    let has_meta_extras: bool = (sm.flags & (ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK | ROW_STYLED)) != 0u16
+    let extra_flags: u16 = 0u16
+    let dropped_meta: bool = false
+    if !has_meta_extras {
+        let k: u64 = 0u64
+        while k < copy_cols {
+            std.buf.set<u64>(mut dst.pages[dp].cells, d_off + k, std.buf.get<u64>(src_page.cells, s_off + k))
+            k += 1u64
+        }
+    } else {
+        let (ef, dm) = copy_row_meta_cells(mut dst.pages[dp], src_page, d_off, s_off, copy_cols, dst.cols)
+        extra_flags = ef
+        dropped_meta = dm
+    }
+    if copy_cols < dst.cols {
+        fill_u64_range(mut dst.pages[dp].cells, d_off + copy_cols, dst.cols - copy_cols, fill_raw)
+    }
+    let ngen: u32 = if bump_gen || dropped_meta { wrap_add_u32(sm.gen, 1u32) } else { sm.gen }
+    std.buf.set<RowMeta>(mut dst.pages[dp].meta, dl.row_in_page.to_u64(), RowMeta {
+        id: sm.id,
+        gen: ngen,
+        flags: (sm.flags & (ROW_WRAP | ROW_HAS_WIDE | ROW_SIZE_MASK)) | extra_flags | pad_flags,
+        used_cols: out_uc,
+    })
+}
+
+/// Copy one row `src_abs` from `src` into `dst_abs` of `dst`, re-interning styles,
+/// graphemes, and hyperlinks when `src` and `dst` are on different pages or lists.
+pub fn copy_row_between(
+    mut dst: PageList,
+    dst_abs: u64,
+    src: PageList,
+    src_abs: u64,
+    copy_cols: u64,
+    fill_raw: u64,
+    bump_gen: bool,
+) {
+    let sl: RowLoc = src.locate(src_abs)
+    let dl: RowLoc = dst.locate(dst_abs)
+    let sp: u64 = sl.page_id.to_u64()
+    let dp: u64 = dl.page_id.to_u64()
+    if dst.cold_count > 0u64 && dst.pages[dp].is_cold() {
+        dst.materialize_page(dp)
+    }
+    if src.cold_count > 0u64 && src.pages[sp].is_cold() {
+        let tmp: Page = cm_decode_page_or_blank(src.pages[sp], src.rows_cap, src.cols)
+        copy_row_from_page(mut dst, dl, tmp, sl, copy_cols, fill_raw, bump_gen)
+    } else {
+        copy_row_from_page(mut dst, dl, src.pages[sp], sl, copy_cols, fill_raw, bump_gen)
+    }
+}
+
+/// Copy row `src_abs` to `dst_abs` within the same `PageList` (`src_abs != dst_abs`).
+pub fn PageList.copy_row_within(mut pl: PageList, dst_abs: u64, src_abs: u64) {
+    if dst_abs == src_abs { return }
+    let sl: RowLoc = pl.locate(src_abs)
+    let dl: RowLoc = pl.locate(dst_abs)
+    let sp: u64 = sl.page_id.to_u64()
+    let dp: u64 = dl.page_id.to_u64()
+    if pl.cold_count > 0u64 {
+        if pl.pages[sp].is_cold() { pl.materialize_page(sp) }
+        if pl.pages[dp].is_cold() { pl.materialize_page(dp) }
+    }
+    let cols: u64 = pl.cols
+    let s_off: u64 = sl.cell_off
+    let d_off: u64 = dl.cell_off
+    let dm_old: RowMeta = std.buf.get<RowMeta>(pl.pages[dp].meta, dl.row_in_page.to_u64())
+    if (dm_old.flags & ROW_HAS_HYPERLINK) != 0u16 {
+        pl.pages[dp].links.unbind_range(d_off.to_u32(), (d_off + cols).to_u32())
+    }
+    let sm: RowMeta = std.buf.get<RowMeta>(pl.pages[sp].meta, sl.row_in_page.to_u64())
+    if sp == dp {
+        std.buf.copy_within<u64>(mut pl.pages[dp].cells, d_off, s_off, cols)
+        if (sm.flags & ROW_HAS_HYPERLINK) != 0u16 {
+            pl.pages[dp].links.copy_range(d_off, s_off, cols)
+        }
+        std.buf.set<RowMeta>(mut pl.pages[dp].meta, dl.row_in_page.to_u64(), RowMeta {
+            id: dm_old.id,
+            gen: dm_old.gen,
+            flags: sm.flags,
+            used_cols: sm.used_cols,
+        })
+        return
+    }
+    if !pl.pages[sp].is_live_used_trusted() {
+        pl.pages[dp].mark_used_untrusted()
+    }
+    let has_extras: bool = (sm.flags & (ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK | ROW_STYLED)) != 0u16
+    if !has_extras {
+        let k: u64 = 0u64
+        while k < cols {
+            let raw: u64 = std.buf.get<u64>(pl.pages[sp].cells, s_off + k)
+            std.buf.set<u64>(mut pl.pages[dp].cells, d_off + k, raw)
+            k += 1u64
+        }
+        std.buf.set<RowMeta>(mut pl.pages[dp].meta, dl.row_in_page.to_u64(), RowMeta {
+            id: dm_old.id,
+            gen: dm_old.gen,
+            flags: sm.flags,
+            used_cols: sm.used_cols,
+        })
+        return
+    }
+    let src_page: Page = std.mem.replace<Page>(mut pl.pages[sp], Page.empty())
+    let (extra_flags, _) = copy_row_meta_cells(mut pl.pages[dp], src_page, d_off, s_off, cols, cols)
+    pl.pages[sp] = move src_page
+    let new_flags: u16 = (sm.flags & (ROW_WRAP | ROW_HAS_WIDE | ROW_SIZE_MASK)) | extra_flags
+    std.buf.set<RowMeta>(mut pl.pages[dp].meta, dl.row_in_page.to_u64(), RowMeta {
+        id: dm_old.id,
+        gen: dm_old.gen,
+        flags: new_flags,
+        used_cols: sm.used_cols,
+    })
+}

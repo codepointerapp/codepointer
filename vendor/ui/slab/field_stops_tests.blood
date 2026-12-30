@@ -1,0 +1,276 @@
+/// Tests for `FieldStopCache` budget gating, eviction, and trimming (`field_stops.blood`).
+namespace ui
+
+priv fn bump_box(box_id: u64) {
+    let n = std.hot.box_take<u64>(box_id)
+    std.hot.box_put<u64>(box_id, n + 1)
+}
+
+priv fn take_box(box_id: u64) -> u64 {
+    let n = std.hot.box_take<u64>(box_id)
+    std.hot.box_put<u64>(box_id, 0)
+    n
+}
+
+@derive(Copy)
+priv struct CountingStopText { priv z_box: u64 }
+
+impl ui.engine.TextSystem for CountingStopText {
+    fn line(
+        t: CountingStopText, _font: ui.Font, bytes: Vec<u8>, at: u32, len: u32,
+    ) -> ui.engine.GlyphMetrics {
+        if len > 0 && bytes[at.to_u64()] == 'z' { bump_box(t.z_box) }
+        ui.engine.GlyphMetrics { w: len.to_f32() * 10.0, h: 16.0, base: 12.0 }
+    }
+    fn wrap(
+        t: CountingStopText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, _width: f32,
+    ) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.line(t, font, bytes, at, len)
+    }
+    fn empty(_t: CountingStopText, _font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.GlyphMetrics { w: 0.0, h: 16.0, base: 12.0 }
+    }
+}
+
+priv layer PureStopHost: FieldStopHost {
+    fn source() -> FieldStopSource { .Pure }
+    fn offsets(
+        _font: ui.Font, _buf: Vec<u8>, _bytes: Vec<u64>, mut _out: Vec<f32>,
+    ) -> Option<u64> { .None }
+}
+
+priv layer CountingStopHost(calls_box: u64, z_box: u64): FieldStopHost {
+    fn source() -> FieldStopSource {
+        .Host { handle: 1, fontset_rev: 1, fallback_adv_bits: 0 }
+    }
+    fn offsets(
+        _font: ui.Font, buf: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>,
+    ) -> Option<u64> {
+        bump_box(calls_box)
+        if !buf.is_empty() && buf[0] == 'z' { bump_box(z_box) }
+        out.clear()
+        let n = bytes.len()
+        out.reserve(n)
+        for k in 0..n { out.push(k.to_f32() * 10.0) }
+        .Some(n)
+    }
+}
+
+priv fn push_test_field(
+    mut decl: ui.engine.Decl, mut laid: ui.engine.Laid,
+    mut fields: Vec<ui.engine.FieldBinding>, idx: u64, text_at: u64, len: u64,
+) {
+    let id = ui.Id.index(ui.Id.root(), idx)
+    let node = decl.len().to_u32()
+    decl.id.push(id)
+    decl.text_at.push(text_at.to_u32())
+    decl.font.push(ui.Font.body())
+    decl.style.push(0)
+    laid.line.push(100.0)
+    fields.push(ui.engine.FieldBinding {
+        node, id,
+        selection: ui.doc.Selection { anchor: 0, caret: 0 },
+        text_rev: 1,
+        first_stop: 0,
+        stop_count: 0,
+        kind: .SingleLine,
+        value_len: len.to_u32(),
+    })
+}
+
+priv fn make_stop_pool(a_len: u64, z_len: u64) -> (ui.engine.Decl, ui.engine.Laid, u64, u64, u64) {
+    let decl = ui.engine.Decl.new(16)
+    let laid = ui.engine.Laid.new(16)
+    decl.styles.push(ui.Style {})
+    decl.bytes.reserve(a_len + z_len + 4)
+    for _ in 0..a_len { decl.bytes.push('a') }
+    let z_at = decl.bytes.len()
+    for _ in 0..z_len { decl.bytes.push('z') }
+    let he_at = decl.bytes.len()
+    decl.bytes.push(0xD7)
+    decl.bytes.push(0x90)
+    let ok_at = decl.bytes.len()
+    decl.bytes.push('o')
+    decl.bytes.push('k')
+    (move decl, move laid, z_at, he_at, ok_at)
+}
+
+test "field_stops: over-budget host fields skip, evict on growth, and recover on shrink" {
+    let calls = std.hot.box_new<u64>(0)
+    let z_calls = std.hot.box_new<u64>(0)
+    defer std.hot.box_drop<u64>(calls)
+    defer std.hot.box_drop<u64>(z_calls)
+    let (decl, laid, z_at, _, _) = make_stop_pool(131_072, 131_072)
+    let fields: Vec<ui.engine.FieldBinding> = []
+    for i in 0u64..7 { push_test_field(mut decl, mut laid, mut fields, i, 0, 131_072) }
+    push_test_field(mut decl, mut laid, mut fields, 7, z_at, 131_072)
+    let cache = FieldStopCache {}
+    let stops: Vec<ui.authority.GlyphStop> = []
+    let text = CountingStopText { z_box: z_calls }
+    provide { ui.engine.NoHostText, CountingStopHost(calls, z_calls) } {
+        // 8 * 131_072 B == BIDI_MAX_TEXT; 7 * 131_073 = 917_511, leaving 131_066 < 131_073.
+        assert sync_field_stops(mut cache, decl, laid, text, .Rebuild, mut fields, mut stops)
+        assert take_box(calls) == 7
+        assert take_box(z_calls) == 0
+        assert cache.entries.len() == 7
+        assert fields[7].stop_count == 0
+        assert stops.len() == 917_511
+        let retained: u64 = 0
+        for e in cache.entries { retained += e.stops.len() }
+        assert retained == 917_511
+
+        // Unchanged Paint reuses the 7 entries and skips field 7 with zero probes and zero allocs.
+        let a0 = std.perf.heap_allocs()
+        assert !sync_field_stops(mut cache, decl, laid, text, .Paint, mut fields, mut stops)
+        assert std.perf.heap_allocs() == a0
+        assert take_box(calls) == 0
+        assert take_box(z_calls) == 0
+
+        // Shrinking field 0 frees budget so field 7 is measured (fields 1..6 stay cached).
+        fields[0].value_len = 128
+        assert sync_field_stops(mut cache, decl, laid, text, .Relayout, mut fields, mut stops)
+        assert take_box(calls) == 2
+        assert take_box(z_calls) == 1
+        assert cache.entries.len() == 8
+        assert fields[0].stop_count == 129
+        assert fields[7].stop_count == 131_073
+
+        // Growing field 0 back evicts field 7 so retained stops stay within FIELD_STOP_MAX_ROUTED.
+        fields[0].value_len = 131_072
+        assert sync_field_stops(mut cache, decl, laid, text, .Relayout, mut fields, mut stops)
+        assert take_box(calls) == 1
+        assert take_box(z_calls) == 0
+        assert cache.entries.len() == 7
+        assert fields[7].stop_count == 0
+    }
+}
+
+test "field_stops: handles remaining<2, multibyte clusters, later fit, and skipped scratch cap" {
+    let calls = std.hot.box_new<u64>(0)
+    let z_calls = std.hot.box_new<u64>(0)
+    defer std.hot.box_drop<u64>(calls)
+    defer std.hot.box_drop<u64>(z_calls)
+    let (decl, laid, z_at, he_at, ok_at) = make_stop_pool(BIDI_MAX_TEXT - 1, 524_288)
+    let text = CountingStopText { z_box: z_calls }
+    provide { ui.engine.NoHostText, CountingStopHost(calls, z_calls) } {
+        // remaining == 1 (< 2): skips trailing 1-byte field without probing or allocating an entry.
+        let f_one: Vec<ui.engine.FieldBinding> = []
+        push_test_field(mut decl, mut laid, mut f_one, 0, 0, BIDI_MAX_TEXT - 1)
+        push_test_field(mut decl, mut laid, mut f_one, 1, z_at, 1)
+        let c_one = FieldStopCache {}
+        let s_one: Vec<ui.authority.GlyphStop> = []
+        assert sync_field_stops(mut c_one, decl, laid, text, .Rebuild, mut f_one, mut s_one)
+        assert take_box(calls) == 1
+        assert take_box(z_calls) == 0
+        assert c_one.entries.len() == 1
+        assert f_one[1].stop_count == 0
+        let a0 = std.perf.heap_allocs()
+        assert !sync_field_stops(mut c_one, decl, laid, text, .Paint, mut f_one, mut s_one)
+        assert std.perf.heap_allocs() == a0
+
+        // remaining == 2: 2-byte single-cluster U+05D0 needs 2 stops and fits despite len > 1.
+        let f_mb: Vec<ui.engine.FieldBinding> = []
+        push_test_field(mut decl, mut laid, mut f_mb, 10, 0, BIDI_MAX_TEXT - 2)
+        push_test_field(mut decl, mut laid, mut f_mb, 11, he_at, 2)
+        let c_mb = FieldStopCache {}
+        let s_mb: Vec<ui.authority.GlyphStop> = []
+        assert sync_field_stops(mut c_mb, decl, laid, text, .Rebuild, mut f_mb, mut s_mb)
+        assert take_box(calls) == 2
+        assert c_mb.entries.len() == 2
+        assert f_mb[1].stop_count == 2
+        let a1 = std.perf.heap_allocs()
+        assert !sync_field_stops(mut c_mb, decl, laid, text, .Paint, mut f_mb, mut s_mb)
+        assert std.perf.heap_allocs() == a1
+
+        // Skipped over-budget field (5 B, 6 stops > 5) does not block a later 2 B (3-stop) field.
+        let f_gap: Vec<ui.engine.FieldBinding> = []
+        push_test_field(mut decl, mut laid, mut f_gap, 20, 0, 524_284)
+        push_test_field(mut decl, mut laid, mut f_gap, 21, 0, 524_284)
+        push_test_field(mut decl, mut laid, mut f_gap, 22, 0, 1)
+        push_test_field(mut decl, mut laid, mut f_gap, 23, z_at, 5)
+        push_test_field(mut decl, mut laid, mut f_gap, 24, ok_at, 2)
+        let c_gap = FieldStopCache {}
+        let s_gap: Vec<ui.authority.GlyphStop> = []
+        assert sync_field_stops(mut c_gap, decl, laid, text, .Rebuild, mut f_gap, mut s_gap)
+        assert take_box(calls) == 4
+        assert take_box(z_calls) == 0
+        assert c_gap.entries.len() == 4
+        assert f_gap[3].stop_count == 0
+        assert f_gap[4].stop_count == 3
+        let a2 = std.perf.heap_allocs()
+        assert !sync_field_stops(mut c_gap, decl, laid, text, .Paint, mut f_gap, mut s_gap)
+        assert std.perf.heap_allocs() == a2
+
+        // Skipped 524_288 B field does not inflate max_need, so oversized scratch still shrinks.
+        let f_cap: Vec<ui.engine.FieldBinding> = []
+        for i in 0u64..8 { push_test_field(mut decl, mut laid, mut f_cap, 30 + i, 0, 65_536) }
+        push_test_field(mut decl, mut laid, mut f_cap, 38, z_at, 524_288)
+        let c_cap = FieldStopCache { scratch_bytes: Vec.with_capacity<u64>(600_000) }
+        let s_cap: Vec<ui.authority.GlyphStop> = []
+        assert sync_field_stops(mut c_cap, decl, laid, text, .Rebuild, mut f_cap, mut s_cap)
+        assert take_box(calls) == 8
+        assert take_box(z_calls) == 0
+        assert c_cap.entries.len() == 8
+        assert f_cap[8].stop_count == 0
+        assert c_cap.scratch_bytes.cap() < 150_000
+    }
+}
+
+test "field_stops: pure TextSystem skips over-budget field probes and recovers after shrink" {
+    let z_calls = std.hot.box_new<u64>(0)
+    defer std.hot.box_drop<u64>(z_calls)
+    let (decl, laid, z_at, _, _) = make_stop_pool(BIDI_MAX_TEXT - 2, 2)
+    let fields: Vec<ui.engine.FieldBinding> = []
+    push_test_field(mut decl, mut laid, mut fields, 0, 0, BIDI_MAX_TEXT - 2)
+    push_test_field(mut decl, mut laid, mut fields, 1, z_at, 2)
+    let cache = FieldStopCache {}
+    let stops: Vec<ui.authority.GlyphStop> = []
+    let text = CountingStopText { z_box: z_calls }
+    provide { ui.engine.NoHostText, PureStopHost } {
+        assert sync_field_stops(mut cache, decl, laid, text, .Rebuild, mut fields, mut stops)
+        assert take_box(z_calls) == 0
+        assert cache.entries.len() == 1
+        assert fields[1].stop_count == 0
+        fields[0].value_len = 4
+        assert sync_field_stops(mut cache, decl, laid, text, .Relayout, mut fields, mut stops)
+        assert take_box(z_calls) > 0
+        assert cache.entries.len() == 2
+        assert fields[1].stop_count == 3
+    }
+}
+
+test "field_stops: trim_field_stop_cache shrinks oversized entries and preserves order" {
+    let cache = FieldStopCache {}
+    for i in 0u64..300 {
+        let key = FieldStopKey {
+            id: ui.Id.index(ui.Id.root(), i),
+            source: .Pure,
+            font: ui.Font.body(),
+            line_w_bits: 0,
+        }
+        let stops: Vec<ui.authority.GlyphStop> = [
+            ui.authority.GlyphStop { byte: 0, x: i.to_f32() + 1.0 },
+        ]
+        cache.entries.push(FieldStopEntry { key, stops })
+    }
+    let big_cap = cache.entries.cap()
+    assert big_cap > FIELD_STOP_SHRINK_MIN
+    // Boundary: len == cap / 4 keeps existing backing storage.
+    cache.entries.truncate(big_cap / 4)
+    trim_field_stop_cache(mut cache)
+    assert cache.entries.cap() == big_cap
+    // Below cap / 4: shrinks while preserving entry order and owned stops.
+    cache.entries.truncate(2)
+    trim_field_stop_cache(mut cache)
+    assert cache.entries.len() == 2
+    assert cache.entries.cap() < FIELD_STOP_SHRINK_MIN
+    assert cache.entries[0].key.id == ui.Id.index(ui.Id.root(), 0)
+    assert cache.entries[1].key.id == ui.Id.index(ui.Id.root(), 1)
+    assert cache.entries[0].stops[0].x == 1.0
+    assert cache.entries[1].stops[0].x == 2.0
+    // Empty oversized cache releases backing storage completely.
+    cache.entries.reserve(300)
+    cache.entries.clear()
+    trim_field_stop_cache(mut cache)
+    assert cache.entries.cap() == 0
+}

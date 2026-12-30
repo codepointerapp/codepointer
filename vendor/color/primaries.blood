@@ -1,0 +1,226 @@
+/// Change the basis of linear RGB, without gamut clipping. Construct a matrix once per space
+/// pair (or white-balance setting), then call `apply` per pixel. Matrices are row-major and
+/// act on column vectors. The XYZ reference white has `Y = 1`.
+namespace color
+
+/// RGB primary chromaticities paired with their native reference white (D65 or ACES D60).
+@derive(Eq, Show, Copy)
+pub enum Primaries { Rec709, Srgb, DisplayP3, Rec2020, AcesAP0, AcesAP1 }
+
+/// Explicit linear RGB working color space, aligned one-to-one with `Primaries`.
+@derive(Eq, Show, Copy)
+pub enum ColorSpace {
+    LinearRec709
+    LinearSrgb
+    LinearDisplayP3
+    LinearRec2020
+    Aces2065_1
+    AcesCg
+}
+
+/// Return the primary chromaticity set and reference white of `space`.
+@inline
+pub fn ColorSpace.primaries(space: ColorSpace) -> Primaries {
+    match space {
+        ColorSpace.LinearRec709 => Primaries.Rec709
+        ColorSpace.LinearSrgb => Primaries.Srgb
+        ColorSpace.LinearDisplayP3 => Primaries.DisplayP3
+        ColorSpace.LinearRec2020 => Primaries.Rec2020
+        ColorSpace.Aces2065_1 => Primaries.AcesAP0
+        ColorSpace.AcesCg => Primaries.AcesAP1
+    }
+}
+
+/// Convert straight linear `rgb` from `from` to `to` without gamut clipping, including Bradford
+/// chromatic adaptation when reference whites differ. Non-finite channels become zero.
+/// For large pixel buffers, reuse `from.primaries().conversion(to.primaries())` directly.
+@inline
+pub fn convert_space(rgb: Rgb, from: ColorSpace, to: ColorSpace) -> Rgb {
+    if from == to { return rgb.clean() }
+    from.primaries().conversion(to.primaries()).apply(rgb)
+}
+
+/// Row-major `3x3` `f64` matrix acting on column vectors.
+@derive(Copy)
+pub struct ColorMatrix { pub x: [f64; 3], pub y: [f64; 3], pub z: [f64; 3] }
+
+priv const IDENTITY: ColorMatrix = ColorMatrix {
+    x: [1.0, 0.0, 0.0]
+    y: [0.0, 1.0, 0.0]
+    z: [0.0, 0.0, 1.0]
+}
+
+@inline
+priv fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+@inline
+priv fn ColorMatrix.mul(m: ColorMatrix, v: [f64; 3]) -> [f64; 3] {
+    [dot(m.x, v), dot(m.y, v), dot(m.z, v)]
+}
+
+/// Multiply `m` by cleaned `rgb`, saturating outputs to the finite `f32` range.
+@inline
+pub fn ColorMatrix.apply(m: ColorMatrix, rgb: Rgb) -> Rgb {
+    let c = rgb.clean()
+    let p = m.mul([c.r.to_f64(), c.g.to_f64(), c.b.to_f64()])
+    Rgb.new(channel(p[0]), channel(p[1]), channel(p[2]))
+}
+
+@inline
+priv fn ColorMatrix.times(a: ColorMatrix, b: ColorMatrix) -> ColorMatrix {
+    let c0 = a.mul([b.x[0], b.y[0], b.z[0]])
+    let c1 = a.mul([b.x[1], b.y[1], b.z[1]])
+    let c2 = a.mul([b.x[2], b.y[2], b.z[2]])
+    ColorMatrix { x: [c0[0], c1[0], c2[0]], y: [c0[1], c1[1], c2[1]], z: [c0[2], c1[2], c2[2]] }
+}
+
+@inline
+priv fn ColorMatrix.scale_cols(a: ColorMatrix, s: [f64; 3]) -> ColorMatrix {
+    ColorMatrix {
+        x: [a.x[0] * s[0], a.x[1] * s[1], a.x[2] * s[2]]
+        y: [a.y[0] * s[0], a.y[1] * s[1], a.y[2] * s[2]]
+        z: [a.z[0] * s[0], a.z[1] * s[1], a.z[2] * s[2]]
+    }
+}
+
+@inline
+priv fn Primaries.index(p: Primaries) -> u64 {
+    match p {
+        Primaries.Rec709 | Primaries.Srgb => 0
+        Primaries.DisplayP3 => 1
+        Primaries.Rec2020 => 2
+        Primaries.AcesAP0 => 3
+        Primaries.AcesAP1 => 4
+    }
+}
+
+priv const PRIM_TO_XYZ: [ColorMatrix; 5] = [
+    ColorMatrix { x: [0.41239079926595923, 0.3575843393838782, 0.18048078840183432], y: [0.21263900587151022, 0.7151686787677564, 0.07219231536073373], z: [0.019330818715591818, 0.11919477979462605, 0.9505321522496608] },
+    ColorMatrix { x: [0.486570948648216, 0.265667693169093, 0.1982172852343625], y: [0.2289745640697487, 0.6917385218365062, 0.079286914093745], z: [-3.9720755169334855e-17, 0.04511338185890262, 1.0439443689009757] },
+    ColorMatrix { x: [0.636958048301291, 0.1446169035862084, 0.16888097516417205], y: [0.2627002120112669, 0.6779980715188711, 0.05930171646986194], z: [4.9941065744660724e-17, 0.028072693049087445, 1.0609850577107907] },
+    ColorMatrix { x: [0.9525523959381859, 0.0, 9.367863166046855e-05], y: [0.3439664497650751, 0.7281660966134857, -0.07213254637856079], z: [0.0, 0.0, 1.0088251843515859] },
+    ColorMatrix { x: [0.6624541811085054, 0.1340042064564331, 0.1561876870049078], y: [0.27222871678091454, 0.6740817658111483, 0.05368951740793705], z: [-0.005574649490394108, 0.004060733528982825, 1.0103391003129971] },
+]
+
+// Row-major 5x5 table; slot [0] holds the exact Rec709 <-> Srgb non-equal-enum product.
+priv const PRIM_CONV: [ColorMatrix; 25] = [
+    ColorMatrix { x: [1.0, -3.469446951953614e-17, -5.551115123125783e-17], y: [1.734723475976807e-18, 1.0000000000000002, 2.0816681711721685e-17], z: [3.469446951953614e-18, 0.0, 1.0] },
+    ColorMatrix { x: [0.8224619687143623, 0.177538031285638, 0.0], y: [0.03319419885096158, 0.9668058011490387, -2.0816681711721685e-17], z: [0.017082630721120033, 0.07239744066396347, 0.9105199286149167] },
+    ColorMatrix { x: [0.627403895934699, 0.3292830383778841, 0.04331306568741719], y: [0.06909728935823194, 0.9195403950754591, 0.011362315566309162], z: [0.016391438875150238, 0.08801330787722589, 0.8955952532476248] },
+    ColorMatrix { x: [0.4396329819194912, 0.3829886981515543, 0.1773783199289548], y: [0.08977644295884234, 0.8134394287489809, 0.09678412829217709], z: [0.017541170383172707, 0.11154655330238708, 0.8709122763144408] },
+    ColorMatrix { x: [0.6130974024011873, 0.33952314618410606, 0.047379451414706564], y: [0.07019372246958168, 0.9163538790573443, 0.01345239847307408], z: [0.02061559288222692, 0.10956977293813555, 0.8698146341796381] },
+    ColorMatrix { x: [1.22494017628056, -0.22494017628056007, 0.0], y: [-0.042056954709688066, 1.0420569547096876, -6.938893903907228e-18], z: [-0.01963755459033443, -0.07863604555063183, 1.098273600140966] },
+    ColorMatrix { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] },
+    ColorMatrix { x: [0.7538330343617219, 0.19859736905261643, 0.0475695965856619], y: [0.04574384896535816, 0.9417772198116935, 0.012478931222948117], z: [-0.0012103403545183939, 0.017601717301089996, 0.983608623053429] },
+    ColorMatrix { x: [0.5189334875979807, 0.28625658638668994, 0.1948099260153293], y: [0.07385938304705994, 0.8198451639369855, 0.10629545301595444], z: [-0.000307011368446643, 0.04380705025362232, 0.9564999611148245] },
+    ColorMatrix { x: [0.7357979140288917, 0.21216648529317428, 0.05203560067793378], y: [0.047179884976730424, 0.9380457009217152, 0.01477441410155389], z: [0.003563664639098905, 0.041141885625132914, 0.9552944497357684] },
+    ColorMatrix { x: [1.6604910021084347, -0.58764113878855, -0.07284986331988474], y: [-0.12455047452159063, 1.13289989712596, -0.00834942260436948], z: [-0.0181507633549052, -0.10057889800800746, 1.1187296613629123] },
+    ColorMatrix { x: [1.3435782525843323, -0.2821796705261359, -0.061398582058196205], y: [-0.06529745278911947, 1.0757879158485744, -0.010490463059454988], z: [0.0028217872617010515, -0.019598494524494175, 1.016776707262793] },
+    ColorMatrix { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] },
+    ColorMatrix { x: [0.6790856347069117, 0.15770091464315922, 0.16321345064992898], y: [0.04600200308005959, 0.8590546730029077, 0.09494332391703267], z: [-0.0005739431876161907, 0.02846776840802639, 0.9721061747795898] },
+    ColorMatrix { x: [0.9748949779244185, 0.019599108637005185, 0.005505913438576149], y: [0.0021795627977039276, 0.9955354688932208, 0.002284968309075118], z: [0.004797239683772719, 0.02453201663458946, 0.9706707436816379] },
+    ColorMatrix { x: [2.5216861867438842, -1.1341309882397204, -0.38755519850416387], y: [-0.2764799142299218, 1.3727190876682553, -0.09623917343833402], z: [-0.015378064966034166, -0.15297533586739867, 1.1683534008334338] },
+    ColorMatrix { x: [2.0249052859667858, -0.6890697610347662, -0.335835524932019], y: [-0.18359703225617752, 1.2895062077590183, -0.1059091755028409], z: [0.009058561122347653, -0.05927968405755222, 1.0502211229352052] },
+    ColorMatrix { x: [1.4904095205417238, -0.26617091926613, -0.22423860127559314], y: [-0.08016749987225591, 1.1821671210975664, -0.10199962122531056], z: [0.003227631191622147, -0.03477647574505767, 1.031548844553437] },
+    ColorMatrix { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] },
+    ColorMatrix { x: [1.4514393161456656, -0.2365107468937402, -0.2149285692519254], y: [-0.07655377339602054, 1.176229699833573, -0.0996759264375522], z: [0.008316148425697723, -0.006032449791021028, 0.9977163013653234] },
+    ColorMatrix { x: [1.7050509926579842, -0.6217921206570054, -0.08325887200097881], y: [-0.13025641750704356, 1.140804736575401, -0.010548319068358077], z: [-0.024003356804618025, -0.1289689760649706, 1.1529723328695893] },
+    ColorMatrix { x: [1.379214128253343, -0.30886414467371126, -0.07034998357963118], y: [-0.06933485838138231, 1.0822967460023487, -0.012961887620966863], z: [-0.0021590095135703173, -0.04545932483731561, 1.0476183343508865] },
+    ColorMatrix { x: [1.0258247476660112, -0.020053190838214913, -0.005771556827795676], y: [-0.0022343695199762282, 1.0045865018884794, -0.0023521323685037013], z: [-0.005013351468089288, -0.025290071810785204, 1.030303423278876] },
+    ColorMatrix { x: [0.6954522413574519, 0.14067869647029416, 0.1638690621722541], y: [0.044794563372037716, 0.8596711184564216, 0.0955343181715404], z: [-0.005525882558113543, 0.00402521030597866, 1.001500672252135] },
+    ColorMatrix { x: [1.0, 0.0, 0.0], y: [0.0, 1.0, 0.0], z: [0.0, 0.0, 1.0] },
+]
+
+priv const CONES: ColorMatrix = ColorMatrix { x: [0.8951, 0.2664, -0.1614], y: [-0.7502, 1.7135, 0.0367], z: [0.0389, -0.0685, 1.0296] }
+priv const CONES_INV: ColorMatrix = ColorMatrix { x: [0.9869929054667123, -0.14705425642099013, 0.15996265166373125], y: [0.43230526972339456, 0.5183602715367776, 0.0492912282128556], z: [-0.008528664575177328, 0.04004282165408487, 0.9684866957875502] }
+priv const REC709_FROM_XYZ: ColorMatrix = ColorMatrix { x: [3.2409699419045235, -1.5373831775700946, -0.49861076029300355], y: [-0.9692436362808793, 1.8759675015077197, 0.041555057407175584], z: [0.055630079696993656, -0.20397695888897652, 1.0569715142428784] }
+priv const D65_X: f64 = 0.9504559270516716
+priv const D65_Z: f64 = 1.0890577507598784
+priv const CONES_D65: [f64; 3] = [0.9413791793313069, 1.0404363829787235, 1.089766595744681]
+priv const REF_X: f64 = 0.3134941075102412
+priv const REF_Y: f64 = 0.32366253911989207
+
+/// Solve `P s = white` for the three scales. `P diag(s)` takes RGB to native-white XYZ.
+@inline
+pub fn Primaries.to_xyz(p: Primaries) -> ColorMatrix {
+    PRIM_TO_XYZ[p.index()]
+}
+
+/// Linear source RGB to linear destination RGB, including D65 ↔ ACES white adaptation.
+@inline
+pub fn Primaries.conversion(src: Primaries, dst: Primaries) -> ColorMatrix {
+    if src == dst { return IDENTITY }
+    PRIM_CONV[src.index() * 5 + dst.index()]
+}
+
+priv fn vec3_is_finite(v: [f64; 3]) -> bool {
+    std.f64.is_finite(v[0]) && std.f64.is_finite(v[1]) && std.f64.is_finite(v[2])
+}
+
+priv fn matrix_is_finite(m: ColorMatrix) -> bool {
+    vec3_is_finite(m.x) && vec3_is_finite(m.y) && vec3_is_finite(m.z)
+}
+
+/// Builds a matrix converting linear source RGB to linear D65 sRGB using Bradford chromatic
+/// adaptation to D65 (skipped when `white` equals D65). `to_xyz` maps linear source RGB to XYZ,
+/// and `white` is the source reference white XYZ tristimulus (`Y = 1`). Returns `.None` if any
+/// entry of `to_xyz`, `white`, or the result matrix is non-finite, `white[1] <= 0.0`, or any
+/// source Bradford cone response is non-finite or `<= 1.0e-6`.
+pub fn ColorMatrix.to_linear_srgb(to_xyz: ColorMatrix, white: [f64; 3]) -> Option<ColorMatrix> {
+    if !matrix_is_finite(to_xyz) || !vec3_is_finite(white) || !(white[1] > 0.0) {
+        return .None
+    }
+    let adapt = if white[0] == D65_X && white[1] == 1.0 && white[2] == D65_Z {
+        IDENTITY
+    } else {
+        let s = CONES.mul(white)
+        if !vec3_is_finite(s) || s[0] <= 1.0e-6 || s[1] <= 1.0e-6 || s[2] <= 1.0e-6 {
+            return .None
+        }
+        let gain = [CONES_D65[0] / s[0], CONES_D65[1] / s[1], CONES_D65[2] / s[2]]
+        CONES_INV.scale_cols(gain).times(CONES)
+    }
+    let out = REC709_FROM_XYZ.times(adapt).times(to_xyz)
+    if matrix_is_finite(out) { .Some(out) } else { .None }
+}
+
+// Kang et al. Planckian-locus fit, 1667..25000 K. u is inverse temperature in 1000/K.
+priv fn planckian(k: f64) -> (f64, f64) {
+    let u = 1000.0 / k
+    let x: f64 = if k <= 4000.0 {
+        ((-0.2661239 * u - 0.2343589) * u + 0.8776956) * u + 0.179910
+    } else {
+        ((-3.0258469 * u + 2.1070379) * u + 0.2226347) * u + 0.240390
+    }
+    let y: f64 = if k <= 2222.0 {
+        ((-1.1063814 * x - 1.34811020) * x + 2.18555832) * x - 0.20219683
+    } else if k <= 4000.0 {
+        ((-0.9549476 * x - 1.37418593) * x + 2.09137015) * x - 0.16748867
+    } else {
+        ((3.0817580 * x - 5.87338670) * x + 3.75112997) * x - 0.37001483
+    }
+    (x, y)
+}
+
+/// Linear Rec.709 camera balance. Anchor the Planckian offsets at D65 (`6500 K`, tint `0`).
+/// Higher `kelvin` warms the result; `tint` `-1..1` shifts green to magenta (`±0.03` illuminant `y`).
+pub fn white_balance(kelvin: f32, tint: f32) -> ColorMatrix {
+    let k = if std.f32.is_finite(kelvin) { std.f32.clamp(kelvin, 1667.0, 25000.0) } else { 6500.0 }
+    let t = if std.f32.is_finite(tint) { std.f32.clamp(tint, -1.0, 1.0) } else { 0.0 }
+    if k == 6500.0 && t == 0.0 { return IDENTITY }
+    let xy = planckian(k.to_f64())
+    // Hold the x:z ratio fixed while moving toward green. Changing y alone can
+    // drive the blue cone response through zero at very low temperatures.
+    let x = 0.3127 + (xy.0 - REF_X)
+    let y = 0.3290 + (xy.1 - REF_Y)
+    let tinted = y + 0.03 * t.to_f64()
+    let wx = x * (1.0 - tinted) / (1.0 - y)
+    let w: [f64; 3] = [wx / tinted, 1.0, (1.0 - wx - tinted) / tinted]
+    let adapt = if w[0] == D65_X && w[2] == D65_Z {
+        IDENTITY
+    } else {
+        let s = CONES.mul(w)
+        CONES_INV.scale_cols([CONES_D65[0] / s[0], CONES_D65[1] / s[1], CONES_D65[2] / s[2]]).times(CONES)
+    }
+    REC709_FROM_XYZ.times(adapt).times(PRIM_TO_XYZ[0])
+}

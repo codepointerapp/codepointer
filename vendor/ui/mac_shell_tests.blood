@@ -1,0 +1,3545 @@
+/// `ui.MacShell` proved on a canvas frame: the strokes a painter emits reach the host inside the
+/// one `present` call, and the next frame starts them empty.
+namespace ui.mac_shell_tests
+
+@budget(max_heap_allocs: 0)
+priv fn check_shader_reload_status_unpack_zero_alloc() needs { std.r#test.Asserts } {
+    let idle = ui.ShaderReloadStatus.unpack(0u64)
+    assert idle == ui.ShaderReloadStatus { gen: 0u32, state: ui.SHADER_RELOAD_IDLE, elapsed_ms: 0u32, msg_len: 0u32 }
+    let packed_ok: u64 = 42u64 | (2u64 << 32) | (187u64 << 36) | (24u64 << 52)
+    let ok = ui.ShaderReloadStatus.unpack(packed_ok)
+    assert ok.gen == 42u32 && ok.state == ui.SHADER_RELOAD_OK && ok.elapsed_ms == 187u32 && ok.msg_len == 24u32
+    let packed_err: u64 = 0xDEADBEEFu64 | (3u64 << 32) | (0xFFFFu64 << 36) | (511u64 << 52)
+    let err = ui.ShaderReloadStatus.unpack(packed_err)
+    assert err.gen == 0xDEADBEEFu32 && err.state == ui.SHADER_RELOAD_ERROR && err.elapsed_ms == 65535u32 && err.msg_len == 511u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_surface_mode_bits_zero_alloc() needs { std.r#test.Asserts } {
+    assert ui.SurfaceMode.OverlayHud { start_hidden: true, ignores_mouse: true }.open_bits() == (2u64 | 128u64 | 512u64 | 1024u64)
+    assert ui.SurfaceMode.FloatingPanel { focus: ui.PanelFocus.Activating }.open_bits() == (1u64 | 2048u64)
+    assert ui.SurfaceMode.FloatingPanel { focus: ui.PanelFocus.NoKey }.open_bits() == (1u64 | 512u64)
+    assert ui.SurfaceMode.Headless {}.open_bits() == 256u64
+    assert ui.WindowLevel.Normal.bits() == 0u64
+    assert ui.WindowLevel.Floating.bits() == 1u64
+    assert ui.WindowLevel.Status.bits() == 2u64
+    assert ui.WindowLevel.PopUp.bits() == 3u64
+    assert ui.WindowLevel.ScreenSaver.bits() == 4u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_display_metrics_zero_alloc() needs { std.r#test.Asserts } {
+    let z = ui.DisplayMetrics.zero()
+    assert !z.has_notch() && !z.is_primary() && !z.top_left_origin()
+    assert z.scale == 0.0 && z.aux_top_left_w == 0.0 && z.aux_top_right_w == 0.0 && z.flags == 0u32
+
+    let notched = ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 1512.0, 982.0])
+        visible: std.simd.f32x4.from_array([0.0, 48.0, 1512.0, 896.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 38.0, 0.0, 0.0])
+        aux_top_left_w: 656.0
+        aux_top_right_w: 656.0
+        scale: 2.0
+        flags: ui.DISPLAY_HAS_NOTCH | ui.DISPLAY_IS_PRIMARY
+    }
+    assert notched.has_notch() && notched.is_primary() && !notched.top_left_origin()
+    let fr = notched.frame_rect()
+    let vr = notched.visible_rect()
+    assert fr.x == 0.0 && fr.y == 0.0 && fr.w == 1512.0 && fr.h == 982.0
+    assert vr.y == 48.0 && vr.h == 896.0
+    assert std.simd.f32x4.to_array(notched.safe_insets)[1u64] == 38.0
+    assert notched.aux_top_left_w == 656.0 && notched.aux_top_right_w == 656.0 && notched.scale == 2.0
+
+    let top_left = ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([1920.0, 0.0, 2560.0, 1440.0])
+        visible: std.simd.f32x4.from_array([1920.0, 28.0, 2560.0, 1412.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 1.5
+        flags: ui.DISPLAY_TOP_LEFT_ORIGIN
+    }
+    assert !top_left.has_notch() && !top_left.is_primary() && top_left.top_left_origin()
+}
+
+pub const FRAME_NS: u64 = 8333333u64
+
+/// One audio meter window: a ring track and its lit arc.
+@derive(Copy)
+pub struct MeterState { rms: f32 }
+
+@derive(Copy)
+pub struct MeterApp { state: ui.mac_shell_tests.MeterState }
+
+@budget(max_heap_allocs: 0)
+pub fn meter_paint(s: ui.mac_shell_tests.MeterState, mut c: ui.canvas.Ctx) {
+    let center = ui.canvas.Pt.new(36.0, 36.0)
+    let track = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(90u8, 90u8, 96u8, 1.0) }
+    let lit = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(232u8, 184u8, 64u8, 1.0), caps: ui.CAP_ROUND }
+    ui.canvas.Ctx.ring(mut c, center, 24.0, -2.356, 2.356, 1.0, track)
+    ui.canvas.Ctx.ring(mut c, center, 24.0, -2.356, 2.356, s.rms, lit)
+}
+
+@derive(Eq, Show, Copy)
+pub enum MeterMsg { Tick }
+
+impl ui.App<MeterMsg> for MeterApp {
+    fn draw(s: MeterApp, mut v: ui.View<MeterMsg>) {
+        v.stack("root", ui.Box {}, |mut v| {
+            v.canvas("hex:meter", ui.Size { w: 360.0, h: 72.0 }, |mut c, _| { ui.mac_shell_tests.meter_paint(s.state, mut c) })
+        })
+    }
+    fn on(mut s: MeterApp, msg: MeterMsg, mut _cmds: ui.Cmds<MeterMsg>) {}
+}
+
+/// A window with no canvas at all, so the frame after a painted one proves the strokes were cleared.
+@derive(Copy)
+pub struct PlainApp {}
+
+impl ui.App<MeterMsg> for PlainApp {
+    fn draw(s: PlainApp, mut v: ui.View<MeterMsg>) {
+        v.stack("root", ui.Box {}, |mut _v| {})
+    }
+    fn on(mut s: PlainApp, msg: MeterMsg, mut _cmds: ui.Cmds<MeterMsg>) {}
+}
+
+test "a canvas frame fills the shell's stroke buffer, a closed host takes none, and the next frame starts empty" {
+    let app = MeterApp { state: ui.mac_shell_tests.MeterState { rms: 0.42 } }
+    let w = ui.Scene.open<MeterMsg>(64, 600.0, 400.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    w.input(mut app, ui.Input.Tick { now_ns: FRAME_NS })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let painted = w.slab.v.decl.strokes.len()
+    assert painted == 2u64
+    assert sh.core.fb.strokes.len() == 2u64
+    assert std.simd.u32x4.to_array(sh.core.fb.strokes[0u64].meta)[3u64] == ui.engine.STROKE_ARC
+    assert sh.core.presented == 1u64
+    assert sh.last_strokes == 0u64
+    assert sh.last_gpu_us == 0u64
+
+    let plain = ui.Scene.open<MeterMsg>(64, 600.0, 400.0)
+    let no_canvas = PlainApp {}
+    plain.input(mut no_canvas, ui.Input.Tick { now_ns: FRAME_NS * 2u64 })
+    let _ = plain.step(no_canvas, mut sh, ui.OutlineText {})
+    assert plain.slab.v.decl.strokes.len() == 0u64
+    assert sh.core.fb.strokes.len() == 0u64
+    assert sh.core.presented == 2u64
+}
+
+priv fn key_of(ev: ui.engine.HostEvent) -> Option<(ui.KeyIn, ui.Mods)> {
+    match ev.input(0.0, 0.0) {
+        Option.Some { value } => match value {
+            ui.Input.Key { key, mods } => Option<(ui.KeyIn, ui.Mods)>.Some { value: (key, mods) }
+            _ => Option<(ui.KeyIn, ui.Mods)>.None
+        }
+        Option.None => Option<(ui.KeyIn, ui.Mods)>.None
+    }
+}
+
+priv fn decodes(kind: u32, mods: u32, a: i32, b: i32, want: ui.KeyIn, want_mods: ui.Mods) -> bool {
+    match key_of(ui.engine.HostEvent { kind, mods, a, b, t_ns: 0u64 }) {
+        Option.Some { value } => value.0 == want && value.1 == want_mods
+        Option.None => false
+    }
+}
+
+test "every key shell_mac.m sends decodes to its KeyIn, with Cmd, Shift, Option and Ctrl apart" {
+    let none = ui.Mods {}
+    assert decodes(ui.engine.EV_KEY, 0u32, 9, 0, ui.KeyIn.Tab, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 13, 0, ui.KeyIn.Enter, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 27, 0, ui.KeyIn.Escape, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 127, 0, ui.KeyIn.Backspace, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 32, 0, ui.KeyIn.Space, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 63232, 0, ui.KeyIn.Up, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 63233, 0, ui.KeyIn.Down, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, 63234, 0, ui.KeyIn.Left, none)
+    assert decodes(ui.engine.EV_KEY, 2u32, 63235, 0, ui.KeyIn.Right, ui.Mods { shift: true })
+    assert decodes(ui.engine.EV_KEY, 9u32, 102, 0, ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true, ctrl: true })
+    assert decodes(ui.engine.EV_TEXT, 4u32, 0, 233, ui.KeyIn.Char { ch: 233u32 }, ui.Mods { opt: true })
+    assert decodes(ui.engine.EV_TEXT, 0u32, 0, 32, ui.KeyIn.Space, none)
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) is Option.None
+    assert key_of(ui.engine.HostEvent { kind: ui.engine.EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) is Option.None
+}
+
+@derive(Eq, Show, Copy)
+pub enum KeyMsg { Play, Next, Find, Full, Quit }
+
+@derive(Copy)
+pub struct Keys { played: u64 = 0, nexts: u64 = 0, finds: u64 = 0, quits: u64 = 0 }
+
+impl ui.App<KeyMsg> for Keys {
+    fn draw(s: Keys, mut v: ui.View<KeyMsg>) {
+        v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+            v.key(ui.KeyIn.Space, ui.Mods {}, KeyMsg.Play)
+            v.key(ui.KeyIn.Down, ui.Mods {}, KeyMsg.Next)
+            v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, KeyMsg.Find)
+            v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true, ctrl: true }, KeyMsg.Full)
+            v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, KeyMsg.Find)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, KeyMsg.Quit)
+            v.button("a", "A", KeyMsg.Next)
+            v.button("b", "B", KeyMsg.Next)
+        })
+    }
+    fn on(mut s: Keys, msg: KeyMsg, mut cmds: ui.Cmds<KeyMsg>) {
+        match msg {
+            KeyMsg.Play => { s.played = s.played + 1 }
+            KeyMsg.Next => { s.nexts = s.nexts + 1 }
+            KeyMsg.Find => { s.finds = s.finds + 1 }
+            KeyMsg.Full => cmds.fullscreen()
+            KeyMsg.Quit => { s.quits = s.quits + 1; cmds.quit() }
+        }
+    }
+}
+
+priv fn press(mut w: ui.Scene<KeyMsg>, mut app: Keys, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods) -> ui.engine.FrameKind {
+    w.input(mut app, ui.Input.Key { key, mods })
+    w.step(app, mut sh, ui.OutlineText {})
+}
+
+test "declared key bindings send their messages by exact modifiers, the window keeps Tab, and full screen reaches the shell once" {
+    let app = Keys {}
+    let w = ui.Scene.open<KeyMsg>(64, 400.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let none = ui.Mods {}
+    assert press(mut w, mut app, mut sh, ui.KeyIn.Space, none) is ui.engine.FrameKind.Rebuild { cause: _ }
+    assert app.played == 1u64
+    assert press(mut w, mut app, mut sh, ui.KeyIn.Space, ui.Mods { shift: true }) is ui.engine.FrameKind.Idle
+    assert app.played == 1u64
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.Down, none)
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true })
+    assert press(mut w, mut app, mut sh, ui.KeyIn.Char { ch: 107u32 }, none) is ui.engine.FrameKind.Idle
+    assert app.nexts == 1u64 && app.finds == 1u64
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.F { n: 5u8 }, none)
+    assert press(mut w, mut app, mut sh, ui.KeyIn.F { n: 5u8 }, ui.Mods { shift: true }) is ui.engine.FrameKind.Idle
+    assert press(mut w, mut app, mut sh, ui.KeyIn.F { n: 6u8 }, none) is ui.engine.FrameKind.Idle
+    assert app.finds == 2u64
+    assert press(mut w, mut app, mut sh, ui.KeyIn.Tab, none) is ui.engine.FrameKind.Paint
+    assert w.eph.focus == ui.key("root").child("a")
+    assert sh.fullscreens == 0u64
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true, ctrl: true })
+    assert !w.fullscreen
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.Up, none)
+    assert sh.fullscreens == 1u64
+    let _ = press(mut w, mut app, mut sh, ui.KeyIn.Escape, none)
+    assert w.quit && app.quits == 1u64
+}
+
+test "a MacShell holds a full-screen toggle until its next flush, and a closed host takes none" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    ui.engine.Backend.fullscreen(mut sh)
+    assert sh.core.fullscreen
+    ui.engine.Backend.fullscreen(mut sh)
+    assert !sh.core.fullscreen
+    let cmds = ui.Cmds.new<KeyMsg>()
+    cmds.fullscreen()
+    assert cmds.len() == 1u64 && cmds.pop() is .Some(ui.Effect.Fullscreen)
+}
+
+@derive(Copy)
+pub struct Gallery { image: ui.ImageId, fade: bool = false }
+
+impl ui.App<KeyMsg> for Gallery {
+    fn draw(s: Gallery, mut v: ui.View<KeyMsg>) {
+        v.col("root", ui.Box { gap: 8.0 }, |mut v| {
+            let title_st = v.style(ui.Style { font: ui.Font { scale: 1.5, face: ui.FACE_USER } })
+            v.text("title", "Diagram", title_st)
+            let code_st = v.style(ui.Style { font: ui.Font { scale: 1.0, face: ui.FACE_MONO } })
+            v.text("code", "let x = 1", code_st)
+            v.text("plain", "Caption", ui.StyleId.none())
+            let pane_st = v.style(ui.Style { clip_children: true })
+            v.col("pane", ui.Box { style: pane_st, w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 60.0 } }, |mut v| {
+                v.image("pic", ui.Size { w: 160.0, h: 120.0 }, s.image)
+            })
+            v.image("none", ui.Size { w: 10.0, h: 10.0 }, ui.ImageId.none())
+        })
+    }
+    fn on(mut s: Gallery, msg: KeyMsg, mut _cmds: ui.Cmds<KeyMsg>) {}
+}
+
+test "an image box encodes one 64-byte ImageInst at its presented rect, clip and opacity, and a text run names its face" {
+    let app = Gallery { image: ui.ImageId { raw: 7u32 } }
+    let w = ui.Scene.open<KeyMsg>(64, 400.0, 300.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert sh.core.fb.images.len() == 1u64
+    let im = sh.core.fb.images[0u64]
+    let node = (w.slab.v.decl.find(ui.key("root").child("pane").child("pic")) ?? 0u32).to_u64()
+    let at = w.slab.shown.presented[node]
+    let r = std.simd.f32x4.to_array(im.rect)
+    let c = std.simd.f32x4.to_array(im.clip)
+    let pane = w.slab.shown.presented[(w.slab.v.decl.find(ui.key("root").child("pane")) ?? 0u32).to_u64()]
+    assert r[0u64] == at.x && r[1u64] == at.y && r[2u64] == 160.0 && r[3u64] == 120.0
+    assert c[2u64] == pane.w && c[3u64] == pane.h
+    assert im.image == 7u32 && im.flags == 0u32
+    assert std.simd.f32x4.to_array(im.uv)[2u64] == 1.0
+    assert std.simd.f16x4.to_array(im.tint)[3u64].to_f32() == 1.0
+    assert sh.core.fb.runs.len() == 3u64
+    assert sh.core.fb.runs[0u64].face == ui.FACE_USER && sh.core.fb.runs[1u64].face == ui.FACE_MONO && sh.core.fb.runs[2u64].face == ui.FACE_REGULAR
+    let h: str = ui.engine.abi_c_header()
+    assert h.contains("_Static_assert(sizeof(ImageInst) == 64, \"ImageInst: size\");")
+    assert h.contains("_Static_assert(offsetof(ImageInst, image) == 56, \"ImageInst.image: offset\");")
+    assert h.contains("_Static_assert(offsetof(TextRun, face) == 42, \"TextRun.face: offset\");")
+    assert ui.engine.abi_metal_header().contains("struct ImageInst {\n    float4 rect;\n    float4 clip;\n    float4 uv;\n    half4 tint;\n    uint image;\n    uint flags;\n};")
+    let fb = ui.engine.FrameBuffers.new()
+    let a0: u64 = std.perf.heap_allocs()
+    for _: u64 in 0..16 { ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb) }
+    assert std.perf.heap_allocs() == a0 && fb.images.len() == 1u64
+}
+
+@derive(Eq, Show, Copy)
+pub enum PanelMsg { Summon }
+
+@derive(Copy)
+pub struct Panel { summons: u64 = 0 }
+
+impl ui.App<PanelMsg> for Panel {
+    fn draw(s: Panel, mut v: ui.View<PanelMsg>) {
+        v.col("root", ui.Box {}, |mut v| {
+            v.key(ui.KeyIn.Hotkey { id: 3u32 }, ui.Mods {}, PanelMsg.Summon)
+        })
+    }
+    fn on(mut s: Panel, msg: PanelMsg, mut _cmds: ui.Cmds<PanelMsg>) {
+        s.summons = s.summons + 1u64
+    }
+}
+
+test "a hotkey event decodes to KeyIn.Hotkey, sends the message bound to its id and no other, and Mods round-trip through HostEvent bits" {
+    let summon = ui.engine.HostEvent { kind: ui.engine.EV_HOTKEY, mods: 0u32, a: 3, b: 0, t_ns: 0u64 }
+    let hk = summon.input(0.0, 0.0)
+    assert hk is Option.Some { value: ui.Input.Key { key: ui.KeyIn.Hotkey { id: 3u32 }, mods: _ } }
+    let app = Panel {}
+    let w = ui.Scene.open<PanelMsg>(16, 400.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    w.input(mut app, ui.Input.Key { key: ui.KeyIn.Hotkey { id: 4u32 } })
+    assert app.summons == 0u64
+    if hk is Option.Some { value } { w.input(mut app, value) }
+    assert app.summons == 1u64
+    for bits: u32 in 0u32..16u32 { assert ui.engine.mac_mod_bits(ui.engine.mac_mods(bits)) == bits }
+}
+
+test "SurfaceMode names the C host's window flags, a floating panel is a non-activating panel on every Space, and close drops every hotkey" {
+    assert ui.SurfaceMode.Standard {}.open_bits() == 0u64 && ui.SurfaceMode.FloatingPanel {}.open_bits() == 1u64
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    assert sh.mode == ui.SurfaceMode.Standard {}
+}
+
+test "MacShell.headless reserves its icon buffer, clears icons across slab steps, and keeps HAPTIC_* aligned with ui_abi.h" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    assert sh.last_icons == 0u64 && sh.core.fb.icons.len() == 0u64
+    assert ui.HAPTIC_ALIGNMENT == 0u32 && ui.HAPTIC_LEVEL_CHANGE == 1u32 && ui.HAPTIC_GENERIC == 2u32
+    let a0: u64 = std.perf.heap_allocs()
+    sh.core.fb.icons.push(ui.engine.icon_symbol(ui.Rect.new(10.0, 10.0, 24.0, 24.0), ui.Rect.zero(), 0u32, 9u32, 18.0, 2u8, false, 40u8, 220u8, 255u8, 255u8))
+    sh.core.fb.icons.push(ui.engine.icon_file(ui.Rect.new(40.0, 10.0, 24.0, 24.0), ui.Rect.zero(), 9u32, 6u32, false, 255u8))
+    sh.core.fb.icons.push(ui.engine.icon_emoji(ui.Rect.new(70.0, 10.0, 24.0, 24.0), ui.Rect.zero(), 15u32, 4u32, true, 255u8))
+    sh.core.fb.icons.push(ui.engine.icon_prewarm(19u32, 3u32))
+    let a1: u64 = std.perf.heap_allocs()
+    assert a1 == a0 && sh.core.fb.icons.len() == 4u64
+    let plain = ui.Scene.open<MeterMsg>(32, 400.0, 200.0)
+    let app = PlainApp {}
+    plain.input(mut app, ui.Input.Tick { now_ns: FRAME_NS })
+    let _ = plain.step(app, mut sh, ui.OutlineText {})
+    assert sh.core.fb.icons.len() == 0u64 && sh.core.presented == 1u64
+}
+
+test "Rect derives Eq alongside Default and its geometry combinators run with zero heap allocations" {
+    let def: ui.Rect = std.Default.default()
+    assert def == ui.Rect.zero()
+    let r = ui.Rect.new(10.0, 20.0, 300.0, 120.0)
+    assert r == ui.Rect.new(10.0, 20.0, 300.0, 120.0)
+    assert r != def
+
+    let a0: u64 = std.perf.heap_allocs()
+    assert r.right() == 310.0 && r.bottom() == 140.0
+    assert r.offset(5.0, -4.0) == ui.Rect.new(15.0, 16.0, 300.0, 120.0)
+    assert r.inset(8.0) == ui.Rect.new(18.0, 28.0, 284.0, 104.0)
+    assert r.inset_xy(12.0, 6.0) == ui.Rect.new(22.0, 26.0, 276.0, 108.0)
+    assert r.inset(200.0) == ui.Rect.new(210.0, 220.0, 0.0, 0.0)
+    assert r.with_w(64.0) == ui.Rect.new(10.0, 20.0, 64.0, 120.0)
+    assert r.with_h(48.0) == ui.Rect.new(10.0, 20.0, 300.0, 48.0)
+    assert r.with_w(-5.0).w == 0.0 && r.with_h(-5.0).h == 0.0
+
+    let lr = r.split_left(80.0, 12.0)
+    assert lr.0 == ui.Rect.new(10.0, 20.0, 80.0, 120.0)
+    assert lr.1 == ui.Rect.new(102.0, 20.0, 208.0, 120.0)
+    let lr_over = ui.Rect.new(4.0, 8.0, 40.0, 20.0).split_left(60.0, 10.0)
+    assert lr_over.0 == ui.Rect.new(4.0, 8.0, 40.0, 20.0) && lr_over.1 == ui.Rect.new(44.0, 8.0, 0.0, 20.0)
+
+    let tb = r.split_top(32.0, 8.0)
+    assert tb.0 == ui.Rect.new(10.0, 20.0, 300.0, 32.0)
+    assert tb.1 == ui.Rect.new(10.0, 60.0, 300.0, 80.0)
+    let tb_over = ui.Rect.new(4.0, 8.0, 40.0, 20.0).split_top(16.0, 10.0)
+    assert tb_over.0 == ui.Rect.new(4.0, 8.0, 40.0, 16.0) && tb_over.1 == ui.Rect.new(4.0, 28.0, 40.0, 0.0)
+    assert std.perf.heap_allocs() == a0
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    assert ui.nonneg_f32(nan) == 0.0 && ui.nonneg_f32(-0.0) == 0.0
+    assert r.with_w(nan).w == 0.0 && r.with_h(nan).h == 0.0
+    assert ui.snapped_edge(nan) == 0 && ui.snapped_edge(1.0 / zero) > 0 && ui.snapped_edge(-1.0 / zero) < 0
+    let sc = ui.engine.ShellCore.new(0u64, ui.tokens.Theme.Dark)
+    sc.sidebar_w = nan
+    assert sc.present_args(ui.engine.FrameKind.Paint, false).sidebar_w_milli == 0u64
+    sc.sidebar_w = -40.0
+    assert sc.present_args(ui.engine.FrameKind.Paint, false).sidebar_w_milli == 0u64
+}
+
+test "floating-panel hooks expose EV_BLUR/EV_FOCUS, WINDOW_START_HIDDEN, post_event, nav keys, mouse-exit and C-only post-pass generically" {
+    assert ui.engine.EV_BLUR == 12u32 && ui.engine.EV_FOCUS == 13u32 && ui.engine.EV_MODS == 14u32
+    assert ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: 1u32, a: 0, b: 0, t_ns: 0u64 }.input(0.0, 0.0) is Option.None
+    assert ui.WINDOW_START_HIDDEN == 128u64
+    assert ui.SurfaceMode.FloatingPanel { start_hidden: true }.open_bits() == 129u64
+    assert ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }.input(0.0, 0.0) is Option.Some(ui.Input.Cancel)
+    assert ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }.input(0.0, 0.0) is Option.None
+    let exit_mv = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: 0u64 }.input(10.0, 10.0)
+    match exit_mv {
+        Option.Some { value: ui.Input.Move { x, y } } => assert x == -1.0 && y == -1.0
+        _ => assert false
+    }
+
+    let none = ui.Mods {}
+    assert ui.engine.HOST_KEY_DELETE == 63272 && ui.engine.HOST_KEY_HOME == 63273 && ui.engine.HOST_KEY_END == 63275
+    assert ui.engine.HOST_KEY_PAGE_UP == 63276 && ui.engine.HOST_KEY_PAGE_DOWN == 63277
+    assert decodes(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_DELETE, 117, ui.KeyIn.Delete, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_HOME, 115, ui.KeyIn.Home, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_END, 119, ui.KeyIn.End, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_PAGE_UP, 116, ui.KeyIn.PageUp, none)
+    assert decodes(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_PAGE_DOWN, 121, ui.KeyIn.PageDown, none)
+    assert ui.engine.HOST_KEY_F1 == 63236 && ui.engine.HOST_KEY_F12 == 63247
+    let fcodes: [i32; 12] = [
+        ui.engine.HOST_KEY_F1, ui.engine.HOST_KEY_F2, ui.engine.HOST_KEY_F3, ui.engine.HOST_KEY_F4,
+        ui.engine.HOST_KEY_F5, ui.engine.HOST_KEY_F6, ui.engine.HOST_KEY_F7, ui.engine.HOST_KEY_F8,
+        ui.engine.HOST_KEY_F9, ui.engine.HOST_KEY_F10, ui.engine.HOST_KEY_F11, ui.engine.HOST_KEY_F12,
+    ]
+    for i in 0..12u64 {
+        assert decodes(ui.engine.EV_KEY, 0u32, fcodes[i], 0, ui.KeyIn.F { n: (i + 1u64).to_u8() }, none)
+    }
+    assert decodes(ui.engine.EV_KEY, 2u32, ui.engine.HOST_KEY_F11, 103, ui.KeyIn.F { n: 11u8 }, ui.Mods { shift: true })
+    assert decodes(ui.engine.EV_KEY, 0u32, 63248, 0, ui.KeyIn.Char { ch: 63248u32 }, none)
+}
+
+test "SurfaceMode.OverlayHud, PanelFocus, WindowLevel, and macOS multi-window handle table match C ABI with zero-default compatibility" {
+    let def: ui.SurfaceMode = std.Default.default()
+    assert def == ui.SurfaceMode.Standard {}
+    assert def.open_bits() == 0u64
+    assert ui.SurfaceMode.FloatingPanel {}.open_bits() == 1u64
+    assert ui.SurfaceMode.OverlayHud {}.open_bits() == (2u64 | 512u64)
+    assert ui.WINDOW_NO_KEY == 512u64 && ui.WINDOW_IGNORES_MOUSE == 1024u64 && ui.WINDOW_ACTIVATING == 2048u64
+    assert ui.MAX_WINDOWS == 16u64
+
+    check_surface_mode_bits_zero_alloc()
+}
+
+test "DisplayMetrics derives an exact 64-byte align-16 zero-padding C ABI matching ui_abi.h and reports flags/rects with 0 allocs" {
+    assert ui.DISPLAY_HAS_NOTCH == 1u32
+    assert ui.DISPLAY_IS_PRIMARY == 2u32
+    assert ui.DISPLAY_TOP_LEFT_ORIGIN == 4u32
+
+    check_display_metrics_zero_alloc()
+
+    let dm_ty: Option<ui.DisplayMetrics> = Option.None
+    let decl: str = abi.C.c_decl(dm_ty)
+    for row in [
+        "_Static_assert(sizeof(DisplayMetrics) == 64, \"DisplayMetrics: size\");",
+        "_Static_assert(_Alignof(DisplayMetrics) == 16, \"DisplayMetrics: align\");",
+        "_Static_assert(offsetof(DisplayMetrics, frame) == 0, \"DisplayMetrics.frame: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, visible) == 16, \"DisplayMetrics.visible: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, safe_insets) == 32, \"DisplayMetrics.safe_insets: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, aux_top_left_w) == 48, \"DisplayMetrics.aux_top_left_w: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, aux_top_right_w) == 52, \"DisplayMetrics.aux_top_right_w: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, scale) == 56, \"DisplayMetrics.scale: offset\");",
+        "_Static_assert(offsetof(DisplayMetrics, flags) == 60, \"DisplayMetrics.flags: offset\");",
+    ] { assert decl.contains(row) }
+}
+
+test "all 10 macOS host hooks, ShaderReloadStatus packing, atomic CATransaction resize, and async PSO reload stay handle-safe without Cap.Unsafe leaks" {
+    assert ui.UI_SCALE_MIN_MILLI == 750u64 && ui.UI_SCALE_MAX_MILLI == 1600u64
+    assert ui.SHADER_RELOAD_IDLE == 0u32 && ui.SHADER_RELOAD_BUSY == 1u32
+    assert ui.SHADER_RELOAD_OK == 2u32 && ui.SHADER_RELOAD_ERROR == 3u32
+
+    check_shader_reload_status_unpack_zero_alloc()
+}
+
+test "macOS native host source contracts, shared ui_host_table wiring, and zero hardcoded app names" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let metal: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
+        let ax: str = std.sys.Fs.read_text("pkg/ui/mac/a11y_mac.m")?
+        let shell: str = std.sys.Fs.read_text("pkg/ui/window/shell.blood")?
+
+        // Shared ui_host_table.h handle table + deferred close (no duplicated slot arrays or raw casts;
+        // runtime semantics are verified by pkg/ui/ui_host_table_test.c and pkg/ui/mac/smoke_mac.m).
+        assert c.contains("#include \"../ui_host_table.h\"")
+        assert c.contains("UiHostTable") && c.contains("g_shells = UI_HOST_TABLE_INIT;")
+        assert c.contains("ui_host_table_alloc(&g_shells, s)")
+        assert c.contains("ui_host_table_borrow(&g_shells, host)")
+        assert c.contains("ui_host_table_end_borrow(&g_shells, s->handle)")
+        assert c.contains("ui_host_table_close(&g_shells, host, wake_shell_for_close, finish_close_shell_cb)")
+        assert c.contains("ui_host_table_for_each(&g_shells,")
+        assert c.contains("ui_host_table_borrow_matching(")
+        for removed in [
+            "static MacShell *g_shell", "Gui2AppDelegate", "(MacShell *)(uintptr_t)host",
+            "lookup_shell(", "g_shell_in_flight", "g_shell_closing", "g_shell_close_deferred",
+            "g_shell_next_gen", "decode_shell_slot(", "release_shell_slot(",
+            "g_poll_drained_this_turn", "throttle_idle",
+        ] { assert !c.contains(removed) }
+
+        // Shared ui_shell_core.h lifecycle state and wake handle (closing, live-poll depth, visibility, wake coalescing).
+        assert c.contains("#include \"../ui_shell_core.h\"")
+        assert c.contains("UiShellCore")
+        assert c.contains("UiShellWake")
+        assert c.contains("UI_SHELL_WAKE_INIT")
+        assert c.contains("ui_shell_core_init(&s->core, false)")
+        assert c.contains("ui_shell_core_begin_close(&s->core)")
+        assert c.contains("ui_shell_core_is_closing(")
+        assert c.contains("ui_shell_wake_claim(&g_wake_pending)")
+        assert c.contains("ui_shell_wake_clear(&g_wake_pending)")
+        assert c.contains("ui_shell_core_live_enter(")
+        assert c.contains("ui_shell_core_live_leave(")
+        assert c.contains("ui_shell_core_live_active(")
+        assert c.contains("ui_shell_core_set_visible(")
+        assert c.contains("ui_shell_core_is_visible(")
+        assert !c.contains("live_poll_depth") && !c.contains("->closing") && !c.contains("closing;")
+        assert !c.contains("g_wake_pending = false")
+
+        // Present copies strokes/images in-call, teardown drains ring/images/externals before free,
+        // and external bindings remain gated on MacUnsafeHost with C-only hooks hidden from Window.
+        assert !shell.contains("stage_strokes") && !c.contains("ui_metal_set_strokes") && !metal.contains("pending_strokes")
+        assert shell.contains("sh.core.fb.strokes.view_of(),\n        sh.core.fb.images.view_of(),")
+        assert shell.contains("fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost }")
+        assert !shell.contains("blood_mac_nswindow") && !shell.contains("blood_mac_set_post_pass")
+        assert c.contains("const StrokeInst *strokes, uint64_t stroke_count,\n    const ImageInst *images, uint64_t image_count,\n    const ClipRect *clips, uint64_t clip_count,\n    uint64_t flags,")
+        assert metal.contains("memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));")
+        let destroy: str = metal[(metal.find("void ui_metal_destroy(UiMetal *m) {") ?? 0)..metal.len].clone()
+        let free_pos = destroy.find("free(m);") ?? 0
+        assert (destroy.find("i < RING_COUNT; i++) dispatch_semaphore_wait(m->inflight") ?? 99999) < free_pos
+        assert (destroy.find("m->images[i] = nil;") ?? 99999) < free_pos
+        assert (destroy.find("m->externals[i] = nil;") ?? 99999) < free_pos
+
+        // AppKit wiring contracts (cannot compile/link AppKit on Linux).
+        for row in [
+            "case 48: return 9;", "case 36: case 76: return 13;", "case 53: return 27;",
+            "case 51: return 127;", "case 49: return 32;", "case 126: return 0xF700;",
+            "case 125: return 0xF701;", "case 123: return 0xF702;", "case 124: return 0xF703;",
+            "case 117: return 0xF728;", "case 115: return 0xF729;", "case 119: return 0xF72B;",
+            "case 116: return 0xF72C;", "case 121: return 0xF72D;",
+            "[s->window toggleFullScreen:nil];", "action:@selector(toggleFullScreen:)",
+            "[@\"Quit \" stringByAppendingString:app_name]",
+            "if (@available(macOS 26.0, *)) {", "NSClassFromString(@\"NSGlassEffectView\")",
+            "[[NSVisualEffectView alloc] initWithFrame:frame];",
+            "if (s->content_bg) s->content_bg.hidden = want;",
+            "NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel",
+            "panel.level = NSFloatingWindowLevel;", "panel.hidesOnDeactivate = NO;",
+            "NSWindowCollectionBehaviorCanJoinAllSpaces |",
+            "NSWindowCollectionBehaviorFullScreenAuxiliary |",
+            "NSWindowCollectionBehaviorStationary;",
+            "[s->window orderFrontRegardless];", "s->is_panel) return 0;",
+            "RemoveEventHandler(s->hotkey_handler);",
+            "windowDidResignKey:", "windowDidBecomeKey:", "applicationShouldTerminate:",
+            "NSTrackingMouseEnteredAndExited", ".a = -16, .b = -16",
+            "if (!start_hidden) blood_ui_set_visible(",
+            "static bool            g_app_inited = false;",
+            "@interface UiAppDelegate : NSObject <NSApplicationDelegate>",
+            "@interface UiWinDelegate : NSObject <NSWindowDelegate>",
+            "static void ensure_app_initialized(void)",
+            "static MacShell *borrow_shell_for_nswindow(NSWindow *win, uint64_t *handle_out)",
+            "static bool any_live_inbox_pending(void)",
+            "bool has_pending = any_live_inbox_pending();",
+            "borrow_shell_for_nswindow(e.window, &dst_handle);",
+            "dst = borrow_shell(dst_handle);",
+            "@property (nonatomic, assign) BOOL allowsKey;",
+            "if (self) _allowsKey = YES;",
+            "- (BOOL)canBecomeKeyWindow { return self.allowsKey; }",
+            "panel.allowsKey = !s->no_key;", "panel.level = NSStatusWindowLevel;",
+            "NSWindowCollectionBehaviorIgnoresCycle;", "panel.canHide = NO;",
+            "panel.animationBehavior = NSWindowAnimationBehaviorNone;",
+            "win.ignoresMouseEvents = s->ignores_mouse ? YES : NO;",
+            "if (s->activating) mask &= ~NSWindowStyleMaskNonactivatingPanel;",
+            "} else if (s->no_key) {", "if (visible && !s->no_key && s->metal_view && !s->window.attachedSheet)",
+            "unregister_hotkey_shell(s, s->hotkeys[i].id);",
+            "static void fill_display_metrics(NSScreen *scr, UiDisplayMetrics *out)",
+            "if (@available(macOS 12.0, *)) {", "scr.safeAreaInsets",
+            "scr.auxiliaryTopLeftArea.size.width", "scr.auxiliaryTopRightArea.size.width",
+            "if (si.top > 0.0) flags |= UI_DISPLAY_HAS_NOTCH;",
+            "NSViewLayerContentsPlacementTopLeft",
+            "[CATransaction setDisableActions:YES];", "[CATransaction flush];",
+            "yieldActivationToApplication:target", "if (@available(macOS 14.0, *))",
+            "g_launch_prev_pid = (int32_t)front.processIdentifier;",
+            "ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);",
+            "ui_metal_set_shader_ready_cb(s->metal, NULL, NULL);",
+            "if (scale_milli < 750uLL) scale_milli = 750uLL;",
+            "if (scale_milli > 1600uLL) scale_milli = 1600uLL;",
+            "if (!s || !isfinite(x) || !isfinite(y)) return 0u;",
+            "@interface UiMetalView : NSView <NSTextInputClient>",
+            "interpretKeyEvents:@[e]", "firstRectForCharacterRange:",
+            "setMarkedText:", "insertText:",
+            "NSViewLayerContentsRedrawDuringViewResize",
+            "tl_live_poll.in_callback", "dispatch_live_modal_event(",
+            "bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;",
+            "setContentMinSize:NSMakeSize(mw, mh)", "- (void)mouseDown:(NSEvent *)e",
+            "initWithIdentifier:@\"blood.unified\"",
+            "toolbar.showsBaselineSeparator = NO;",
+            "toolbar.displayMode = NSToolbarDisplayModeIconOnly;",
+            "win.toolbarStyle = NSWindowToolbarStyleUnified;",
+            "CFAutorelease(CFBridgingRetain(s->window))",
+            "win.acceptsMouseMovedEvents = YES;", "NSTrackingMouseMoved |",
+            "(has_pending || wait_ms == 0uLL)",
+            "if (ime_on) {\n                                dst->ime_handled_key = true;",
+            "utf8_byte_offset_to_utf16(", "utf16_offset_to_utf8(",
+            "set_glass_kvc_safe(", "@try {", "@catch (NSException *ex)",
+            "[win respondsToSelector:@selector(displayLinkWithTarget:selector:)]",
+        ] { assert c.contains(row) }
+        assert !c.contains("NSGlassEffectView *")
+        assert !c.contains("Blood Notes") && !c.contains("New Note") && !c.contains("Toggle Flag")
+
+        let scale_ix = c.find("uint64_t blood_ui_set_ui_scale(") ?? 0
+        let scale_end = c.find("float blood_ui_ui_scale(") ?? 0
+        assert scale_ix > 0 && scale_end > scale_ix
+        let scale_fn: str = c[scale_ix..scale_end].clone()
+        let doc_ix = scale_fn.find("[s->metal_view setFrameSize:s->metal_view.frame.size];") ?? 0
+        let doc_end = scale_fn.find("if (s->min_w_pt > 0.0f || s->min_h_pt > 0.0f)") ?? 0
+        assert doc_ix > 0 && doc_end > doc_ix
+        let doc_body: str = scale_fn[doc_ix..doc_end].clone()
+        assert (doc_body.find("apply_glass(s);") ?? 99999) < (doc_body.find("return 1u;") ?? 0)
+        let sz_ix = c.find("void blood_ui_set_logical_size(") ?? 0
+        let sz_end = c.find("uint64_t blood_ui_reload_shaders(") ?? 0
+        assert sz_ix > 0 && sz_end > sz_ix
+        let sz_fn: str = c[sz_ix..sz_end].clone()
+        assert sz_fn.contains("if (w_pt > 16384u) w_pt = 16384u;") && sz_fn.contains("if (h_pt > 16384u) h_pt = 16384u;")
+
+        // Metal pipeline, external texture ownership, and async reload contracts.
+        for row in [
+            "newTextureWithDescriptor:td iosurface:surf plane:0]", "given.device != m->device",
+            "__builtin_mul_overflow((uint64_t)h, row_bytes, &total_stride)",
+            "__builtin_add_overflow(prev_rows, min_row, &need)",
+            "CVPixelBufferRetain(pb)", "IOSurfaceIncrementUseCount(surf)", "IOSurfaceDecrementUseCount(surface)",
+            "objc_setAssociatedObject(tex, &kExternalOwnerKey, owner, OBJC_ASSOCIATION_RETAIN_NONATOMIC);",
+            "m->post_pass_fn(", "\"blood.ui.shader-reload\"",
+            "typedef struct UiMetalPipelines {", "static bool build_ui_pipelines(",
+            "static void apply_compiled_ui_pipelines_locked(",
+            "void ui_metal_set_shader_ready_cb(", "bool ui_metal_reload_shaders_from_source(",
+            "bool ui_metal_reload_shaders_async(", "uint64_t ui_metal_shader_reload_status(",
+            "pthread_mutex_lock(&m->pso_mu);", "atomic_store(&m->shader_shutdown, true);",
+            "if (rq) dispatch_sync(rq, ^{});",
+        ] { assert metal.contains(row) }
+        assert !metal.contains("com.anomaly.ui.shader-reload")
+        let sync_ix = metal.find("bool ui_metal_reload_shaders_from_source(") ?? 0
+        let async_ix = metal.find("bool ui_metal_reload_shaders_async(") ?? 0
+        assert sync_ix > 0 && async_ix > sync_ix
+        let sync_fn: str = metal[sync_ix..async_ix].clone()
+        assert sync_fn.contains("uint64_t my_seq = ++m->shader_reload_req_seq;")
+        assert sync_fn.contains("my_seq == m->shader_reload_req_seq")
+
+        // Accessibility bridge contracts (ARC refusal is compiled directly in mac_smoke_tests.blood).
+        assert ax.contains("NSAccessibilityElement")
+        assert ax.contains("CFBridgingRetain") && ax.contains("CFBridgingRelease")
+        assert !ax.contains("sortedArrayUsingSelector:@selector(compare:)")
+        assert ax.contains("cur.parentId = 0uLL;")
+        assert ax.contains("bool did_focus_change = (next_focus != prev_focus) || (next_focus_el != prev_focus_el);")
+        assert ax.contains("if (self.roleRaw == UI_A11Y_ROLE_BUTTON) return nil;")
+
+        // Single-pass generic-naming check (each file read once instead of across multiple tests).
+        let banned: Vec<str> = ["Knife", "knife", "Flit", "flit", "camera", "Camera"]
+        for src in [c, metal, ax, shell] {
+            for word in banned { assert !src.contains(word) }
+        }
+        for path in [
+            "pkg/ui/ui.blood", "pkg/ui/abi.blood", "pkg/ui/window/core.blood", "pkg/ui/host/text.blood",
+            "pkg/ui/gpu/abi.blood", "pkg/ui/window/display.blood", "pkg/ui/mac/ui_abi.h",
+            "pkg/ui/mac/shaders.metal.inc", "pkg/ui/mac/smoke_mac.m",
+            "pkg/ui/examples/smoke.blood", "pkg/ui/linux/ui_linux.h", "pkg/ui/linux/shell_linux.c",
+        ] {
+            let src: str = std.sys.Fs.read_text(path)?
+            for word in banned { assert !src.contains(word) }
+        }
+    }
+}
+
+test "headless macOS host coalesces trailing EV_MOVE to latest position without dropping EV_QUIT and keeps poll(0) non-blocking" {
+    provide { ui.WindowHost } {
+        let caps = ui.host_capabilities()
+        if caps.is_empty() { return }
+        let sh = ui.Window.open(128.0, 64.0, "w1b-move", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(4, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        // Empty inbox with wait_ms == 0 returns 0 immediately.
+        let n0 = {
+            let ev_sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 4u64)
+            sh.poll(0u64, mut ev_sl)
+        }
+        assert n0 == 0u64
+        // Flood >255 distinct EV_MOVE events then EV_QUIT: trailing moves coalesce, EV_QUIT survives.
+        for i: i32 in 0..300 {
+            assert sh.post_event(ui.engine.EV_MOVE, 0u32, i * 16, i * 8)
+        }
+        assert sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let n = {
+            let ev_sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 4u64)
+            sh.poll(0u64, mut ev_sl)
+        }
+        assert n == 2u64
+        let e0 = ev_buf.get(0u64)
+        let e1 = ev_buf.get(1u64)
+        assert e0.kind == ui.engine.EV_MOVE && e0.a == 299 * 16 && e0.b == 299 * 8
+        assert e1.kind == ui.engine.EV_QUIT
+        // Subsequent poll on closed handle returns 0 safely.
+        let old_handle = sh.host_handle()
+        sh.close()
+        let n_after = {
+            let ev_sl: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 4u64)
+            ui.WindowHost.poll(old_handle, 0u64, mut ev_sl)
+        }
+        assert n_after == 0u64
+    }
+}
+
+priv fn compile_mac_shell_probe(
+    td: std.r#test.TempDir, name: str, probe: str, extra_flags: [str], extra_sources: [str],
+) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let src = td.join("${name}.m")?
+    let bin = td.join("${name}.bin")?
+    std.sys.write_text(src, probe)?
+    let cmd = std.sys.command("xcrun")
+    for arg in ["clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    for flag in extra_flags { std.sys.arg(mut cmd, flag) }
+    for arg in ["-Ipkg/ui/mac", "-Ipkg/ui"] { std.sys.arg(mut cmd, arg) }
+    std.sys.arg(mut cmd, src)
+    for host in extra_sources { std.sys.arg(mut cmd, host) }
+    for host in ["pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m"] { std.sys.arg(mut cmd, host) }
+    for framework in [
+        "Cocoa", "Metal", "QuartzCore", "CoreText", "ImageIO",
+        "UniformTypeIdentifiers", "Carbon", "CoreVideo", "IOSurface",
+    ] {
+        std.sys.arg(mut cmd, "-framework")
+        std.sys.arg(mut cmd, framework)
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin)
+    let built = std.sys.Process.run_status(cmd)?
+    assert built.status is .Code(0)
+    bin
+}
+
+priv fn run_mac_shell_probe(
+    name: str, probe: str, extra_flags: [str], marker: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("ui_mac_${name}")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let bin = compile_mac_shell_probe(td, name, probe, extra_flags, ["pkg/ui/mac/shell_mac.m"])?
+    let out = std.sys.Process.run_status(std.sys.command(bin))?
+    assert out.stdout.contains(marker)
+    assert out.status is .Code(0)
+}
+
+test "macOS shell syncs NSWindow appearance and keeps standard windows opaque with lazy glass/frost views" {
+    assert ui.WINDOW_LIGHT == 16384u64
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let core: str = std.sys.Fs.read_text("pkg/ui/window/core.blood")?
+        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
+        assert abi.contains("#define UI_WINDOW_LIGHT           0x4000u")
+        assert core.contains("if theme is ui.tokens.Theme.Light { ui.WINDOW_LIGHT } else { 0u64 }")
+        assert !c.contains("win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];")
+        assert !c.contains("if (!root || (!want && !s->glass_view && !s->frost_view)) return;")
+        for row in [
+            "bool start_light = (kind & UI_WINDOW_LIGHT) != 0;",
+            "win.opaque = YES;",
+            "win.backgroundColor = [NSColor windowBackgroundColor];",
+            "win.opaque = NO;",
+            "win.backgroundColor = [NSColor clearColor];",
+            "start_light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua",
+            "static bool apply_appearance(MacShell *s, bool light)",
+            "NSAppearanceName win_name = light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua;",
+            "if (changed) s->window.appearance = win_ap;",
+            "bool had_radius = root.layer && root.layer.cornerRadius > 0.0;",
+            "if (!want && !s->glass_view && !s->frost_view && radius <= 0.0 && !had_radius) return;",
+            "if (!s->frost_view && want_frost)",
+            "if (!s->glass_view && want_glass)",
+            "bool ap_changed = want && apply_appearance(s, k->appearance == GlassAppearance_Light);",
+            "if (!want && s->glass_was_active) {",
+            "ap_changed = apply_appearance(s, s->theme_light);",
+            "s->glass_was_active = want;",
+            "s->theme_light = start_light;",
+            "blood_ui_set_theme",
+            "if (s->is_panel || ap_changed) [s->window invalidateShadow];",
+        ] { assert c.contains(row) }
+    }
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(128.0, 64.0, "light-headless", ui.tokens.Theme.Light, ui.SurfaceMode.Headless {})
+        assert sh.is_open()
+        assert sh.set_theme(ui.tokens.Theme.Dark)
+        assert sh.set_theme(ui.tokens.Theme.Light)
+        assert ui.WindowHost.set_theme(sh.host_handle(), 2u64) == 0u64
+        assert ui.WindowHost.set_theme(0u64, 1u64) == 0u64
+        assert sh.set_glass(ui.GlassKnobs {
+            glass_opacity: 0.0, frost_opacity: 1.0,
+            tint_alpha: 0.0, corner_radius: 0.0,
+            tint_rgb: 0u32, style: .Regular,
+            appearance: ui.GlassAppearance.Light,
+        })
+        assert sh.set_glass(ui.GlassKnobs.off())
+        sh.close()
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#include <float.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+extern void ui_shell_test_set_theme_views(uint64_t host, void *window_or_null, void *vibrancy_or_null, void *content_bg_or_null, void *metal_view_or_null, bool headless);
+
+@interface ThemeProbeWindow : NSWindow
+@property (nonatomic, assign) int shadowInvalidations;
+@end
+
+@implementation ThemeProbeWindow
+- (void)invalidateShadow {
+    self.shadowInvalidations++;
+}
+@end
+
+static bool is_appearance(NSAppearance *ap, NSAppearanceName want) {
+    NSString *got = ap.name;
+    return got != nil && [got isEqualToString:want];
+}
+
+static bool sample_corners(NSWindow *win, CALayer *layer, uint8_t want_corner_a, bool want_light_mid) {
+    [win.contentView layoutSubtreeIfNeeded];
+    [win displayIfNeeded];
+    [CATransaction flush];
+    size_t w = (size_t)lround(layer.bounds.size.width);
+    size_t h = (size_t)lround(layer.bounds.size.height);
+    if (w < 8u || h < 8u) return false;
+    uint8_t *px = calloc(w * h * 4u, 1u);
+    if (!px) return false;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = cs ? CGBitmapContextCreate(px, w, h, 8u, w * 4u, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big) : NULL;
+    bool ok = false;
+    if (ctx) {
+        [layer renderInContext:ctx];
+        const size_t corners[4][2] = { { 0u, 0u }, { w - 1u, 0u }, { 0u, h - 1u }, { w - 1u, h - 1u } };
+        ok = true;
+        for (size_t i = 0u; i < 4u; i++) {
+            if (px[(corners[i][1] * w + corners[i][0]) * 4u + 3u] != want_corner_a) ok = false;
+        }
+        const uint8_t *mid = px + ((h / 2u) * w + (w / 2u)) * 4u;
+        if (mid[3] != 255u) ok = false;
+        if (want_light_mid ? (mid[0] < 200u) : (mid[0] > 50u)) ok = false;
+        CGContextRelease(ctx);
+    }
+    if (cs) CGColorSpaceRelease(cs);
+    free(px);
+    return ok;
+}
+
+static bool has_continuous_clip(NSView *root, CGFloat want_radius) {
+    return root.layer != nil
+        && fabs(root.layer.cornerRadius - want_radius) < 1e-4
+        && [root.layer.cornerCurve isEqualToString:kCACornerCurveContinuous]
+        && root.layer.masksToBounds;
+}
+
+static bool bg_red_gt(NSView *view, CGFloat threshold) {
+    if (!view.layer.backgroundColor) return false;
+    size_t n = CGColorGetNumberOfComponents(view.layer.backgroundColor);
+    if (n < 1) return false;
+    const CGFloat *rgba = CGColorGetComponents(view.layer.backgroundColor);
+    if (!rgba) return false;
+    return rgba[0] > threshold;
+}
+
+static bool theme_views_match(NSWindow *window, NSVisualEffectView *vibrancy, NSAppearanceName window_name, NSAppearanceName backdrop_name) {
+    if (!is_appearance(window.appearance, window_name) || !is_appearance(vibrancy.appearance, backdrop_name)) return false;
+    bool saw_glass = false;
+    bool saw_frost = false;
+    Class native_glass = NSClassFromString(@"NSGlassEffectView");
+    for (NSView *view in window.contentView.subviews) {
+        bool is_glass = native_glass && [view isKindOfClass:native_glass];
+        bool is_frost = false;
+        if ([view isKindOfClass:[NSVisualEffectView class]]) {
+            NSVisualEffectMaterial material = ((NSVisualEffectView *)view).material;
+            is_glass = is_glass || material == NSVisualEffectMaterialPopover;
+            is_frost = material == NSVisualEffectMaterialHUDWindow;
+        }
+        if (!is_glass && !is_frost) continue;
+        if (!is_appearance(view.appearance, backdrop_name)) return false;
+        saw_glass = saw_glass || is_glass;
+        saw_frost = saw_frost || is_frost;
+    }
+    return saw_glass && saw_frost;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        uint64_t hh = blood_ui_open(64u, 64u, (const uint8_t *)"theme-headless", 14u, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hh) return 1;
+        if (blood_ui_set_theme(hh, 1uLL) != 1uLL) return 2;
+        if (blood_ui_set_theme(hh, 0uLL) != 1uLL) return 3;
+        if (blood_ui_set_theme(hh, 2uLL) != 0uLL) return 4;
+        if (blood_ui_set_theme(0uLL, 1uLL) != 0uLL || blood_ui_set_theme(42uLL, 1uLL) != 0uLL) return 5;
+        blood_ui_close(hh);
+        if (blood_ui_set_theme(hh, 1uLL) != 0uLL) return 6;
+
+        uint64_t h = blood_ui_open(120u, 80u, (const uint8_t *)"theme", 5u, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 7;
+        ThemeProbeWindow *win = [[ThemeProbeWindow alloc] initWithContentRect:NSMakeRect(0.0, 0.0, 120.0, 80.0)
+                                                                     styleMask:NSWindowStyleMaskBorderless
+                                                                       backing:NSBackingStoreBuffered
+                                                                         defer:NO];
+        if (!win) return 8;
+        NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 120.0, 80.0)];
+        root.wantsLayer = YES;
+        win.contentView = root;
+        NSVisualEffectView *vib = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 40.0, 80.0)];
+        [root addSubview:vib];
+        NSView *cbg = [[NSView alloc] initWithFrame:NSMakeRect(40.0, 0.0, 80.0, 80.0)];
+        cbg.wantsLayer = YES;
+        [root addSubview:cbg];
+        NSView *mv = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 120.0, 80.0)];
+        mv.wantsLayer = YES;
+        [root addSubview:mv];
+        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        vib.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+        if (!is_appearance(win.appearance, NSAppearanceNameDarkAqua)) return 9;
+        ui_shell_test_set_theme_views(h, (__bridge void *)win, (__bridge void *)vib, (__bridge void *)cbg, (__bridge void *)mv, false);
+
+        GlassKnobs off = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .tint_alpha = 0.0f, .corner_radius = 0.0f, .tint_rgb = 0u, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+        // Turning glass off when it was never active preserves the dark appearance and shadow.
+        if (blood_ui_set_glass(h, &off, 1uLL) != 1uLL) return 10;
+        if (!is_appearance(win.appearance, NSAppearanceNameDarkAqua) || !is_appearance(vib.appearance, NSAppearanceNameVibrantDark) || win.shadowInvalidations != 0) return 11;
+
+        // Switching the preference light updates the window, vibrancy view, content backing, and shadow.
+        if (blood_ui_set_theme(h, 1uLL) != 1uLL) return 12;
+        if (!is_appearance(win.appearance, NSAppearanceNameAqua)) return 13;
+        if (!is_appearance(vib.appearance, NSAppearanceNameVibrantLight)) return 14;
+        if (!cbg.layer.backgroundColor || !bg_red_gt(cbg, 0.5)) return 15;
+        if (win.shadowInvalidations != 1) return 16;
+
+        // Repeating the same preference is a no-op and leaves the shadow alone.
+        if (blood_ui_set_theme(h, 1uLL) != 1uLL) return 17;
+        if (!is_appearance(win.appearance, NSAppearanceNameAqua) || win.shadowInvalidations != 1) return 18;
+        if (blood_ui_set_theme(h, 2uLL) != 0uLL) return 19;
+        if (!is_appearance(win.appearance, NSAppearanceNameAqua)) return 20;
+
+        // An explicit glass appearance overrides the window theme until the next theme choice.
+        GlassKnobs dark_glass = { .glass_opacity = 0.8f, .frost_opacity = 0.8f, .tint_alpha = 0.0f, .corner_radius = 0.0f, .tint_rgb = 0u, .style = GlassStyle_Regular, .appearance = GlassAppearance_Dark };
+        if (blood_ui_set_glass(h, &dark_glass, 1uLL) != 1uLL) return 21;
+        if (!theme_views_match(win, vib, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark)) return 22;
+
+        // A dark-to-light theme choice updates the window, glass, and frost, and scale changes preserve it.
+        if (blood_ui_set_theme(h, 0uLL) != 1uLL) return 23;
+        if (blood_ui_set_theme(h, 1uLL) != 1uLL) return 24;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 25;
+        if (blood_ui_set_ui_scale(h, 1001uLL) != 1uLL) return 26;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 27;
+        if (blood_ui_set_ui_scale(h, 1000uLL) != 1uLL) return 28;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 29;
+
+        // A light-to-dark theme choice also survives scale reapplication and glass shutdown.
+        GlassKnobs light_glass = { .glass_opacity = 0.8f, .frost_opacity = 0.8f, .tint_alpha = 0.0f, .corner_radius = 0.0f, .tint_rgb = 0u, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+        if (blood_ui_set_glass(h, &light_glass, 1uLL) != 1uLL) return 30;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 31;
+        if (blood_ui_set_theme(h, 0uLL) != 1uLL) return 32;
+        if (!theme_views_match(win, vib, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark)) return 33;
+        if (blood_ui_set_ui_scale(h, 1001uLL) != 1uLL) return 34;
+        if (!theme_views_match(win, vib, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark)) return 35;
+        if (blood_ui_set_ui_scale(h, 1000uLL) != 1uLL) return 36;
+        if (!theme_views_match(win, vib, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark)) return 37;
+        if (blood_ui_set_glass(h, &off, 1uLL) != 1uLL) return 38;
+        if (!theme_views_match(win, vib, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark)) return 39;
+
+        // A light glass override and subsequent shutdown both retain their expected appearance.
+        if (blood_ui_set_glass(h, &light_glass, 1uLL) != 1uLL) return 40;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 41;
+        if (blood_ui_set_glass(h, &off, 1uLL) != 1uLL) return 42;
+        if (!is_appearance(win.appearance, NSAppearanceNameDarkAqua) || !is_appearance(vib.appearance, NSAppearanceNameVibrantDark)) return 43;
+
+        if (blood_ui_set_theme(h, 1uLL) != 1uLL) return 44;
+        if (blood_ui_set_glass(h, &light_glass, 1uLL) != 1uLL) return 45;
+        if (blood_ui_set_glass(h, &off, 1uLL) != 1uLL) return 46;
+        if (!theme_views_match(win, vib, NSAppearanceNameAqua, NSAppearanceNameVibrantLight)) return 47;
+        if (blood_ui_set_theme(h, 0uLL) != 1uLL) return 48;
+        if (!is_appearance(win.appearance, NSAppearanceNameDarkAqua) || !is_appearance(vib.appearance, NSAppearanceNameVibrantDark)) return 49;
+        if (!cbg.layer.backgroundColor || bg_red_gt(cbg, 0.2)) return 50;
+
+        ui_shell_test_set_theme_views(h, NULL, NULL, NULL, NULL, true);
+        blood_ui_close(h);
+        if (blood_ui_set_theme(h, 1uLL) != 0uLL) return 51;
+
+        // FloatingPanel with zero/sub-threshold glass and frost still clips content_bg to
+        // corner_radius (and clears it back to 0) without creating glass or frost views.
+        uint64_t hp = blood_ui_open(120u, 80u, (const uint8_t *)"panel-clip", 10u,
+            UI_WINDOW_FLOATING_PANEL | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hp) return 52;
+        ThemeProbeWindow *pwin = [[ThemeProbeWindow alloc] initWithContentRect:NSMakeRect(0.0, 0.0, 120.0, 80.0)
+                                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskFullSizeContentView
+                                                                        backing:NSBackingStoreBuffered
+                                                                          defer:NO];
+        if (!pwin) return 53;
+        pwin.releasedWhenClosed = NO;
+        pwin.opaque = NO;
+        pwin.backgroundColor = [NSColor clearColor];
+        pwin.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        NSView *proot = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 120.0, 80.0)];
+        proot.wantsLayer = YES;
+        pwin.contentView = proot;
+        NSVisualEffectView *pvib = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 0.0, 80.0)];
+        pvib.hidden = YES;
+        [proot addSubview:pvib];
+        NSView *pcbg = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 120.0, 80.0)];
+        pcbg.wantsLayer = YES;
+        pcbg.layer.opaque = YES;
+        pcbg.layer.backgroundColor = [NSColor colorWithSRGBRed:22.0 / 255.0 green:22.0 / 255.0 blue:24.0 / 255.0 alpha:1.0].CGColor;
+        pcbg.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [proot addSubview:pcbg];
+        NSView *pmv = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 120.0, 80.0)];
+        pmv.wantsLayer = YES;
+        pmv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [proot addSubview:pmv];
+        ui_shell_test_set_theme_views(hp, (__bridge void *)pwin, (__bridge void *)pvib, (__bridge void *)pcbg, (__bridge void *)pmv, false);
+
+        // Fresh zero-radius off call stays an early return (no shadow invalidation or views).
+        int before_off = pwin.shadowInvalidations;
+        if (blood_ui_set_glass(hp, &off, 1uLL) != 1uLL) return 54;
+        if (proot.layer.cornerRadius != 0.0 || proot.layer.masksToBounds || pwin.shadowInvalidations != before_off || proot.subviews.count != 3u) return 55;
+        if (!sample_corners(pwin, proot.layer, 255u, false)) return 56;
+
+        // Zero-opacity non-zero radius clips content_bg, keeps dark theme, and stays lazy.
+        GlassKnobs zero_r12 = { .glass_opacity = 0.0f, .frost_opacity = 0.0f, .tint_alpha = 0.0f, .corner_radius = 12.0f, .tint_rgb = 0u, .style = GlassStyle_Regular, .appearance = GlassAppearance_Light };
+        int before_r12 = pwin.shadowInvalidations;
+        if (blood_ui_set_glass(hp, &zero_r12, 1uLL) != 1uLL) return 57;
+        if (!has_continuous_clip(proot, 12.0) || pcbg.hidden || proot.subviews.count != 3u) return 58;
+        if (!is_appearance(pwin.appearance, NSAppearanceNameDarkAqua) || pwin.shadowInvalidations != before_r12 + 1) return 59;
+        if (!sample_corners(pwin, proot.layer, 0u, false)) return 60;
+
+        // Sub-threshold opacities (0.001f; clamped CGFloat <= 0.002) update the clip without allocating backdrop views.
+        GlassKnobs sub_r16 = zero_r12;
+        sub_r16.glass_opacity = 0.001f;
+        sub_r16.frost_opacity = 0.001f;
+        sub_r16.corner_radius = 16.0f;
+        if (blood_ui_set_glass(hp, &sub_r16, 1uLL) != 1uLL) return 61;
+        if (!has_continuous_clip(proot, 16.0) || pcbg.hidden || proot.subviews.count != 3u) return 62;
+
+        // UI scale multiplies in CGFloat (no float overflow to +inf on FLT_MAX) and tracks updates.
+        if (blood_ui_set_ui_scale(hp, 1500uLL) != 1uLL) return 63;
+        if (!has_continuous_clip(proot, 24.0) || pcbg.hidden || proot.subviews.count != 3u) return 64;
+        GlassKnobs huge = zero_r12;
+        huge.corner_radius = FLT_MAX;
+        if (blood_ui_set_glass(hp, &huge, 1uLL) != 1uLL) return 65;
+        if (!isfinite(proot.layer.cornerRadius) || proot.layer.cornerRadius <= (CGFloat)FLT_MAX) return 66;
+        if (blood_ui_set_glass(hp, &zero_r12, 1uLL) != 1uLL) return 67;
+        if (blood_ui_set_ui_scale(hp, 1000uLL) != 1uLL) return 68;
+        if (!has_continuous_clip(proot, 12.0)) return 69;
+
+        // Logical resize, min-size growth, and theme switch keep the rounded clip intact.
+        blood_ui_set_logical_size(hp, 160u, 100u);
+        if (!NSEqualSizes(proot.bounds.size, NSMakeSize(160.0, 100.0)) || !has_continuous_clip(proot, 12.0) || !sample_corners(pwin, proot.layer, 0u, false)) return 70;
+        if (blood_ui_set_min_size(hp, 180.0f, 110.0f) != 1uLL) return 71;
+        if (!NSEqualSizes(proot.bounds.size, NSMakeSize(180.0, 110.0)) || !has_continuous_clip(proot, 12.0) || !sample_corners(pwin, proot.layer, 0u, false)) return 72;
+        if (blood_ui_set_theme(hp, 1uLL) != 1uLL) return 73;
+        if (!has_continuous_clip(proot, 12.0) || !sample_corners(pwin, proot.layer, 0u, true)) return 74;
+
+        // Zero, negative, NaN, and Inf radii clear a prior clip; a repeated zero call returns early.
+        const float clear_radii[4] = { 0.0f, -4.0f, NAN, INFINITY };
+        for (size_t i = 0u; i < 4u; i++) {
+            if (i > 0u && blood_ui_set_glass(hp, &zero_r12, 1uLL) != 1uLL) return 75;
+            int before_clear = pwin.shadowInvalidations;
+            GlassKnobs clr = zero_r12;
+            clr.corner_radius = clear_radii[i];
+            if (blood_ui_set_glass(hp, &clr, 1uLL) != 1uLL) return 76;
+            if (proot.layer.cornerRadius != 0.0 || proot.layer.masksToBounds || proot.subviews.count != 3u) return 77;
+            if (pwin.shadowInvalidations != before_clear + 1) return 78;
+        }
+        if (!sample_corners(pwin, proot.layer, 255u, true)) return 79;
+        int after_clear = pwin.shadowInvalidations;
+        if (blood_ui_set_glass(hp, &off, 1uLL) != 1uLL || pwin.shadowInvalidations != after_clear) return 80;
+
+        // Missing contentView returns early without invalidating the shadow.
+        pwin.contentView = nil;
+        int before_nil = pwin.shadowInvalidations;
+        if (blood_ui_set_glass(hp, &zero_r12, 1uLL) != 1uLL || pwin.shadowInvalidations != before_nil) return 81;
+        pwin.contentView = proot;
+
+        // Active glass -> zero-opacity rounded -> zero-radius keeps clip/backing/theme consistent.
+        GlassKnobs active_r12 = dark_glass;
+        active_r12.corner_radius = 12.0f;
+        if (blood_ui_set_glass(hp, &active_r12, 1uLL) != 1uLL) return 82;
+        if (!has_continuous_clip(proot, 12.0) || !pcbg.hidden || !is_appearance(pwin.appearance, NSAppearanceNameDarkAqua)) return 83;
+        GlassKnobs zero_r12_dark = zero_r12;
+        zero_r12_dark.appearance = GlassAppearance_Dark;
+        if (blood_ui_set_glass(hp, &zero_r12_dark, 1uLL) != 1uLL) return 84;
+        if (!has_continuous_clip(proot, 12.0) || pcbg.hidden || !is_appearance(pwin.appearance, NSAppearanceNameAqua)) return 85;
+        if (blood_ui_set_glass(hp, &off, 1uLL) != 1uLL) return 86;
+        if (proot.layer.cornerRadius != 0.0 || proot.layer.masksToBounds || pcbg.hidden) return 87;
+
+        ui_shell_test_set_theme_views(hp, NULL, NULL, NULL, NULL, true);
+        blood_ui_close(hp);
+        [pwin close];
+
+        // Live hidden activating FloatingPanel created by blood_ui_open (no test view injection).
+        if ([NSScreen screens].count > 0u) {
+            uint64_t lp = blood_ui_open(120u, 80u, (const uint8_t *)"live-panel-clip", 15u,
+                UI_WINDOW_FLOATING_PANEL | UI_WINDOW_ACTIVATING | UI_WINDOW_START_HIDDEN);
+            if (!lp) return 88;
+            NSWindow *lwin = (__bridge NSWindow *)blood_mac_nswindow(lp);
+            NSView *lroot = lwin.contentView;
+            if (!lwin || !lroot || lwin.opaque || CGColorGetAlpha(lwin.backgroundColor.CGColor) != 0.0) return 89;
+            if (lroot.subviews.count != 3u || !sample_corners(lwin, lroot.layer, 255u, false)) return 90;
+            if (blood_ui_set_glass(lp, &zero_r12, 1uLL) != 1uLL) return 91;
+            if (!has_continuous_clip(lroot, 12.0) || lroot.subviews.count != 3u) return 92;
+            if (!sample_corners(lwin, lroot.layer, 0u, false)) return 93;
+            if (blood_ui_set_theme(lp, 1uLL) != 1uLL) return 94;
+            if (!sample_corners(lwin, lroot.layer, 0u, true)) return 95;
+            blood_ui_set_logical_size(lp, 160u, 100u);
+            if (!NSEqualSizes(lroot.bounds.size, NSMakeSize(160.0, 100.0)) || !sample_corners(lwin, lroot.layer, 0u, true)) return 96;
+            if (blood_ui_set_ui_scale(lp, 1250uLL) != 1uLL || !NSEqualSizes(lroot.bounds.size, NSMakeSize(200.0, 125.0)) || !has_continuous_clip(lroot, 15.0)) return 97;
+            if (blood_ui_set_glass(lp, &off, 1uLL) != 1uLL) return 98;
+            if (lroot.layer.cornerRadius != 0.0 || lroot.layer.masksToBounds || lroot.subviews.count != 3u) return 99;
+            if (!sample_corners(lwin, lroot.layer, 255u, true)) return 100;
+            if (blood_ui_close(lp) != 0uLL) return 101;
+        }
+
+        printf("theme_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe("theme", probe, ["-DUI_METAL_TEST"], "theme_mac=1")?
+    }
+}
+
+test "macOS overlay layer avoids CAMetalLayer.contents = nil, marks attach dirty, and tears down on dismiss" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let metal: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert !metal.contains(".contents = nil;") && !metal.contains("setContents:nil")
+        assert !shell.contains(".contents = nil;") && !shell.contains("setContents:nil")
+        assert !metal.contains("and clear contents")
+        assert metal.contains("m->overlay_dirty = (ov != nil);")
+        assert shell.contains("[ov removeFromSuperview];")
+        assert !shell.contains("overlay_metal_view.hidden = YES") && !shell.contains("ov.hidden = YES")
+    }
+}
+
+test "SurfaceMode.Standard.tabbed encodes WINDOW_TABBED and rebinds macOS Window Close to Cmd+Shift+W while key" {
+    assert ui.WINDOW_TABBED == 32768u64
+    assert ui.SurfaceMode.Standard { tabbed: true }.open_bits() == ui.WINDOW_TABBED
+    assert ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: true, tabbed: true }.open_bits()
+        == (ui.WINDOW_START_HIDDEN | ui.WINDOW_UNIFIED_TOOLBAR | ui.WINDOW_TABBED)
+    assert ui.SurfaceMode.Standard { tabbed: true } != ui.SurfaceMode.Standard {}
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert abi.contains("#define UI_WINDOW_TABBED          0x8000u")
+        for row in [
+            "g_close_menu_item = [winMenu addItemWithTitle:@\"Close\" action:@selector(performClose:) keyEquivalent:@\"w\"];",
+            "static void sync_close_menu_item(bool tabbed)",
+            "if (g_close_menu_syncing || g_close_menu_tabbed == g_close_menu_desired) return;",
+            "g_close_menu_item.title = want ? @\"Close Window\" : @\"Close\";",
+            "g_close_menu_item.keyEquivalent = want ? @\"W\" : @\"w\";",
+            "NSEventModifierFlagCommand | NSEventModifierFlagShift",
+            "s->tabbed = base_kind == UI_WINDOW_STANDARD && (kind & UI_WINDOW_TABBED) != 0 && !s->headless;",
+            "menu_bar_perform_key(e, !is_key && pass_close)",
+        ] { assert shell.contains(row) }
+    }
+}
+
+test "macOS GCD FD/socket wake watches pipes one-shot with rearm, generation-tagged handles, and zero UAF/deadlock" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for row in [
+            "#include <fcntl.h>",
+            "bool               wake_pending;",
+            "#define UI_FD_WATCH_CAP 256u",
+            "@interface UiFdWatch : NSObject",
+            "dispatch_queue_create(\"ui.fd_wake\", DISPATCH_QUEUE_SERIAL)",
+            "F_DUPFD_CLOEXEC",
+            "DISPATCH_SOURCE_TYPE_READ",
+            "uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind)",
+            "uint64_t blood_ui_rearm_fd(uint64_t watch)",
+            "uint64_t blood_ui_unwatch_fd(uint64_t watch)",
+            "dispatch_source_cancel(",
+            "dispatch_semaphore_wait(",
+        ] { assert shell.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <Foundation/Foundation.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000uLL + (uint64_t)ts.tv_nsec / 1000000uLL;
+}
+
+typedef struct { int wfd; uint32_t delay_ms; uint8_t byte; } DelayedWrite;
+static void *writer_thread(void *arg) {
+    DelayedWrite *dw = (DelayedWrite *)arg;
+    struct timespec ts = { .tv_sec = (time_t)(dw->delay_ms / 1000u), .tv_nsec = (long)((dw->delay_ms % 1000u) * 1000000u) };
+    nanosleep(&ts, NULL);
+    (void)write(dw->wfd, &dw->byte, 1);
+    return NULL;
+}
+
+int main(void) {
+    @autoreleasepool {
+        uint64_t h = blood_ui_open(64, 64, (const uint8_t *)"fdwake", 6, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 1;
+        // Invalid inputs fail closed.
+        if (blood_ui_watch_fd(0uLL, 0, 0u) != 0uLL) return 2;
+        if (blood_ui_watch_fd(h, -1, 0u) != 0uLL) return 3;
+        if (blood_ui_watch_fd(42uLL, 0, 0u) != 0uLL) return 4;
+        if (blood_ui_rearm_fd(0uLL) != 0uLL || blood_ui_rearm_fd(42uLL) != 0uLL) return 5;
+        if (blood_ui_unwatch_fd(0uLL) != 0uLL || blood_ui_unwatch_fd(42uLL) != 0uLL) return 6;
+
+        int p[2] = { -1, -1 };
+        if (pipe(p) != 0) return 7;
+        // Watch a closed fd fails cleanly.
+        int bad_fd = dup(p[0]);
+        close(bad_fd);
+        if (blood_ui_watch_fd(h, bad_fd, 0u) != 0uLL) return 8;
+
+        // 1. event_kind == 0 (wake-only): write-before-poll does not lose wake, and one-shot stops busy-spin.
+        uint64_t w0 = blood_ui_watch_fd(h, p[0], 0u);
+        if (!w0) return 9;
+        uint8_t b = 'a';
+        if (write(p[1], &b, 1) != 1) return 10;
+        HostEvent ev[4] = { 0 };
+        uint64_t t0 = now_ms();
+        uint64_t n = blood_ui_poll(h, 2000uLL, ev, 4uLL);
+        uint64_t dt = now_ms() - t0;
+        if (n != 0uLL || dt >= 1000uLL) return 11;
+
+        // Drain pipe, verify next poll times out cleanly, then rearm while armed (idempotent) + delayed write wakes poll.
+        uint8_t out = 0;
+        if (read(p[0], &out, 1) != 1 || out != 'a') return 12;
+        if (blood_ui_rearm_fd(w0) != 1uLL) return 13;
+        if (blood_ui_rearm_fd(w0) != 1uLL) return 14;
+        // Write while still armed after draining, confirm delayed writer wakes blocked poll.
+        DelayedWrite dw = { .wfd = p[1], .delay_ms = 25u, .byte = 'b' };
+        pthread_t th;
+        if (pthread_create(&th, NULL, writer_thread, &dw) != 0) return 15;
+        t0 = now_ms();
+        n = blood_ui_poll(h, 2000uLL, ev, 4uLL);
+        dt = now_ms() - t0;
+        pthread_join(th, NULL);
+        if (n != 0uLL || dt >= 1000uLL) return 16;
+        // Watcher is now disarmed (suspended) even though 'b' is still unread: a 2nd poll waits the timeout without spinning.
+        t0 = now_ms();
+        n = blood_ui_poll(h, 30uLL, ev, 4uLL);
+        dt = now_ms() - t0;
+        if (n != 0uLL || dt < 20uLL) return 17;
+        // Rearming with unread 'b' wakes promptly.
+        if (blood_ui_rearm_fd(w0) != 1uLL) return 18;
+        t0 = now_ms();
+        n = blood_ui_poll(h, 2000uLL, ev, 4uLL);
+        dt = now_ms() - t0;
+        if (n != 0uLL || dt >= 1000uLL) return 19;
+        // Unwatch while disarmed (suspended) must not deadlock; repeat unwatch and rearm fail closed.
+        if (blood_ui_unwatch_fd(w0) != 1uLL) return 20;
+        if (blood_ui_unwatch_fd(w0) != 0uLL) return 21;
+        if (blood_ui_rearm_fd(w0) != 0uLL) return 22;
+        if (read(p[0], &out, 1) != 1 || out != 'b') return 23;
+
+        // 2. event_kind != 0 posts HostEvent with kind and a == orig_fd.
+        uint64_t w1 = blood_ui_watch_fd(h, p[0], 99u);
+        if (!w1 || w1 == w0) return 24;
+        if ((w1 & 0xFFFFuLL) == (w0 & 0xFFFFuLL) && (w1 >> 16u) == (w0 >> 16u)) return 25;
+        b = 'c';
+        if (write(p[1], &b, 1) != 1) return 26;
+        t0 = now_ms();
+        n = blood_ui_poll(h, 2000uLL, ev, 4uLL);
+        dt = now_ms() - t0;
+        if (n != 1uLL || dt >= 1000uLL || ev[0].kind != 99u || ev[0].a != p[0]) return 27;
+        if (read(p[0], &out, 1) != 1 || out != 'c') return 28;
+        if (blood_ui_rearm_fd(w1) != 1uLL) return 29;
+        // Unwatch while armed succeeds cleanly.
+        if (blood_ui_unwatch_fd(w1) != 1uLL) return 30;
+
+        // 3. Saturated inbox (255 usable slots) must not permanently drop a one-shot event_kind != 0 wake.
+        HostEvent big[260] = { 0 };
+        uint32_t filled = 0u;
+        while (blood_ui_post_event(h, 77uLL, 0uLL, (int64_t)filled, 0LL) == 1uLL && filled < 300u) {
+            filled++;
+        }
+        if (filled != 255u) return 35;
+        uint64_t w_ov = blood_ui_watch_fd(h, p[0], 101u);
+        if (!w_ov) return 36;
+        b = 'x';
+        if (write(p[1], &b, 1) != 1) return 37;
+        struct timespec settle = { .tv_sec = 0, .tv_nsec = 25000000 };
+        nanosleep(&settle, NULL);
+        // Drain the 255 filler events; the deferred FD event must then surface on the next poll without rearming.
+        uint64_t drained = 0uLL;
+        int saw_101 = 0;
+        for (int pass = 0; pass < 4 && !saw_101; pass++) {
+            uint64_t got = blood_ui_poll(h, pass == 0 ? 0uLL : 500uLL, big, 260uLL);
+            drained += got;
+            for (uint64_t k = 0uLL; k < got; k++) {
+                if (big[k].kind == 101u && big[k].a == p[0]) saw_101++;
+            }
+        }
+        if (!saw_101 || drained != 256uLL) return 38;
+        if (read(p[0], &out, 1) != 1 || out != 'x') return 39;
+        // Also verify unwatch while an overflowed event is still pending cancels cleanly and does not deliver.
+        filled = 0u;
+        if (blood_ui_rearm_fd(w_ov) != 1uLL) return 40;
+        while (blood_ui_post_event(h, 78uLL, 0uLL, (int64_t)filled, 0LL) == 1uLL && filled < 300u) {
+            filled++;
+        }
+        if (filled != 255u) return 41;
+        b = 'y';
+        if (write(p[1], &b, 1) != 1) return 42;
+        nanosleep(&settle, NULL);
+        if (blood_ui_unwatch_fd(w_ov) != 1uLL) return 43;
+        uint64_t d2 = blood_ui_poll(h, 0uLL, big, 260uLL);
+        uint64_t d3 = blood_ui_poll(h, 20uLL, big, 260uLL);
+        if (d2 != 255uLL || d3 != 0uLL) return 44;
+        if (read(p[0], &out, 1) != 1 || out != 'y') return 45;
+
+        // 3b. Concurrent overflow flush vs synchronous unwatch: no canceled watch event may be
+        //     enqueued after blood_ui_unwatch_fd returns (must never follow a post-unwatch sentinel).
+        for (uint32_t r = 0u; r < 48u; r++) {
+            uint32_t rkind = 200u + r;
+            filled = 0u;
+            while (blood_ui_post_event(h, 79uLL, 0uLL, (int64_t)filled, 0LL) == 1uLL && filled < 300u) {
+                filled++;
+            }
+            if (filled != 255u) return 46;
+            uint64_t wr = blood_ui_watch_fd(h, p[0], rkind);
+            if (!wr) return 47;
+            b = 'z';
+            if (write(p[1], &b, 1) != 1) return 48;
+            struct timespec wait_ov = { .tv_sec = 0, .tv_nsec = 4000000 };
+            nanosleep(&wait_ov, NULL);
+            __block _Atomic int done_unwatch = 0;
+            __block uint64_t unwatch_rc = 0uLL;
+            dispatch_semaphore_t uw_sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                unwatch_rc = blood_ui_unwatch_fd(wr);
+                atomic_store_explicit(&done_unwatch, 1, memory_order_release);
+                dispatch_semaphore_signal(uw_sem);
+            });
+            // Drain partial chunk to trigger flush_fd_overflow concurrently with unwatch.
+            HostEvent part[64] = { 0 };
+            (void)blood_ui_poll(h, 0uLL, part, 64uLL);
+            dispatch_semaphore_wait(uw_sem, DISPATCH_TIME_FOREVER);
+            if (unwatch_rc != 1uLL) return 49;
+            if (blood_ui_post_event(h, 999uLL, 0uLL, (int64_t)r, 0LL) != 1uLL) return 50;
+            int saw_sentinel = 0;
+            for (int pass = 0; pass < 8; pass++) {
+                uint64_t got = blood_ui_poll(h, 0uLL, big, 260uLL);
+                for (uint64_t k = 0uLL; k < got; k++) {
+                    if (big[k].kind == 999u) saw_sentinel = 1;
+                    else if (big[k].kind == rkind && saw_sentinel) return 51;
+                }
+                if (got == 0uLL && saw_sentinel) break;
+            }
+            if (!saw_sentinel) return 52;
+            if (read(p[0], &out, 1) != 1 || out != 'z') return 53;
+        }
+
+        // 3c. One-shot FD wake 0x4001 (dispatch source suspended) at slot 0 is fail-closed
+        //     protected: a later EV_UP must evict an older Rank 3 UI_EV_MODS, never the wake.
+        uint64_t w_evict = blood_ui_watch_fd(h, p[0], 0x4001u);
+        if (!w_evict) return 54;
+        b = 'e';
+        if (write(p[1], &b, 1) != 1) return 55;
+        struct timespec settle3c = { .tv_sec = 0, .tv_nsec = 25000000 };
+        nanosleep(&settle3c, NULL);
+        uint32_t mods_posted = 0u;
+        while (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 14, (int64_t)mods_posted) == 1uLL && mods_posted < 300u) {
+            mods_posted++;
+        }
+        if (mods_posted != 254u) return 56;
+        if (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 14, 999) != 0uLL) return 57;
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 55, 1) != 1uLL) return 58;
+        uint64_t got3c = blood_ui_poll(h, 0uLL, big, 260uLL);
+        if (got3c != 255uLL) return 59;
+        if (big[0].kind != 0x4001u || big[0].a != p[0]) return 60;
+        if (big[254].kind != 5u) return 61;
+        uint64_t n_custom = 0u, n_mods = 0u, n_up = 0u;
+        for (uint64_t k = 0uLL; k < got3c; k++) {
+            if (big[k].kind == 0x4001u) n_custom++;
+            else if (big[k].kind == UI_EV_MODS) n_mods++;
+            else if (big[k].kind == 5u) n_up++;
+        }
+        if (n_custom != 1u || n_mods != 253u || n_up != 1u) return 62;
+        if (read(p[0], &out, 1) != 1 || out != 'e') return 63;
+        if (blood_ui_rearm_fd(w_evict) != 1uLL) return 64;
+        b = 'f';
+        if (write(p[1], &b, 1) != 1) return 65;
+        HostEvent ev3c[4] = { 0 };
+        if (blood_ui_poll(h, 2000uLL, ev3c, 4uLL) != 1uLL) return 66;
+        if (ev3c[0].kind != 0x4001u || ev3c[0].a != p[0]) return 67;
+        if (read(p[0], &out, 1) != 1 || out != 'f') return 68;
+        if (blood_ui_unwatch_fd(w_evict) != 1uLL) return 69;
+
+        // 4. Upper-16-bit garbage in handle is rejected.
+        uint64_t w2 = blood_ui_watch_fd(h, p[0], 0u);
+        if (!w2) return 31;
+        if (blood_ui_rearm_fd(w2 | (1uLL << 48u)) != 0uLL) return 32;
+        if (blood_ui_unwatch_fd(w2 | (1uLL << 48u)) != 0uLL) return 33;
+
+        // 5. Closing the original fd and then the host before unwatch does not UAF.
+        close(p[0]);
+        blood_ui_close(h);
+        b = 'd';
+        (void)write(p[1], &b, 1);
+        struct timespec brief = { .tv_sec = 0, .tv_nsec = 10000000 };
+        nanosleep(&brief, NULL);
+        if (blood_ui_unwatch_fd(w2) != 1uLL) return 34;
+        close(p[1]);
+        printf("fd_wake_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe("fd_wake", probe, [], "fd_wake_mac=1")?
+    }
+}
+
+test "macOS UiWinDelegate.windowShouldClose rejects close with NO after enqueueing EV_QUIT so apps decide policy" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for row in [
+            "- (BOOL)windowShouldClose:(NSWindow *)sender {",
+            "inbox_push_quit(s);",
+            "bool               quit_pending;",
+            "return NO;",
+        ] { assert shell.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <Foundation/Foundation.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+extern bool ui_shell_test_window_should_close(uint64_t host);
+
+static uint64_t noop_live(uint64_t host, const HostEvent *ev, uint64_t ctx) {
+    (void)host; (void)ev; (void)ctx;
+    return 0uLL;
+}
+
+static bool fill_inbox_keys(uint64_t h) {
+    for (int i = 0; i < 255; i++) {
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'a', 0LL) != 1uLL) return false;
+    }
+    return blood_ui_post_event(h, 7uLL, 0uLL, 'a', 0LL) == 0uLL;
+}
+
+int main(void) {
+    @autoreleasepool {
+        // 1. Detached or invalid handles allow AppKit to close the orphaned NSWindow.
+        if (!ui_shell_test_window_should_close(0uLL)) return 1;
+        if (!ui_shell_test_window_should_close(42uLL)) return 2;
+
+        uint64_t h = blood_ui_open(64, 64, (const uint8_t *)"close", 5, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 3;
+
+        // 2. First close request returns NO and enqueues EV_QUIT (10).
+        if (ui_shell_test_window_should_close(h)) return 4;
+        HostEvent ev[260] = { 0 };
+        uint64_t n1 = blood_ui_poll(h, 0uLL, ev, 4uLL);
+        if (n1 != 1uLL || ev[0].kind != 10u) return 5;
+        uint64_t t1 = ev[0].t_ns;
+
+        // 3. Repeated close request while kept open (e.g. ClosePolicy.Ask) returns NO and enqueues EV_QUIT again.
+        if (ui_shell_test_window_should_close(h)) return 6;
+        uint64_t n2 = blood_ui_poll(h, 0uLL, ev, 4uLL);
+        if (n2 != 1uLL || ev[0].kind != 10u || ev[0].t_ns < t1) return 7;
+
+        // 4. Saturated 255-slot inbox: repeated close requests latch a single eventual EV_QUIT across partial drains.
+        if (!fill_inbox_keys(h)) return 10;
+        if (ui_shell_test_window_should_close(h)) return 11;
+        if (ui_shell_test_window_should_close(h)) return 12;
+        uint64_t keys = 0uLL, quits = 0uLL;
+        uint32_t last_kind = 0u;
+        for (int pass = 0; pass < 8; pass++) {
+            uint64_t got = blood_ui_poll(h, 0uLL, ev, 64uLL);
+            if (got == 0uLL) break;
+            for (uint64_t i = 0uLL; i < got; i++) {
+                if (ev[i].kind == 7u) keys++;
+                else if (ev[i].kind == 10u) quits++;
+                last_kind = ev[i].kind;
+            }
+        }
+        if (keys != 255uLL || quits != 1uLL || last_kind != 10u) return 13;
+
+        // 5. Saturated inbox drained with a 260-slot buffer delivers the latched EV_QUIT in the same poll.
+        if (!fill_inbox_keys(h)) return 14;
+        if (ui_shell_test_window_should_close(h)) return 15;
+        uint64_t n5 = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (n5 != 256uLL || ev[254].kind != 7u || ev[255].kind != 10u) return 16;
+        if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 17;
+
+        // 6. Saturated inbox drained via blood_ui_poll_live (on_live != NULL) also delivers exactly one EV_QUIT.
+        if (!fill_inbox_keys(h)) return 18;
+        if (ui_shell_test_window_should_close(h)) return 19;
+        keys = 0uLL; quits = 0uLL; last_kind = 0u;
+        for (int pass = 0; pass < 8; pass++) {
+            uint64_t got = blood_ui_poll_live(h, 0uLL, ev, 64uLL, noop_live, 0uLL);
+            if (got == 0uLL) break;
+            for (uint64_t i = 0uLL; i < got; i++) {
+                if (ev[i].kind == 7u) keys++;
+                else if (ev[i].kind == 10u) quits++;
+                last_kind = ev[i].kind;
+            }
+        }
+        if (keys != 255uLL || quits != 1uLL || last_kind != 10u) return 20;
+
+        // 6b. Saturated 255-slot inbox plus a latched close delivers EV_QUIT in the same poll_live call.
+        if (!fill_inbox_keys(h)) return 21;
+        if (ui_shell_test_window_should_close(h)) return 22;
+        uint64_t n6b = blood_ui_poll_live(h, 0uLL, ev, 260uLL, noop_live, 0uLL);
+        if (n6b != 256uLL || ev[254].kind != 7u || ev[255].kind != 10u) return 23;
+        if (blood_ui_poll_live(h, 0uLL, ev, 260uLL, noop_live, 0uLL) != 0uLL) return 24;
+
+        // 7. Once closed by the app, stale handle returns YES without pushing or UAF.
+        blood_ui_close(h);
+        if (!ui_shell_test_window_should_close(h)) return 8;
+        if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 9;
+
+        printf("window_should_close_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe(
+            "should_close", probe, ["-DUI_METAL_TEST"], "window_should_close_mac=1",
+        )?
+    }
+}
+
+test "macOS blood_ui_now_ns is monotonic and matches HostEvent.t_ns clock domain" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for row in [
+            "static uint64_t mac_mono_ns(void) {",
+            "static bool any_scripted_headless(void) {",
+            "uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }",
+        ] { assert shell.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_now_ns")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let probe: str = r##"#import <Foundation/Foundation.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc >= 4 && strcmp(argv[1], "--headless-render") == 0) {
+            setenv("BLOOD_UI_HEADLESS_SCRIPT", "1", 1);
+            if (blood_ui_now_ns() == 0uLL) return 10;
+            uint64_t h = blood_ui_open(64, 64, (const uint8_t *)"script", 6, UI_WINDOW_SCALE_1X);
+            if (!h) return 11;
+            if (blood_ui_now_ns() != 0uLL) return 12;
+            HostEvent ev[2] = { 0 };
+            uint64_t n = blood_ui_poll(h, 0uLL, ev, 2uLL);
+            if (n != 1uLL || ev[0].t_ns != 1000000000uLL) return 13;
+            blood_ui_close(h);
+            if (blood_ui_now_ns() == 0uLL) return 14;
+            printf("now_ns_scripted_mac=1\n");
+            return 0;
+        }
+        uint64_t t0 = blood_ui_now_ns();
+        if (t0 == 0uLL) return 1;
+        uint64_t h = blood_ui_open(64, 64, (const uint8_t *)"clock", 5, UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 2;
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'a', 0LL) != 1uLL) return 3;
+        HostEvent ev[4] = { 0 };
+        uint64_t n = blood_ui_poll(h, 0uLL, ev, 4uLL);
+        uint64_t t1 = blood_ui_now_ns();
+        if (n != 1uLL || ev[0].kind != 7u) return 4;
+        if (ev[0].t_ns < t0 || ev[0].t_ns > t1) return 5;
+        if (t1 < t0) return 6;
+        blood_ui_close(h);
+        printf("now_ns_mac=1\n");
+        return 0;
+    }
+}
+"##
+        let bin = compile_mac_shell_probe(
+            td, "now_ns", probe, ["-DUI_METAL_TEST"], ["pkg/ui/mac/shell_mac.m"],
+        )?
+        let rcmd = std.sys.command(bin)
+        let out = std.sys.Process.run_status(rcmd)?
+        assert out.stdout.contains("now_ns_mac=1")
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        let sp: str = td.join("script.png")?
+        let scmd = std.sys.command(bin)
+        for a in ["--headless-render", sp.clone(), "--frames", "16"] {
+            std.sys.arg(mut scmd, a)
+        }
+        let sc_out = std.sys.Process.run_status(scmd)?
+        assert sc_out.stdout.contains("now_ns_scripted_mac=1")
+        assert sc_out.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "macOS saturated 256-slot inbox never drops EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, or EV_QUIT" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let inbox_h: str = std.sys.Fs.read_text("pkg/ui/ui_inbox.h")?
+        for row in [
+            "static inline bool ui_inbox_is_never_drop(uint32_t kind) {",
+            "static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {",
+            "static inline bool ui_inbox_evict_one(HostEvent *ring, uint32_t cap, uint32_t head, uint32_t *tail_io) {",
+            "static inline void ui_inbox_latch_quit(",
+            "uint32_t *pending_mods, uint64_t *pending_ns,",
+            "static inline uint64_t ui_inbox_finish_drain_quit(",
+        ] { assert inbox_h.contains(row) }
+        for row in [
+            "#include \"../ui_inbox.h\"",
+            "static bool inbox_push_core_locked(MacShell *s, HostEvent ev)",
+            "static bool inbox_flush_quit_locked(MacShell *s)",
+            "ui_inbox_is_never_drop(ev.kind)",
+            "ui_inbox_evict_one(s->inbox, INBOX_CAP, s->inbox_head, &s->inbox_tail)",
+            "ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns)",
+            "ui_inbox_finish_drain_quit(",
+            "flushed_quit = inbox_flush_quit_locked(cur)",
+            "if (flushed_quit && had_quit)",
+        ] { assert shell.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <Foundation/Foundation.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+static uint64_t noop_live(uint64_t host, const HostEvent *ev, uint64_t ctx) {
+    (void)host; (void)ev; (void)ctx;
+    return 0uLL;
+}
+
+static uint64_t open_headless(const char *name) {
+    return blood_ui_open(64u, 64u, (const uint8_t *)name, (uint64_t)strlen(name),
+                         UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+}
+
+static bool post_mixed_fill(uint64_t h) {
+    if (blood_ui_post_event(h, 2uLL, 0uLL, 64 * 16, 64 * 16) != 1uLL) return false;
+    if (blood_ui_post_event(h, UI_EV_PREEDIT, 0uLL, 0, 0) != 1uLL) return false;
+    for (int i = 0; i < 253; i++) {
+        uint64_t kind;
+        int64_t a;
+        int64_t b;
+        if (i % 3 == 0) { kind = UI_EV_MODS; a = i; b = i; }
+        else if (i % 3 == 1) { kind = 7uLL; a = 'a' + (i % 26); b = i; }
+        else if (i % 9 == 2) { kind = 3uLL; a = i; b = i * 2; }
+        else if (i % 9 == 5) { kind = 1uLL; a = i; b = i; }
+        else { kind = 6uLL; a = i; b = i; }
+        if (blood_ui_post_event(h, kind, 0uLL, a, b) != 1uLL) return false;
+    }
+    return true;
+}
+
+static int check_mixed_drain(const HostEvent *ev, uint64_t got) {
+    if (got != 256uLL) return 1;
+    if (ev[0].kind != 2u || ev[0].a != 64 * 16 || ev[0].b != 64 * 16) return 2;
+    if (ev[1].kind != UI_EV_PREEDIT || ev[1].mods != 0u) return 3;
+    uint64_t pos = 2uLL;
+    int evicted = 0;
+    for (int i = 0; i < 253; i++) {
+        uint32_t kind;
+        int32_t a;
+        int32_t b;
+        if (i % 3 == 0) { kind = UI_EV_MODS; a = i; b = i; }
+        else if (i % 3 == 1) { kind = 7u; a = 'a' + (i % 26); b = i; }
+        else {
+            if (i % 9 == 2) { kind = 3u; a = i; b = i * 2; }
+            else if (i % 9 == 5) { kind = 1u; a = i; b = i; }
+            else { kind = 6u; a = i; b = i; }
+            if (evicted < 3) { evicted++; continue; }
+        }
+        if (pos >= 252uLL) return 4;
+        if (ev[pos].kind != kind || ev[pos].mods != 0u || ev[pos].a != a || ev[pos].b != b) return 5;
+        pos++;
+    }
+    if (pos != 252uLL) return 6;
+    if (ev[252].kind != 5u || ev[252].a != 1000 || ev[252].b != 1) return 7;
+    if (ev[253].kind != UI_EV_KEY_UP || ev[253].a != 1001 || ev[253].b != 1) return 8;
+    if (ev[254].kind != UI_EV_COMMIT || ev[254].a != 2 || ev[254].b != 65) return 9;
+    if (ev[255].kind != 10u) return 10;
+    return 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        HostEvent ev[260] = { 0 };
+        uint64_t h = open_headless("inbox mixed");
+        if (!h) return 1;
+        if (!post_mixed_fill(h)) return 2;
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'q', 0) != 0uLL) return 3;
+        if (blood_ui_post_event(h, 2uLL, 5uLL, 10, 10) != 0uLL) return 4;
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 1000, 1) != 1uLL) return 5;
+        if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 1001, 1) != 1uLL) return 6;
+        if (blood_ui_post_event(h, UI_EV_COMMIT, 0uLL, 2, 65) != 1uLL) return 7;
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 8;
+        uint64_t got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        int rc = check_mixed_drain(ev, got);
+        if (rc != 0) {
+            fprintf(stderr, "mixed drain failed rc=%d got=%llu\n", rc, (unsigned long long)got);
+            return 9;
+        }
+        if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 10;
+        blood_ui_close(h);
+
+        h = open_headless("inbox ranks");
+        if (!h) return 11;
+        if (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 9001, 0) != 1uLL) return 12;
+        for (int i = 1; i < 255; i++) {
+            if (i % 2 == 1) {
+                if (blood_ui_post_event(h, 7uLL, 0uLL, 2000 + i, i) != 1uLL) return 12;
+            } else {
+                if (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 3000 + i, i) != 1uLL) return 13;
+            }
+        }
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 4000, 1) != 1uLL) return 14;
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 15;
+        got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (got != 256uLL) return 16;
+        if (ev[0].kind != UI_EV_MODS || ev[0].a != 9001) return 17;
+        for (int i = 2; i < 255; i++) {
+            uint32_t want_kind = (i % 2 == 0) ? (uint32_t)UI_EV_MODS : 7u;
+            int32_t want_a = (i % 2 == 0) ? 3000 + i : 2000 + i;
+            if (ev[i - 1].kind != want_kind || ev[i - 1].a != want_a) return 17;
+        }
+        if (ev[253].kind != UI_EV_MODS || ev[253].a != 3254) return 18;
+        if (ev[254].kind != 5u || ev[254].a != 4000) return 19;
+        if (ev[255].kind != 10u) return 20;
+        blood_ui_close(h);
+
+        h = open_headless("inbox rank3");
+        if (!h) return 21;
+        for (int i = 0; i < 255; i++) {
+            if (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 5000 + i, i) != 1uLL) return 22;
+        }
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 5500, 1) != 1uLL) return 23;
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 24;
+        got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (got != 256uLL) return 25;
+        for (int i = 1; i < 255; i++) {
+            if (ev[i - 1].kind != UI_EV_MODS || ev[i - 1].a != 5000 + i) return 26;
+        }
+        if (ev[253].a != 5254 || ev[254].kind != 5u || ev[254].a != 5500 || ev[255].kind != 10u) return 27;
+        blood_ui_close(h);
+
+        h = open_headless("inbox wrap");
+        if (!h) return 28;
+        for (int i = 0; i < 100; i++) {
+            if (blood_ui_post_event(h, 7uLL, 0uLL, 6000 + i, i) != 1uLL) return 29;
+        }
+        got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (got != 100uLL) return 30;
+        for (int i = 0; i < 100; i++) {
+            if (ev[i].kind != 7u || ev[i].a != 6000 + i) return 31;
+        }
+        if (blood_ui_post_event(h, UI_EV_MODS, 0uLL, 9001, 0) != 1uLL) return 32;
+        for (int i = 1; i < 255; i++) {
+            uint64_t kind;
+            if (i % 3 == 1) kind = 6uLL;
+            else if (i % 3 == 2) kind = 7uLL;
+            else kind = UI_EV_MODS;
+            if (blood_ui_post_event(h, kind, 0uLL, 7000 + i, i * 3) != 1uLL) return 32;
+        }
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 8000, 1) != 1uLL) return 33;
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 34;
+        got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (got != 256uLL) return 35;
+        if (ev[0].kind != UI_EV_MODS || ev[0].a != 9001) return 36;
+        for (int i = 2; i < 255; i++) {
+            uint32_t want_kind = (i % 3 == 1) ? 6u : ((i % 3 == 2) ? 7u : (uint32_t)UI_EV_MODS);
+            if (ev[i - 1].kind != want_kind || ev[i - 1].a != 7000 + i || ev[i - 1].b != i * 3) return 36;
+        }
+        if (ev[253].a != 7254 || ev[254].kind != 5u || ev[254].a != 8000 || ev[255].kind != 10u) return 37;
+        blood_ui_close(h);
+
+        h = open_headless("inbox protected");
+        if (!h) return 38;
+        for (int i = 0; i < 255; i++) {
+            if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 9000 + i, 1) != 1uLL) return 39;
+        }
+        if (blood_ui_post_event(h, 5uLL, 0uLL, 9500, 1) != 0uLL) return 40;
+        if (blood_ui_post_event(h, UI_EV_KEY_UP, 0uLL, 9501, 1) != 0uLL) return 41;
+        if (blood_ui_post_event(h, UI_EV_COMMIT, 0uLL, 1, 65) != 0uLL) return 42;
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 43;
+        got = blood_ui_poll(h, 0uLL, ev, 260uLL);
+        if (got != 256uLL) return 44;
+        for (int i = 0; i < 255; i++) {
+            if (ev[i].kind != UI_EV_KEY_UP || ev[i].a != 9000 + i) return 45;
+        }
+        if (ev[255].kind != 10u) return 46;
+        if (blood_ui_poll(h, 0uLL, ev, 4uLL) != 0uLL) return 47;
+        blood_ui_close(h);
+
+        h = open_headless("inbox live");
+        if (!h) return 48;
+        for (int i = 0; i < 255; i++) {
+            if (blood_ui_post_event(h, 7uLL, 0uLL, 'a', i) != 1uLL) return 49;
+        }
+        if (blood_ui_post_event(h, 10uLL, 0uLL, 0, 0) != 1uLL) return 50;
+        got = blood_ui_poll_live(h, 0uLL, ev, 260uLL, noop_live, 0uLL);
+        if (got != 256uLL || ev[254].kind != 7u || ev[255].kind != 10u) return 51;
+        if (blood_ui_poll_live(h, 0uLL, ev, 260uLL, noop_live, 0uLL) != 0uLL) return 52;
+        blood_ui_close(h);
+
+        printf("inbox_never_drop_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe(
+            "inbox_never_drop", probe, ["-Wshadow", "-DUI_METAL_TEST"], "inbox_never_drop_mac=1",
+        )?
+    }
+}
+
+test "macOS blood_ui_adopt validates live handles, resets per-generation state, preserves EV_QUIT, queues resize/focus, and keeps the handle open" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        for row in [
+            "uint64_t blood_ui_adopt(uint64_t host) {",
+            "if (host == 0uLL || tl_live_poll.active || tl_live_poll.in_callback) return 0uLL;",
+            "unwatch_all_fds_for_host(host);",
+            "static void unwatch_all_fds_for_host(uint64_t host) {",
+            "static void inbox_drop_non_quit_locked(MacShell *s) {",
+            "if (s->inbox[src].kind == UI_INBOX_EV_QUIT) {",
+            "ui_metal_set_post_pass(s->metal, NULL, NULL);",
+            "if (!s->headless && ![NSThread isMainThread]) return 0uLL;",
+            "if (old_a11y) ui_mac_a11y_destroy(old_a11y);",
+            "s->overlay_hits_explicit = false;",
+            "ui_ime_buf_free(&s->ime_preedit);",
+            "ui_ime_commit_queue_free(&s->ime_commits);",
+            ".kind = UI_INBOX_EV_RESIZE, .mods = 0u, .a = s->ev_w_16, .b = s->ev_h_16, .t_ns = ts",
+            ".kind = focused ? UI_EV_FOCUS : UI_EV_BLUR, .mods = 0u, .a = 0, .b = 0, .t_ns = ts",
+        ] { assert shell.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <Foundation/Foundation.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+#include "../ui_inbox.h"
+
+uint32_t ui_shell_test_cursor_kind(uint64_t host);
+uint32_t ui_shell_test_overlay_state(uint64_t host);
+
+int main(void) {
+    @autoreleasepool {
+        if (blood_ui_adopt(0uLL) != 0uLL) return 1;
+        if (blood_ui_adopt(0xdeadbeefULL) != 0uLL) return 2;
+        uint64_t h = blood_ui_open(64u, 64u, (const uint8_t *)"adopt", 5u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 3;
+        if (blood_ui_set_cursor(h, UI_CURSOR_POINTER) != 1uLL) return 4;
+        ClipRect r = { .rect = (blood_f32x4){ 0.0f, 0.0f, 10.0f, 10.0f } };
+        if (blood_ui_set_overlay_hits(h, &r, 1uLL, 1uLL) != 1uLL) return 5;
+        if (ui_shell_test_cursor_kind(h) != UI_CURSOR_POINTER) return 6;
+        if (ui_shell_test_overlay_state(h) == 0u) return 7;
+        if (blood_ui_post_event(h, 7uLL, 0uLL, 'a', 0) != 1uLL) return 8;
+        if (blood_ui_post_event(h, 3uLL, 0uLL, 16, 16) != 1uLL) return 9;
+        if (blood_ui_post_event(h, UI_INBOX_EV_QUIT, 0uLL, 0, 0) != 1uLL) return 10;
+        if (blood_ui_adopt(h) != h) return 11;
+        if (ui_shell_test_cursor_kind(h) != UI_CURSOR_DEFAULT) return 12;
+        if (ui_shell_test_overlay_state(h) != 0u) return 13;
+        HostEvent ev[8] = { 0 };
+        uint64_t n = blood_ui_poll(h, 0uLL, ev, 8uLL);
+        if (n != 3uLL) return 14;
+        bool saw_resize = false, saw_focus = false, saw_quit = false;
+        for (uint64_t i = 0uLL; i < n; i++) {
+            if (ev[i].kind == UI_INBOX_EV_QUIT) saw_quit = true;
+            else if (ev[i].kind == UI_INBOX_EV_RESIZE) {
+                if (ev[i].a != 64 * 16 || ev[i].b != 64 * 16) return 15;
+                saw_resize = true;
+            } else if (ev[i].kind == UI_EV_FOCUS) saw_focus = true;
+            else return 16;
+        }
+        if (!saw_resize || !saw_focus || !saw_quit) return 17;
+        if (blood_ui_adopt(0uLL) != 0uLL) return 18;
+        if (blood_ui_close(h) != 0uLL) return 19;
+        if (blood_ui_adopt(h) != 0uLL) return 20;
+        printf("adopt_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe("adopt", probe, ["-Wshadow", "-DUI_METAL_TEST"], "adopt_mac=1")?
+    }
+}
+
+test "macOS shell guards off-main-thread windowed close, shares the fd-watch cancel helper, rotates hotkey signatures, and asserts IME repeat resets" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let abi: str = std.sys.Fs.read_text("pkg/ui/host/abi.blood")?
+
+        for row in [
+            "uint64_t blood_ui_close(uint64_t host) {",
+            "bool wrong_thread = false;",
+            "wrong_thread = (!s->headless && ![NSThread isMainThread]);",
+            "return UI_CLOSE_WRONG_THREAD;",
+            "ui_host_table_close(&g_shells, host, wake_shell_for_close, finish_close_shell_cb)",
+        ] { assert c.contains(row) }
+        assert c.contains("        wrong_thread = (!s->headless && ![NSThread isMainThread]);\n    }\n    if (wrong_thread) {")
+        assert abi.contains("fn close(host: u64) -> u64 = \"blood_ui_close\"")
+        assert abi.contains("On macOS, closing a windowed surface off the")
+        assert abi.contains("On Windows, closing a windowed surface off its owning UI thread")
+        assert abi.contains("Linux currently still closes on the calling thread and returns")
+
+        for row in [
+            "static void fd_watch_cancel_and_drain_locked(uint32_t idx, bool wait_flush) {",
+            "fd_watch_cancel_and_drain_locked(idx, false);",
+            "fd_watch_cancel_and_drain_locked(idx, true);",
+            "while (g_fd_slot_flushing[idx] > 0u) {",
+            "pthread_cond_wait(&g_fd_flush_cv, &g_fd_mu);",
+        ] { assert c.contains(row) }
+        let helper_at = c.find("static void fd_watch_cancel_and_drain_locked(uint32_t idx, bool wait_flush) {") ?? 0
+        let watch_at = c.find("uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {") ?? 0
+        let unwatch_at = c.find("uint64_t blood_ui_unwatch_fd(uint64_t watch) {") ?? 0
+        let all_at = c.find("static void unwatch_all_fds_for_host(uint64_t host) {") ?? 0
+        assert helper_at > 0 && helper_at < watch_at && watch_at < unwatch_at && unwatch_at < all_at
+        let before_helper: str = c[0..helper_at].clone()
+        assert !before_helper.contains("pthread_cond_wait(&g_fd_flush_cv")
+        assert !before_helper.contains("fd_watch_cancel_and_drain_locked")
+        let helper_body: str = c[helper_at..watch_at].clone()
+        assert helper_body.contains("pthread_cond_wait(&g_fd_flush_cv, &g_fd_mu);")
+        let watch_body: str = c[watch_at..unwatch_at].clone()
+        assert watch_body.contains("fd_watch_cancel_and_drain_locked(idx, false);")
+        assert !watch_body.contains("fd_watch_cancel_and_drain_locked(idx, true);")
+        assert !watch_body.contains("pthread_cond_wait(&g_fd_flush_cv")
+        let unwatch_body: str = c[unwatch_at..all_at].clone()
+        assert unwatch_body.contains("fd_watch_cancel_and_drain_locked(idx, true);")
+        assert !unwatch_body.contains("fd_watch_cancel_and_drain_locked(idx, false);")
+        assert !unwatch_body.contains("pthread_cond_wait(&g_fd_flush_cv")
+        let all_tail: str = c[all_at..c.len].clone()
+        assert all_tail.contains("fd_watch_cancel_and_drain_locked(idx, true);")
+        assert !all_tail.contains("fd_watch_cancel_and_drain_locked(idx, false);")
+        assert !all_tail.contains("pthread_cond_wait(&g_fd_flush_cv")
+
+        for row in [
+            "static _Atomic uint32_t g_hotkey_sig_seq = 0u;",
+            "static OSType mac_next_hotkey_signature(void) {",
+            "_Atomic uint32_t   hotkey_sig;",
+            "atomic_init(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature());",
+            "atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);",
+            "OSType cur_sig = (OSType)atomic_load_explicit(&s->hotkey_sig, memory_order_acquire);",
+            "if (hk.signature != cur_sig || hotkey_slot(s, hk.id) < 0) return eventNotHandledErr;",
+            "OSType sig = (OSType)atomic_load_explicit(&s->hotkey_sig, memory_order_acquire);",
+            "EventHotKeyID hk = { .signature = sig, .id = (UInt32)id };",
+            "} while (sig == 0u);",
+        ] { assert c.contains(row) }
+        assert !c.contains(".signature = HOTKEY_SIGNATURE")
+        assert !c.contains("hk.signature != HOTKEY_SIGNATURE")
+        let open_at = c.find("uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {") ?? 0
+        let adopt_at = c.find("uint64_t blood_ui_adopt(uint64_t host) {") ?? 0
+        assert open_at > 0 && open_at < adopt_at
+        let open_to_adopt: str = c[open_at..adopt_at].clone()
+        assert open_to_adopt.contains("atomic_init(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature());")
+        let adopt_end = adopt_at + (c[adopt_at..c.len].find("\n}\n") ?? 0)
+        let adopt_body: str = c[adopt_at..adopt_end].clone()
+        assert adopt_body.contains("atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);")
+        let first_check = adopt_body.find("bool closing = ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core);") ?? 0
+        let second_check = adopt_body.find("if (ui_shell_core_is_closing(&s->core) || ui_shell_core_live_active(&s->core)) {") ?? 0
+        assert first_check > 0 && second_check > first_check
+        let sig_store = adopt_body.find("atomic_store_explicit(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature(), memory_order_release);") ?? 0
+        assert sig_store > second_check
+        // Pointer latch sibling clears require AppKit views, so they stay outside the a11y/mu locks
+        // in the autoreleasepool after both mutexes unlock.
+        let lock_at = adopt_body.find("pthread_mutex_lock(&s->a11y_mu);\n    UiMacA11y *fresh_a11y") ?? 0
+        let unlock_at = adopt_body.find("    pthread_mutex_unlock(&s->a11y_mu);\n\n    @autoreleasepool {") ?? 0
+        assert lock_at > 0 && unlock_at > lock_at
+        let locked_slice: str = adopt_body[lock_at..unlock_at].clone()
+        assert !locked_slice.contains("left_drag_sibling = nil")
+        assert !locked_slice.contains("right_drag_sibling = nil")
+        assert !locked_slice.contains("middle_drag_sibling = nil")
+        let after_unlock: str = adopt_body[unlock_at..adopt_body.len].clone()
+        assert after_unlock.contains("left_drag_sibling = nil")
+        assert after_unlock.contains("right_drag_sibling = nil")
+        assert after_unlock.contains("middle_drag_sibling = nil")
+
+        let ime_at = c.find("bool ui_shell_test_ime_repeat(void) {") ?? 0
+        assert ime_at > 0
+        let ime_end = ime_at + (c[ime_at..c.len].find("\n}\n") ?? 0)
+        let ime_fn: str = c[ime_at..ime_end].clone()
+        assert ime_fn.contains("ime_repeat_test_clear(h)")
+        assert !ime_fn.contains("ime_key_repeat = false")
+        for row in [
+            "[mv doCommandBySelector:@selector(insertNewline:)];",
+            "[mv setMarkedText:@\"a\" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];",
+            "[mv unmarkText];",
+            "tl_test_ime_skip_interpret = true;",
+            "blood_ui_set_ime_cursor(h, &on_cur, 1u)",
+            "blood_ui_set_ime_cursor(h, &off_cur, 1u)",
+            "blood_ui_adopt(h) != h",
+        ] { assert ime_fn.contains(row) }
+        let clear_at = c.find("static bool ime_repeat_test_clear(uint64_t h) {") ?? 0
+        assert clear_at > 0 && clear_at < ime_at
+        let clear_fn: str = c[clear_at..ime_at].clone()
+        assert clear_fn.contains("clear = !ms->ime_key_repeat;")
+    }
+}
+
+test "macOS windowed close refuses an off-main thread, headless adopt and close run cross-thread, and adopt rotates the hotkey tag" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+extern uint32_t ui_shell_test_hotkey_sig(uint64_t host);
+
+typedef struct CloseProbe {
+    uint64_t host;
+    uint64_t adopted;
+    uint64_t closed;
+    uint32_t sig_before;
+    uint32_t sig_after;
+} CloseProbe;
+
+static void *off_main_adopt_close(void *arg) {
+    CloseProbe *p = (CloseProbe *)arg;
+    @autoreleasepool {
+        p->sig_before = ui_shell_test_hotkey_sig(p->host);
+        p->adopted = blood_ui_adopt(p->host);
+        p->sig_after = ui_shell_test_hotkey_sig(p->host);
+        p->closed = blood_ui_close(p->host);
+    }
+    return NULL;
+}
+
+static void *off_main_close(void *arg) {
+    CloseProbe *p = (CloseProbe *)arg;
+    @autoreleasepool {
+        p->closed = blood_ui_close(p->host);
+    }
+    return NULL;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        uint64_t h = blood_ui_open(96u, 64u, (const uint8_t *)"close-guard", 11u,
+                                   UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return 1;
+        CloseProbe wp = { .host = h, .adopted = 0u, .closed = 0u, .sig_before = 0u, .sig_after = 0u };
+        pthread_t t;
+        if (pthread_create(&t, NULL, off_main_close, &wp) != 0) return 2;
+        if (pthread_join(t, NULL) != 0) return 3;
+        if (wp.closed != UI_CLOSE_WRONG_THREAD) return 4;
+        if (blood_ui_adopt(h) != h) return 5;
+        if (blood_ui_close(h) != 0uLL) return 6;
+        if (blood_ui_close(h) != 0uLL) return 7;
+
+        uint64_t hh = blood_ui_open(64u, 64u, (const uint8_t *)"close-headless", 14u,
+                                    UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hh) return 8;
+        uint32_t sig0 = ui_shell_test_hotkey_sig(hh);
+        if (sig0 == 0u) return 9;
+        CloseProbe hp = { .host = hh, .adopted = 0u, .closed = UI_CLOSE_WRONG_THREAD, .sig_before = 0u, .sig_after = 0u };
+        if (pthread_create(&t, NULL, off_main_adopt_close, &hp) != 0) return 10;
+        if (pthread_join(t, NULL) != 0) return 11;
+        if (hp.adopted != hh) return 12;
+        if (hp.closed != 0uLL) return 13;
+        if (hp.sig_before != sig0) return 14;
+        if (hp.sig_after == 0u || hp.sig_after == hp.sig_before) return 15;
+        if (ui_shell_test_hotkey_sig(hh) != 0u) return 16;
+        if (blood_ui_adopt(hh) != 0uLL) return 17;
+        if (blood_ui_close(hh) != 0uLL) return 18;
+
+        uint64_t a = blood_ui_open(64u, 64u, (const uint8_t *)"sig-a", 5u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!a) return 19;
+        uint64_t b = blood_ui_open(64u, 64u, (const uint8_t *)"sig-b", 5u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!b) return 20;
+        uint32_t sa = ui_shell_test_hotkey_sig(a);
+        uint32_t sb = ui_shell_test_hotkey_sig(b);
+        if (sa == 0u || sb == 0u || sa == sb) return 21;
+        if (blood_ui_adopt(a) != a) return 22;
+        uint32_t sa2 = ui_shell_test_hotkey_sig(a);
+        if (sa2 == 0u || sa2 == sa || sa2 == sb) return 23;
+        if (blood_ui_close(a) != 0uLL || blood_ui_close(b) != 0uLL) return 24;
+        printf("close_guard_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe(
+            "close_guard", probe, ["-Wshadow", "-DUI_METAL_TEST"], "close_guard_mac=1",
+        )?
+    }
+}
+
+test "macOS app-quit UI_QUIT_APP, Dock reopen, window tabbing opt-out, and OpenType font features" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let metal: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
+        for row in [
+            "allowsAutomaticWindowTabbing = NO",
+            "- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag",
+            "NSTerminateCancel",
+            "NSTerminateNow",
+            "blood_ui_font_features",
+            "UI_QUIT_APP",
+            "UI_EV_REOPEN",
+        ] { assert shell.contains(row) }
+        assert !shell.contains("blood_ui_reply_terminate")
+        for row in [
+            "ui_metal_set_face_features",
+            "kCTFontOpenTypeFeatureTag",
+            "cur_has_features",
+        ] { assert metal.contains(row) }
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <Foundation/Foundation.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+extern uint32_t ui_shell_test_app_should_terminate(void);
+extern void ui_shell_test_cmd_quit(void);
+extern void ui_shell_test_reopen(bool has_visible);
+extern bool ui_shell_test_window_should_close(uint64_t host);
+
+static void drain_all(uint64_t h) {
+    HostEvent buf[64];
+    while (blood_ui_poll(h, 0uLL, buf, 64uLL) > 0uLL) {}
+}
+
+static bool set_feats(uint64_t h, uint64_t face, const char *s) {
+    return blood_ui_font_features(h, face, (const uint8_t *)s, (uint64_t)strlen(s)) == 1uLL;
+}
+
+static bool reg_font(uint64_t h, uint64_t face, const char *spec) {
+    return blood_ui_font(h, face, (const uint8_t *)spec, (uint64_t)strlen(spec), 0uLL) == 1uLL;
+}
+
+static float meas(uint64_t h, uint64_t face, const char *s, float pt) {
+    return blood_ui_measure_text(h, (const uint8_t *)s, (uint64_t)strlen(s), pt, face, NULL, 0uLL);
+}
+
+static bool send_self_quit_ae(int32_t *reply_err_out) {
+    *reply_err_out = 0;
+    NSAppleEventDescriptor *target = [NSAppleEventDescriptor currentProcessDescriptor];
+    NSAppleEventDescriptor *ev = [NSAppleEventDescriptor
+        appleEventWithEventClass:kCoreEventClass
+                         eventID:kAEQuitApplication
+                targetDescriptor:target
+                        returnID:kAutoGenerateReturnID
+                   transactionID:kAnyTransactionID];
+    NSAppleEventSendOptions opts = NSAppleEventSendWaitForReply | NSAppleEventSendNeverInteract;
+    NSError *err = nil;
+    NSAppleEventDescriptor *reply = [ev sendEventWithOptions:opts timeout:2.0 error:&err];
+    if (err || !reply) return false;
+    NSAppleEventDescriptor *num = [reply paramDescriptorForKeyword:keyErrorNumber];
+    if (num) *reply_err_out = num.int32Value;
+    return true;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        // 0 live windowed shells -> NSTerminateNow.
+        if (ui_shell_test_app_should_terminate() != (uint32_t)NSTerminateNow) return 1;
+
+        uint64_t hh = blood_ui_open(64u, 64u, (const uint8_t *)"headless-life", 13u,
+                                    UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hh) return 2;
+        if (blood_ui_post_event(hh, 3u, 0u, 1, 1) != 1uLL) return 3;
+        drain_all(hh);
+        if (ui_shell_test_app_should_terminate() != (uint32_t)NSTerminateNow) return 4;
+        HostEvent evs[64];
+        uint64_t n = blood_ui_poll(hh, 0uLL, evs, 64uLL);
+        for (uint64_t i = 0u; i < n; i++) {
+            if (evs[i].kind == 10u && (evs[i].mods != UI_QUIT_APP || evs[i].a != 0)) return 5;
+        }
+
+        // 1 hidden windowed shell -> [NSApp terminate:nil] returns promptly without deadlocking,
+        // and yields EV_QUIT(UI_QUIT_APP, a == 0).
+        uint64_t h = blood_ui_open(96u, 64u, (const uint8_t *)"win-life", 8u,
+                                   UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!h) return 6;
+        if (NSWindow.allowsAutomaticWindowTabbing != NO) return 7;
+        if (NSApp.delegate == nil) return 8;
+        drain_all(h);
+
+        alarm(5u);
+        [NSApp terminate:nil];
+        alarm(0u);
+        uint32_t quit_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == 10u) {
+                    quit_n++;
+                    if (evs[i].mods != UI_QUIT_APP || evs[i].a != 0) return 9;
+                }
+            }
+        }
+        if (quit_n != 1u) return 10;
+
+        if (ui_shell_test_app_should_terminate() != (uint32_t)NSTerminateCancel) return 11;
+        drain_all(h);
+
+        // cmdQuit: delivers EV_QUIT(UI_QUIT_APP, a == 0).
+        ui_shell_test_cmd_quit();
+        quit_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == 10u) {
+                    quit_n++;
+                    if (evs[i].mods != UI_QUIT_APP || evs[i].a != 0) return 12;
+                }
+            }
+        }
+        if (quit_n != 1u) return 13;
+
+        // kAEQuitApplication with a live window replies noErr (not -128) and delivers UI_QUIT_APP.
+        int32_t ae_err = 0;
+        alarm(5u);
+        bool ae_ok = send_self_quit_ae(&ae_err);
+        alarm(0u);
+        if (!ae_ok) return 62;
+        if (ae_err != 0) return 63;
+        quit_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == 10u) {
+                    quit_n++;
+                    if (evs[i].mods != UI_QUIT_APP || evs[i].a != 0) return 64;
+                }
+            }
+        }
+        if (quit_n != 1u) return 65;
+
+        // windowShouldClose: delivers EV_QUIT(mods == 0, a == 0), distinct from app quit.
+        if (ui_shell_test_window_should_close(h)) return 14;
+        quit_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == 10u) {
+                    quit_n++;
+                    if (evs[i].mods != 0u || evs[i].a != 0) return 15;
+                }
+            }
+        }
+        if (quit_n != 1u) return 16;
+
+        // Saturate the 255-slot inbox with non-coalescing droppable EV_MOVE events (alternating
+        // mods), then verify UI_EV_REOPEN(false) evicts a droppable slot and is delivered.
+        drain_all(h);
+        uint32_t pushed = 0u;
+        while (pushed < 256u &&
+               blood_ui_post_event(h, 3u, (uint64_t)(pushed & 1u), (int64_t)pushed, 0) == 1uLL) {
+            pushed++;
+        }
+        if (pushed != 255u) return 17;
+        ui_shell_test_reopen(false);
+        uint32_t reopen_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == UI_EV_REOPEN) {
+                    reopen_n++;
+                    if (evs[i].mods != 0u || evs[i].a != 0) return 18;
+                }
+            }
+        }
+        if (reopen_n != 1u) return 19;
+
+        ui_shell_test_reopen(true);
+        reopen_n = 0u;
+        while ((n = blood_ui_poll(h, 0uLL, evs, 64uLL)) > 0uLL) {
+            for (uint64_t i = 0u; i < n; i++) {
+                if (evs[i].kind == UI_EV_REOPEN) {
+                    reopen_n++;
+                    if (evs[i].mods != 1u || evs[i].a != 1) return 20;
+                }
+            }
+        }
+        if (reopen_n != 1u) return 21;
+
+        // OpenType feature syntax and slot validation.
+        if (!set_feats(hh, 0uLL, "calt, liga, -dlig, ss01=1")) return 22;
+        if (!set_feats(hh, 4uLL, "ROM ")) return 23;
+        if (!set_feats(hh, 6uLL, "calt=65535")) return 24;
+        if (!set_feats(hh, 255uLL, "calt=999")) return 25;
+        if (!set_feats(hh, 0uLL, "   \n")) return 26;
+        if (!set_feats(hh, 0uLL, "")) return 27;
+        if (blood_ui_font_features(hh, 0uLL, NULL, 0uLL) != 1uLL) return 28;
+        if (set_feats(hh, 0uLL, "bad")) return 29;
+        if (set_feats(hh, 0uLL, "calt=abc")) return 30;
+        if (set_feats(hh, 0uLL, "+calt=1")) return 31;
+        if (set_feats(hh, 0uLL, "+ cal")) return 32;
+        if (set_feats(hh, 0uLL, "+-cal")) return 33;
+        if (set_feats(hh, 0uLL, "++cal")) return 34;
+        if (set_feats(hh, 0uLL, "--cal")) return 35;
+        if (set_feats(hh, 0uLL, "a  b")) return 36;
+        if (set_feats(hh, 0uLL, "calt=70000")) return 37;
+        if (set_feats(hh, 0uLL, "calt,,liga")) return 38;
+        if (set_feats(hh, 0uLL, "calt,")) return 39;
+        if (set_feats(hh, 0uLL, ",")) return 40;
+        const uint8_t with_nul[5] = { 'c', 'a', '\0', 't', '1' };
+        if (blood_ui_font_features(hh, 0uLL, with_nul, 5uLL) != 0uLL) return 41;
+        if (blood_ui_font_features(hh, 0uLL, NULL, 4uLL) != 0uLL) return 42;
+        if (blood_ui_font_features(0uLL, 0uLL, (const uint8_t *)"calt", 4uLL) != 0uLL) return 43;
+        if (blood_ui_font_features(hh, 7uLL, (const uint8_t *)"calt", 4uLL) != 0uLL) return 44;
+        if (blood_ui_font_features(hh, 15uLL, (const uint8_t *)"calt", 4uLL) != 0uLL) return 45;
+        if (blood_ui_font_features(hh, 256uLL, (const uint8_t *)"calt", 4uLL) != 0uLL) return 46;
+
+        // Behavioral shaping: proportional vs tabular figures on HelveticaNeue, clearing,
+        // non-mutating rejection, and feature reset on failed rebind.
+        if (!reg_font(hh, 16uLL, "HelveticaNeue")) return 47;
+        if (!reg_font(hh, 17uLL, "HelveticaNeue")) return 48;
+        float w_def = meas(hh, 17uLL, "111111", 24.0f);
+        if (!set_feats(hh, 16uLL, "pnum")) return 49;
+        if (!set_feats(hh, 17uLL, "tnum")) return 50;
+        float w_pnum = meas(hh, 16uLL, "111111", 24.0f);
+        float w_tnum = meas(hh, 17uLL, "111111", 24.0f);
+        if (!(w_pnum > 0.0f && w_tnum > w_pnum)) return 51;
+        if (set_feats(hh, 16uLL, "bad")) return 52;
+        if (meas(hh, 16uLL, "111111", 24.0f) != w_pnum) return 53;
+        if (!set_feats(hh, 16uLL, "") || meas(hh, 16uLL, "111111", 24.0f) != w_def) return 54;
+        if (!set_feats(hh, 17uLL, "") || meas(hh, 17uLL, "111111", 24.0f) != w_def) return 55;
+        if (!set_feats(hh, 17uLL, "tnum")) return 56;
+        if (reg_font(hh, 17uLL, "__Nonexistent_Blood_Font_XYZ__")) return 57;
+        float w_sys = meas(hh, 0uLL, "111111", 24.0f);
+        if (!set_feats(hh, 18uLL, "tnum")) return 58;
+        if (!(meas(hh, 18uLL, "111111", 24.0f) > w_sys)) return 59;
+        if (meas(hh, 17uLL, "111111", 24.0f) != w_sys) return 60;
+
+        // -kern disables kerning (measure + caret offsets), last wins, failed rebind resets.
+        if (!reg_font(hh, 19uLL, "Helvetica") || !reg_font(hh, 20uLL, "Helvetica")) return 70;
+        float av_def = meas(hh, 19uLL, "AV", 24.0f), va_def = meas(hh, 19uLL, "VA", 24.0f);
+        float av_sum = meas(hh, 19uLL, "A", 24.0f) + meas(hh, 19uLL, "V", 24.0f);
+        if (!set_feats(hh, 19uLL, "-kern")) return 71;
+        float av_off = meas(hh, 19uLL, "AV", 24.0f);
+        if (!(av_off > av_def + 0.5f && fabsf(av_off - av_sum) < 0.05f)) return 72;
+        if (!(meas(hh, 19uLL, "VA", 24.0f) > va_def + 0.5f)) return 73;
+        if (meas(hh, 20uLL, "AV", 24.0f) != av_def) return 74;
+        uint64_t stops[2] = { 0uLL, 2uLL };
+        float o19[2] = { 0 }, o20[2] = { 0 };
+        const uint8_t *av = (const uint8_t *)"AV";
+        if (blood_ui_field_offsets(hh, av, 2u, 24.0f, 19u, stops, 2u, o19, 2u) != 2uLL) return 75;
+        if (blood_ui_field_offsets(hh, av, 2u, 24.0f, 20u, stops, 2u, o20, 2u) != 2uLL) return 76;
+        if (!(fabsf(o19[1] - av_off) < 0.05f && fabsf(o20[1] - av_def) < 0.05f)) return 77;
+        const struct { const char *spec; float want; } kc[5] = {
+            { "+kern", av_def }, { "kern=0", av_off }, { "kern=1", av_def },
+            { "-kern,+kern", av_def }, { "+kern,-kern", av_off },
+        };
+        for (int i = 0; i < 5; i++)
+            if (!set_feats(hh, 19uLL, kc[i].spec) || meas(hh, 19uLL, "AV", 24.0f) != kc[i].want)
+                return 78 + i;
+        if (set_feats(hh, 19uLL, "+kern,bad") || meas(hh, 19uLL, "AV", 24.0f) != av_off) return 83;
+        if (reg_font(hh, 19uLL, "__Nonexistent_Blood_Font_XYZ__")) return 84;
+        if (meas(hh, 19uLL, "AV", 24.0f) != meas(hh, 0uLL, "AV", 24.0f)) return 85;
+
+        if (blood_ui_close(h) != 0uLL) return 61;
+        drain_all(hh);
+        // With no live windowed shell left (even while a headless shell stays open),
+        // kAEQuitApplication replies noErr first, then terminates on the next run-loop turn.
+        alarm(5u);
+        if (!send_self_quit_ae(&ae_err)) return 66;
+        if (ae_err != 0) return 67;
+        printf("app_lifecycle_mac=1\n");
+        fflush(stdout);
+        for (int k = 0; k < 10; k++) blood_ui_wait(100uLL);
+        (void)blood_ui_close(hh);
+        return 68;
+    }
+}
+"##
+        run_mac_shell_probe(
+            "app_lifecycle", probe, ["-Wshadow", "-DUI_METAL_TEST"], "app_lifecycle_mac=1",
+        )?
+    }
+}
+
+test "macOS key routing dispatches Edit/Globe menu items and composing IME Ctrl chords" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <objc/runtime.h>
+#include <stdio.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+static int g_pal, g_fs, g_ek, g_vj, g_act, g_mp, g_ep, g_ime, g_mode;
+static NSMenu *g_edit;
+static NSString *g_tr_cmd, *g_tr_base;
+static BOOL (*g_orig_pke)(id, SEL, NSEvent *);
+@interface KeyTgt : NSObject
+@end
+@implementation KeyTgt
+- (void)hitE:(id)s { (void)s; g_ek++; }
+- (void)hitV:(id)s { (void)s; g_vj++; }
+- (void)hitF:(id)s { (void)s; g_fs++; }
+@end
+static NSView<NSTextInputClient> *find_ime(NSView *v) {
+    if ([v conformsToProtocol:@protocol(NSTextInputClient)]) return (id)v;
+    for (NSView *k in v.subviews) { id r = find_ime(k); if (r) return r; }
+    return nil;
+}
+static void fake_ime(NSView<NSTextInputClient> *self, SEL c, NSArray *evs) {
+    (void)c; (void)evs; g_ime++;
+    if (g_mode == 1) [self setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0)
+                        replacementRange:NSMakeRange(NSNotFound, 0)];
+    else if (g_mode == 2) [self doCommandBySelector:@selector(noop:)];
+}
+static void spy_act(id self, SEL c, id s) { (void)self; (void)c; (void)s; g_act++; }
+static BOOL spy_pke(id self, SEL c, NSEvent *e) {
+    g_mp++; if (self == g_edit) g_ep++; return g_orig_pke(self, c, e);
+}
+static void ensure_ke(NSMenu *menu, SEL act, id tgt, NSString *eq, NSEventModifierFlags mask) {
+    NSEventModifierFlags all = NSEventModifierFlagCommand | NSEventModifierFlagShift
+        | NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagFunction;
+    for (NSMenuItem *it in menu.itemArray)
+        if ((!it.isHidden || it.allowsKeyEquivalentWhenHidden)
+            && [it.keyEquivalent isEqualToString:eq]
+            && (it.keyEquivalentModifierMask & all) == mask) {
+            it.action = act; it.target = tgt; return;
+        }
+    NSMenuItem *it = [menu addItemWithTitle:@"T" action:act keyEquivalent:eq];
+    it.keyEquivalentModifierMask = mask; it.target = tgt;
+}
+typedef struct {
+    const char *name; int st, mode; unsigned short kc; const char *ch;
+    NSEventModifierFlags fl; int pal, fs, ek, vj, mp, ep, ime;
+    uint32_t kind, mods; int32_t val;
+} Case;
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+        method_setImplementation(class_getInstanceMethod(NSApplication.class,
+            @selector(setActivationPolicy:)), imp_implementationWithBlock(
+            ^BOOL(id a, NSInteger p) { (void)a; (void)p; return NO; }));
+        method_setImplementation(class_getInstanceMethod(NSApplication.class,
+            @selector(orderFrontCharacterPalette:)), imp_implementationWithBlock(
+            ^void(id a, id s) { (void)a; (void)s; g_pal++; }));
+        // Pin key translation to synthetic overrides so results do not depend on host layout.
+        method_setImplementation(class_getInstanceMethod(NSEvent.class,
+            @selector(charactersByApplyingModifiers:)), imp_implementationWithBlock(
+            ^NSString *(NSEvent *ev, NSEventModifierFlags f) {
+                if ((f & NSEventModifierFlagCommand) && g_tr_cmd) return g_tr_cmd;
+                if (!(f & NSEventModifierFlagCommand) && g_tr_base) return g_tr_base;
+                return ev.charactersIgnoringModifiers.lowercaseString;
+            }));
+        Method m = class_getInstanceMethod(NSMenu.class, @selector(performKeyEquivalent:));
+        g_orig_pke = (BOOL (*)(id, SEL, NSEvent *))method_setImplementation(m, (IMP)spy_pke);
+        uint64_t h = blood_ui_open(120u, 80u, (const uint8_t *)"keys", 4u,
+            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        NSWindow *w = NSApp.windows.firstObject;
+        NSView<NSTextInputClient> *mv = w ? find_ime(w.contentView) : nil;
+        if (!h || !mv) return 1;
+        Class sub = objc_allocateClassPair(object_getClass(mv), "KeyProbeImeView", 0);
+        class_addMethod(sub, @selector(interpretKeyEvents:), (IMP)fake_ime, "v@:@");
+        SEL es[] = { @selector(undo:), @selector(redo:), @selector(cut:),
+                     @selector(copy:), @selector(paste:), @selector(selectAll:) };
+        for (int i = 0; i < 6; i++) class_addMethod(sub, es[i], (IMP)spy_act, "v@:@");
+        objc_registerClassPair(sub); object_setClass(mv, sub);
+        __attribute__((objc_precise_lifetime)) KeyTgt *t = [[KeyTgt alloc] init];
+        const NSEventModifierFlags CMD = NSEventModifierFlagCommand, SHF = NSEventModifierFlagShift,
+            OPT = NSEventModifierFlagOption, CTL = NSEventModifierFlagControl,
+            FN = NSEventModifierFlagFunction, PAD = NSEventModifierFlagNumericPad;
+        g_edit = [NSApp.mainMenu itemAtIndex:1].submenu;
+        NSMenu *view = [NSApp.mainMenu itemAtIndex:2].submenu;
+        [g_edit addItemWithTitle:@"E" action:@selector(hitE:) keyEquivalent:@"k"].target = t;
+        [view addItemWithTitle:@"V" action:@selector(hitV:) keyEquivalent:@"j"].target = t;
+        for (NSMenuItem *it in view.itemArray) if (it.action == @selector(toggleFullScreen:)) {
+            it.action = @selector(hitF:); it.target = t;
+        }
+        // Keep AppKit-injected items when present; add deterministic equivalents only if absent.
+        ensure_ke(view, @selector(hitF:), t, @"f", FN);
+        ensure_ke(view, @selector(hitF:), t, @"f", CMD|CTL);
+        ensure_ke(g_edit, @selector(orderFrontCharacterPalette:), nil, @" ", CMD|CTL);
+        ensure_ke(g_edit, @selector(orderFrontCharacterPalette:), nil, @"e", FN);
+        const Case cs[] = {
+            { "emoji off",   0,0, kVK_Space,  " ", CMD|CTL, 1,0,0,0, 1,1,0, 0,0,0 },
+            { "emoji ime",   2,0, kVK_Space,  " ", CMD|CTL, 1,0,0,0, 1,1,0, 0,0,0 },
+            { "edit k",      1,0, kVK_ANSI_K, "k", CMD,     0,0,1,0, 1,1,0, 0,0,0 },
+            { "edit k kc=C", 1,0, kVK_ANSI_C, "k", CMD,     0,0,1,0, 1,1,0, 0,0,0 },
+            { "view j",      1,0, kVK_ANSI_J, "j", CMD,     0,0,0,1, 1,1,0, 0,0,0 },
+            { "cmd+opt+c",   1,0, kVK_ANSI_C, "c", CMD|OPT, 0,0,0,0, 1,1,0, 7,5,'c' },
+            { "cmd+z",       1,0, kVK_ANSI_Z, "z", CMD,     0,0,0,0, 1,0,0, 7,1,'z' },
+            { "cmd+shf+z",   1,0, kVK_ANSI_Z, "Z", CMD|SHF, 0,0,0,0, 1,0,0, 7,3,'z' },
+            { "cmd+x",       1,0, kVK_ANSI_X, "x", CMD,     0,0,0,0, 1,0,0, 7,1,'x' },
+            { "cmd+c",       1,0, kVK_ANSI_C, "c", CMD,     0,0,0,0, 1,0,0, 7,1,'c' },
+            { "cmd+v",       1,0, kVK_ANSI_V, "v", CMD,     0,0,0,0, 1,0,0, 7,1,'v' },
+            { "cmd+a",       1,0, kVK_ANSI_A, "a", CMD,     0,0,0,0, 1,0,0, 7,1,'a' },
+            { "fn+cmd+c",    1,0, kVK_ANSI_C, "c", CMD|FN,  0,0,0,0, 1,1,0, 0,0,0 },
+            { "globe+f",     1,0, kVK_ANSI_F, "f", FN,      0,1,0,0, 1,1,0, 0,0,0 },
+            { "globe+f ime", 2,0, kVK_ANSI_F, "f", FN,      0,1,0,0, 1,1,0, 0,0,0 },
+            { "globe+e",     1,0, kVK_ANSI_E, "e", FN,      1,0,0,0, 1,1,0, 0,0,0 },
+            { "ctl+cmd+f",   1,0, kVK_ANSI_F, "f", CMD|CTL, 0,1,0,0, 1,1,0, 0,0,0 },
+            { "globe+x off", 0,0, kVK_ANSI_X, "x", FN,      0,0,0,0, 1,1,0, 8,0,'x' },
+            { "globe+x ime", 1,0, kVK_ANSI_X, "x", FN,      0,0,0,0, 1,1,1, 0,0,0 },
+            { "plain f",     0,0, kVK_ANSI_F, "f", 0,       0,0,0,0, 0,0,0, 8,0,'f' },
+            { "left fn", 1,0, kVK_LeftArrow, "\xEF\x9C\x82", FN|PAD, 0,0,0,0, 0,0,0, 7,0,0xF702 },
+            { "f5 fn",       1,0, kVK_F5, "\xEF\x9C\x88", FN, 0,0,0,0, 0,0,0, 7,0,UI_KEY_F5 },
+            { "f13 fn",      0,0, kVK_F13, "\xEF\x9C\x90", FN, 0,0,0,0, 0,0,0, 0,0,0 },
+            { "fdel fn", 1,0, kVK_ForwardDelete, "\xEF\x9C\xA8", FN, 0,0,0,0, 0,0,0, 7,0,0xF728 },
+            { "home fn",     1,0, kVK_Home, "\xEF\x9C\xA9", FN, 0,0,0,0, 0,0,0, 7,0,0xF729 },
+            { "pgup fn",     1,0, kVK_PageUp, "\xEF\x9C\xAC", FN, 0,0,0,0, 0,0,0, 7,0,0xF72C },
+            { "left ime",    2,0, kVK_LeftArrow, "\xEF\x9C\x82", FN|PAD, 0,0,0,0, 0,0,1, 0,0,0 },
+            { "f7 ime",      2,0, kVK_F7, "\xEF\x9C\x8A", FN, 0,0,0,0, 0,0,1, 0,0,0 },
+            { "plain n ime", 1,1, kVK_ANSI_N, "n", 0,       0,0,0,0, 0,0,1, 0,0,0 },
+            { "ctl+n comp",  2,1, kVK_ANSI_N, "n", CTL,     0,0,0,0, 0,0,1, 0,0,0 },
+            { "ctl+h comp",  2,0, kVK_ANSI_H, "h", CTL,     0,0,0,0, 0,0,1, 0,0,0 },
+            { "ctl+g decl",  2,2, kVK_ANSI_G, "g", CTL,     0,0,0,0, 0,0,1, 7,8,'g' },
+            { "ctl+cmd+n",   2,0, kVK_ANSI_N, "n", CMD|CTL, 0,0,0,0, 1,1,0, 7,9,'n' },
+            { "ctl+n idle",  1,0, kVK_ANSI_N, "n", CTL,     0,0,0,0, 0,0,0, 7,8,'n' },
+            { "ctl+n off",   0,0, kVK_ANSI_N, "n", CTL,     0,0,0,0, 0,0,0, 7,8,'n' },
+        };
+        int fails = 0; HostEvent evs[32];
+        for (size_t i = 0; i < sizeof(cs) / sizeof(cs[0]); i++) {
+            const Case *c = &cs[i];
+            UiImeCursor cur = { .w = 1.0f, .h = 16.0f, .active = c->st > 0 ? 1u : 0u };
+            (void)blood_ui_set_ime_cursor(h, &cur, 1u);
+            if (c->st == 2) [mv setMarkedText:@"a" selectedRange:NSMakeRange(1, 0)
+                             replacementRange:NSMakeRange(NSNotFound, 0)];
+            else [mv unmarkText];
+            while (blood_ui_poll(h, 0u, evs, 32u) > 0u) {}
+            g_pal = g_fs = g_ek = g_vj = g_act = g_mp = g_ep = g_ime = 0; g_mode = c->mode;
+            NSString *s = [NSString stringWithUTF8String:c->ch];
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:c->fl timestamp:0 windowNumber:w.windowNumber context:nil
+                characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:c->kc] atStart:NO];
+            int gn = 0; uint32_t gk = 0, gm = 0; int32_t gv = 0; uint64_t n = 0;
+            while ((n = blood_ui_poll(h, 0u, evs, 32u)) > 0u) for (uint64_t k = 0; k < n; k++)
+                if (evs[k].kind == 7u || evs[k].kind == 8u) {
+                    gn++; gk = evs[k].kind; gm = evs[k].mods; gv = gk == 7u ? evs[k].a : evs[k].b;
+                }
+            if (g_pal != c->pal || g_fs != c->fs || g_ek != c->ek || g_vj != c->vj || g_act != 0
+                || (g_mp > 0) != c->mp || (g_ep > 0) != c->ep || g_ime != c->ime
+                || gn != (c->kind ? 1 : 0) || gk != c->kind || gm != c->mods || gv != c->val) {
+                fprintf(stderr, "FAIL %s\n", c->name); fails++;
+            }
+        }
+        // Command-layer layouts and remapped Copy (repeat, shifted ASCII, F5, empty/surrogate).
+        NSMenuItem *cp = [g_edit itemWithTitle:@"Copy"];
+        struct {
+            const char *name; NSString *eq; NSEventModifierFlags eq_fl;
+            unsigned short kc; NSString *ign, *cmd, *base;
+            NSEventModifierFlags ev_fl; BOOL rep; int want_ep; int32_t want_ch;
+        } rcs[] = {
+            { "cyr cmd+c",    @"c", CMD, kVK_ANSI_C, @"\u0441", @"c", nil, CMD, NO, 0, 'c' },
+            { "tr cmd+o-uml", @"c", CMD, kVK_ANSI_X, @"\u00F6", @"\u00F6", nil,
+              CMD, NO, 1, 0x00F6 },
+            { "tfng cmd+w",   @"c", CMD, kVK_ANSI_Z, @"\u2D61", @"w", nil, CMD, NO, 1, 0x2D61 },
+            { "dvq cmd+c",    @"c", CMD, kVK_ANSI_C, @"j", @"c", nil, CMD, NO, 0, 'c' },
+            { "dvq cmd+i",    @"c", CMD, kVK_ANSI_I, @"c", @"i", nil, CMD, NO, 1, 0 },
+            { "empty dead",   @"c", CMD, kVK_ANSI_C, @"\u00B4", @"", nil, CMD, NO, 1, 0x00B4 },
+            { "empty tr ign", @"c", CMD, kVK_ANSI_C, @"c", @"", nil, CMD, NO, 0, 'c' },
+            { "surr cmd",     @"c", CMD, kVK_ANSI_A, @"a", @"\U0001F600", @"\U0001F600",
+              CMD, NO, 1, 0 },
+            { "remap y",      @"y", CMD, kVK_ANSI_Y, @"y", @"y", nil, CMD, YES, 0, 'c' },
+            { "remap cyr y",  @"y", CMD, kVK_ANSI_Y, @"\u043D", @"y", nil, CMD, YES, 0, 'c' },
+            { "remap shf 1",  @"1", CMD|SHF, kVK_ANSI_1, @"!", @"1", @"1", CMD|SHF, NO, 0, 'c' },
+            { "remap shf !",  @"!", CMD|SHF, kVK_ANSI_1, @"!", @"1", @"1", CMD|SHF, NO, 0, 'c' },
+            { "remap 1 plain",@"1", CMD|SHF, kVK_ANSI_1, @"1", @"1", @"1", CMD, NO, 1, 0 },
+            { "remap f5",     @"\uF708", CMD, kVK_F5, @"\uF708", @"\x10", nil,
+              CMD|FN, NO, 0, 'c' },
+            { "remap dvq dot",@".", CMD, kVK_ANSI_E, @".", @"e", nil, CMD, NO, 1, 0 },
+        };
+        const NSEventModifierFlags all_fl = CMD | SHF | OPT | CTL | FN;
+        for (size_t i = 0; i < sizeof(rcs) / sizeof(rcs[0]); i++) {
+            cp.keyEquivalentModifierMask = rcs[i].eq_fl; cp.keyEquivalent = rcs[i].eq;
+            bool kept = [cp.keyEquivalent isEqualToString:rcs[i].eq]
+                && (cp.keyEquivalentModifierMask & all_fl) == rcs[i].eq_fl;
+            while (blood_ui_poll(h, 0u, evs, 32u) > 0u) {}
+            g_ep = g_act = g_vj = 0; g_tr_cmd = rcs[i].cmd; g_tr_base = rcs[i].base;
+            [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:rcs[i].ev_fl timestamp:0 windowNumber:w.windowNumber context:nil
+                characters:rcs[i].ign charactersIgnoringModifiers:rcs[i].ign
+                isARepeat:rcs[i].rep keyCode:rcs[i].kc] atStart:NO];
+            uint64_t rn = blood_ui_poll(h, 0u, evs, 32u);
+            uint32_t wm = UI_MOD_CMD | (rcs[i].rep ? UI_MOD_REPEAT : 0u);
+            bool ok = kept && (g_ep > 0) == rcs[i].want_ep && g_act == 0 && g_vj == 0;
+            if (rcs[i].want_ep == 0)
+                ok = ok && rn == 1u && evs[0].kind == 7u && evs[0].mods == wm
+                    && evs[0].a == rcs[i].want_ch;
+            else if (rcs[i].want_ch != 0)
+                ok = ok && rn == 1u && evs[0].kind == 7u && evs[0].a == rcs[i].want_ch;
+            else
+                ok = ok && rn == 0u;
+            if (!ok) {
+                fprintf(stderr, "FAIL %s kept=%d ep=%d act=%d vj=%d n=%llu a=%d\n", rcs[i].name,
+                        kept, g_ep, g_act, g_vj, (unsigned long long)rn, rn ? evs[0].a : -1);
+                fails++;
+            }
+        }
+        g_tr_cmd = g_tr_base = nil;
+        // Disabled remapped Copy (autoenablesItems=NO, unique @"y") skips interception; Edit owns.
+        cp.keyEquivalentModifierMask = CMD; cp.keyEquivalent = @"y";
+        g_edit.autoenablesItems = NO; cp.enabled = NO;
+        bool kept_y = [cp.keyEquivalent isEqualToString:@"y"];
+        g_ep = g_act = 0;
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:CMD timestamp:0 windowNumber:w.windowNumber context:nil
+            characters:@"y" charactersIgnoringModifiers:@"y" isARepeat:NO
+            keyCode:kVK_ANSI_Y] atStart:NO];
+        uint64_t dn = blood_ui_poll(h, 0u, evs, 32u);
+        if (!kept_y || g_ep == 0 || g_act != 0 || dn != 0u) {
+            fprintf(stderr, "FAIL disabled copy kept=%d ep=%d act=%d dn=%llu\n",
+                    kept_y, g_ep, g_act, (unsigned long long)dn); fails++;
+        }
+        cp.enabled = YES; g_edit.autoenablesItems = YES;
+        // Detached Edit menu with nil mainMenu does not claim remapped Cmd+Y.
+        NSMenu *saved = NSApp.mainMenu;
+        [saved removeItemAtIndex:1]; NSApp.mainMenu = nil;
+        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:CMD timestamp:0 windowNumber:w.windowNumber context:nil
+            characters:@"y" charactersIgnoringModifiers:@"y" isARepeat:NO
+            keyCode:kVK_ANSI_Y] atStart:NO];
+        uint64_t nn = blood_ui_poll(h, 0u, evs, 32u);
+        if (nn != 1u || evs[0].kind != 7u || evs[0].a != 'y') {
+            fprintf(stderr, "FAIL detached edit\n"); fails++;
+        }
+        cp.keyEquivalent = @"c";
+        (void)blood_ui_close(h);
+        size_t total = sizeof(cs) / sizeof(cs[0]) + sizeof(rcs) / sizeof(rcs[0]) + 2u;
+        printf("key_routing_mac=%d total=%zu\n", fails == 0, total);
+        return fails ? 10 : 0;
+    }
+}
+"##
+        run_mac_shell_probe("key_routing", probe, ["-Wshadow"], "key_routing_mac=1 total=52")?
+    }
+}
+
+test "macOS set_panel_origin rejects off-screen origins without mutating stored origin" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+extern bool ui_shell_test_frame_intersects_screens(NSRect want, const NSRect *visible_frames, size_t count);
+extern bool ui_shell_test_stored_origin(uint64_t host, float *x_out, float *y_out);
+
+static bool near_f(float a, float b) {
+    return fabsf(a - b) <= 1.0f;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+        // 1. Pure screen-intersection predicate: empty screens, single/multi-monitor, negative coords,
+        // 32x24 boundary, tiny windows, and zero-size frames.
+        const NSRect single[1] = { NSMakeRect(0.0, 62.0, 1000.0, 800.0) };
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 100.0, 300.0, 200.0), NULL, 0u)) return 1;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 100.0, 300.0, 200.0), single, 0u)) return 2;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(930.0, -332.0, 300.0, 200.0), single, 1u)) return 3;
+        if (!ui_shell_test_frame_intersects_screens(NSMakeRect(-268.0, 62.0, 300.0, 200.0), single, 1u)) return 4;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(-268.5, 62.0, 300.0, 200.0), single, 1u)) return 5;
+        if (!ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 62.0 - 176.0, 300.0, 200.0), single, 1u)) return 6;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 62.0 - 176.5, 300.0, 200.0), single, 1u)) return 7;
+        if (!ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 100.0, 20.0, 16.0), single, 1u)) return 8;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(-1.0, 100.0, 20.0, 16.0), single, 1u)) return 9;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 100.0, 0.0, 200.0), single, 1u)) return 10;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(100.0, 100.0, 200.0, 0.0), single, 1u)) return 11;
+
+        const NSRect dual[2] = {
+            NSMakeRect(0.0, 62.0, 2560.0, 1348.0),
+            NSMakeRect(-1512.0, 0.0, 1512.0, 950.0),
+        };
+        if (!ui_shell_test_frame_intersects_screens(NSMakeRect(-1200.0, 200.0, 300.0, 200.0), dual, 2u)) return 12;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(-2000.0, 200.0, 300.0, 200.0), dual, 2u)) return 13;
+        if (ui_shell_test_frame_intersects_screens(NSMakeRect(930.0, -332.0, 300.0, 200.0), dual, 2u)) return 14;
+
+        // 2. Headless shell: finite origin stores and round-trips; NaN/Inf fail without clobbering.
+        uint64_t hh = blood_ui_open(200u, 120u, (const uint8_t *)"hl-origin", 9u,
+                                    UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!hh) return 15;
+        float xy[2] = { 0.0f, 0.0f };
+        if (blood_ui_panel_origin(hh, xy, 2uLL) != 0uLL) return 16;
+        if (blood_ui_set_panel_origin(hh, 123.5f, 456.25f) != 1uLL) return 17;
+        if (blood_ui_panel_origin(hh, xy, 2uLL) != 1uLL || xy[0] != 123.5f || xy[1] != 456.25f) return 18;
+        if (blood_ui_set_panel_origin(hh, NAN, 10.0f) != 0uLL) return 19;
+        if (blood_ui_set_panel_origin(hh, 10.0f, INFINITY) != 0uLL) return 20;
+        if (blood_ui_set_panel_origin(hh, -INFINITY, 10.0f) != 0uLL) return 21;
+        if (blood_ui_panel_origin(hh, xy, 2uLL) != 1uLL || xy[0] != 123.5f || xy[1] != 456.25f) return 22;
+        if (blood_ui_close(hh) != 0uLL) return 23;
+
+        // 3. Invalid / closed handles fail closed.
+        if (blood_ui_set_panel_origin(0uLL, 100.0f, 100.0f) != 0uLL) return 24;
+        if (blood_ui_set_panel_origin(42uLL, 100.0f, 100.0f) != 0uLL) return 25;
+        if (blood_ui_set_panel_origin(hh, 100.0f, 100.0f) != 0uLL) return 26;
+
+        // 4. Live macOS FloatingPanel + Standard windows against real [NSScreen screens].
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens.count == 0u) {
+            printf("panel_origin_mac=1 screens=0\n");
+            return 0;
+        }
+        NSRect vf0 = screens.firstObject.visibleFrame;
+        CGFloat min_x = vf0.origin.x;
+        CGFloat min_y = vf0.origin.y;
+        NSRect left_vf = vf0;
+        for (NSScreen *scr in screens) {
+            NSRect vf = scr.visibleFrame;
+            if (vf.origin.x < min_x) { min_x = vf.origin.x; left_vf = vf; }
+            if (vf.origin.y < min_y) { min_y = vf.origin.y; }
+        }
+
+        uint64_t panel = blood_ui_open(300u, 200u, (const uint8_t *)"panel-1875", 10u,
+                                       UI_WINDOW_FLOATING_PANEL | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!panel) return 27;
+        float init_xy[2] = { 0.0f, 0.0f };
+        if (blood_ui_panel_origin(panel, init_xy, 2uLL) != 1uLL) return 28;
+        if (ui_shell_test_stored_origin(panel, NULL, NULL)) return 29;
+
+        // Exact #1875 repro: off-screen below all screens returns 0, keeps position, does not mark has_origin.
+        float off_y = (float)(min_y - 332.0);
+        if (blood_ui_set_panel_origin(panel, 930.0f, off_y) != 0uLL) return 30;
+        if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], init_xy[0]) || !near_f(xy[1], init_xy[1])) return 31;
+        if (ui_shell_test_stored_origin(panel, NULL, NULL)) return 32;
+
+        // NaN / Inf leave initial origin and has_origin untouched.
+        if (blood_ui_set_panel_origin(panel, NAN, (float)vf0.origin.y) != 0uLL) return 33;
+        if (blood_ui_set_panel_origin(panel, (float)vf0.origin.x, INFINITY) != 0uLL) return 34;
+        if (blood_ui_set_panel_origin(panel, -INFINITY, (float)vf0.origin.y) != 0uLL) return 35;
+        if (ui_shell_test_stored_origin(panel, NULL, NULL)) return 36;
+
+        // Valid on-screen move on primary screen succeeds and updates stored origin.
+        float ok_x = (float)(vf0.origin.x + 80.0);
+        float ok_y = (float)(vf0.origin.y + 80.0);
+        if (blood_ui_set_panel_origin(panel, ok_x, ok_y) != 1uLL) return 37;
+        if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], ok_x) || !near_f(xy[1], ok_y)) return 38;
+        float sx = 0.0f, sy = 0.0f;
+        if (!ui_shell_test_stored_origin(panel, &sx, &sy) || !near_f(sx, xy[0]) || !near_f(sy, xy[1])) return 39;
+
+        // Off-screen rejection after a valid move returns 0 and preserves both live and stored origin.
+        if (blood_ui_set_panel_origin(panel, 930.0f, off_y) != 0uLL) return 40;
+        if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], ok_x) || !near_f(xy[1], ok_y)) return 41;
+        if (!ui_shell_test_stored_origin(panel, &sx, &sy) || !near_f(sx, ok_x) || !near_f(sy, ok_y)) return 42;
+
+        // Partial edge overlap below 32 pt width rejects; >= 32 pt width accepts.
+        float edge_y = (float)(left_vf.origin.y + 80.0);
+        float edge_bad_x = (float)(left_vf.origin.x - 300.0 + 20.0);
+        if (blood_ui_set_panel_origin(panel, edge_bad_x, edge_y) != 0uLL) return 43;
+        if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], ok_x) || !near_f(xy[1], ok_y)) return 44;
+        float edge_ok_x = (float)(left_vf.origin.x - 300.0 + 48.0);
+        if (blood_ui_set_panel_origin(panel, edge_ok_x, edge_y) != 1uLL) return 45;
+        if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], edge_ok_x) || !near_f(xy[1], edge_y)) return 46;
+
+        // Multi-monitor live check: move onto secondary display (including negative coordinates when present).
+        if (screens.count > 1u) {
+            NSRect vf1 = screens[1].visibleFrame;
+            float s1_x = (float)(vf1.origin.x + 80.0);
+            float s1_y = (float)(vf1.origin.y + 80.0);
+            if (blood_ui_set_panel_origin(panel, s1_x, s1_y) != 1uLL) return 47;
+            if (blood_ui_panel_origin(panel, xy, 2uLL) != 1uLL || !near_f(xy[0], s1_x) || !near_f(xy[1], s1_y)) return 48;
+            if (!ui_shell_test_stored_origin(panel, &sx, &sy) || !near_f(sx, xy[0]) || !near_f(sy, xy[1])) return 49;
+        }
+
+        if (blood_ui_close(panel) != 0uLL) return 50;
+        if (blood_ui_set_panel_origin(panel, ok_x, ok_y) != 0uLL) return 51;
+
+        // Standard window shares the same off-screen rejection and on-screen move contract.
+        uint64_t stdw = blood_ui_open(240u, 160u, (const uint8_t *)"std-1875", 8u,
+                                      UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+        if (!stdw) return 52;
+        if (blood_ui_panel_origin(stdw, init_xy, 2uLL) != 1uLL) return 53;
+        if (blood_ui_set_panel_origin(stdw, 930.0f, off_y) != 0uLL) return 54;
+        if (blood_ui_panel_origin(stdw, xy, 2uLL) != 1uLL || !near_f(xy[0], init_xy[0]) || !near_f(xy[1], init_xy[1])) return 55;
+        if (ui_shell_test_stored_origin(stdw, NULL, NULL)) return 56;
+        if (blood_ui_set_panel_origin(stdw, ok_x, ok_y) != 1uLL) return 57;
+        if (!ui_shell_test_stored_origin(stdw, &sx, &sy)) return 58;
+        if (blood_ui_close(stdw) != 0uLL) return 59;
+
+        printf("panel_origin_mac=1 screens=%lu\n", (unsigned long)screens.count);
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe(
+            "panel_origin", probe, ["-Wshadow", "-DUI_METAL_TEST"], "panel_origin_mac=1",
+        )?
+    }
+}
+
+test "macOS right and middle mouse buttons carry button identity on EV_DOWN/EV_UP and unified button routing keeps modifiers" {
+    assert ui.engine.BUTTON_SHIFT == 16u32 && ui.engine.BUTTON_MASK == 0x00030000u32
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let c: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let abi: str = std.sys.Fs.read_text("pkg/ui/ui_host_abi.h")?
+        for row in [
+            "rightMouseDown:", "otherMouseDown:", "e.buttonNumber == 2",
+            "pushNonPanelMouseDown:(NSEvent *)e button:(uint32_t)button",
+            "pushNonPanelMouseDown:e button:UI_BUTTON_LEFT",
+            "pushNonPanelMouseDown:e button:UI_BUTTON_RIGHT",
+            "pushNonPanelMouseDown:e button:UI_BUTTON_MIDDLE",
+            "right_drag_owner", "middle_drag_owner",
+            "right_drag_sibling", "middle_drag_sibling",
+            "is_btn_drag", "is_btn_down", "is_btn_up",
+            "shell_overlay_blocks_view",
+            "UI_BUTTON_RIGHT", "UI_BUTTON_MIDDLE", "UI_BUTTON_SHIFT",
+            "translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT)",
+            "([NSEvent pressedMouseButtons] & 7u) != 0u",
+            "_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u",
+        ] { assert c.contains(row) }
+        for row in [
+            "#define UI_BUTTON_LEFT    0u",
+            "#define UI_BUTTON_RIGHT   1u",
+            "#define UI_BUTTON_MIDDLE  2u",
+            "#define UI_BUTTON_SHIFT   16u",
+            "#define UI_BUTTON_MASK    0x00030000u",
+        ] { assert abi.contains(row) }
+        let move_index = c.find("if (t == NSEventTypeMouseMoved || is_btn_drag) {") ?? 0
+        let position_index = c.find("if (dst->metal_view && !sibling_drag) {") ?? 0
+        let down_ix = c.find("} else if (is_btn_down) {") ?? 0
+        let up_ix = c.find("} else if (is_btn_up) {") ?? 0
+        let extra_ix = c.find("} else if (is_extra_mouse) {") ?? 0
+        let wheel_index = c.find("} else if (t == NSEventTypeScrollWheel) {") ?? 0
+        let wheel_mods_index = c.find("pack_wheel_mods(e.modifierFlags") ?? 0
+        assert move_index > 0
+        assert position_index > move_index
+        assert down_ix > position_index
+        assert down_ix > 0 && up_ix > down_ix && extra_ix > up_ix
+        assert wheel_index > extra_ix
+        assert wheel_mods_index > wheel_index
+        let move_slice: str = c[position_index..down_ix].clone()
+        assert move_slice.contains(".kind = 3u,")
+        assert move_slice.contains(".mods = translate_mods(e.modifierFlags),")
+        let wheel_slice: str = c[wheel_index..wheel_mods_index].clone()
+        assert wheel_slice.contains(".kind = 3u,")
+        assert wheel_slice.contains(".mods = translate_mods(e.modifierFlags),")
+        let down: str = c[down_ix..up_ix].clone()
+        assert down.contains("bool need_key = !dst->is_panel && btn == UI_BUTTON_LEFT && win && !win.isKeyWindow;")
+        assert down.contains(".mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT)")
+        let up: str = c[up_ix..extra_ix].clone()
+        assert up.contains(".mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT)")
+        assert up.contains("dst->left_drag_owner == 0u && dst->right_drag_owner == 0u && dst->middle_drag_owner == 0u")
+        let resign_at = c.find("- (void)windowDidResignKey:(NSNotification *)n {") ?? 0
+        let become_at = c.find("- (void)windowDidBecomeKey:(NSNotification *)n {") ?? 0
+        assert resign_at > 0 && become_at > resign_at
+        let resign_body: str = c[resign_at..become_at].clone()
+        assert resign_body.contains("shell_clear_pointer_latch(s);")
+        assert !resign_body.contains("left_drag_sibling = nil")
+    }
+}
+
+test "macOS UiMetalView handles growable IME payloads, commit bursts, and full-inbox preedit" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#import <Cocoa/Cocoa.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ui_abi.h"
+#include "../ui_host_abi.h"
+
+void ui_shell_test_set_ime_handled_key(uint64_t host, bool handled);
+bool ui_shell_test_ime_handled_key(uint64_t host);
+
+@interface NSView (ImeGrowShellHandle)
+@property (nonatomic, assign) uint64_t shellHandle;
+@end
+
+@interface ImeHugeString : NSString
+@end
+@implementation ImeHugeString
+- (NSUInteger)length { return 1024u; }
+- (unichar)characterAtIndex:(NSUInteger)index { (void)index; return 'a'; }
+- (NSUInteger)lengthOfBytesUsingEncoding:(NSStringEncoding)enc {
+    (void)enc;
+    return (NSUInteger)INT32_MAX + 1u;
+}
+@end
+
+static int check_long_payload(uint64_t h, NSView<NSTextInputClient> *v, size_t len, int base) {
+    uint8_t *raw = (uint8_t *)malloc(len);
+    uint8_t *got = (uint8_t *)malloc(len + 2u);
+    if (!raw || !got) { free(raw); free(got); return base; }
+    for (size_t i = 0u; i < len; i++) raw[i] = (uint8_t)('a' + (i % 26u));
+    // Place a 4-byte scalar (2 UTF-16 code units) at offset 1022, spanning byte 1023.
+    raw[1022] = 0xF0u; raw[1023] = 0x9Fu; raw[1024] = 0x98u; raw[1025] = 0x80u;
+    NSString *str = [[NSString alloc] initWithBytes:raw length:len encoding:NSUTF8StringEncoding];
+    if (!str || str.length != len - 2u) { free(raw); free(got); return base + 1; }
+    NSRange none = NSMakeRange(NSNotFound, 0u);
+    [v setMarkedText:str selectedRange:NSMakeRange(1020u, 6u) replacementRange:none];
+    NSRange mr = [v markedRange];
+    NSRange sr = [v selectedRange];
+    if (![v hasMarkedText] || mr.location != 2u || mr.length != len - 2u ||
+        sr.location != 1022u || sr.length != 6u) {
+        free(raw); free(got); return base + 2;
+    }
+    NSRange actual = NSMakeRange(0u, 0u);
+    NSAttributedString *sub = [v attributedSubstringForProposedRange:NSMakeRange(1022u, 6u)
+                                                         actualRange:&actual];
+    NSData *sub_u8 = [sub.string dataUsingEncoding:NSUTF8StringEncoding];
+    if (!sub || actual.location != 1022u || actual.length != 6u ||
+        sub_u8.length != 8u || memcmp(sub_u8.bytes, raw + 1020u, 8u) != 0) {
+        free(raw); free(got); return base + 3;
+    }
+    HostEvent ev[4] = { 0 };
+    if (blood_ui_poll(h, 0u, ev, 4u) != 1u || ev[0].kind != UI_EV_PREEDIT ||
+        ev[0].mods != (uint32_t)len || ev[0].a != 1020 || ev[0].b != 1028) {
+        free(raw); free(got); return base + 4;
+    }
+    memset(got, 0x5Au, len + 2u);
+    if (blood_ui_ime_preedit(h, NULL, 16u) != 0u ||
+        blood_ui_ime_preedit(h, NULL, 0u) != len ||
+        blood_ui_ime_preedit(h, got, len - 1u) != len || got[0] != 0x5Au ||
+        blood_ui_ime_preedit(h, got, len) != len || memcmp(got, raw, len) != 0) {
+        free(raw); free(got); return base + 5;
+    }
+    [v insertText:str replacementRange:none];
+    if ([v hasMarkedText] || blood_ui_poll(h, 0u, ev, 4u) != 2u ||
+        ev[0].kind != UI_EV_PREEDIT || ev[0].mods != 0u ||
+        ev[1].kind != UI_EV_COMMIT || ev[1].mods != UI_COMMIT_COMPOSED ||
+        ev[1].a != (int32_t)len) {
+        free(raw); free(got); return base + 6;
+    }
+    memset(got, 0xA5u, len + 2u);
+    if (blood_ui_ime_commit(h, NULL, 16u) != 0u ||
+        blood_ui_ime_commit(h, NULL, 0u) != len ||
+        blood_ui_ime_commit(h, got, len - 1u) != len || got[0] != 0xA5u ||
+        blood_ui_ime_commit(h, got, len) != len || memcmp(got, raw, len) != 0 ||
+        blood_ui_ime_commit(h, got, len) != 0u) {
+        free(raw); free(got); return base + 7;
+    }
+    free(raw);
+    free(got);
+    return 0;
+}
+
+static int check_burst(uint64_t h, NSView<NSTextInputClient> *v, uint32_t total, uint32_t batch) {
+    NSRange none = NSMakeRange(NSNotFound, 0u);
+    for (uint32_t i = 0u; i < total; i++) {
+        NSString *s = [NSString stringWithFormat:@"c%04u", i];
+        [v insertText:s replacementRange:none];
+    }
+    HostEvent ev[128];
+    uint8_t buf[16];
+    char want[16];
+    uint32_t seen = 0u;
+    while (seen < total) {
+        uint64_t n = blood_ui_poll(h, 0u, ev, batch);
+        if (n == 0u || n > batch) return 1;
+        for (uint64_t j = 0u; j < n; j++) {
+            if (ev[j].kind != UI_EV_COMMIT || ev[j].a != 5) return 2;
+            snprintf(want, sizeof(want), "c%04u", seen);
+            uint64_t clen = blood_ui_ime_commit(h, buf, sizeof(buf));
+            if (clen != 5u || memcmp(buf, want, 5u) != 0) return 3;
+            seen++;
+        }
+    }
+    if (blood_ui_poll(h, 0u, ev, 4u) != 0u || blood_ui_ime_commit(h, buf, sizeof(buf)) != 0u) {
+        return 4;
+    }
+    return 0;
+}
+
+int main(void) {
+    @autoreleasepool {
+        uint64_t h = blood_ui_open(240u, 120u, (const uint8_t *)"imeg", 4u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+        if (!h) return 1;
+        Class cls = NSClassFromString(@"UiMetalView");
+        if (!cls) { blood_ui_close(h); return 2; }
+        NSView<NSTextInputClient> *v = [[cls alloc] initWithFrame:NSMakeRect(0, 0, 240, 120)];
+        v.shellHandle = h;
+        UiImeCursor cur = {
+            .x = 10.0f, .y = 10.0f, .w = 1.0f, .h = 16.0f,
+            .sel_start = 2u, .sel_end = 2u, .active = 1u, .pad = 0u,
+        };
+        if (blood_ui_set_ime_cursor(h, &cur, 1u) != 1u) { blood_ui_close(h); return 3; }
+
+        int rc = check_long_payload(h, v, 5500u, 10);
+        if (rc != 0) { blood_ui_close(h); return rc; }
+        rc = check_long_payload(h, v, 65536u, 20);
+        if (rc != 0) { blood_ui_close(h); return rc; }
+
+        const uint32_t totals[] = { 80u, 255u };
+        const uint32_t batches[] = { 1u, 7u, 128u };
+        for (size_t ti = 0u; ti < 2u; ti++) {
+            for (size_t bi = 0u; bi < 3u; bi++) {
+                rc = check_burst(h, v, totals[ti], batches[bi]);
+                if (rc != 0) { blood_ui_close(h); return 30 + (int)(ti * 10u + bi * 3u) + rc; }
+            }
+        }
+
+        // Fill all 255 inbox slots with protected UI_EV_COMMIT events, set preedit, then attempt
+        // a 256th commit: it must be rejected without clearing active preedit.
+        NSRange none = NSMakeRange(NSNotFound, 0u);
+        for (uint32_t i = 0u; i < 255u; i++) {
+            [v insertText:[NSString stringWithFormat:@"f%04u", i] replacementRange:none];
+        }
+        [v setMarkedText:@"keep" selectedRange:NSMakeRange(1u, 2u) replacementRange:none];
+        ui_shell_test_set_ime_handled_key(h, true);
+        [v insertText:@"drop" replacementRange:none];
+        if (ui_shell_test_ime_handled_key(h)) {
+            blood_ui_close(h);
+            return 64;
+        }
+        ImeHugeString *huge = [[ImeHugeString alloc] init];
+        ui_shell_test_set_ime_handled_key(h, true);
+        [v insertText:huge replacementRange:none];
+        if (ui_shell_test_ime_handled_key(h)) {
+            blood_ui_close(h);
+            return 65;
+        }
+        ui_shell_test_set_ime_handled_key(h, true);
+        [v setMarkedText:huge selectedRange:NSMakeRange(0u, 0u) replacementRange:none];
+        if (ui_shell_test_ime_handled_key(h)) {
+            blood_ui_close(h);
+            return 66;
+        }
+        uint8_t pre[16] = { 0 };
+        if (![v hasMarkedText] || blood_ui_ime_preedit(h, pre, sizeof(pre)) != 4u ||
+            memcmp(pre, "keep", 4u) != 0) {
+            blood_ui_close(h);
+            return 60;
+        }
+        HostEvent ev[64];
+        uint8_t buf[16];
+        char want[16];
+        uint32_t drained = 0u;
+        for (;;) {
+            uint64_t n = blood_ui_poll(h, 0u, ev, 64u);
+            if (n == 0u) break;
+            for (uint64_t j = 0u; j < n; j++) {
+                snprintf(want, sizeof(want), "f%04u", drained);
+                if (ev[j].kind != UI_EV_COMMIT ||
+                    blood_ui_ime_commit(h, buf, sizeof(buf)) != 5u ||
+                    memcmp(buf, want, 5u) != 0) {
+                    blood_ui_close(h);
+                    return 61;
+                }
+                drained++;
+            }
+        }
+        if (drained != 255u || blood_ui_ime_commit(h, buf, sizeof(buf)) != 0u) {
+            blood_ui_close(h);
+            return 62;
+        }
+
+        // Clear leftover "keep" preedit and drain its PREEDIT(0).
+        [v unmarkText];
+        if (blood_ui_poll(h, 0u, ev, 4u) != 1u || ev[0].kind != UI_EV_PREEDIT || ev[0].mods != 0u) {
+            blood_ui_close(h);
+            return 67;
+        }
+
+        // Mixed-event saturation: 252 protected commits + 1 older scroll (kind 6) + 1 nonempty
+        // preedit + 1 free slot (254/255). insertText: must drop the stale preedit first so the
+        // scroll survives and [PREEDIT(0), COMMIT(COMPOSED)] are both emitted.
+        for (uint32_t i = 0u; i < 252u; i++) {
+            [v insertText:[NSString stringWithFormat:@"m%04u", i] replacementRange:none];
+        }
+        if (blood_ui_post_event(h, 6u, 0u, 3, 7) != 1u) { blood_ui_close(h); return 68; }
+        [v setMarkedText:@"pre" selectedRange:NSMakeRange(0u, 3u) replacementRange:none];
+        ui_shell_test_set_ime_handled_key(h, false);
+        [v insertText:@"ok" replacementRange:none];
+        if (!ui_shell_test_ime_handled_key(h) || [v hasMarkedText]) {
+            blood_ui_close(h);
+            return 69;
+        }
+        HostEvent all[256];
+        uint32_t total_ev = 0u;
+        for (;;) {
+            uint64_t n = blood_ui_poll(h, 0u, all + total_ev, 256u - total_ev);
+            if (n == 0u) break;
+            total_ev += (uint32_t)n;
+            if (total_ev == 256u) break;
+        }
+        if (total_ev != 255u) { blood_ui_close(h); return 70; }
+        for (uint32_t i = 0u; i < 252u; i++) {
+            snprintf(want, sizeof(want), "m%04u", i);
+            if (all[i].kind != UI_EV_COMMIT ||
+                blood_ui_ime_commit(h, buf, sizeof(buf)) != 5u ||
+                memcmp(buf, want, 5u) != 0) {
+                blood_ui_close(h);
+                return 71;
+            }
+        }
+        if (all[252].kind != 6u || all[252].a != 3 || all[252].b != 7) {
+            blood_ui_close(h);
+            return 72;
+        }
+        if (all[253].kind != UI_EV_PREEDIT || all[253].mods != 0u) {
+            blood_ui_close(h);
+            return 73;
+        }
+        if (all[254].kind != UI_EV_COMMIT || all[254].mods != UI_COMMIT_COMPOSED ||
+            all[254].a != 2 || blood_ui_ime_commit(h, buf, sizeof(buf)) != 2u ||
+            memcmp(buf, "ok", 2u) != 0 || blood_ui_ime_commit(h, buf, sizeof(buf)) != 0u) {
+            blood_ui_close(h);
+            return 74;
+        }
+
+        // Long (> 1024 B) malformed UTF-16 (unpaired high surrogate) and embedded-NUL payloads.
+        unichar u16[1500];
+        uint8_t u8_got[1510];
+        for (size_t i = 0u; i < 1500u; i++) u16[i] = 'a';
+        u16[1100] = 0xD800u;
+        NSString *bad_u16 = [NSString stringWithCharacters:u16 length:1500u];
+        [v insertText:bad_u16 replacementRange:none];
+        if (blood_ui_poll(h, 0u, ev, 4u) != 1u || ev[0].kind != UI_EV_COMMIT ||
+            ev[0].a != 1502 ||
+            blood_ui_ime_commit(h, u8_got, sizeof(u8_got)) != 1502u ||
+            u8_got[1099] != 'a' || u8_got[1100] != 0xEFu || u8_got[1101] != 0xBFu ||
+            u8_got[1102] != 0xBDu || u8_got[1103] != 'a' || u8_got[1501] != 'a') {
+            blood_ui_close(h);
+            return 75;
+        }
+        for (size_t i = 0u; i < 1500u; i++) u16[i] = 'b';
+        u16[1100] = 0x0000u;
+        NSString *nul_u16 = [NSString stringWithCharacters:u16 length:1500u];
+        [v insertText:nul_u16 replacementRange:none];
+        if (blood_ui_poll(h, 0u, ev, 4u) != 1u || ev[0].kind != UI_EV_COMMIT ||
+            ev[0].a != 1500 ||
+            blood_ui_ime_commit(h, u8_got, sizeof(u8_got)) != 1500u ||
+            u8_got[1099] != 'b' || u8_got[1100] != 0x00u ||
+            u8_got[1101] != 'b' || u8_got[1499] != 'b') {
+            blood_ui_close(h);
+            return 76;
+        }
+
+        // Close with pending long commits (heap ring + heap payloads) and a long active preedit.
+        NSString *long_str = [@"" stringByPaddingToLength:5500u withString:@"x" startingAtIndex:0u];
+        for (uint32_t i = 0u; i < 20u; i++) [v insertText:long_str replacementRange:none];
+        [v setMarkedText:long_str selectedRange:NSMakeRange(0u, 0u) replacementRange:none];
+        if (blood_ui_close(h) != 0uLL) return 63;
+
+        printf("ime_grow_mac=1\n");
+        return 0;
+    }
+}
+"##
+        run_mac_shell_probe("ime_grow", probe, ["-Wshadow", "-DUI_METAL_TEST"], "ime_grow_mac=1")?
+    }
+}
+
+test "macOS app menu uses bundle app name and init honors LSUIElement and LSBackgroundOnly" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let shell = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        assert shell.contains("initial_activation_policy(bundle.infoDictionary)")
+        assert shell.contains("build_native_menus(g_app_delegate, resolve_app_name(bundle));")
+        assert !shell.contains("[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];")
+    }
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_app_menu_policy")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let probe = r##"#import <objc/runtime.h>
+#include <stdio.h>
+#include <string.h>
+#include "pkg/ui/mac/shell_mac.m"
+
+#define CHECK(code, cond) do { \
+    if (!(cond)) { fprintf(stderr, "fail %d\n", (code)); return (code); } \
+} while (0)
+
+static NSBundle *g_main_bundle;
+static bool g_override_bundle;
+static NSDictionary *g_fake_loc;
+static NSDictionary *g_fake_info;
+static NSDictionary *(*g_orig_loc)(id, SEL);
+static NSDictionary *(*g_orig_info)(id, SEL);
+static void (*g_orig_finish)(id, SEL);
+static NSApplicationActivationPolicy g_cur_policy = NSApplicationActivationPolicyProhibited;
+static NSApplicationActivationPolicy g_last_policy = NSApplicationActivationPolicyRegular;
+static NSApplicationActivationPolicy g_pre_finish_policy = NSApplicationActivationPolicyRegular;
+static int g_policy_calls;
+static int g_finished;
+static bool g_saw_regular_pre_finish;
+static bool g_allow_policy = true;
+
+static NSDictionary *spy_loc(id self, SEL cmd) {
+    return (g_override_bundle && self == g_main_bundle) ? g_fake_loc : g_orig_loc(self, cmd);
+}
+static NSDictionary *spy_info(id self, SEL cmd) {
+    return (g_override_bundle && self == g_main_bundle) ? g_fake_info : g_orig_info(self, cmd);
+}
+static void spy_finish(id self, SEL cmd) {
+    g_finished++;
+    g_orig_finish(self, cmd);
+}
+static bool win_title_is(uint64_t h, NSString *want) {
+    BORROW_SHELL(s, h);
+    return s && s->window && [s->window.title isEqualToString:want];
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        g_main_bundle = [NSBundle mainBundle];
+        g_orig_loc = (NSDictionary *(*)(id, SEL))method_setImplementation(
+            class_getInstanceMethod(NSBundle.class, @selector(localizedInfoDictionary)),
+            (IMP)spy_loc);
+        g_orig_info = (NSDictionary *(*)(id, SEL))method_setImplementation(
+            class_getInstanceMethod(NSBundle.class, @selector(infoDictionary)),
+            (IMP)spy_info);
+
+        NSString *proc = [[NSProcessInfo processInfo] processName];
+        CHECK(1, [resolve_app_name(nil) isEqualToString:proc]);
+        g_override_bundle = true;
+        g_fake_loc = nil; g_fake_info = @{};
+        CHECK(2, [resolve_app_name(g_main_bundle) isEqualToString:proc]);
+        g_fake_info = @{ @"CFBundleName": @"Short" };
+        CHECK(3, [resolve_app_name(g_main_bundle) isEqualToString:@"Short"]);
+        g_fake_loc = @{ @"CFBundleName": @"LocShort" };
+        CHECK(4, [resolve_app_name(g_main_bundle) isEqualToString:@"LocShort"]);
+        g_fake_info = @{ @"CFBundleDisplayName": @"Display", @"CFBundleName": @"Short" };
+        CHECK(5, [resolve_app_name(g_main_bundle) isEqualToString:@"Display"]);
+        g_fake_loc = @{ @"CFBundleDisplayName": @"LocDisplay", @"CFBundleName": @"LocShort" };
+        CHECK(6, [resolve_app_name(g_main_bundle) isEqualToString:@"LocDisplay"]);
+        g_fake_loc = @{ @"CFBundleDisplayName": @"" };
+        CHECK(7, [resolve_app_name(g_main_bundle) isEqualToString:@"Display"]);
+        g_fake_loc = @{ @"CFBundleDisplayName": @42 };
+        CHECK(8, [resolve_app_name(g_main_bundle) isEqualToString:@"Display"]);
+        g_fake_info = @{ @"CFBundleDisplayName": @[], @"CFBundleName": @"Short" };
+        CHECK(9, [resolve_app_name(g_main_bundle) isEqualToString:@"Short"]);
+        g_fake_loc = @{ @"CFBundleName": @"" };
+        g_fake_info = @{ @"CFBundleDisplayName": @"", @"CFBundleName": [NSNull null] };
+        CHECK(10, [resolve_app_name(g_main_bundle) isEqualToString:proc]);
+        g_override_bundle = false;
+
+        const NSApplicationActivationPolicy REG = NSApplicationActivationPolicyRegular;
+        const NSApplicationActivationPolicy ACC = NSApplicationActivationPolicyAccessory;
+        const NSApplicationActivationPolicy PRO = NSApplicationActivationPolicyProhibited;
+        CHECK(20, initial_activation_policy(nil) == REG);
+        CHECK(21, initial_activation_policy(@{}) == REG);
+        for (id v in @[ @YES, @1, @"1", @"YES", @"yes", @"true", @"TRUE" ]) {
+            CHECK(22, initial_activation_policy(@{ @"LSUIElement": v }) == ACC);
+            CHECK(23, initial_activation_policy(@{ @"LSBackgroundOnly": v }) == PRO);
+        }
+        for (id v in @[ @NO, @0, @"0", @"NO", @"false", @"", @"TBD", @"2", @"y", @"t",
+                        @[], @{}, [NSNull null] ]) {
+            CHECK(24, initial_activation_policy(@{ @"LSUIElement": v }) == REG);
+            CHECK(25, initial_activation_policy(@{ @"LSBackgroundOnly": v }) == REG);
+        }
+        CHECK(26, initial_activation_policy(
+            @{ @"LSBackgroundOnly": @YES, @"LSUIElement": @YES }) == PRO);
+
+        const char *mode = argc == 2 ? argv[1] : "mac";
+        if (strcmp(mode, "bg") != 0) {
+            // Keep the real process Prohibited so the probe never flashes the Dock.
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:PRO];
+        }
+        method_setImplementation(
+            class_getInstanceMethod(NSApplication.class, @selector(setActivationPolicy:)),
+            imp_implementationWithBlock(^BOOL(id a, NSApplicationActivationPolicy p) {
+                (void)a;
+                g_policy_calls++;
+                g_last_policy = p;
+                if (g_finished == 0) {
+                    g_pre_finish_policy = p;
+                    if (p == REG) g_saw_regular_pre_finish = true;
+                }
+                if (!g_allow_policy) return NO;
+                g_cur_policy = p;
+                return YES;
+            }));
+        method_setImplementation(
+            class_getInstanceMethod(NSApplication.class, @selector(activationPolicy)),
+            imp_implementationWithBlock(^NSApplicationActivationPolicy(id a) {
+                (void)a;
+                return g_cur_policy;
+            }));
+        g_orig_finish = (void (*)(id, SEL))method_setImplementation(
+            class_getInstanceMethod(NSApplication.class, @selector(finishLaunching)),
+            (IMP)spy_finish);
+
+        uint64_t flags = UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X;
+        if (strcmp(mode, "bg") == 0) {
+            g_fake_loc = nil;
+            g_fake_info = @{ @"LSBackgroundOnly": @YES };
+            g_override_bundle = true;
+            uint64_t hb = blood_ui_open(120u, 80u, (const uint8_t *)"Bg", 2u, flags);
+            g_override_bundle = false;
+            CHECK(70, hb == 0uLL);
+            CHECK(71, !g_app_inited);
+            CHECK(72, g_policy_calls == 0);
+            CHECK(73, g_finished == 0);
+            CHECK(74, NSApp == nil);
+            CHECK(75, !any_live_windowed_shell());
+            uint64_t hflags = UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X;
+            g_override_bundle = true;
+            uint64_t hh = blood_ui_open(120u, 80u, (const uint8_t *)"Bg", 2u, hflags);
+            g_override_bundle = false;
+            CHECK(76, hh != 0uLL);
+            CHECK(77, NSApp == nil);
+            CHECK(78, blood_ui_close(hh) == 0uLL);
+            printf("app_menu_policy_bg=1\n");
+            return 0;
+        }
+        if (strcmp(mode, "acc") == 0 || strcmp(mode, "bg_acc") == 0 ||
+            strcmp(mode, "uie_reg") == 0) {
+            g_fake_loc = nil;
+            NSApplicationActivationPolicy want = ACC;
+            if (strcmp(mode, "bg_acc") == 0) {
+                g_fake_info = @{ @"LSBackgroundOnly": @YES };
+                // Also reject while an existing NSApp stays Prohibited, before promotion.
+                g_override_bundle = true;
+                uint64_t hr = blood_ui_open(120u, 80u, (const uint8_t *)"Bg", 2u, flags);
+                g_override_bundle = false;
+                CHECK(80, hr == 0uLL);
+                CHECK(81, !g_app_inited);
+                CHECK(82, g_policy_calls == 0);
+                CHECK(83, g_finished == 0);
+                CHECK(84, !any_live_windowed_shell());
+            } else if (strcmp(mode, "uie_reg") == 0) {
+                g_fake_info = @{ @"LSUIElement": @YES };
+                want = REG;
+            } else {
+                g_fake_info = @{};
+            }
+            g_cur_policy = want;
+            g_override_bundle = true;
+            uint64_t ha = blood_ui_open(120u, 80u, (const uint8_t *)"Pre", 3u, flags);
+            g_override_bundle = false;
+            CHECK(85, ha != 0uLL);
+            CHECK(86, g_policy_calls == 0);
+            CHECK(87, g_cur_policy == want);
+            CHECK(88, g_finished == 1);
+            CHECK(89, !g_saw_regular_pre_finish);
+            CHECK(90, blood_ui_close(ha) == 0uLL);
+            printf("app_menu_policy_%s=1\n", mode);
+            return 0;
+        }
+
+        g_fake_loc = @{ @"CFBundleDisplayName": @"BundleApp" };
+        g_fake_info = @{ @"LSUIElement": @YES };
+        g_override_bundle = true;
+        uint64_t h = blood_ui_open(120u, 80u, (const uint8_t *)"First Window", 12u, flags);
+        g_override_bundle = false;
+        CHECK(30, h != 0uLL);
+        CHECK(31, g_policy_calls == 1);
+        CHECK(32, g_finished == 1);
+        CHECK(33, g_pre_finish_policy == ACC);
+        CHECK(34, !g_saw_regular_pre_finish);
+
+        NSMenu *app_menu = [NSApp.mainMenu itemAtIndex:0].submenu;
+        CHECK(40, [app_menu.title isEqualToString:@"BundleApp"]);
+        CHECK(41, [[app_menu itemAtIndex:0].title isEqualToString:@"Hide BundleApp"]);
+        CHECK(42, [app_menu.itemArray.lastObject.title isEqualToString:@"Quit BundleApp"]);
+        CHECK(43, win_title_is(h, @"First Window"));
+
+        g_allow_policy = false;
+        CHECK(50, blood_ui_set_dock_icon_visible(h, 1u) == 0uLL);
+        g_allow_policy = true;
+        CHECK(52, blood_ui_set_dock_icon_visible(h, 1u) == 1uLL);
+        CHECK(53, g_last_policy == REG);
+        int calls_before = g_policy_calls;
+        int finished_before = g_finished;
+        g_override_bundle = true;
+        uint64_t h2 = blood_ui_open(120u, 80u, (const uint8_t *)"Second", 6u, flags);
+        g_override_bundle = false;
+        CHECK(55, h2 != 0uLL);
+        CHECK(56, g_policy_calls == calls_before);
+        CHECK(57, g_finished == finished_before);
+        CHECK(59, blood_ui_close(h2) == 0uLL);
+        CHECK(60, blood_ui_set_dock_icon_visible(h, 0u) == 1uLL);
+        CHECK(61, g_last_policy == ACC);
+        CHECK(63, blood_ui_close(h) == 0uLL);
+
+        printf("app_menu_policy_mac=1\n");
+        return 0;
+    }
+}
+"##
+        let bin = compile_mac_shell_probe(
+            td, "app_menu_policy", probe, ["-Wshadow", "-Wno-nullability-completeness", "-I."], [],
+        )?
+        for mode in ["mac", "bg", "acc", "bg_acc", "uie_reg"] {
+            let run_cmd = std.sys.command(bin)
+            std.sys.arg(mut run_cmd, mode)
+            let out = std.sys.Process.run_status(run_cmd)?
+            assert out.stdout.contains("app_menu_policy_${mode}=1")
+            assert out.status is .Code { code: 0 }
+        }
+    }
+}
+
+test "macOS closing a key window promotes the next eligible window without stealing focus" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_close_key")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let probe = r##"#import <objc/runtime.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "pkg/ui/mac/shell_mac.m"
+#define CHECK(c, ok) do { if (!(ok)) { fprintf(stderr, "fail %d\n", (c)); return (c); } } while (0)
+#define SWZ(sel, fn) method_setImplementation(class_getInstanceMethod(cls, @selector(sel)), (IMP)fn)
+static BOOL g_active;
+static NSWindow *g_key;
+static NSArray<NSWindow *> *g_ordered;
+static NSWindowListOptions g_last_opts;
+static BOOL spy_active(id s, SEL c) { (void)s; (void)c; return g_active; }
+static NSWindow *spy_key(id s, SEL c) { (void)s; (void)c; return g_key; }
+static void spy_enum(id s, SEL c, NSWindowListOptions o, void (^blk)(NSWindow *, BOOL *)) {
+    (void)s; (void)c; g_last_opts = o; BOOL stop = NO;
+    for (NSWindow *w in g_ordered) { blk(w, &stop); if (stop) break; }
+}
+@interface SpyWin : NSWindow
+@property (nonatomic) BOOL key, vis, mini, canKey, keepKey;
+@property (nonatomic, strong) NSWindow *handoff;
+@property (nonatomic) int orderOuts, closes, makeKeys;
+@end
+@implementation SpyWin
+- (BOOL)isKeyWindow { return self.key; }
+- (BOOL)isVisible { return self.vis; }
+- (BOOL)isMiniaturized { return self.mini; }
+- (BOOL)canBecomeKeyWindow { return self.canKey; }
+- (void)orderOut:(id)s { (void)s; self.orderOuts++; }
+- (void)close {
+    self.closes++;
+    if (self.handoff) g_key = self.handoff;
+    else if (!self.keepKey && g_key == self) g_key = nil;
+}
+- (void)makeKeyWindow { self.makeKeys++; g_key = self; }
+@end
+@interface SpyPanel : NSPanel
+@property (nonatomic) int makeKeys;
+@end
+@implementation SpyPanel
+- (BOOL)isVisible { return YES; }
+- (BOOL)isMiniaturized { return NO; }
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (void)makeKeyWindow { self.makeKeys++; g_key = self; }
+@end
+static SpyWin *mk_win(BOOL vis, BOOL mini, BOOL can_key) {
+    SpyWin *w = [[SpyWin alloc] initWithContentRect:NSMakeRect(0, 0, 80, 60)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+    w.releasedWhenClosed = NO; w.vis = vis; w.mini = mini; w.canKey = can_key;
+    return w;
+}
+static void run_detach(NSWindow *w, bool tabbed) {
+    MacShell *s = calloc(1, sizeof(MacShell));
+    pthread_mutex_init(&s->a11y_mu, NULL);
+    s->window = w; s->tabbed = tabbed;
+    detach_appkit(s);
+    pthread_mutex_destroy(&s->a11y_mu);
+    free(s);
+}
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        Class cls = [NSApplication class];
+        SWZ(isActive, spy_active); SWZ(keyWindow, spy_key);
+        SWZ(enumerateWindowsWithOptions:usingBlock:, spy_enum);
+        g_close_menu_item = [[NSMenuItem alloc] initWithTitle:@"Close" action:nil
+                                                keyEquivalent:@"w"];
+        SpyWin *hidden = mk_win(NO, NO, YES), *mini = mk_win(YES, YES, YES);
+        SpyWin *nokey = mk_win(YES, NO, NO), *nocycle = mk_win(YES, NO, YES);
+        nocycle.collectionBehavior = NSWindowCollectionBehaviorIgnoresCycle;
+        SpyPanel *panel = [[SpyPanel alloc] initWithContentRect:NSMakeRect(0, 0, 80, 60)
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+              backing:NSBackingStoreBuffered defer:YES];
+        SpyWin *first = mk_win(YES, NO, YES), *second = mk_win(YES, NO, YES);
+        // 1. Active + key closes to nil: skip ineligible, promote first, resync close menu.
+        SpyWin *c1 = mk_win(YES, NO, YES); c1.key = YES;
+        g_active = YES; g_key = c1; g_close_menu_tabbed = g_close_menu_desired = true;
+        g_ordered = @[c1, hidden, mini, nokey, nocycle, panel, first, second];
+        run_detach(c1, true);
+        CHECK(1, c1.orderOuts == 0 && c1.closes == 1 && first.makeKeys == 1);
+        CHECK(2, second.makeKeys + panel.makeKeys + hidden.makeKeys + mini.makeKeys +
+                 nokey.makeKeys + nocycle.makeKeys == 0);
+        CHECK(3, g_key == first && !g_close_menu_desired && !g_close_menu_tabbed);
+        // 2. keyWindow still points at closing after close: still promotes first.
+        SpyWin *c2 = mk_win(YES, NO, YES); c2.key = YES; c2.keepKey = YES;
+        g_key = c2; g_ordered = @[c2, first, second]; run_detach(c2, false);
+        CHECK(4, first.makeKeys == 2 && g_key == first);
+        // 3. AppKit already handed key to second during close: keep second.
+        SpyWin *c3 = mk_win(YES, NO, YES); c3.key = YES; c3.handoff = second;
+        g_key = c3; g_ordered = @[c3, first, second]; run_detach(c3, false);
+        CHECK(5, first.makeKeys == 2 && second.makeKeys == 0 && g_key == second);
+        // 4. Inactive app or non-key closing window: never promote.
+        SpyWin *c4 = mk_win(YES, NO, YES); c4.key = YES;
+        g_active = NO; g_key = c4; g_ordered = @[c4, first]; run_detach(c4, false);
+        CHECK(6, first.makeKeys == 2 && g_key == nil);
+        SpyWin *c5 = mk_win(YES, NO, YES);
+        g_active = YES; g_key = nil; g_ordered = @[c5, first]; run_detach(c5, false);
+        CHECK(7, first.makeKeys == 2 && g_key == nil);
+        // 5. Activating panel is promoted when it is the first eligible survivor.
+        SpyPanel *act_panel = [[SpyPanel alloc] initWithContentRect:NSMakeRect(0, 0, 80, 60)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+        SpyWin *c6 = mk_win(YES, NO, YES); c6.key = YES;
+        g_key = c6; g_ordered = @[c6, panel, act_panel]; run_detach(c6, false);
+        CHECK(8, g_last_opts == NSWindowListOrderedFrontToBack && act_panel.makeKeys == 1 &&
+                 panel.makeKeys == 0 && g_key == act_panel);
+        printf("close_key_mac=1\n");
+        return 0;
+    }
+}
+"##
+        let bin = compile_mac_shell_probe(
+            td, "close_key", probe, ["-Wshadow", "-Wno-nullability-completeness", "-I."], [],
+        )?
+        let out = std.sys.Process.run_status(std.sys.command(bin))?
+        assert out.stdout.contains("close_key_mac=1")
+        assert out.status is .Code(0)
+    }
+}

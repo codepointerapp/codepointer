@@ -1,0 +1,1034 @@
+/// Pure DCS protocol helpers: header classification (including DEC Sixel), `XTGETTCAP`, `DECRQSS`,
+/// and `tmux -CC` control-mode octal unescaping and notification parsing.
+///
+/// Mirrors `libghostty-vt` 1.1.0 (`terminal/dcs.zig`, `terminal/stream_terminal.zig`,
+/// `terminal/tmux/control.zig`, `terminfo/ghostty.zig`, and `terminfo/Source.zig`)
+/// with `caps: []`, zero `unsafe`, and zero heap allocations on empty/idle inputs.
+namespace vt
+
+/// Maximum byte budget for a buffered non-Sixel DCS payload (1 MiB, matching `libghostty-vt`).
+/// DEC Sixel payloads use `MAX_SIXEL_DCS_BYTES` in `feed_dcs_passthrough`.
+pub const DCS_MAX_BYTES: u64 = 1024u64 * 1024u64
+
+priv const DC_MAX_CAP_NAME_BYTES: u64 = 7u64
+priv const DC_XTGETTCAP_MAX_REPLIES: u64 = 1024u64
+priv const DC_XTGETTCAP_MAX_REPLY_BYTES: u64 = 65_536u64
+
+/// Classified DCS command kind returned by `dcs_classify`.
+@derive(Copy, Eq, Hash, Show)
+pub enum DcsKind {
+    Ignore,
+    Xtgettcap,
+    Decrqss,
+    TmuxControl,
+    Sixel,
+}
+
+/// Summary of the leading parameter, intermediate, and final bytes of a DCS hook.
+@derive(Copy, Eq, Hash, Show)
+pub struct DcsHeader {
+    pub param0: u16,
+    pub param_len: u8,
+    pub inter0: u8,
+    pub inter_len: u8,
+    pub final_b: u8,
+}
+
+/// Classify a DCS introducer into `TmuxControl` (`DCS 1000 p`), `Xtgettcap`
+/// (`DCS + q`), `Decrqss` (`DCS $ q`), `Sixel` (`DCS [P1;P2;P3] q`, `inter_len == 0`), or `Ignore`.
+pub fn dcs_classify(h: DcsHeader) -> DcsKind {
+    if h.inter_len == 0u8 && h.param_len == 1u8 && h.param0 == 1000u16 && h.final_b == 'p' {
+        .TmuxControl
+    } else if h.inter_len == 0u8 && h.param_len <= 3u8 && h.final_b == 'q' {
+        .Sixel
+    } else if h.inter_len == 1u8 && h.inter0 == '+' && h.final_b == 'q' {
+        .Xtgettcap
+    } else if h.inter_len == 1u8 && h.inter0 == '$' && h.final_b == 'q' {
+        .Decrqss
+    } else {
+        .Ignore
+    }
+}
+
+priv struct DcCapEntry {
+    priv name: str,
+    priv value: str,
+}
+
+/// Complete `libghostty-vt` 1.1.0 `XTGETTCAP` capability table: the 270 entries from
+/// `terminfo/ghostty.zig` plus the 3 synthetic entries (`TN`, `Co`, `RGB`) from
+/// `terminfo/Source.zig` (`xtgettcapMap`), sorted strictly ascending by ASCII byte order.
+///
+/// Mirrors `Source.xtgettcapMap` verbatim: booleans are `""`, numerics are decimal
+/// ASCII, strings containing `%` remain unescaped terminfo source text, and strings
+/// without `%` expand `\E` to ESC (`0x1B`) and leading `^X` to control bytes (`^?`
+/// to `0x7F`).
+priv const DC_XTGETTCAP_ENTRIES: [DcCapEntry; 273] = [
+    DcCapEntry { name: "AX", value: "" },
+    DcCapEntry { name: "BD", value: "\x1b[?2004l" },
+    DcCapEntry { name: "BE", value: "\x1b[?2004h" },
+    DcCapEntry { name: "Clmg", value: "\x1b[s" },
+    DcCapEntry { name: "Cmg", value: "\\E[%i%p1%d;%p2%ds" },
+    DcCapEntry { name: "Co", value: "256" },
+    DcCapEntry { name: "Dsmg", value: "\x1b[?69l" },
+    DcCapEntry { name: "E3", value: "\x1b[3J" },
+    DcCapEntry { name: "Enmg", value: "\x1b[?69h" },
+    DcCapEntry { name: "Ms", value: "\\E]52;%p1%s;%p2%s\\007" },
+    DcCapEntry { name: "PE", value: "\x1b[201~" },
+    DcCapEntry { name: "PS", value: "\x1b[200~" },
+    DcCapEntry { name: "RGB", value: "8" },
+    DcCapEntry { name: "RV", value: "\x1b[>c" },
+    DcCapEntry { name: "Rmol", value: "\x1b[55m" },
+    DcCapEntry { name: "Se", value: "\x1b[0 q" },
+    DcCapEntry { name: "Setulc", value: "\\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m" },
+    DcCapEntry { name: "Smol", value: "\x1b[53m" },
+    DcCapEntry { name: "Smulx", value: "\\E[4:%p1%dm" },
+    DcCapEntry { name: "Ss", value: "\\E[%p1%d q" },
+    DcCapEntry { name: "Su", value: "" },
+    DcCapEntry { name: "Sync", value: "\\E[?2026%?%p1%{1}%-%tl%eh%;" },
+    DcCapEntry { name: "TN", value: "xterm-ghostty" },
+    DcCapEntry { name: "Tc", value: "" },
+    DcCapEntry { name: "XM", value: "\\E[?1006;1000%?%p1%{1}%=%th%el%;" },
+    DcCapEntry { name: "XR", value: "\x1b[>0q" },
+    DcCapEntry { name: "XT", value: "" },
+    DcCapEntry { name: "acsc", value: "++\\,\\,--..00``aaffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~" },
+    DcCapEntry { name: "am", value: "" },
+    DcCapEntry { name: "bce", value: "" },
+    DcCapEntry { name: "bel", value: "\x07" },
+    DcCapEntry { name: "blink", value: "\x1b[5m" },
+    DcCapEntry { name: "bold", value: "\x1b[1m" },
+    DcCapEntry { name: "cbt", value: "\x1b[Z" },
+    DcCapEntry { name: "ccc", value: "" },
+    DcCapEntry { name: "civis", value: "\x1b[?25l" },
+    DcCapEntry { name: "clear", value: "\x1b[H\x1b[2J" },
+    DcCapEntry { name: "cnorm", value: "\x1b[?12l\x1b[?25h" },
+    DcCapEntry { name: "colors", value: "256" },
+    DcCapEntry { name: "cols", value: "80" },
+    DcCapEntry { name: "cr", value: "\\r" },
+    DcCapEntry { name: "csr", value: "\\E[%i%p1%d;%p2%dr" },
+    DcCapEntry { name: "cub", value: "\\E[%p1%dD" },
+    DcCapEntry { name: "cub1", value: "\x08" },
+    DcCapEntry { name: "cud", value: "\\E[%p1%dB" },
+    DcCapEntry { name: "cud1", value: "\n" },
+    DcCapEntry { name: "cuf", value: "\\E[%p1%dC" },
+    DcCapEntry { name: "cuf1", value: "\x1b[C" },
+    DcCapEntry { name: "cup", value: "\\E[%i%p1%d;%p2%dH" },
+    DcCapEntry { name: "cuu", value: "\\E[%p1%dA" },
+    DcCapEntry { name: "cuu1", value: "\x1b[A" },
+    DcCapEntry { name: "cvvis", value: "\x1b[?12;25h" },
+    DcCapEntry { name: "dch", value: "\\E[%p1%dP" },
+    DcCapEntry { name: "dch1", value: "\x1b[P" },
+    DcCapEntry { name: "dim", value: "\x1b[2m" },
+    DcCapEntry { name: "dl", value: "\\E[%p1%dM" },
+    DcCapEntry { name: "dl1", value: "\x1b[M" },
+    DcCapEntry { name: "dsl", value: "\x1b]2;\\007" },
+    DcCapEntry { name: "ech", value: "\\E[%p1%dX" },
+    DcCapEntry { name: "ed", value: "\x1b[J" },
+    DcCapEntry { name: "el", value: "\x1b[K" },
+    DcCapEntry { name: "el1", value: "\x1b[1K" },
+    DcCapEntry { name: "fd", value: "\x1b[?1004l" },
+    DcCapEntry { name: "fe", value: "\x1b[?1004h" },
+    DcCapEntry { name: "flash", value: "\x1b[?5h$$<100/>\x1b[?5l" },
+    DcCapEntry { name: "fsl", value: "\x07" },
+    DcCapEntry { name: "fullkbd", value: "" },
+    DcCapEntry { name: "home", value: "\x1b[H" },
+    DcCapEntry { name: "hpa", value: "\\E[%i%p1%dG" },
+    DcCapEntry { name: "hs", value: "" },
+    DcCapEntry { name: "ht", value: "\t" },
+    DcCapEntry { name: "hts", value: "\x1bH" },
+    DcCapEntry { name: "ich", value: "\\E[%p1%d@" },
+    DcCapEntry { name: "ich1", value: "\x1b[@" },
+    DcCapEntry { name: "il", value: "\\E[%p1%dL" },
+    DcCapEntry { name: "il1", value: "\x1b[L" },
+    DcCapEntry { name: "ind", value: "\\n" },
+    DcCapEntry { name: "indn", value: "\\E[%p1%dS" },
+    DcCapEntry { name: "initc", value: "\\E]4;%p1%d;rgb\\:%p2%{255}%*%{1000}%/%2.2X/%p3%{255}%*%{1000}%/%2.2X/%p4%{255}%*%{1000}%/%2.2X\\E\\\\" },
+    DcCapEntry { name: "invis", value: "\x1b[8m" },
+    DcCapEntry { name: "it", value: "8" },
+    DcCapEntry { name: "kDC", value: "\x1b[3;2~" },
+    DcCapEntry { name: "kDC3", value: "\x1b[3;3~" },
+    DcCapEntry { name: "kDC4", value: "\x1b[3;4~" },
+    DcCapEntry { name: "kDC5", value: "\x1b[3;5~" },
+    DcCapEntry { name: "kDC6", value: "\x1b[3;6~" },
+    DcCapEntry { name: "kDC7", value: "\x1b[3;7~" },
+    DcCapEntry { name: "kDN", value: "\x1b[1;2B" },
+    DcCapEntry { name: "kDN3", value: "\x1b[1;3B" },
+    DcCapEntry { name: "kDN4", value: "\x1b[1;4B" },
+    DcCapEntry { name: "kDN5", value: "\x1b[1;5B" },
+    DcCapEntry { name: "kDN6", value: "\x1b[1;6B" },
+    DcCapEntry { name: "kDN7", value: "\x1b[1;7B" },
+    DcCapEntry { name: "kEND", value: "\x1b[1;2F" },
+    DcCapEntry { name: "kEND3", value: "\x1b[1;3F" },
+    DcCapEntry { name: "kEND4", value: "\x1b[1;4F" },
+    DcCapEntry { name: "kEND5", value: "\x1b[1;5F" },
+    DcCapEntry { name: "kEND6", value: "\x1b[1;6F" },
+    DcCapEntry { name: "kEND7", value: "\x1b[1;7F" },
+    DcCapEntry { name: "kHOM", value: "\x1b[1;2H" },
+    DcCapEntry { name: "kHOM3", value: "\x1b[1;3H" },
+    DcCapEntry { name: "kHOM4", value: "\x1b[1;4H" },
+    DcCapEntry { name: "kHOM5", value: "\x1b[1;5H" },
+    DcCapEntry { name: "kHOM6", value: "\x1b[1;6H" },
+    DcCapEntry { name: "kHOM7", value: "\x1b[1;7H" },
+    DcCapEntry { name: "kIC", value: "\x1b[2;2~" },
+    DcCapEntry { name: "kIC3", value: "\x1b[2;3~" },
+    DcCapEntry { name: "kIC4", value: "\x1b[2;4~" },
+    DcCapEntry { name: "kIC5", value: "\x1b[2;5~" },
+    DcCapEntry { name: "kIC6", value: "\x1b[2;6~" },
+    DcCapEntry { name: "kIC7", value: "\x1b[2;7~" },
+    DcCapEntry { name: "kLFT", value: "\x1b[1;2D" },
+    DcCapEntry { name: "kLFT3", value: "\x1b[1;3D" },
+    DcCapEntry { name: "kLFT4", value: "\x1b[1;4D" },
+    DcCapEntry { name: "kLFT5", value: "\x1b[1;5D" },
+    DcCapEntry { name: "kLFT6", value: "\x1b[1;6D" },
+    DcCapEntry { name: "kLFT7", value: "\x1b[1;7D" },
+    DcCapEntry { name: "kNXT", value: "\x1b[6;2~" },
+    DcCapEntry { name: "kNXT3", value: "\x1b[6;3~" },
+    DcCapEntry { name: "kNXT4", value: "\x1b[6;4~" },
+    DcCapEntry { name: "kNXT5", value: "\x1b[6;5~" },
+    DcCapEntry { name: "kNXT6", value: "\x1b[6;6~" },
+    DcCapEntry { name: "kNXT7", value: "\x1b[6;7~" },
+    DcCapEntry { name: "kPRV", value: "\x1b[5;2~" },
+    DcCapEntry { name: "kPRV3", value: "\x1b[5;3~" },
+    DcCapEntry { name: "kPRV4", value: "\x1b[5;4~" },
+    DcCapEntry { name: "kPRV5", value: "\x1b[5;5~" },
+    DcCapEntry { name: "kPRV6", value: "\x1b[5;6~" },
+    DcCapEntry { name: "kPRV7", value: "\x1b[5;7~" },
+    DcCapEntry { name: "kRIT", value: "\x1b[1;2C" },
+    DcCapEntry { name: "kRIT3", value: "\x1b[1;3C" },
+    DcCapEntry { name: "kRIT4", value: "\x1b[1;4C" },
+    DcCapEntry { name: "kRIT5", value: "\x1b[1;5C" },
+    DcCapEntry { name: "kRIT6", value: "\x1b[1;6C" },
+    DcCapEntry { name: "kRIT7", value: "\x1b[1;7C" },
+    DcCapEntry { name: "kUP", value: "\x1b[1;2A" },
+    DcCapEntry { name: "kUP3", value: "\x1b[1;3A" },
+    DcCapEntry { name: "kUP4", value: "\x1b[1;4A" },
+    DcCapEntry { name: "kUP5", value: "\x1b[1;5A" },
+    DcCapEntry { name: "kUP6", value: "\x1b[1;6A" },
+    DcCapEntry { name: "kUP7", value: "\x1b[1;7A" },
+    DcCapEntry { name: "kbs", value: "\x7f" },
+    DcCapEntry { name: "kcbt", value: "\x1b[Z" },
+    DcCapEntry { name: "kcub1", value: "\x1bOD" },
+    DcCapEntry { name: "kcud1", value: "\x1bOB" },
+    DcCapEntry { name: "kcuf1", value: "\x1bOC" },
+    DcCapEntry { name: "kcuu1", value: "\x1bOA" },
+    DcCapEntry { name: "kdch1", value: "\x1b[3~" },
+    DcCapEntry { name: "kend", value: "\x1bOF" },
+    DcCapEntry { name: "kent", value: "\x1bOM" },
+    DcCapEntry { name: "kf1", value: "\x1bOP" },
+    DcCapEntry { name: "kf10", value: "\x1b[21~" },
+    DcCapEntry { name: "kf11", value: "\x1b[23~" },
+    DcCapEntry { name: "kf12", value: "\x1b[24~" },
+    DcCapEntry { name: "kf13", value: "\x1b[1;2P" },
+    DcCapEntry { name: "kf14", value: "\x1b[1;2Q" },
+    DcCapEntry { name: "kf15", value: "\x1b[1;2R" },
+    DcCapEntry { name: "kf16", value: "\x1b[1;2S" },
+    DcCapEntry { name: "kf17", value: "\x1b[15;2~" },
+    DcCapEntry { name: "kf18", value: "\x1b[17;2~" },
+    DcCapEntry { name: "kf19", value: "\x1b[18;2~" },
+    DcCapEntry { name: "kf2", value: "\x1bOQ" },
+    DcCapEntry { name: "kf20", value: "\x1b[19;2~" },
+    DcCapEntry { name: "kf21", value: "\x1b[20;2~" },
+    DcCapEntry { name: "kf22", value: "\x1b[21;2~" },
+    DcCapEntry { name: "kf23", value: "\x1b[23;2~" },
+    DcCapEntry { name: "kf24", value: "\x1b[24;2~" },
+    DcCapEntry { name: "kf25", value: "\x1b[1;5P" },
+    DcCapEntry { name: "kf26", value: "\x1b[1;5Q" },
+    DcCapEntry { name: "kf27", value: "\x1b[1;5R" },
+    DcCapEntry { name: "kf28", value: "\x1b[1;5S" },
+    DcCapEntry { name: "kf29", value: "\x1b[15;5~" },
+    DcCapEntry { name: "kf3", value: "\x1bOR" },
+    DcCapEntry { name: "kf30", value: "\x1b[17;5~" },
+    DcCapEntry { name: "kf31", value: "\x1b[18;5~" },
+    DcCapEntry { name: "kf32", value: "\x1b[19;5~" },
+    DcCapEntry { name: "kf33", value: "\x1b[20;5~" },
+    DcCapEntry { name: "kf34", value: "\x1b[21;5~" },
+    DcCapEntry { name: "kf35", value: "\x1b[23;5~" },
+    DcCapEntry { name: "kf36", value: "\x1b[24;5~" },
+    DcCapEntry { name: "kf37", value: "\x1b[1;6P" },
+    DcCapEntry { name: "kf38", value: "\x1b[1;6Q" },
+    DcCapEntry { name: "kf39", value: "\x1b[1;6R" },
+    DcCapEntry { name: "kf4", value: "\x1bOS" },
+    DcCapEntry { name: "kf40", value: "\x1b[1;6S" },
+    DcCapEntry { name: "kf41", value: "\x1b[15;6~" },
+    DcCapEntry { name: "kf42", value: "\x1b[17;6~" },
+    DcCapEntry { name: "kf43", value: "\x1b[18;6~" },
+    DcCapEntry { name: "kf44", value: "\x1b[19;6~" },
+    DcCapEntry { name: "kf45", value: "\x1b[20;6~" },
+    DcCapEntry { name: "kf46", value: "\x1b[21;6~" },
+    DcCapEntry { name: "kf47", value: "\x1b[23;6~" },
+    DcCapEntry { name: "kf48", value: "\x1b[24;6~" },
+    DcCapEntry { name: "kf49", value: "\x1b[1;3P" },
+    DcCapEntry { name: "kf5", value: "\x1b[15~" },
+    DcCapEntry { name: "kf50", value: "\x1b[1;3Q" },
+    DcCapEntry { name: "kf51", value: "\x1b[1;3R" },
+    DcCapEntry { name: "kf52", value: "\x1b[1;3S" },
+    DcCapEntry { name: "kf53", value: "\x1b[15;3~" },
+    DcCapEntry { name: "kf54", value: "\x1b[17;3~" },
+    DcCapEntry { name: "kf55", value: "\x1b[18;3~" },
+    DcCapEntry { name: "kf56", value: "\x1b[19;3~" },
+    DcCapEntry { name: "kf57", value: "\x1b[20;3~" },
+    DcCapEntry { name: "kf58", value: "\x1b[21;3~" },
+    DcCapEntry { name: "kf59", value: "\x1b[23;3~" },
+    DcCapEntry { name: "kf6", value: "\x1b[17~" },
+    DcCapEntry { name: "kf60", value: "\x1b[24;3~" },
+    DcCapEntry { name: "kf61", value: "\x1b[1;4P" },
+    DcCapEntry { name: "kf62", value: "\x1b[1;4Q" },
+    DcCapEntry { name: "kf63", value: "\x1b[1;4R" },
+    DcCapEntry { name: "kf7", value: "\x1b[18~" },
+    DcCapEntry { name: "kf8", value: "\x1b[19~" },
+    DcCapEntry { name: "kf9", value: "\x1b[20~" },
+    DcCapEntry { name: "khome", value: "\x1bOH" },
+    DcCapEntry { name: "kich1", value: "\x1b[2~" },
+    DcCapEntry { name: "kind", value: "\x1b[1;2B" },
+    DcCapEntry { name: "km", value: "" },
+    DcCapEntry { name: "kmous", value: "\x1b[<" },
+    DcCapEntry { name: "knp", value: "\x1b[6~" },
+    DcCapEntry { name: "kpp", value: "\x1b[5~" },
+    DcCapEntry { name: "kri", value: "\x1b[1;2A" },
+    DcCapEntry { name: "kxIN", value: "\x1b[I" },
+    DcCapEntry { name: "kxOUT", value: "\x1b[O" },
+    DcCapEntry { name: "lines", value: "24" },
+    DcCapEntry { name: "mc5i", value: "" },
+    DcCapEntry { name: "mir", value: "" },
+    DcCapEntry { name: "msgr", value: "" },
+    DcCapEntry { name: "npc", value: "" },
+    DcCapEntry { name: "oc", value: "\x1b]104\\007" },
+    DcCapEntry { name: "op", value: "\x1b[39;49m" },
+    DcCapEntry { name: "pairs", value: "32767" },
+    DcCapEntry { name: "rc", value: "\x1b8" },
+    DcCapEntry { name: "rep", value: "%p1%c\\E[%p2%{1}%-%db" },
+    DcCapEntry { name: "rev", value: "\x1b[7m" },
+    DcCapEntry { name: "ri", value: "\x1bM" },
+    DcCapEntry { name: "rin", value: "\\E[%p1%dT" },
+    DcCapEntry { name: "ritm", value: "\x1b[23m" },
+    DcCapEntry { name: "rmacs", value: "\x1b(B" },
+    DcCapEntry { name: "rmam", value: "\x1b[?7l" },
+    DcCapEntry { name: "rmcup", value: "\x1b[?1049l" },
+    DcCapEntry { name: "rmir", value: "\x1b[4l" },
+    DcCapEntry { name: "rmkx", value: "\x1b[?1l\x1b>" },
+    DcCapEntry { name: "rmso", value: "\x1b[27m" },
+    DcCapEntry { name: "rmul", value: "\x1b[24m" },
+    DcCapEntry { name: "rmxx", value: "\x1b[29m" },
+    DcCapEntry { name: "rs1", value: "\x1b]\x1b\\\\\x1bc" },
+    DcCapEntry { name: "rv", value: "\x1b\\\\[[0-9]+;[0-9]+;[0-9]+c" },
+    DcCapEntry { name: "sc", value: "\x1b7" },
+    DcCapEntry { name: "setab", value: "\\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m" },
+    DcCapEntry { name: "setaf", value: "\\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m" },
+    DcCapEntry { name: "setrgbb", value: "\\E[48:2:%p1%d:%p2%d:%p3%dm" },
+    DcCapEntry { name: "setrgbf", value: "\\E[38:2:%p1%d:%p2%d:%p3%dm" },
+    DcCapEntry { name: "sgr", value: "%?%p9%t\\E(0%e\\E(B%;\\E[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m" },
+    DcCapEntry { name: "sgr0", value: "\x1b(B\x1b[m" },
+    DcCapEntry { name: "sitm", value: "\x1b[3m" },
+    DcCapEntry { name: "smacs", value: "\x1b(0" },
+    DcCapEntry { name: "smam", value: "\x1b[?7h" },
+    DcCapEntry { name: "smcup", value: "\x1b[?1049h" },
+    DcCapEntry { name: "smir", value: "\x1b[4h" },
+    DcCapEntry { name: "smkx", value: "\x1b[?1h\x1b=" },
+    DcCapEntry { name: "smso", value: "\x1b[7m" },
+    DcCapEntry { name: "smul", value: "\x1b[4m" },
+    DcCapEntry { name: "smxx", value: "\x1b[9m" },
+    DcCapEntry { name: "tbc", value: "\x1b[3g" },
+    DcCapEntry { name: "tsl", value: "\x1b]2;" },
+    DcCapEntry { name: "u6", value: "\\E[%i%d;%dR" },
+    DcCapEntry { name: "u7", value: "\x1b[6n" },
+    DcCapEntry { name: "u8", value: "\\E[?%[;0123456789]c" },
+    DcCapEntry { name: "u9", value: "\x1b[c" },
+    DcCapEntry { name: "vpa", value: "\\E[%i%p1%dd" },
+    DcCapEntry { name: "xenl", value: "" },
+    DcCapEntry { name: "xm", value: "\\E[<%i%p3%d;%p1%d;%p2%d;%?%p4%tM%em%;" },
+    DcCapEntry { name: "xr", value: "\x1bP>\\\\|[ -~]+a\x1b\\\\" },
+]
+
+priv const XTGETTCAP_COUNT: u64 = 273u64
+
+/// Compile-time-packed view of [[DC_XTGETTCAP_ENTRIES]] storing interleaved `name` and `value`
+/// slices in one flat string with `u16` offsets (`2*i` is name, `2*i + 1` is value).
+priv struct PackedXtgettcap {
+    priv data: str,
+    priv offsets: [u16; 547],
+}
+
+priv fn pack_xtgettcap() -> PackedXtgettcap {
+    assert DC_XTGETTCAP_ENTRIES.len() == XTGETTCAP_COUNT
+    let data: str = ""
+    let offsets: [u16; 547] = [0u16; 547]
+    for i in 0u64..XTGETTCAP_COUNT {
+        let entry = DC_XTGETTCAP_ENTRIES[i]
+        data.push(entry.name)
+        assert data.len() <= 65_535u64
+        offsets[i * 2u64 + 1u64] = data.len().to_u16()
+        data.push(entry.value)
+        assert data.len() <= 65_535u64
+        offsets[i * 2u64 + 2u64] = data.len().to_u16()
+    }
+    PackedXtgettcap { data, offsets }
+}
+
+priv const PACKED_XTGETTCAP: PackedXtgettcap = pack_xtgettcap()
+priv const XTGETTCAP_DATA: str = PACKED_XTGETTCAP.data
+priv const XTGETTCAP_OFFSETS: [u16; 547] = PACKED_XTGETTCAP.offsets
+
+priv fn xtgettcap_bounds(slot: u64) -> (u64, u64) {
+    (XTGETTCAP_OFFSETS[slot].to_u64(), XTGETTCAP_OFFSETS[slot + 1u64].to_u64())
+}
+
+priv fn dc_xtgettcap_find_index(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > DC_MAX_CAP_NAME_BYTES { return .None }
+    let data: [u8] = XTGETTCAP_DATA
+    let lo: u64 = 0u64
+    let hi: u64 = XTGETTCAP_COUNT
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let (start, stop) = xtgettcap_bounds(mid * 2u64)
+        match std.bytes.cmp(raw, data[start..stop]) {
+            .Less => { hi = mid },
+            .Greater => { lo = mid + 1u64 },
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+/// Look up a Ghostty terminfo capability for `XTGETTCAP`.
+///
+/// Matches `terminfo.ghostty.xtgettcapMap()` in `libghostty-vt` 1.1.0 (270 entries
+/// from `terminfo/ghostty.zig` plus `TN`, `Co`, and `RGB`): boolean capabilities return
+/// `.Some("")` so `dcs_handle_xtgettcap` omits `=<VAL_HEX>`, numeric capabilities
+/// return decimal ASCII, parameterized strings (containing `%`) remain unescaped
+/// terminfo source format, and non-parameterized strings expand `\E` and `^X`.
+pub fn dcs_xtgettcap_lookup(name: str) -> Option<str> {
+    if dc_xtgettcap_find_index(name[0u64..name.len()]) is .Some(idx) {
+        // Return the static `cap == 0` entry so values > 23 bytes stay zero-allocation; slicing
+        // `XTGETTCAP_DATA` as an owned `str` copies in `std.rt.str_slice_v2`.
+        // `dcs_handle_xtgettcap` reads `XTGETTCAP_DATA` as `[u8]` and drops the raw table.
+        .Some(DC_XTGETTCAP_ENTRIES[idx].value.clone())
+    } else {
+        .None
+    }
+}
+
+priv fn dc_xtgettcap_lookup_hex(tok: [u8]) -> Option<u64> {
+    let tlen: u64 = tok.len()
+    if tlen == 0u64 || (tlen & 1u64) != 0u64 || tlen > DC_MAX_CAP_NAME_BYTES * 2u64 {
+        return .None
+    }
+    let dec: [u8; 8] = [0u8; 8]
+    let dlen: u64 = tlen >> 1u64
+    let i: u64 = 0u64
+    while i < dlen {
+        let hi: u8 = std.enc.HEX_VALUES[tok[i * 2u64].to_u64()]
+        let lo: u8 = std.enc.HEX_VALUES[tok[i * 2u64 + 1u64].to_u64()]
+        if (hi | lo) >= 16u8 {
+            return .None
+        }
+        let byte: u8 = (hi << 4u8) | lo
+        if byte >= 128u8 {
+            return .None
+        }
+        dec[i] = byte
+        i += 1u64
+    }
+    dc_xtgettcap_find_index(dec[0u64..dlen])
+}
+
+priv fn dc_push_ascii_upper(mut out: std.bytes.Bytes, src: [u8]) {
+    let n: u64 = src.len()
+    if n == 0u64 { return }
+    out.reserve(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        out.push_byte(up)
+        i += 1u64
+    }
+}
+
+priv fn dc_push_hex_upper(mut out: std.bytes.Bytes, src: [u8]) {
+    let n: u64 = src.len()
+    if n == 0u64 { return }
+    out.reserve(n * 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_hex(src[i].to_u64(), 2, .Upper)
+        i += 1u64
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DcXtgettcapStep {
+    Skipped,
+    Emitted,
+    Full,
+}
+
+priv fn dc_emit_xtgettcap_one(tok: [u8], mut out: std.bytes.Bytes) -> DcXtgettcapStep {
+    let .Some(idx) = dc_xtgettcap_lookup_hex(tok) else { return .Skipped }
+    let data: [u8] = XTGETTCAP_DATA
+    let (vlo, vhi) = xtgettcap_bounds(idx * 2u64 + 1u64)
+    let val: [u8] = data[vlo..vhi]
+    let val_len: u64 = val.len()
+    let val_extra: u64 = if val_len > 0u64 { 1u64 + val_len * 2u64 } else { 0u64 }
+    let reply_len: u64 = 7u64 + tok.len() + val_extra
+    if out.len() > DC_XTGETTCAP_MAX_REPLY_BYTES
+        || reply_len > DC_XTGETTCAP_MAX_REPLY_BYTES - out.len()
+    {
+        return .Full
+    }
+    out.push_str("\x1bP1+r")
+    dc_push_ascii_upper(mut out, tok)
+    if val_len > 0u64 {
+        out.push_byte('=')
+        dc_push_hex_upper(mut out, val)
+    }
+    out.push_str("\x1b\\")
+    .Emitted
+}
+
+/// Handle an `XTGETTCAP` payload (`<hex>[;<hex>]*`), emitting one `ESC P 1 + r ... ESC \`
+/// reply per known capability with uppercased hex keys and uppercase hex values.
+///
+/// Boolean capabilities (empty value from `dcs_xtgettcap_lookup`) omit `=<VAL_HEX>`.
+/// Odd-length, non-hex, non-ASCII, empty, and unknown entries are skipped without emitting
+/// `0+r`, matching `terminal/stream_terminal.zig`. Empty payloads and payloads exceeding
+/// `DCS_MAX_BYTES` return an empty buffer, and emitted output stops cleanly before
+/// exceeding 1024 replies or 65,536 bytes. Embedders that override `TN` or omit it when
+/// unconfigured should intercept `544E` before delegating here.
+pub fn dcs_handle_xtgettcap(body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = body.len()
+    if n == 0u64 || n > DCS_MAX_BYTES { return out }
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = std.bytes.find_byte(body, i, n, ';')
+        match dc_emit_xtgettcap_one(body[i..end], mut out) {
+            .Skipped => {},
+            .Emitted => {
+                emitted += 1u64
+                if emitted >= DC_XTGETTCAP_MAX_REPLIES { break }
+            },
+            .Full => { break },
+        }
+        if end >= n { break }
+        i = end + 1u64
+    }
+    out
+}
+
+/// Terminal state snapshot queried by `DECRQSS` (`DCS $ q <Pt> ST`).
+@derive(Copy, Eq, Hash, Show)
+pub struct DcsStateSnapshot {
+    pub style: Style,
+    pub scroll_top: u64,
+    pub scroll_bottom: u64,
+    pub scroll_left: u64,
+    pub scroll_right: u64,
+    pub left_right_margin: bool,
+    pub cursor_shape: CursorShape,
+    pub cursor_blink: bool,
+    pub modify_other_keys: ModifyOtherKeys,
+}
+
+priv fn dc_push_sgr_style(mut out: std.bytes.Bytes, style: Style) {
+    out.push_byte('0')
+    if style.has_attr(ATTR_BOLD) { out.push_str(";1") }
+    if style.has_attr(ATTR_DIM) { out.push_str(";2") }
+    if style.has_attr(ATTR_ITALIC) { out.push_str(";3") }
+    match style.underline() {
+        .None => {},
+        .Single => { out.push_str(";4") },
+        .Double => { out.push_str(";4:2") },
+        .Curly => { out.push_str(";4:3") },
+        .Dotted => { out.push_str(";4:4") },
+        .Dashed => { out.push_str(";4:5") },
+    }
+    if style.has_attr(ATTR_OVERLINE) { out.push_str(";53") }
+    if style.has_attr(ATTR_BLINK) { out.push_str(";5") }
+    if style.has_attr(ATTR_REVERSE) { out.push_str(";7") }
+    if style.has_attr(ATTR_HIDDEN) { out.push_str(";8") }
+    if style.has_attr(ATTR_STRIKE) { out.push_str(";9") }
+    let fg = style.fg()
+    if !(fg is .Default) {
+        let _ = push_sgr_color(mut out, true, fg, .Fg, .Colon)
+    }
+    let bg = style.bg()
+    if !(bg is .Default) {
+        let _ = push_sgr_color(mut out, true, bg, .Bg, .Colon)
+    }
+}
+
+/// Encode the `DECRPSS` response for a `DECRQSS` payload (`m`, `r`, `s`, ` q`,
+/// and `>4m`), returning `ESC P 0 $ r ESC \` for unsupported queries or for `s`
+/// when `DECLRMM` (`left_right_margin`) is disabled.
+///
+/// SGR formatting matches `Terminal.printAttributes` in `libghostty-vt` 1.1.0, and
+/// `>4m` matches `Terminal.modifyOtherKeysReport` (`>4;2m` for `.All`, `>4;1m`
+/// otherwise).
+pub fn dcs_handle_decrqss(body: [u8], st: DcsStateSnapshot) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = body.len()
+    if n == 1u64 {
+        let b0: u8 = body[0u64]
+        if b0 == 'm' {
+            out.push_bytes(b"\x1bP1$r")
+            dc_push_sgr_style(mut out, st.style)
+            out.push_str("m\x1b\\")
+            return out
+        }
+        if b0 == 'r' || (b0 == 's' && st.left_right_margin) {
+            let (lo, hi) = if b0 == 'r' { (st.scroll_top, st.scroll_bottom) } else { (st.scroll_left, st.scroll_right) }
+            out.push_bytes(b"\x1bP1$r")
+            out.push_u64(lo.saturating_add(1))
+            out.push_byte(';')
+            out.push_u64(hi.saturating_add(1))
+            out.push_byte(b0)
+            out.push_str("\x1b\\")
+            return out
+        }
+    } else if n == 2u64 {
+        if body[0u64] == ' ' && body[1u64] == 'q' {
+            let code: u64 = match st.cursor_shape {
+                .Block => if st.cursor_blink { 1u64 } else { 2u64 },
+                .Underline => if st.cursor_blink { 3u64 } else { 4u64 },
+                .Bar => if st.cursor_blink { 5u64 } else { 6u64 },
+            }
+            out.push_bytes(b"\x1bP1$r")
+            out.push_u64(code)
+            out.push_str(" q\x1b\\")
+            return out
+        }
+    } else if n == 3u64 {
+        if body[0u64] == '>' && body[1u64] == '4' && body[2u64] == 'm' {
+            match st.modify_other_keys {
+                .All => { out.push_bytes(b"\x1bP1$r>4;2m\x1b\\") },
+                .Off | .Other => { out.push_bytes(b"\x1bP1$r>4;1m\x1b\\") },
+            }
+            return out
+        }
+    }
+    out.push_bytes(b"\x1bP0$r\x1b\\")
+    out
+}
+
+@inline(always)
+priv fn dc_decode_octal3(b0: u8, b1: u8, b2: u8) -> Option<u8> {
+    if b0 >= '0' && b0 <= '3' && b1 >= '0' && b1 <= '7' && b2 >= '0' && b2 <= '7' {
+        let v: u8 = ((b0 - '0') << 6u8) | ((b1 - '0') << 3u8) | (b2 - '0')
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+/// Decode `tmux -CC` 3-digit octal escapes (`\000`..`\377`) in `raw`.
+///
+/// Trailing backslashes, truncated runs, non-octal digits, and octal values
+/// above `377` are copied verbatim, and raw non-UTF-8 bytes pass through untouched.
+/// Returns an empty buffer with zero heap allocations when `raw` is empty.
+pub fn tmux_cc_unescape_octal(raw: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = raw.len()
+    if n == 0u64 { return out }
+    out.reserve(n)
+    let i: u64 = 0u64
+    while i < n {
+        let slash: u64 = std.bytes.find_byte(raw, i, n, '\\')
+        if slash > i {
+            out.push_bytes(raw[i..slash])
+        }
+        if slash >= n { break }
+        let decoded: Option<u8> = if n - slash > 3u64 {
+            dc_decode_octal3(raw[slash + 1u64], raw[slash + 2u64], raw[slash + 3u64])
+        } else {
+            .None
+        }
+        if decoded is .Some(b) {
+            out.push_byte(b)
+            i = slash + 4u64
+        } else {
+            out.push_byte('\\')
+            i = slash + 1u64
+        }
+    }
+    out
+}
+
+/// Parsed `tmux -CC` control-mode notification or raw command-output line.
+pub enum TmuxCcEvent {
+    Enter,
+    Exit(str),
+    Begin { time: u64, number: u64, flags: u64 },
+    End { time: u64, number: u64, flags: u64 },
+    Error { time: u64, number: u64, flags: u64 },
+    Output { pane_id: u64, data: std.bytes.Bytes },
+    ExtendedOutput { pane_id: u64, age_ms: u64, data: std.bytes.Bytes },
+    LayoutChange { window_id: u64, layout: str, visible_layout: str, raw_flags: str },
+    WindowAdd(u64),
+    WindowClose(u64),
+    UnlinkedWindowAdd(u64),
+    UnlinkedWindowClose(u64),
+    WindowRenamed { window_id: u64, name: str },
+    WindowPaneChanged { window_id: u64, pane_id: u64 },
+    SessionChanged { id: u64, name: str },
+    SessionRenamed(str),
+    SessionWindowChanged { session_id: u64, window_id: u64 },
+    SessionsChanged,
+    ClientDetached(str),
+    ClientSessionChanged { client: str, session_id: u64, name: str },
+    Pause(u64),
+    Continue(u64),
+    Line(str),
+}
+
+impl std.Eq for TmuxCcEvent {
+    fn eq(a: TmuxCcEvent, b: TmuxCcEvent) -> bool {
+        match a {
+            .Enter => b is .Enter,
+            .Exit(sa) => if b is .Exit(sb) { sa == sb } else { false },
+            .Begin { time: ta, number: na, flags: fa } => {
+                if b is .Begin { time: tb, number: nb, flags: fb } {
+                    ta == tb && na == nb && fa == fb
+                } else {
+                    false
+                }
+            },
+            .End { time: ta, number: na, flags: fa } => {
+                if b is .End { time: tb, number: nb, flags: fb } {
+                    ta == tb && na == nb && fa == fb
+                } else {
+                    false
+                }
+            },
+            .Error { time: ta, number: na, flags: fa } => {
+                if b is .Error { time: tb, number: nb, flags: fb } {
+                    ta == tb && na == nb && fa == fb
+                } else {
+                    false
+                }
+            },
+            .Output { pane_id: pa, data: da } => {
+                if b is .Output { pane_id: pb, data: db } {
+                    pa == pb && std.bytes.eq(da.view_of(), db.view_of())
+                } else {
+                    false
+                }
+            },
+            .ExtendedOutput { pane_id: pa, age_ms: aa, data: da } => {
+                if b is .ExtendedOutput { pane_id: pb, age_ms: ab, data: db } {
+                    pa == pb && aa == ab && std.bytes.eq(da.view_of(), db.view_of())
+                } else {
+                    false
+                }
+            },
+            .LayoutChange { window_id: wa, layout: la, visible_layout: va, raw_flags: fa } => {
+                if b is .LayoutChange { window_id: wb, layout: lb, visible_layout: vb, raw_flags: fb } {
+                    wa == wb && la == lb && va == vb && fa == fb
+                } else {
+                    false
+                }
+            },
+            .WindowAdd(ia) => if b is .WindowAdd(ib) { ia == ib } else { false },
+            .WindowClose(ia) => if b is .WindowClose(ib) { ia == ib } else { false },
+            .UnlinkedWindowAdd(ia) => if b is .UnlinkedWindowAdd(ib) { ia == ib } else { false },
+            .UnlinkedWindowClose(ia) => if b is .UnlinkedWindowClose(ib) { ia == ib } else { false },
+            .WindowRenamed { window_id: wa, name: na } => {
+                if b is .WindowRenamed { window_id: wb, name: nb } {
+                    wa == wb && na == nb
+                } else {
+                    false
+                }
+            },
+            .WindowPaneChanged { window_id: wa, pane_id: pa } => {
+                if b is .WindowPaneChanged { window_id: wb, pane_id: pb } {
+                    wa == wb && pa == pb
+                } else {
+                    false
+                }
+            },
+            .SessionChanged { id: ia, name: na } => {
+                if b is .SessionChanged { id: ib, name: nb } {
+                    ia == ib && na == nb
+                } else {
+                    false
+                }
+            },
+            .SessionRenamed(sa) => if b is .SessionRenamed(sb) { sa == sb } else { false },
+            .SessionWindowChanged { session_id: sa, window_id: wa } => {
+                if b is .SessionWindowChanged { session_id: sb, window_id: wb } {
+                    sa == sb && wa == wb
+                } else {
+                    false
+                }
+            },
+            .SessionsChanged => b is .SessionsChanged,
+            .ClientDetached(ca) => if b is .ClientDetached(cb) { ca == cb } else { false },
+            .ClientSessionChanged { client: ca, session_id: sa, name: na } => {
+                if b is .ClientSessionChanged { client: cb, session_id: sb, name: nb } {
+                    ca == cb && sa == sb && na == nb
+                } else {
+                    false
+                }
+            },
+            .Pause(ia) => if b is .Pause(ib) { ia == ib } else { false },
+            .Continue(ia) => if b is .Continue(ib) { ia == ib } else { false },
+            .Line(sa) => if b is .Line(sb) { sa == sb } else { false },
+        }
+    }
+}
+
+priv fn dc_show_block(label: str, time: u64, number: u64, flags: u64, mut s: str) {
+    s.push(label)
+    s.push(" { time: ")
+    std.Show.show(time, mut s)
+    s.push(", number: ")
+    std.Show.show(number, mut s)
+    s.push(", flags: ")
+    std.Show.show(flags, mut s)
+    s.push(" }")
+}
+
+impl std.Show for TmuxCcEvent {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Enter => { s.push("Enter") },
+            .Exit(reason) => show_tuple_variant("Exit", reason, mut s),
+            .Begin { time, number, flags } => { dc_show_block("Begin", time, number, flags, mut s) },
+            .End { time, number, flags } => { dc_show_block("End", time, number, flags, mut s) },
+            .Error { time, number, flags } => { dc_show_block("Error", time, number, flags, mut s) },
+            .Output { pane_id, data } => show_pair_variant("Output", "pane_id", pane_id, "len", data.len(), mut s),
+            .ExtendedOutput { pane_id, age_ms, data } => {
+                s.push("ExtendedOutput { pane_id: ")
+                std.Show.show(pane_id, mut s)
+                s.push(", age_ms: ")
+                std.Show.show(age_ms, mut s)
+                s.push(", len: ")
+                std.Show.show(data.len(), mut s)
+                s.push(" }")
+            },
+            .LayoutChange { window_id, layout, visible_layout, raw_flags } => {
+                s.push("LayoutChange { window_id: ")
+                std.Show.show(window_id, mut s)
+                s.push(", layout: ")
+                std.Show.show(layout, mut s)
+                s.push(", visible_layout: ")
+                std.Show.show(visible_layout, mut s)
+                s.push(", raw_flags: ")
+                std.Show.show(raw_flags, mut s)
+                s.push(" }")
+            },
+            .WindowAdd(id) => show_tuple_variant("WindowAdd", id, mut s),
+            .WindowClose(id) => show_tuple_variant("WindowClose", id, mut s),
+            .UnlinkedWindowAdd(id) => show_tuple_variant("UnlinkedWindowAdd", id, mut s),
+            .UnlinkedWindowClose(id) => show_tuple_variant("UnlinkedWindowClose", id, mut s),
+            .WindowRenamed { window_id, name } => {
+                show_pair_variant("WindowRenamed", "window_id", window_id, "name", name, mut s)
+            },
+            .WindowPaneChanged { window_id, pane_id } => {
+                show_pair_variant("WindowPaneChanged", "window_id", window_id, "pane_id", pane_id, mut s)
+            },
+            .SessionChanged { id, name } => show_pair_variant("SessionChanged", "id", id, "name", name, mut s),
+            .SessionRenamed(name) => show_tuple_variant("SessionRenamed", name, mut s),
+            .SessionWindowChanged { session_id, window_id } => {
+                show_pair_variant("SessionWindowChanged", "session_id", session_id, "window_id", window_id, mut s)
+            },
+            .SessionsChanged => { s.push("SessionsChanged") },
+            .ClientDetached(client) => show_tuple_variant("ClientDetached", client, mut s),
+            .ClientSessionChanged { client, session_id, name } => {
+                s.push("ClientSessionChanged { client: ")
+                std.Show.show(client, mut s)
+                s.push(", session_id: ")
+                std.Show.show(session_id, mut s)
+                s.push(", name: ")
+                std.Show.show(name, mut s)
+                s.push(" }")
+            },
+            .Pause(id) => show_tuple_variant("Pause", id, mut s),
+            .Continue(id) => show_tuple_variant("Continue", id, mut s),
+            .Line(text) => show_tuple_variant("Line", text, mut s),
+        }
+    }
+}
+
+priv fn dc_rfind_byte(src: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    if from >= to { return to }
+    match std.bytes.rfind_byte(src[from..to], needle) {
+        .Some(at) => from + at,
+        .None => to,
+    }
+}
+
+priv fn dc_parse_prefixed_u64(src: [u8], prefix: u8) -> Option<u64> {
+    if src.len() < 2 || src[0] != prefix { return .None }
+    parse_ascii_u64(src[1..src.len()])
+}
+
+priv fn dc_parse_prefixed_id_split(args: [u8], prefix: u8) -> Option<(u64, u64)> {
+    let n = args.len()
+    let sp = std.bytes.find_byte(args, 0, n, ' ')
+    if sp >= n { return .None }
+    let id = dc_parse_prefixed_u64(args[0..sp], prefix)?
+    .Some((id, sp + 1))
+}
+
+priv fn dc_parse_three_u64(args: [u8]) -> Option<(u64, u64, u64)> {
+    let n = args.len()
+    let s1 = std.bytes.find_byte(args, 0, n, ' ')
+    if s1 >= n { return .None }
+    let s2 = std.bytes.find_byte(args, s1 + 1, n, ' ')
+    if s2 >= n { return .None }
+    .Some((
+        parse_ascii_u64(args[0..s1])?,
+        parse_ascii_u64(args[s1 + 1..s2])?,
+        parse_ascii_u64(args[s2 + 1..n])?,
+    ))
+}
+
+priv fn dc_parse_extended_output(args: [u8]) -> Option<TmuxCcEvent> {
+    let n = args.len()
+    let (pane_id, age_start) = dc_parse_prefixed_id_split(args, '%')?
+    let s2 = std.bytes.find_byte(args, age_start, n, ' ')
+    if s2 >= n { return .None }
+    let age_ms = parse_ascii_u64(args[age_start..s2])?
+    let pos: u64 = s2 + 1u64
+    while pos < n {
+        let next: u64 = std.bytes.find_byte(args, pos, n, ' ')
+        if next - pos == 1u64 && args[pos] == ':' {
+            if next >= n { return .None }
+            return .Some(.ExtendedOutput {
+                pane_id,
+                age_ms,
+                data: tmux_cc_unescape_octal(args[next + 1u64..n]),
+            })
+        }
+        if next >= n { return .None }
+        pos = next + 1u64
+    }
+    .None
+}
+
+priv fn dc_parse_layout_change(args: [u8]) -> Option<TmuxCcEvent> {
+    let (window_id, rest_start) = dc_parse_prefixed_id_split(args, '@')?
+    let n: u64 = args.len()
+    if n <= rest_start || n - rest_start < 4 { return .None }
+    let s2: u64 = dc_rfind_byte(args, rest_start, n, ' ')
+    if s2 >= n || s2 < rest_start + 3 { return .None }
+    let s1_end: u64 = s2 - 1
+    let s1: u64 = dc_rfind_byte(args, rest_start + 1, s1_end, ' ')
+    if s1 >= s1_end { return .None }
+    .Some(.LayoutChange {
+        window_id,
+        layout: std.text.from_utf8_lossy(args[rest_start..s1]),
+        visible_layout: std.text.from_utf8_lossy(args[s1 + 1..s2]),
+        raw_flags: std.text.from_utf8_lossy(args[s2 + 1..n]),
+    })
+}
+
+priv fn dc_parse_client_session_changed(args: [u8]) -> Option<TmuxCcEvent> {
+    let n: u64 = args.len()
+    if n < 6u64 { return .None }
+    let i: u64 = n - 5u64
+    while i >= 1u64 {
+        if args[i] == ' ' && args[i + 1u64] == '$' {
+            let id_start: u64 = i + 2u64
+            let sp2: u64 = std.bytes.find_byte(args, id_start, n, ' ')
+            if sp2 > id_start && sp2 + 1 < n && is_ascii_digits(args[id_start..sp2]) {
+                let session_id = parse_ascii_u64(args[id_start..sp2])?
+                return .Some(.ClientSessionChanged {
+                    client: std.text.from_utf8_lossy(args[0u64..i]),
+                    session_id,
+                    name: std.text.from_utf8_lossy(args[sp2 + 1u64..n]),
+                })
+            }
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+/// Parse one `\n`-delimited `tmux -CC` line (stripping a single trailing `\r`).
+///
+/// Strips `%` on pane IDs, `@` on window IDs, and `$` on session IDs, octal-unescapes
+/// `%output` and `%extended-output` payloads via `tmux_cc_unescape_octal`, and returns
+/// `.Line(...)` for command output lines, unknown `%...` notifications, or malformed lines.
+pub fn tmux_cc_parse_line(line: [u8]) -> TmuxCcEvent {
+    let raw_len: u64 = line.len()
+    let n: u64 = if raw_len > 0 && line[raw_len - 1] == '\r' { raw_len - 1 } else { raw_len }
+    let s: [u8] = line[0..n]
+    if n == 0 || s[0] != '%' {
+        return .Line(std.text.from_utf8_lossy(s))
+    }
+    let sp: u64 = std.bytes.find_byte(s, 0, n, ' ')
+    let cmd: [u8] = s[0..sp]
+    if sp >= n {
+        if std.bytes.eq(cmd, b"%sessions-changed") { return .SessionsChanged }
+        if std.bytes.eq(cmd, b"%exit") { return .Exit("") }
+        return .Line(std.text.from_utf8_lossy(s))
+    }
+    let args: [u8] = s[sp + 1..n]
+
+    if std.bytes.eq(cmd, b"%begin") {
+        if dc_parse_three_u64(args) is .Some((time, number, flags)) {
+            return .Begin { time, number, flags }
+        }
+    } else if std.bytes.eq(cmd, b"%end") {
+        if dc_parse_three_u64(args) is .Some((time, number, flags)) {
+            return .End { time, number, flags }
+        }
+    } else if std.bytes.eq(cmd, b"%error") {
+        if dc_parse_three_u64(args) is .Some((time, number, flags)) {
+            return .Error { time, number, flags }
+        }
+    } else if std.bytes.eq(cmd, b"%output") {
+        if dc_parse_prefixed_id_split(args, '%') is .Some((pane_id, rest_start)) {
+            return .Output { pane_id, data: tmux_cc_unescape_octal(args[rest_start..args.len()]) }
+        }
+    } else if std.bytes.eq(cmd, b"%extended-output") {
+        if dc_parse_extended_output(args) is .Some(ev) { return ev }
+    } else if std.bytes.eq(cmd, b"%layout-change") {
+        if dc_parse_layout_change(args) is .Some(ev) { return ev }
+    } else if std.bytes.eq(cmd, b"%window-add") {
+        if dc_parse_prefixed_u64(args, '@') is .Some(id) { return .WindowAdd(id) }
+    } else if std.bytes.eq(cmd, b"%window-close") {
+        if dc_parse_prefixed_u64(args, '@') is .Some(id) { return .WindowClose(id) }
+    } else if std.bytes.eq(cmd, b"%unlinked-window-add") {
+        if dc_parse_prefixed_u64(args, '@') is .Some(id) { return .UnlinkedWindowAdd(id) }
+    } else if std.bytes.eq(cmd, b"%unlinked-window-close") {
+        if dc_parse_prefixed_u64(args, '@') is .Some(id) { return .UnlinkedWindowClose(id) }
+    } else if std.bytes.eq(cmd, b"%window-renamed") {
+        if dc_parse_prefixed_id_split(args, '@') is .Some((window_id, rest_start)) && rest_start < args.len() {
+            return .WindowRenamed { window_id, name: std.text.from_utf8_lossy(args[rest_start..args.len()]) }
+        }
+    } else if std.bytes.eq(cmd, b"%window-pane-changed") {
+        if dc_parse_prefixed_id_split(args, '@') is .Some((window_id, rest_start)) {
+            if dc_parse_prefixed_u64(args[rest_start..args.len()], '%') is .Some(pane_id) {
+                return .WindowPaneChanged { window_id, pane_id }
+            }
+        }
+    } else if std.bytes.eq(cmd, b"%session-changed") {
+        if dc_parse_prefixed_id_split(args, '$') is .Some((id, rest_start)) && rest_start < args.len() {
+            return .SessionChanged { id, name: std.text.from_utf8_lossy(args[rest_start..args.len()]) }
+        }
+    } else if std.bytes.eq(cmd, b"%session-renamed") {
+        if !args.is_empty() { return .SessionRenamed(std.text.from_utf8_lossy(args)) }
+    } else if std.bytes.eq(cmd, b"%session-window-changed") {
+        if dc_parse_prefixed_id_split(args, '$') is .Some((session_id, rest_start)) {
+            if dc_parse_prefixed_u64(args[rest_start..args.len()], '@') is .Some(window_id) {
+                return .SessionWindowChanged { session_id, window_id }
+            }
+        }
+    } else if std.bytes.eq(cmd, b"%client-detached") {
+        if !args.is_empty() { return .ClientDetached(std.text.from_utf8_lossy(args)) }
+    } else if std.bytes.eq(cmd, b"%client-session-changed") {
+        if dc_parse_client_session_changed(args) is .Some(ev) { return ev }
+    } else if std.bytes.eq(cmd, b"%pause") {
+        if dc_parse_prefixed_u64(args, '%') is .Some(id) { return .Pause(id) }
+    } else if std.bytes.eq(cmd, b"%continue") {
+        if dc_parse_prefixed_u64(args, '%') is .Some(id) { return .Continue(id) }
+    } else if std.bytes.eq(cmd, b"%exit") {
+        return .Exit(if args.is_empty() { "" } else { std.text.from_utf8_lossy(args) })
+    }
+
+    .Line(std.text.from_utf8_lossy(s))
+}

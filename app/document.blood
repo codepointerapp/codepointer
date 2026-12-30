@@ -1,0 +1,142 @@
+/// A text file: what is on the disk, whether the text differs from it, and its backup (section M4).
+namespace codepointer.document
+
+@derive(Copy, Eq, Show)
+pub enum External { Same, Modified, Deleted }
+
+pub struct Document {
+    /// Empty for an untitled document.
+    pub path: str = ""
+    pub untitled: u64 = 0
+    /// The file has "\r\n" at the end of its lines. The text in the editor never has.
+    pub crlf: bool = false
+    /// The text on the disk, as last loaded or saved, and a revision of the editor known to be the
+    /// same, so the texts are not compared again and again.
+    priv saved: str = ""
+    priv same_rev: u64 = 0
+    priv other_rev: u64 = 0
+    pub changed_at: i64 = 0
+    /// The revision that is in the backup.
+    pub backed_up: u64 = 0
+}
+
+/// Of a tab that shows no file.
+pub fn Document.nothing() -> Document { Document {} }
+
+pub fn Document.untitled(n: u64) -> Document { Document { untitled: n } }
+
+pub fn backup_dir() -> str needs { std.sys.Env } { std.path.join(codepointer.files.data_dir(), "backups") }
+
+/// The text of the file, or why it cannot be shown.
+pub fn read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path, kind } => return .Err("$path: $kind")
+        std.Malformed { .. } => return .Err("$path is not UTF-8 text")
+    }
+    .Ok(text)
+}
+
+pub fn Document.open(path: str) -> Result<(Document, str), str> needs { std.sys.Fs } {
+    let doc = Document { path: path.clone() }
+    match doc.reload() {
+        .Ok(text) => .Ok((move doc, text.clone()))
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Reads the file again. What it returns is the new text of the editor.
+pub fn Document.reload(mut d: Document) -> Result<str, str> needs { std.sys.Fs } {
+    let at = codepointer.files.changed_at(d.path)
+    let raw = read_text(d.path)
+    let .Ok(raw_text) = raw else { return raw }
+    d.crlf = raw_text.contains("\r\n")
+    d.saved = if d.crlf { raw_text.replace("\r\n", "\n") } else { raw_text.clone() }
+    d.changed_at = at
+    d.same_rev = 0
+    .Ok(d.saved.clone())
+}
+
+pub fn Document.title(d: Document) -> str {
+    if d.path.is_empty() { "Untitled-${d.untitled}" } else { codepointer.files.name_of(d.path) }
+}
+
+pub fn Document.backup_path(d: Document) -> str needs { std.sys.Env } {
+    let name = if d.path.is_empty() { "autosave-untitled-${d.untitled}.txt" } else {
+        "autosave-${codepointer.files.hex(codepointer.files.hash(d.path))}.txt"
+    }
+    std.path.join(backup_dir(), name)
+}
+
+/// The editor shows what `reload` returned, at this revision.
+pub fn Document.loaded(mut d: Document, b: codepointer.text.Buffer) {
+    d.same_rev = b.rev
+    d.other_rev = b.rev + 1
+}
+
+/// Whether the text of the editor differs from the disk. Remembers the answer for a revision.
+pub fn Document.check(mut d: Document, b: codepointer.text.Buffer) {
+    if d.same_rev == b.rev || d.other_rev == b.rev { return }
+    if b.text() == d.saved { d.same_rev = b.rev } else { d.other_rev = b.rev }
+}
+
+/// As `check` found it.
+pub fn Document.is_modified(d: Document, b: codepointer.text.Buffer) -> bool { d.same_rev != b.rev }
+
+/// Writes the text to `path`, which becomes the file of the document. The backup is removed only
+/// when that has worked (I-01).
+pub fn Document.save_to(mut d: Document, path: str, b: codepointer.text.Buffer) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let text = b.text()
+    let out = if d.crlf { text.replace("\n", "\r\n") } else { text.clone() }
+    // The file itself is written, not a new one in its place: links and rights stay.
+    std.sys.Fs.write(path, out.into_bytes().into_vec())?
+    codepointer.files.remove(d.backup_path())
+    d.path = path.clone()
+    d.untitled = 0
+    d.saved = move text
+    d.same_rev = b.rev
+    d.changed_at = codepointer.files.changed_at(path)
+}
+
+pub fn Document.external(d: Document) -> External needs { std.sys.Fs } {
+    if d.path.is_empty() { return .Same }
+    let at = codepointer.files.changed_at(d.path)
+    if at == 0 { return if d.changed_at == 0 { .Same } else { .Deleted } }
+    if at == d.changed_at { .Same } else { .Modified }
+}
+
+/// Keeps the text that is not on the disk. An untitled document always has a backup, so a new one
+/// comes back after a restart even when it is empty. Returns why it could not be written.
+pub fn Document.back_up(mut d: Document, b: codepointer.text.Buffer) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    d.check(b)
+    if d.backed_up == b.rev { return .None }
+    d.backed_up = b.rev
+    if !d.path.is_empty() && !d.is_modified(b) {
+        codepointer.files.remove(d.backup_path())
+        return .None
+    }
+    codepointer.files.write(d.backup_path(), b.text()) catch { e => {
+        d.backed_up = 0
+        return .Some(codepointer.files.why(e))
+    } }
+    .None
+}
+
+/// The backup of a document that has one with another text than the file.
+pub fn Document.backup(d: Document) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    codepointer.files.read(d.backup_path())
+}
+
+pub fn Document.drop_backup(d: Document) needs { std.sys.Fs, std.sys.Env } { codepointer.files.remove(d.backup_path()) }
+
+/// The numbers of the untitled documents that have a backup, in order.
+pub fn untitled_backups() -> Vec<u64> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<u64> = []
+    let entries = std.sys.Fs.list(backup_dir()) catch { _ => return [] }
+    for e in entries {
+        let rest = e.name.strip_prefix("autosave-untitled-") catch { _ => continue }
+        let number = rest.strip_suffix(".txt") catch { _ => continue }
+        if codepointer.files.parse_u64(number) is .Some(n) { out.push(n) }
+    }
+    out.sort()
+    out
+}

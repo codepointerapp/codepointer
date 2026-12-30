@@ -1,0 +1,319 @@
+namespace verify.pool_protocol_tests
+
+/// Exhaustive BFS models of the scheduler pool protocol: P-token handoff (strict and
+/// temporary-oversubscription retake), Dekker conditional park/wake, capacity-1 channel
+/// parking, competing first-carrier admission, and elastic carrier spawn/retire.
+priv const TARGET: i8 = 1
+priv const HANDOFF_CAP: i8 = 2
+priv const ELASTIC_CAP: i8 = 3
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Caller { Ensure, Publish, Observe, Give, Handoff, Park, Wait, Retake, Complete, Join, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum Carrier { Absent, Idle, Sample, Marked, Recheck, Parked, HasP, Run, Notify, Finish }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PeerAdmit { Need, Reserved, Done }
+@derive(Eq, Copy)
+priv enum RetakeMode { Strict, AllowExcess }
+@derive(Eq, Copy)
+priv enum HandoffBug {
+    None, MissingReleaseWake, MissingRecheck, UncheckedChanSleep,
+    LeakToken, DoubleClaim, DuplicateReserve, DoubleRelease, OverIssueToken,
+}
+@derive(Eq, Ord, Hash, Copy)
+priv enum PoolAct { Caller, Peer, Carrier, StaleClaim, Idle }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PoolPred { Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum PoolLaw { Caller, Peer, Carrier }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct PoolState {
+    priv caller: Caller, priv carrier: Carrier, priv c_res: bool, priv peer: PeerAdmit,
+    priv reserved: i8, priv spawns: u8, priv owner: u8, priv held: i8, priv parked: bool, priv wake_seq: u8, priv snap: u8,
+    priv chan: i8, priv is_send: bool, priv chan_seq: u8, priv chan_obs: u8, priv chan_woken: bool,
+    priv queued: i8, priv claimed: i8, priv completed: i8, priv sent: i8, priv recvd: i8, priv took_p: bool,
+}
+
+@derive(Copy)
+priv struct HandoffModel { priv retake: RetakeMode, priv bug: HandoffBug }
+
+priv fn pop2(mask: u8) -> i8 { ((mask & 1) + ((mask >> 1) & 1)).to_i8() }
+priv fn chan_ready(s: PoolState) -> bool { if s.is_send { s.chan == 0 } else { s.chan == 1 } }
+priv fn pool_done(s: PoolState) -> bool { s.caller is .Done && s.peer is .Done && s.carrier is .Parked }
+priv fn bump(seq: u8) -> u8 { if seq < 3 { seq + 1 } else { seq } }
+
+priv fn step_caller(m: HandoffModel, s: PoolState) -> Option<PoolState> {
+    let n = s
+    match s.caller {
+        .Ensure => if !s.c_res {
+            if !(s.carrier is .Absent) { n.caller = .Publish }
+            else if s.reserved == 0 || m.bug is .DuplicateReserve { n.reserved += 1; n.c_res = true }
+            else { return .None }
+        } else { n.reserved -= 1; n.spawns += 1; n.carrier = .Idle; n.c_res = false; n.caller = .Publish },
+        .Publish => { n.queued += 1; n.caller = .Observe },
+        .Observe => if chan_ready(s) { n.caller = .Complete } else { n.chan_obs = s.chan_seq; n.caller = .Give },
+        .Give => { n.owner &= 2; n.held -= if m.bug is .DoubleRelease { 2 } else { 1 }; n.took_p = true; n.caller = .Handoff },
+        .Handoff => {
+            if !(m.bug is .MissingReleaseWake) && n.queued > 0 && n.held < TARGET && n.parked {
+                n.parked = false; n.wake_seq = bump(n.wake_seq)
+            }
+            n.caller = .Park
+        },
+        .Park => n.caller = if !(m.bug is .UncheckedChanSleep) && (chan_ready(s) || s.chan_seq != s.chan_obs) { .Retake } else { .Wait },
+        .Wait => { if !s.chan_woken { return .None }; n.chan_woken = false; n.caller = .Retake },
+        .Retake => {
+            if s.took_p && (s.owner & 1) == 0 {
+                if m.retake is .Strict && s.held >= TARGET { return .None }
+                n.owner |= 1; n.held += 1; n.took_p = false
+            }
+            n.caller = .Complete
+        },
+        .Complete => {
+            if !chan_ready(s) { return .None }
+            if n.is_send { n.chan += 1; n.sent += 1 } else { n.chan -= 1; n.recvd += 1 }
+            if n.held > TARGET && (n.owner & 1) != 0 { n.owner &= 2; n.held -= 1 }
+            n.caller = .Join
+        },
+        .Join => {
+            if s.completed != 1 { return .None }
+            if !(m.bug is .LeakToken) && (n.owner & 1) != 0 { n.owner &= 2; n.held -= 1 }
+            n.caller = .Done
+        },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_peer(m: HandoffModel, s: PoolState) -> Option<PoolState> {
+    let n = s
+    match s.peer {
+        .Need => if !(s.carrier is .Absent) { n.peer = .Done }
+            else if s.reserved == 0 || m.bug is .DuplicateReserve { n.reserved += 1; n.peer = .Reserved }
+            else { return .None },
+        .Reserved => { n.reserved -= 1; n.spawns += 1; n.carrier = .Idle; n.peer = .Done },
+        .Done => return .None,
+    }
+    .Some(n)
+}
+
+priv fn step_carrier(m: HandoffModel, s: PoolState) -> Option<PoolState> {
+    let n = s
+    match s.carrier {
+        .Absent => return .None,
+        .Idle => if s.queued > 0 && (s.held < TARGET || m.bug is .OverIssueToken) {
+            n.owner |= 2; n.held += 1; n.carrier = .HasP
+        } else { n.snap = n.wake_seq; n.carrier = .Sample },
+        .Sample => { n.parked = true; n.carrier = .Marked },
+        .Marked => if !(m.bug is .MissingRecheck) && s.queued > 0 && s.held < TARGET {
+            n.parked = false; n.carrier = .Idle
+        } else { n.carrier = .Recheck },
+        .Recheck => if s.wake_seq != s.snap || !s.parked { n.parked = false; n.carrier = .Idle } else { n.carrier = .Parked },
+        .Parked => { if s.wake_seq == s.snap && s.parked { return .None }; n.parked = false; n.carrier = .Idle },
+        .HasP => if s.queued > 0 { n.queued -= 1; n.claimed += 1; n.carrier = .Run }
+            else { n.owner &= 1; n.held -= 1; n.carrier = .Idle },
+        .Run => { if n.is_send { n.chan -= 1; n.recvd += 1 } else { n.chan += 1; n.sent += 1 }; n.carrier = .Notify },
+        .Notify => { n.chan_seq = bump(n.chan_seq); if n.caller is .Wait { n.chan_woken = true }; n.carrier = .Finish },
+        .Finish => { n.claimed -= 1; n.completed += 1; if (n.owner & 2) != 0 { n.owner &= 1; n.held -= 1 }; n.carrier = .Idle },
+    }
+    .Some(n)
+}
+
+priv fn handoff_init(is_send: bool) -> PoolState {
+    let c: i8 = if is_send { 1 } else { 0 }
+    PoolState {
+        caller: .Ensure, carrier: .Absent, c_res: false, peer: .Need,
+        reserved: 0, spawns: 0, owner: 1, held: 1, parked: false, wake_seq: 0, snap: 0,
+        chan: c, is_send, chan_seq: 0, chan_obs: 0, chan_woken: false,
+        queued: 0, claimed: 0, completed: 0, sent: c, recvd: 0, took_p: false,
+    }
+}
+
+impl verify.Model<PoolState, PoolAct> for HandoffModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) { out.push(handoff_init(false)); out.push(handoff_init(true)) }
+    fn actions(m: Self, s: PoolState, mut out: Vec<PoolAct>) {
+        if step_caller(m, s) is .Some(_) { out.push(.Caller) }
+        if step_peer(m, s) is .Some(_) { out.push(.Peer) }
+        if step_carrier(m, s) is .Some(_) { out.push(.Carrier) }
+        if m.bug is .DoubleClaim && s.carrier is .Finish { out.push(.StaleClaim) }
+        if out.len() == 0 && pool_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: PoolState, a: PoolAct) -> Option<PoolState> {
+        match a {
+            .Caller => step_caller(m, s), .Peer => step_peer(m, s), .Carrier => step_carrier(m, s),
+            .StaleClaim => if m.bug is .DoubleClaim && s.carrier is .Finish { let n = s; n.claimed += 1; .Some(n) } else { .None },
+            .Idle => if pool_done(s) { .Some(s) } else { .None },
+        }
+    }
+    fn check(m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        if s.held < 0 || s.queued < 0 || s.claimed < 0 || s.reserved < 0 || s.chan < 0 { broken.push(verify.FailureId.invariant("counter", verify.FailureKind.Custom("negative"))) }
+        if s.held != pop2(s.owner) { broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("accounting"))) }
+        if m.retake is .Strict && s.held > TARGET { broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("over-target"))) }
+        if s.held > HANDOFF_CAP { broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("over-cap"))) }
+        let live: i8 = if s.carrier is .Absent { 0 } else { 1 }
+        if s.spawns > 1 || s.reserved + live > 1 { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("duplicate-slot"))) }
+        if s.claimed + s.completed > 1 || s.queued + s.claimed + s.completed > 1 { broken.push(verify.FailureId.invariant("job", verify.FailureKind.Custom("double-claim"))) }
+        if s.chan > 1 || s.sent != s.recvd + s.chan { broken.push(verify.FailureId.invariant("chan", verify.FailureKind.Custom("bounds"))) }
+        if pool_done(s) && (s.held != 0 || s.owner != 0) { broken.push(verify.FailureId.invariant("token", verify.FailureKind.Custom("leak"))) }
+    }
+}
+
+impl verify.Temporal<PoolState, PoolAct, PoolPred, PoolLaw> for HandoffModel {
+    fn holds(_m: Self, p: PoolPred, s: PoolState) -> bool { match p { .Done => pool_done(s) } }
+    fn law(_m: Self, a: PoolAct) -> Option<PoolLaw> {
+        match a { .Caller => .Some(.Caller), .Peer => .Some(.Peer), .Carrier => .Some(.Carrier), .StaleClaim | .Idle => .None }
+    }
+    fn law_bit(_m: Self, law: PoolLaw) -> u8 { match law { .Caller => 0, .Peer => 1, .Carrier => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PoolPred>>, mut fair: Vec<verify.Fairness<PoolLaw>>) {
+        props.push(.AlwaysEventually { pred: .Done })
+        fair.push(.Weak { law: .Caller }); fair.push(.Weak { law: .Peer }); fair.push(.Weak { law: .Carrier })
+    }
+}
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum Slot { Absent, Boot, Parked, RetireTry, RetireLock, Teardown, Done }
+@derive(Eq, Ord, Hash, Copy)
+priv enum Wos { Publish, Check, Locked, Done }
+@derive(Eq, Copy)
+priv enum ElasticBug { None, MissingSpawningCount, EagainNoShrink, RetireOnWake, OverlapTeardown, RetireSkipQueueCheck }
+@derive(Eq, Ord, Hash, Copy)
+priv enum ElasticAct { Wos0, Wos1, Eagain0, C1, C2, WakeRetire, Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct ElasticState {
+    priv width: i8, priv target: i8, priv spawned: i8, priv spawning: i8, priv lock: u8,
+    priv c1: Slot, priv c2: Slot, priv parked2: bool, priv woke2: bool,
+    priv wos0: Wos, priv wos1: Wos, priv queued: i8, priv eagain: i8, priv live_os: i8,
+}
+
+@derive(Copy)
+priv struct ElasticModel { priv bug: ElasticBug }
+
+priv fn elastic_done(s: ElasticState) -> bool {
+    s.wos0 is .Done && s.wos1 is .Done && s.queued == 0 && s.lock == 0 && s.spawning == 0
+        && (s.c1 is .Absent | .Done) && (s.c2 is .Absent | .Done | .Parked)
+}
+
+priv fn step_wos(m: ElasticModel, s: ElasticState, id: u8, eagain: bool) -> Option<ElasticState> {
+    let n = s
+    let next_st = match if id == 0 { s.wos0 } else { s.wos1 } {
+        .Publish => { if eagain { return .None }; n.queued += 1; Wos.Check },
+        .Check => if eagain { return .None }
+            else if s.parked2 && s.queued > 0 { n.parked2 = false; n.woke2 = true; Wos.Done }
+            else if s.queued == 0 || s.spawned >= s.width { Wos.Done }
+            else if s.lock == 0 { n.lock = id + 1; Wos.Locked } else { return .None },
+        .Locked => {
+            let slot = s.spawned
+            let free = s.target - (if m.bug is .MissingSpawningCount { 0 } else { s.spawning })
+            let can_reuse = m.bug is .OverlapTeardown || (if slot == 1 { s.c1 is .Absent } else { s.c2 is .Absent })
+            let can_spawn = s.queued > 0 && slot < s.width && free > 0 && can_reuse
+            if eagain {
+                if !can_spawn || s.eagain <= 0 { return .None }
+                n.eagain -= 1; n.width = slot
+                if !(m.bug is .EagainNoShrink) && n.target > slot { n.target = slot }
+                if slot == 1 { n.queued = 0 }
+                n.lock = 0; Wos.Done
+            } else if s.parked2 && s.queued > 0 { n.parked2 = false; n.woke2 = true; n.lock = 0; Wos.Done }
+            else if can_spawn {
+                if slot == 1 { n.c1 = .Boot } else { n.c2 = .Boot }
+                n.spawned += 1; n.spawning += 1; n.live_os += 1; n.lock = 0; Wos.Done
+            } else if !can_reuse && s.queued > 0 && slot < s.width && free > 0 { return .None }
+            else { n.lock = 0; Wos.Done }
+        },
+        .Done => return .None,
+    }
+    if id == 0 { n.wos0 = next_st } else { n.wos1 = next_st }
+    .Some(n)
+}
+
+priv fn step_elastic(m: ElasticModel, s: ElasticState, a: ElasticAct) -> Option<ElasticState> {
+    let n = s
+    match a {
+        .Wos0 => step_wos(m, s, 0, false), .Wos1 => step_wos(m, s, 1, false), .Eagain0 => step_wos(m, s, 0, true),
+        .C1 => if s.c1 is .Boot { n.spawning -= 1; n.c1 = .Done; n.queued = 0; .Some(n) } else { .None },
+        .C2 => match s.c2 {
+            .Boot => { n.spawning -= 1; n.c2 = .Done; n.queued = 0; .Some(n) },
+            .Parked => if s.woke2 { n.woke2 = false; n.parked2 = false; n.c2 = .Done; n.queued = 0; .Some(n) }
+                else if s.parked2 { n.parked2 = false; n.c2 = .RetireTry; .Some(n) } else { .None },
+            .RetireTry => if s.lock == 0 { n.lock = 3; n.c2 = .RetireLock; .Some(n) } else { .None },
+            .RetireLock => {
+                n.lock = 0
+                let recheck_work = !(m.bug is .RetireSkipQueueCheck) && !(m.bug is .RetireOnWake && s.woke2)
+                if recheck_work && s.queued > 0 { n.c2 = .Done; n.queued = 0 }
+                else { n.spawned -= 1; n.c2 = .Teardown }
+                .Some(n)
+            },
+            .Teardown => { n.live_os -= 1; n.c2 = .Absent; .Some(n) },
+            .Absent | .Done => .None,
+        },
+        .WakeRetire => if m.bug is .RetireOnWake && s.c2 is .Parked && s.woke2 {
+            // Leave woke2 unserviced; RetireLock skips the work recheck so c2 actually retires.
+            n.c2 = .RetireTry; .Some(n)
+        } else { .None },
+        .Idle => if elastic_done(s) { .Some(s) } else { .None },
+    }
+}
+
+impl verify.Model<ElasticState, ElasticAct> for ElasticModel {
+    fn init(_m: Self, mut out: Vec<ElasticState>) {
+        out.push(ElasticState { width: 3, target: 1, spawned: 1, spawning: 0, lock: 0, c1: .Absent, c2: .Absent, parked2: false, woke2: false, wos0: .Check, wos1: .Check, queued: 1, eagain: 0, live_os: 1 })
+        out.push(ElasticState { width: 2, target: 2, spawned: 1, spawning: 0, lock: 0, c1: .Absent, c2: .Absent, parked2: false, woke2: false, wos0: .Check, wos1: .Done, queued: 1, eagain: 1, live_os: 1 })
+        out.push(ElasticState { width: 3, target: 1, spawned: 3, spawning: 0, lock: 0, c1: .Done, c2: .Parked, parked2: true, woke2: false, wos0: .Publish, wos1: .Done, queued: 0, eagain: 0, live_os: 3 })
+    }
+    fn actions(m: Self, s: ElasticState, mut out: Vec<ElasticAct>) {
+        let all: [ElasticAct; 6] = [.Wos0, .Wos1, .Eagain0, .C1, .C2, .WakeRetire]
+        for i in 0..6 { if step_elastic(m, s, all[i]) is .Some(_) { out.push(all[i]) } }
+        if out.len() == 0 && elastic_done(s) { out.push(.Idle) }
+    }
+    fn step(m: Self, s: ElasticState, a: ElasticAct) -> Option<ElasticState> { step_elastic(m, s, a) }
+    fn check(_m: Self, s: ElasticState, mut broken: Vec<verify.FailureId>) {
+        if s.spawning < 0 || s.spawned < 0 || s.queued < 0 || s.width < 0 || s.target < 0 || s.live_os < 0 { broken.push(verify.FailureId.invariant("counter", verify.FailureKind.Custom("negative"))) }
+        if s.target > s.width { broken.push(verify.FailureId.invariant("cap", verify.FailureKind.Custom("target-gt-width"))) }
+        if s.spawned > s.width || s.live_os > ELASTIC_CAP { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("over-cap"))) }
+        if s.spawning > s.target { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("spawning-storm"))) }
+        if s.woke2 && (s.c2 is .Teardown | .Absent) { broken.push(verify.FailureId.invariant("spawn", verify.FailureKind.Custom("retire-on-wake"))) }
+    }
+}
+
+priv fn bfs_opts(name: str) -> verify.ExploreOptions { .{ name: name.clone(), max_states: .Some(10_000), deadlock: true } }
+priv fn run_h(bug: HandoffBug) -> verify.Proof<PoolAct> { verify.spec<HandoffModel, PoolState, PoolAct>(HandoffModel { retake: .Strict, bug }).try_explore(bfs_opts("h")).verdict }
+priv fn run_e(bug: ElasticBug) -> verify.Proof<ElasticAct> { verify.spec<ElasticModel, ElasticState, ElasticAct>(ElasticModel { bug }).try_explore(bfs_opts("e")).verdict }
+
+test "proves token handoff, conditional park/wake, and channel parking" {
+    let strict = verify.spec<HandoffModel, PoolState, PoolAct>(HandoffModel { retake: .Strict, bug: .None })
+    let sf = strict.try_explore(bfs_opts("pool-handoff"))
+    if sf.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert states == 508; assert edges == 1084 } else { assert false }
+    assert strict.try_liveness(sf.space, .{ name: "pool-handoff" }) is .Proved { .. }
+    let excess = verify.spec<HandoffModel, PoolState, PoolAct>(HandoffModel { retake: .AllowExcess, bug: .None })
+    let ef = excess.try_explore(bfs_opts("pool-excess"))
+    if ef.verdict is .Proved { stats: .Graph { states, edges, .. } } { assert states == 580; assert edges == 1256 } else { assert false }
+    let over: u64 = 0
+    for i in 0..ef.space.states_len() {
+        if ef.space.get_cloned(i) is .Some(st) && st.held > TARGET { over += 1 }
+    }
+    assert over == 16
+    assert excess.try_liveness(ef.space, .{ name: "pool-excess" }) is .Proved { .. }
+}
+
+test "proves elastic carrier admission, eagain shrink, and retirement" {
+    if run_e(.None) is .Proved { stats: .Graph { states, edges, .. } } { assert states == 36; assert edges == 50 } else { assert false }
+}
+
+test "catches handoff, park, token, and elastic protocol mutants" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("missing_release_wake", run_h(.MissingReleaseWake), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("missing_recheck", run_h(.MissingRecheck), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("unchecked_chan_sleep", run_h(.UncheckedChanSleep), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("leak_token", run_h(.LeakToken), op: Option.Some("token"), kind: Option.Some(verify.FailureKind.Custom("leak"))),
+        verify.breaks("double_claim", run_h(.DoubleClaim), op: Option.Some("job"), kind: Option.Some(verify.FailureKind.Custom("double-claim"))),
+        verify.breaks("duplicate_reserve", run_h(.DuplicateReserve), op: Option.Some("spawn"), kind: Option.Some(verify.FailureKind.Custom("duplicate-slot"))),
+        verify.breaks("double_release", run_h(.DoubleRelease), op: Option.Some("counter"), kind: Option.Some(verify.FailureKind.Custom("negative"))),
+        verify.breaks("over_issue_token", run_h(.OverIssueToken), op: Option.Some("token"), kind: Option.Some(verify.FailureKind.Custom("over-target"))),
+        verify.breaks("missing_spawning_count", run_e(.MissingSpawningCount), op: Option.Some("spawn"), kind: Option.Some(verify.FailureKind.Custom("spawning-storm"))),
+        verify.breaks("eagain_no_shrink", run_e(.EagainNoShrink), op: Option.Some("cap"), kind: Option.Some(verify.FailureKind.Custom("target-gt-width"))),
+        verify.breaks("retire_on_wake", run_e(.RetireOnWake), op: Option.Some("spawn"), kind: Option.Some(verify.FailureKind.Custom("retire-on-wake"))),
+        verify.breaks("overlap_teardown", run_e(.OverlapTeardown), op: Option.Some("spawn"), kind: Option.Some(verify.FailureKind.Custom("over-cap"))),
+        verify.breaks("retire_skip_queue_check", run_e(.RetireSkipQueueCheck), op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+    ]
+    assert verify.all_break(checks) == Result.Ok(13)
+}

@@ -1,0 +1,628 @@
+/// One layout, multiple readers: `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` spells a `@repr(C)` struct,
+/// a `@repr(transparent)` wrapper, a `@repr(uN)` enum or (for C11/Metal) a `@repr(C, uN)` tagged union, followed by static
+/// asserts on its size, alignment and every field's offset. `@derive(abi.C)` also emits C11 `extern` prototypes
+/// and inline out-sink extenders (`blood_bytes_t`, `blood_strpool_t`, `blood_vec_<T>`) for `extern service`
+/// declarations and `@export` functions, synced 1:1 with `compiler/check/foreign.blood`.
+namespace abi
+
+/// The C11 declaration of `Self` with its layout asserts: `abi.C.c_decl(Option<T>.None)`.
+/// Reserves the `_blood_abi_` prefix on declared identifiers for generated prelude binders.
+@deriver(abi.derive_c) pub trait C { fn c_decl(probe: Option<Self>) -> str }
+
+/// The Metal Shading Language declaration of `Self` with its layout asserts.
+@deriver(abi.derive_metal) pub trait Metal { fn metal_decl(probe: Option<Self>) -> str }
+
+/// The WGSL declaration of `Self` verified against Blood's layout (storage-buffer rules).
+@deriver(abi.derive_wgsl) pub trait Wgsl { fn wgsl_decl(probe: Option<Self>) -> str }
+
+/// The HLSL declaration of `Self` verified against Blood's layout (SM 6.x `StructuredBuffer` / scalar-packed rules).
+@deriver(abi.derive_hlsl) pub trait Hlsl { fn hlsl_decl(probe: Option<Self>) -> str }
+
+@derive(Copy)
+priv enum Dialect { C, Metal, Wgsl, Hlsl }
+
+priv fn dialect_name(d: Dialect) -> str {
+    match d { Dialect.C => "C", Dialect.Metal => "Metal", Dialect.Wgsl => "WGSL", Dialect.Hlsl => "HLSL" }
+}
+
+/// Whether a C11 prototype describes a foreign `extern service` op, an `@export` function,
+/// a C callback, or a typed `std.ffi.CFn` signature (matching `compiler/check/foreign.blood`).
+@derive(Copy)
+priv enum ProtoKind { Extern, Export, Callback, CFn }
+
+/// Direction of a value crossing the C boundary (`compiler/check/foreign.blood`'s `ForeignFlow`).
+/// Refined values may cross `ToC` read-only (as their base bits), never `FromC` or mutably.
+@derive(Copy)
+priv enum Flow { ToC, FromC }
+
+/// Flatness ranking matching `compiler/check/foreign.blood` (`FlatClass` + `foreign_has_tags`):
+/// `Flat` holds no `bool` or enum tag, `Tagged` is flat with one, and `CPtrSafe` holds a handle,
+/// pointer, or refined field.
+@derive(Copy)
+priv enum FlatKind { Flat, Tagged, CPtrSafe }
+
+/// Maximum record / array nesting depth matching `compiler/check/foreign.blood`'s `FOREIGN_DEPTH`.
+priv const FOREIGN_DEPTH: u32 = 16
+/// Maximum structural type-spelling depth, stopping cyclic synthetic type graphs from overflowing.
+priv const SPELL_DEPTH: u32 = 64
+
+priv fn param_flow(kind: ProtoKind) -> Flow {
+    match kind {
+        .Extern => .ToC
+        .Export | .Callback | .CFn => .FromC
+    }
+}
+
+priv fn ret_flow(kind: ProtoKind) -> Flow {
+    match kind {
+        .Extern => .FromC
+        .Export | .Callback | .CFn => .ToC
+    }
+}
+
+priv fn wider_flat(a: FlatKind, b: FlatKind) -> FlatKind {
+    match (a, b) {
+        (.CPtrSafe, _) | (_, .CPtrSafe) => .CPtrSafe
+        (.Tagged, _) | (_, .Tagged) => .Tagged
+        _ => .Flat
+    }
+}
+
+priv fn next_depth(depth: u32, field: str) -> u32 fails { std.meta.Refused } {
+    if depth >= FOREIGN_DEPTH { fail refuse(field, "type nests deeper than the ${FOREIGN_DEPTH}-level C ABI limit") }
+    depth + 1
+}
+
+priv fn is_cstr_path(p: str) -> bool { p == "std.ffi.CStr" }
+priv fn is_cfn_path(p: str) -> bool { p == "std.ffi.CFn" }
+priv fn is_ptr_path(p: str) -> bool { p == "std.ffi.Ptr" }
+priv fn is_mut_ptr_path(p: str) -> bool { p == "std.ffi.MutPtr" }
+priv fn is_bytes_path(p: str) -> bool { p == "std.bytes.Bytes" }
+priv fn is_strpool_path(p: str) -> bool { p == "std.ffi.StringPool" }
+
+priv fn target_int_c_type(p: str) -> Option<(str, bool)> {
+    match p {
+        "std.ffi.CLong" => .Some(("long", true))
+        "std.ffi.CULong" => .Some(("unsigned long", false))
+        "std.ffi.CSize" => .Some(("size_t", false))
+        "std.ffi.CSsize" => .Some(("ptrdiff_t", true))
+        "std.ffi.CNfds" => .Some(("blood_cnfds_t", false))
+        "std.ffi.COff" => .Some(("blood_coff_t", true))
+        _ => Option.None
+    }
+}
+
+priv const ABI_STR_GUIDANCE: str = "bare `str` and `view str` cannot cross C ABI; use `std.ffi.CStr` (with `c\"...\"` literals or `CStr.from_bytes` / `CStr.from_str`) for NUL-terminated `const char *`, or `[u8]` / an explicit `@repr(C)` `{ data: Ptr<u8>, len: CSize }` struct for length-delimited slices"
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// Whether a bare scalar (or fieldless integer-tag enum emitted as a scalar `typedef`) wrapped in
+/// `@repr(transparent)` must emit a one-field C `struct` so C callers match `StructVal` lowering on
+/// every supported target. Because `abi.C` emits one target-independent header, this takes the union
+/// of `hdr_transparent_scalar_abi_wrap` in `compiler/emit/cdylib_header/render.blood` across all
+/// `CAbi` profiles:
+/// - floats (`f16`, `f32`, `f64`): Win64 passes 1 to 8 byte aggregates in GPRs instead of XMM.
+/// - integers under 64 bits and `bool`: SysV64, Darwin, and Wasm32 extend bare narrow scalars
+///   (`signext`/`zeroext`), Win64 also zero-extends bare `bool`, and Darwin AAPCS64 packs bare
+///   `< 8`-byte integer stack arguments at natural alignment instead of `StructVal`'s 8-byte stride.
+/// - `u64` and `i64`: identical to a one-field `struct` on every supported `CAbi`, so 64-bit
+///   integer wrappers and `priv u64` handles stay `typedef`s.
+priv fn c_scalar_wrapper_needs_struct(k: std.meta.Scalar) -> bool {
+    match k {
+        .U64 | .I64 => false
+        .U8 | .U16 | .U32 | .I8 | .I16 | .I32 | .F16 | .F32 | .F64 | .Bool => true
+    }
+}
+
+/// Whether a `@repr(transparent)` wrapper must emit a one-field C `struct` in `Dialect.C` instead
+/// of a bare `typedef`, mirroring `compiler/emit/cdylib_header/render.blood` (`pkg/abi` is pure and
+/// cannot import `compiler`; tracked as pain #5634).
+/// - `simd` vectors diverge on Win64 (GPR or indirect instead of XMM) and on AAPCS64 when under 8
+///   bytes (GPR instead of `v0`).
+/// - A record wrapper whose schema carries a non-zero `align` on itself or its field (rejected in
+///   source by `compiler/resolve/items.blood`, accepted up to the field's alignment by
+///   `spell_wrapper_at`) stops `bir_unwrap_transparent_record` (`compiler/codegen/abi.blood`), so
+///   AAPCS64 Linux/Android uses the inner record's full alignment instead of its member alignment.
+///   64-bit fieldless enums and enum handles stay `typedef`s even with non-zero `align` because
+///   their alignment is at most 8 (below AAPCS64's 16-byte `CPass.Wide` threshold; `cdylib_header`
+///   wraps all `.Enum`s with non-zero `align`).
+/// - Array wrappers stay `typedef`s because `c_proto.blood` and `type_spell.blood` refuse
+///   `wrapper_is_array` in prototypes and out-sinks.
+priv fn c_wrapper_needs_struct(s: std.meta.Schema, field: std.meta.Field, layout: std.meta.Layout) -> bool fails { std.meta.Refused } {
+    match std.meta.ty_node(s, field_ty(field)) {
+        .Bool | .Simd => true
+        .Scalar { kind } => c_scalar_wrapper_needs_struct(kind)
+        .Named { def, args } => {
+            if args.len() != 0 || is_cstr_path(std.meta.def_info(s, def).path) { return false }
+            let has_align = layout.align != 0 || (layout.fields.get(0) ?? 0) != 0
+            match crossing(s, def, field.name)? {
+                .Int { int, .. } => c_scalar_wrapper_needs_struct(int)
+                .Struct | .Tagged => has_align
+                .Wrapper => has_align && !wrapper_is_array(s, field) && !is_handle_wrapper(s, field)
+                .EnumHandle => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn decl(s: std.meta.Schema, d: Dialect) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let name: str = info.name.clone()
+    let pre: Prelude = prelude_new()
+    match info.shape {
+        std.meta.DefShape.Service { ops, .. } => {
+            if !(d is Dialect.C) { fail refuse("", "`${name}` is a service; only `abi.C` emits C11 prototypes") }
+            let body = service_decl(s, name, ops, mut pre)?
+            return "${pre.text}${body}"
+        }
+        std.meta.DefShape.Fn { sig, .. } => {
+            if !(d is Dialect.C) { fail refuse("", "`${name}` is a function; only `abi.C` emits C11 prototypes") }
+            let body = fn_decl(s, sig, ProtoKind.Export, export_symbol(sig.export_name ?? sig.name)?, mut pre)?
+            return "${pre.text}${body}"
+        }
+        _ => ()
+    }
+    shader_check_ident(d, name, "type name", "")?
+    let body: str = match crossing_in(s, s.target, d, "")? {
+        Crossing.Struct { linear, fields, layout } => {
+            if linear { fail refuse("", "linear struct `${name}` is owned by Blood and has no C layout") }
+            for f in fields { if reaches_nominal(s, field_ty(f), s.target) { fail refuse(f.name, "struct `${name}` contains itself recursively, so it has no C layout") } }
+            let p = place_at(s, s.target, fields, layout, d, mut pre, 0, .Needed)?
+            match d {
+                Dialect.C | Dialect.Metal => {
+                    let lines: str = ""
+                    for f in p.fields { lines.push("    ${f.decl};\n") }
+                    struct_decl(name, lines, p, d, mut pre)
+                }
+                Dialect.Wgsl => wgsl_struct_decl(name, p)?
+                Dialect.Hlsl => hlsl_struct_decl(name, p)?
+            }
+        }
+        Crossing.Tagged { linear, int, variants, align } => {
+            if linear { fail refuse("", "linear enum `${name}` has no C layout") }
+            match d {
+                Dialect.C | Dialect.Metal => {
+                    let tags: str = tagged_enum_decl(name, variants, d)?
+                    let t = place_tagged_at(s, s.target, int, variants, align, d, mut pre, 0, PointeeCheck.Needed)?
+                    let block = struct_decl(name, t.lines, t.at, d, mut pre)
+                    "${tags}${block}"
+                }
+                Dialect.Wgsl | Dialect.Hlsl => fail refuse("", "`${name}` is a `@repr(C, ${lane(int).short})` tagged union, which is not supported in ${dialect_name(d)}")
+            }
+        }
+        Crossing.Wrapper { linear, field, layout } => {
+            if linear && !is_handle_wrapper(s, field) { fail refuse(field.name, "linear wrapper `${name}` is not a `u64` handle and has no C layout") }
+            if reaches_nominal(s, field_ty(field), s.target) { fail refuse(field.name, "wrapper `${name}` contains itself recursively, so it has no C layout") }
+            let md = spell_wrapper_at(s, s.target, field, layout, d, name, mut pre, 0, .Needed)?
+            let e = md.spelled
+            match d {
+                .C | .Metal => {
+                    let sep = if e.base.ends_with("*") { "" } else { " " }
+                    let wrap = if d is .C { c_wrapper_needs_struct(s, field, layout)? } else { false }
+                    if wrap {
+                        shader_check_ident(d, field.name, "field name", field.name)?
+                        let p = Placement { fields: [placed_offset(field.name, 0)], size: e.size, align: e.align, member_align: e.align }
+                        struct_decl(name, "    ${e.base}${sep}${field.name}${e.suffix};\n", p, d, mut pre)
+                    } else {
+                        let td = md.decl ?? "${e.base}${sep}${name}${e.suffix}"
+                        "typedef ${td};\n${asserts(name, e.size, e.align, [], d)}"
+                    }
+                }
+                Dialect.Wgsl => wgsl_wrapper_decl(name, e, field.name)?
+                Dialect.Hlsl => "typedef ${e.base} ${name}${e.suffix};\n"
+            }
+        }
+        Crossing.EnumHandle { .. } => match d {
+            Dialect.C | Dialect.Metal => "typedef uint64_t ${name};\n${asserts(name, 8, 8, [], d)}"
+            Dialect.Wgsl => fail refuse("", "handle enum `${name}` is `u64`, which has no WGSL type")
+            Dialect.Hlsl => "typedef uint64_t ${name};\n"
+        }
+        Crossing.Int { linear, int, variants } => {
+            if linear { fail refuse("", "linear enum `${name}` has no C layout") }
+            match d {
+                Dialect.C | Dialect.Metal => enum_decl(name, variants, int, d)?
+                Dialect.Wgsl => wgsl_enum_decl(name, variants, int)?
+                Dialect.Hlsl => hlsl_enum_decl(name, variants, int)?
+            }
+        }
+    }
+    "${pre.text}${body}"
+}
+
+priv fn plan(s: std.meta.Schema, d: Dialect, member: str) -> std.meta.DerivePlan {
+    try {
+        let is_define = match std.meta.def_info(s, s.target).shape {
+            std.meta.DefShape.Fn | std.meta.DefShape.Service => true
+            _ => false
+        }
+        let text = decl(s, d)?; let b = std.meta.builder(s); let body = quote { $text }
+        if is_define { std.meta.define(b, [], std.meta.push_ty(mut b, std.meta.TyNode.Str), body) }
+        else { std.meta.emit_one(b, member, std.meta.OverflowMode.Default, body) }
+    } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_c(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, Dialect.C, "c_decl") }
+
+@budget(max_steps: 4000000)
+pub fn derive_metal(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, Dialect.Metal, "metal_decl") }
+
+@budget(max_steps: 4000000)
+pub fn derive_wgsl(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, Dialect.Wgsl, "wgsl_decl") }
+
+@budget(max_steps: 4000000)
+pub fn derive_hlsl(s: std.meta.Schema) -> std.meta.DerivePlan { plan(s, Dialect.Hlsl, "hlsl_decl") }
+
+/// The Swift binding declaration of `Self`, or of a function being derived: the one typed fact
+/// `blood_swift derive` reads to write the C wire shim and the Swift surface. A plain struct is
+/// `record Name flat` with one line per field, a fieldless enum is `enum Name u32 wire`, and a
+/// function is `fn name(params) -> ret as symbol` plus its `via` Blood path. Records cross as
+/// their flattened fields, so no `@repr` and no hand-written shim are required.
+@deriver(abi.derive_swift) pub trait Swift { fn swift_decl(probe: Option<Self>) -> str }
+
+/// The scalar spelling the binding schema uses, or `None` where `abi.Swift` has no wire type.
+priv fn swift_scalar(k: std.meta.Scalar) -> Option<str> {
+    match k {
+        std.meta.Scalar.U8 => .Some("u8"), std.meta.Scalar.U16 => .Some("u16")
+        std.meta.Scalar.U32 => .Some("u32"), std.meta.Scalar.U64 => .Some("u64")
+        std.meta.Scalar.I8 => .Some("i8"), std.meta.Scalar.I16 => .Some("i16")
+        std.meta.Scalar.I32 => .Some("i32"), std.meta.Scalar.I64 => .Some("i64")
+        std.meta.Scalar.F32 => .Some("f32"), std.meta.Scalar.F64 => .Some("f64")
+        _ => Option.None,
+    }
+}
+
+/// Maximum flat-record nesting, `blood_swift`'s 64-level flat limit.
+priv const SWIFT_DEPTH: u64 = 64
+
+/// Whether `name` is a Swift keyword that a generated type cannot use and that
+/// `abi.internal.swift_name` escapes with a trailing `_`.
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_keyword(name: str) -> bool {
+    match name {
+        "associatedtype" | "class" | "deinit" | "enum" | "extension" | "fileprivate" | "func"
+        | "import" | "init" | "inout" | "internal" | "let" | "operator" | "private" | "protocol"
+        | "public" | "rethrows" | "static" | "struct" | "subscript" | "typealias" | "var"
+        | "break" | "case" | "continue" | "default" | "defer" | "do" | "else" | "fallthrough"
+        | "for" | "guard" | "if" | "in" | "repeat" | "return" | "switch" | "where" | "while"
+        | "as" | "Any" | "catch" | "false" | "is" | "nil" | "super" | "self" | "Self" | "throw"
+        | "throws" | "true" | "try" | "borrowing" | "consuming" | "each" | "macro" | "package"
+        | "sending" | "some" => true
+        _ => false
+    }
+}
+
+/// Whether `name` is a Swift runtime or wrapper type referenced unqualified by the generated
+/// wrapper. Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_type(name: str) -> bool {
+    match name {
+        "String" | "Data" | "Bool" | "Void" | "Error" | "UTF8"
+        | "Int" | "Int8" | "Int16" | "Int32" | "Int64"
+        | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Float" | "Double"
+        | "Equatable" | "Sendable" | "CaseIterable"
+        | "NSLock" | "DispatchQueue" | "Task" | "CheckedContinuation" | "CancellationError"
+        | "UnsafePointer" | "UnsafeMutablePointer" | "UnsafeBufferPointer"
+        | "UnsafeRawPointer" => true
+        _ => false
+    }
+}
+
+/// Whether `name` is one of the file-scope names reserved by Blood's generated Swift wrapper
+/// (not Swift stdlib builtins).
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_value(name: str) -> bool {
+    match name {
+        "bloodQueue" | "bloodStatus" | "bloodOffload" | "withDataBytes"
+        | "bloodMaxBuffer" | "bloodTrapError" | "bloodCheckTrap"
+        | "bloodMaxMessage" | "withStringBytes" | "bloodDecodeUTF8"
+        | "bloodDecodeError" | "bloodAssertNoTrap"
+        | "bloodErrorCapacity" | "bloodBoundedString" | "bloodCheckedCapacity" => true,
+        _ => false,
+    }
+}
+
+/// Whether `name` is a member every generated Swift raw-value enum already has.
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.is_swift_reserved_case(name: str) -> bool {
+    match name {
+        "rawValue" | "allCases" | "init" => true
+        _ => false
+    }
+}
+
+/// Refuses a type name `blood_swift` would refuse: not an UpperCamel identifier, a Swift keyword,
+/// a runtime or wrapper type, or the generator's `__blood` prefix.
+priv fn swift_type_name(name: str, field: str) -> () fails { std.meta.Refused } {
+    if name.starts_with("__blood") { fail refuse(field, "type name `${name}` uses the `__blood` prefix `blood_swift` reserves for generated code") }
+    if !is_ascii_ident(name) || !(name.byte(0) >= 'A' && name.byte(0) <= 'Z') {
+        fail refuse(field, "type name `${name}` is not an UpperCamel Swift identifier")
+    }
+    if abi.internal.is_swift_keyword(name) {
+        fail refuse(field, "type name `${name}` is a Swift keyword")
+    }
+    if abi.internal.is_swift_reserved_type(name) {
+        let msg = "type name `${name}` is reserved by the Swift runtime or the generated wrapper"
+        fail refuse(field, msg)
+    }
+}
+
+/// Converts `snake_case` to `camelCase` keeping the first byte's case before keyword escaping:
+/// `frame_seq` is `frameSeq`, `_x` is `X`.
+priv fn swift_camel(name: str) -> str {
+    let bs: [u8] = name
+    let n: u64 = bs.len
+    if std.bytes.find_byte(bs, 0u64, n, '_') == n { return name.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let upper: bool = false
+    for i: u64 in 0..n {
+        let c: u8 = bs[i]
+        if c == '_' { upper = true }
+        else if upper { out.push_byte(if c >= 'a' && c <= 'z' { c - 32u8 } else { c }); upper = false }
+        else { out.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Converts `snake_case` to `camelCase`: strips all `_` (including leading, repeated, and
+/// trailing), uppercases each ASCII `a..=z` after `_`, keeps the first byte's case when it is
+/// not `_` (`_x` -> `X`), and appends `_` on Swift keywords (`default` -> `default_`).
+/// Not public API and carries no stability promise; shared with `tools/blood-swift`.
+pub fn abi.internal.swift_name(name: str) -> str {
+    let camel = swift_camel(name)
+    if abi.internal.is_swift_keyword(camel) { "${camel}_" } else { camel }
+}
+
+/// Refuses a value name `blood_swift` would refuse: not an identifier, not lowerCamel once spelled
+/// for Swift, a wrapper value, or the `__blood` prefix. Keywords are legal; Swift escapes them.
+priv fn swift_value_name(name: str, what: str, field: str) -> () fails { std.meta.Refused } {
+    if name.starts_with("__blood") { fail refuse(field, "${what} `${name}` uses the `__blood` prefix `blood_swift` reserves for generated code") }
+    if !is_ascii_ident(name) { fail refuse(field, "${what} `${name}` is not a legal Swift identifier") }
+    let sw = abi.internal.swift_name(name)
+    if sw.len == 0 || !((sw.byte(0) >= 'a' && sw.byte(0) <= 'z') || sw.byte(0) == '_') {
+        fail refuse(field, "${what} `${name}` is `${sw}` in Swift, which is not a lowerCamel name")
+    }
+    if abi.internal.is_swift_reserved_value(sw) {
+        let msg = "${what} `${name}` is `${sw}` in Swift, which the generated wrapper reserves"
+        fail refuse(field, msg)
+    }
+}
+
+/// A record or fieldless enum one `abi.Swift` derive has already proven: its Swift spelling and
+/// its height, the records it stacks counting itself (`0` for an enum, one more than its deepest
+/// field for a record), so a cached record is still held to the depth limit wherever it appears.
+priv struct SwiftMemo { priv name: str, priv height: u64 }
+
+/// The definitions one `abi.Swift` derive has walked: `visiting` is the stack of records being
+/// spelled, so a record that reaches itself is refused at once; `memo` holds every record and enum
+/// already proven flat with its height, so a record shared down many paths is walked once and the
+/// depth verdict does not depend on which path reached it first.
+priv struct SwiftWalk { priv visiting: Vec<u64>, priv memo: std.Map<u64, SwiftMemo> }
+
+priv fn swift_walk(root: Option<std.meta.Def>) -> SwiftWalk {
+    let visiting: Vec<u64> = match root { .Some(value) => [value.id], .None => [] }
+    SwiftWalk { visiting, memo: std.Map.new<u64, SwiftMemo>() }
+}
+
+/// A record's field lines, checked as `blood_swift` checks every record it reads, top-level or
+/// nested: each name spells as a lowerCamel Swift value no other field shares, and each type
+/// crosses flat. Returns the lines and the record's height, one more than its tallest field.
+priv fn swift_check_record_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut walk: SwiftWalk) -> (str, u64) fails { std.meta.Refused } {
+    let lines: str = ""
+    let seen = std.Set.new<str>()
+    let tallest: u64 = 0
+    for f in fields {
+        swift_value_name(f.name, "field name", f.name)?
+        if !seen.insert(abi.internal.swift_name(f.name)) {
+            let sw = abi.internal.swift_name(f.name)
+            let msg = "duplicate field name `${f.name}`: another field is also `${sw}` in Swift"
+            fail refuse(f.name, msg)
+        }
+        if f.refined is Option.Some { fail refuse(f.name, "refined field `${f.name}` has no Swift wire type yet") }
+        let (t, height) = swift_ty(s, f.ty, f.name, false, mut walk)?
+        if height > tallest { tallest = height }
+        lines.push("  ${f.name} ${t}\n")
+    }
+    (lines, tallest + 1)
+}
+
+/// A fieldless enum's case lines, checked as `blood_swift` checks every enum it reads, top-level
+/// or nested: no payloads, and each variant spells as a distinct Swift case no raw-value enum
+/// already has. Keywords stay; `blood_swift` escapes them, and no C constant is emitted.
+priv fn swift_check_enum_variants(name: str, variants: Vec<std.meta.Variant>) -> str fails { std.meta.Refused } {
+    let lines: str = ""
+    let seen = std.Set.new<str>()
+    for i: u64 in 0..variants.len() {
+        let v = variants[i]
+        if v.fields.len() != 0 {
+            fail refuse(v.name, "enum `${name}` has payload variant `${v.name}`; `abi.Swift` supports fieldless enums only")
+        }
+        let sw: str = swift_lower(v.name)
+        if sw.len == 0u64 || !is_ascii_ident(v.name) { fail refuse(v.name, "variant name `${v.name}` has no legal Swift binding spelling") }
+        swift_value_name(sw, "variant case", v.name)?
+        let case_name = abi.internal.swift_name(sw)
+        if abi.internal.is_swift_reserved_case(case_name) {
+            let msg = "variant `${v.name}` is `${case_name}` in Swift, "
+            msg.push("which every raw-value enum already has")
+            fail refuse(v.name, msg)
+        }
+        if !seen.insert(case_name) { fail refuse(v.name, "variants collapse to the same Swift case `${sw}`") }
+        lines.push("  ${sw} ${i} ${v.name}\n")
+    }
+    lines
+}
+
+/// The binding-schema spelling of `ty` in a field, parameter or return, and the record height it
+/// adds (`0` for a scalar, string, bytes or enum). `input` admits a read-only `str` / `[u8]`;
+/// records and fieldless enums name themselves and cross as flat leaves. Each record and enum is
+/// checked once per derive (`walk.memo`), a record that contains itself is refused, and a cached
+/// record is still refused where its height would carry the chain past `SWIFT_DEPTH`.
+priv fn swift_ty(s: std.meta.Schema, ty: std.meta.Ty, field: str, input: bool, mut walk: SwiftWalk) -> (str, u64) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Bool => ("bool", 0u64)
+        std.meta.TyNode.Scalar { kind } => match swift_scalar(kind) {
+            .Some(value) => (value.clone(), 0u64),
+            .None => fail refuse(field, "`${lane(kind).short}` has no Swift binding type yet"),
+        }
+        std.meta.TyNode.Str => if input { ("string", 0u64) } else { fail refuse(field, "a `str` value has no flat Swift wire shape; `abi.Swift` supports read-only `str`/`[u8]` inputs only") }
+        std.meta.TyNode.View { elem } => if input && std.meta.ty_node(s, elem) is std.meta.TyNode.Str { ("string", 0u64) }
+            else { fail refuse(field, "only a read-only `view str` input crosses `abi.Swift`; use `[u8]` for other views") }
+        std.meta.TyNode.Slice { elem } => {
+            if !(std.meta.ty_node(s, elem) is std.meta.TyNode.Scalar { kind: std.meta.Scalar.U8 }) {
+                fail refuse(field, "`abi.Swift` supports `[u8]` slice inputs only")
+            }
+            if !input { fail refuse(field, "a `[u8]` value has no flat Swift wire shape; `abi.Swift` supports read-only `str`/`[u8]` inputs only") }
+            ("bytes", 0u64)
+        }
+        std.meta.TyNode.Named { def, args } => {
+            if args.len() != 0 { fail refuse(field, "generic type `${std.meta.def_info(s, def).name}` has no Swift binding") }
+            if walk.visiting.contains(def.id) {
+                fail refuse(field, "`${std.meta.def_info(s, def).name}` contains itself through `${field}`; a cyclic type has no flat Swift wire shape")
+            }
+            if walk.memo.get_view(def.id) is .Some(m) {
+                // A fresh walk refuses a record pushed at stack depth `SWIFT_DEPTH`; this subtree's
+                // deepest record would sit at `visiting.len() + height - 1`.
+                if m.height > 0 && walk.visiting.len() + m.height > SWIFT_DEPTH {
+                    fail refuse(field, "records nest deeper than the ${SWIFT_DEPTH}-level Swift binding limit")
+                }
+                return (m.name.clone(), m.height)
+            }
+            let info = std.meta.def_info(s, def)
+            if info.name == "" { fail refuse(field, "type has no named definition") }
+            let height: u64 = match info.shape {
+                std.meta.DefShape.Struct { linear, fields } => {
+                    if linear { fail refuse(field, "linear struct `${info.name}` is owned by Blood and has no Swift value") }
+                    if fields.len() == 0 { fail refuse(field, "empty struct `${info.name}` has no flat wire shape") }
+                    swift_type_name(info.name, field)?
+                    if walk.visiting.len() >= SWIFT_DEPTH { fail refuse(field, "records nest deeper than the ${SWIFT_DEPTH}-level Swift binding limit") }
+                    walk.visiting.push(def.id)
+                    let (_, record_height) = swift_check_record_fields(s, fields, mut walk)?
+                    let depth = walk.visiting.len() - 1
+                    walk.visiting.truncate(depth)
+                    record_height
+                }
+                std.meta.DefShape.Enum { linear, variants } => {
+                    if linear { fail refuse(field, "linear enum `${info.name}` is owned by Blood and has no Swift value") }
+                    if variants.len() == 0 { fail refuse(field, "empty enum `${info.name}` has no Swift value") }
+                    swift_type_name(info.name, field)?
+                    let _ = swift_check_enum_variants(info.name, variants)?
+                    0u64
+                }
+                _ => fail refuse(field, "`${info.name}` is not a struct or fieldless enum; `abi.Swift` refuses handles, services, traits and generic definitions"),
+            }
+            walk.memo.insert(def.id, SwiftMemo { name: info.name.clone(), height })
+            (info.name.clone(), height)
+        }
+        _ => fail refuse(field, "type has no Swift binding crossing; `abi.Swift` supports fixed-width ints, floats, `bool`, `str`/`[u8]` inputs, flat records and fieldless enums"),
+    }
+}
+
+/// A variant's Swift case: camelCase with its first letter lowered, so `ClearDark` is `clearDark`.
+priv fn swift_lower(name: str) -> str {
+    let bs: [u8] = name
+    let n: u64 = bs.len
+    if n == 0u64 { return "" }
+    let c0: u8 = bs[0u64]
+    if !(c0 >= 'A' && c0 <= 'Z') { return swift_camel(name) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_byte(c0 + 32u8)
+    if n > 1u64 { out.push_bytes(bs[1u64..n]) }
+    swift_camel(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn swift_symbol(path: str, field: str) -> str fails { std.meta.Refused } {
+    let bs: [u8] = path
+    let n: u64 = bs.len
+    if n == 0u64 { fail refuse(field, "definition has no path to name its C symbol") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 11u64)
+    out.push_str("bloodswift_")
+    let pos: u64 = 0u64
+    while pos < n {
+        let hit: u64 = std.bytes.find_byte3(bs, pos, n, '.', '$', '#')
+        if hit > pos { out.push_bytes(bs[pos..hit]) }
+        if hit == n { break }
+        out.push_byte('_')
+        pos = hit + 1u64
+    }
+    let sym: str = std.bytes.Bytes.into_str_lossy(move out)
+    if !c_ident_ok(sym) { fail refuse(field, "generated Swift symbol `${sym}` is not a legal C identifier") }
+    sym
+}
+
+/// A struct's flat record: its fields name their scalar, fieldless-enum or nested flat-record types.
+priv fn swift_record(s: std.meta.Schema, info: std.meta.DefInfo, fields: Vec<std.meta.Field>) -> str fails { std.meta.Refused } {
+    if fields.len() == 0 { fail refuse("", "empty struct `${info.name}` has no flat wire shape") }
+    swift_type_name(info.name, "")?
+    let walk = swift_walk(.Some(s.target))
+    let (lines, _) = swift_check_record_fields(s, fields, mut walk)?
+    "record ${info.name} flat\n${lines}"
+}
+
+priv fn swift_enum(info: std.meta.DefInfo, variants: Vec<std.meta.Variant>) -> str fails { std.meta.Refused } {
+    if variants.len() == 0 { fail refuse("", "empty enum `${info.name}` has no Swift value") }
+    swift_type_name(info.name, "")?
+    let lines = swift_check_enum_variants(info.name, variants)?
+    "enum ${info.name} u32 wire\n${lines}"
+}
+
+priv fn swift_fn(s: std.meta.Schema, info: std.meta.DefInfo, sig: std.meta.FnSig) -> str fails { std.meta.Refused } {
+    if info.generic_path != "" { fail refuse(sig.name, "generic function `${sig.name}` has no Swift binding") }
+    if sig.fails.len() != 0 { fail refuse(sig.name, "failing function `${sig.name}` needs a closed error wire; write an explicit binding for it") }
+    if sig.needs.len() != 0 { fail refuse(sig.name, "function `${sig.name}` needs services; pass values in and call it from a plain public wrapper") }
+    swift_value_name(sig.name, "function name", sig.name)?
+    let params: str = ""
+    let seen = std.Set.new<str>()
+    let walk = swift_walk(Option.None)
+    for p in sig.params {
+        if p.convention is std.meta.Convention.Inout || p.convention is std.meta.Convention.Move {
+            fail refuse(p.name, "parameter `${p.name}` crosses `abi.Swift` by read only")
+        }
+        if p.refined is Option.Some { fail refuse(p.name, "refined parameter `${p.name}` has no Swift wire type yet") }
+        swift_value_name(p.name, "parameter", p.name)?
+        if !seen.insert(abi.internal.swift_name(p.name)) {
+            let sw = abi.internal.swift_name(p.name)
+            let msg = "duplicate parameter `${p.name}`: another parameter is also `${sw}` in Swift"
+            fail refuse(p.name, msg)
+        }
+        if params.len > 0 { params.push(", ") }
+        let (t, _) = swift_ty(s, p.ty, p.name, true, mut walk)?
+        params.push("${p.name} ${t}")
+    }
+    let ret: str = match std.meta.ty_node(s, sig.return_type) {
+        std.meta.TyNode.Unit => ""
+        _ => {
+            let (t, _) = swift_ty(s, sig.return_type, sig.name, false, mut walk)?
+            " -> ${t}"
+        }
+    }
+    let sym = swift_symbol(info.path, sig.name)?
+    "fn ${sig.name}(${params})${ret} as ${sym}\n  via ${info.path}\n"
+}
+
+priv fn swift_decl(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    match info.shape {
+        std.meta.DefShape.Struct { linear, fields } => {
+            if linear { fail refuse("", "linear struct `${info.name}` is owned by Blood and has no Swift value") }
+            swift_record(s, info, fields)?
+        }
+        std.meta.DefShape.Enum { linear, variants } => {
+            if linear { fail refuse("", "linear enum `${info.name}` is owned by Blood and has no Swift value") }
+            swift_enum(info, variants)?
+        }
+        std.meta.DefShape.Fn { sig, .. } => swift_fn(s, info, sig)?,
+        _ => fail refuse("", "`abi.Swift` derives plain public structs, fieldless enums and functions; `${info.name}` is a ${match info.shape { std.meta.DefShape.Service { .. } => "service", _ => "definition" }}"),
+    }
+}
+
+priv fn swift_plan(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let text = swift_decl(s)?; let b = std.meta.builder(s); let body = quote { $text }
+        let is_fn = std.meta.def_info(s, s.target).shape is std.meta.DefShape.Fn { .. }
+        if is_fn { std.meta.define(b, [], std.meta.push_ty(mut b, std.meta.TyNode.Str), body) }
+        else { std.meta.emit_one(b, "swift_decl", std.meta.OverflowMode.Default, body) }
+    } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_swift(s: std.meta.Schema) -> std.meta.DerivePlan { swift_plan(s) }

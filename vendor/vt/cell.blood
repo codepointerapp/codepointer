@@ -1,0 +1,383 @@
+/// Packed 8-byte terminal cell (`Cell`), 16-byte row metadata (`RowMeta`),
+/// typed cell content views, and sealed row identity wrappers.
+///
+/// `Cell` bit layout (64 bits, matches Ghostty's 8-byte cell footprint while
+/// keeping ASCII printable writes to a single `base | byte` bitwise OR):
+/// - bits  0..23 (24): payload (Unicode scalar `0..=0x10FFFF` or grapheme index
+///                     in bits 0..20, palette index in 0..7, or 24-bit RGB `r<<16|g<<8|b`)
+/// - bits 24..25 ( 2): `ContentTag` (`0` = codepoint/empty, `1` = grapheme,
+///                     `2` = bg-only palette/default, `3` = bg-only RGB)
+/// - bits 26..27 ( 2): `CellWidth` (`0` = narrow, `1` = wide, `2` = wide-tail,
+///                     `3` = wide-head spacer at right wrap edge)
+/// - bit  28     ( 1): `has_hyperlink`
+/// - bit  29     ( 1): `protected`
+/// - bits 30..31 ( 2): `SemanticKind` (`0` = none, `1` = prompt, `2` = input, `3` = output)
+/// - bits 32..47 (16): `style_id` (`0` = default style; `1..=65535` = per-page `StyleTable`)
+/// - bits 48..63 (16): reserved (zero)
+namespace vt
+
+pub const CELL_PAYLOAD_MASK: u64 = 0x00FF_FFFFu64
+pub const CELL_SCALAR_MASK: u64 = 0x001F_FFFFu64
+pub const CELL_TAG_SHIFT: u64 = 24u64
+pub const CELL_TAG_MASK: u64 = 3u64
+pub const CELL_WIDTH_SHIFT: u64 = 26u64
+pub const CELL_WIDTH_MASK: u64 = 3u64
+pub const CELL_HYPERLINK_BIT: u64 = 1u64 << 28u64
+pub const CELL_PROTECTED_BIT: u64 = 1u64 << 29u64
+pub const CELL_SEMANTIC_SHIFT: u64 = 30u64
+pub const CELL_SEMANTIC_MASK: u64 = 3u64
+pub const CELL_STYLE_SHIFT: u64 = 32u64
+pub const CELL_STYLE_MASK: u64 = 0xFFFFu64
+
+/// Bits a printed cell takes from the pen besides its style: OSC 133 semantic kind and DECSCA protection.
+priv const CELL_PEN_MASK: u64 = CELL_PROTECTED_BIT | (CELL_SEMANTIC_MASK << CELL_SEMANTIC_SHIFT)
+
+pub const TAG_CODEPOINT: u64 = 0u64
+pub const TAG_GRAPHEME: u64 = 1u64
+pub const TAG_BG_PALETTE: u64 = 2u64
+pub const TAG_BG_RGB: u64 = 3u64
+
+pub const WIDE_NARROW: u64 = 0u64
+pub const WIDE_PRIMARY: u64 = 1u64
+pub const WIDE_TAIL: u64 = 2u64
+pub const WIDE_HEAD: u64 = 3u64
+
+/// Discriminant for the payload lane of a `Cell`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ContentTag {
+    Codepoint,
+    Grapheme,
+    BgPalette,
+    BgRgb,
+}
+
+/// Typed decoded payload of a `Cell`.
+@derive(Copy, Eq, Hash, Show)
+pub enum CellContent {
+    Empty,
+    Scalar(u32),
+    Grapheme(u32),
+    BgPalette(u8),
+    BgRgb { r: u8, g: u8, b: u8 },
+}
+
+/// Column span kind stored in each cell.
+@derive(Copy, Eq, Hash, Show)
+pub enum CellWidth {
+    Narrow,
+    Wide,
+    WideTail,
+    WideHead,
+}
+
+@inline(always)
+pub fn CellWidth.to_bits(w: CellWidth) -> u64 {
+    match w {
+        .Narrow => WIDE_NARROW,
+        .Wide => WIDE_PRIMARY,
+        .WideTail => WIDE_TAIL,
+        .WideHead => WIDE_HEAD,
+    }
+}
+
+/// Optional semantic prompt/input/output classification (for OSC 133).
+@derive(Copy, Eq, Hash, Show)
+pub enum SemanticKind {
+    None,
+    Prompt,
+    Input,
+    Output,
+}
+
+@inline(always)
+pub fn SemanticKind.to_bits(k: SemanticKind) -> u64 {
+    match k {
+        .None => 0u64,
+        .Prompt => 1u64,
+        .Input => 2u64,
+        .Output => 3u64,
+    }
+}
+
+/// Packed 8-byte cell. `raw == 0` is an empty cell with the default style.
+@derive(Copy, Eq, Hash, Show)
+pub struct Cell {
+    priv raw: u64,
+}
+
+@inline(always)
+pub fn Cell.empty() -> Cell {
+    Cell { raw: 0u64 }
+}
+
+@inline(always)
+pub fn Cell.from_raw(raw: u64) -> Cell {
+    Cell { raw }
+}
+
+@inline(always)
+priv fn cell_codepoint_raw(cp: u32, width_bits: u64, style_id: u16, has_link: bool) -> Cell {
+    let scalar: u32 = if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { 0xFFFDu32 } else { cp }
+    let link_bit: u64 = if has_link { CELL_HYPERLINK_BIT } else { 0u64 }
+    let raw: u64 = scalar.to_u64()
+        | ((width_bits & CELL_WIDTH_MASK) << CELL_WIDTH_SHIFT)
+        | link_bit
+        | (style_id.to_u64() << CELL_STYLE_SHIFT)
+    Cell { raw }
+}
+
+@inline(always)
+priv fn cell_grapheme_raw(idx: u32, width_bits: u64, style_id: u16, has_link: bool) -> Cell {
+    let link_bit: u64 = if has_link { CELL_HYPERLINK_BIT } else { 0u64 }
+    let raw: u64 = (idx.to_u64() & CELL_SCALAR_MASK)
+        | (TAG_GRAPHEME << CELL_TAG_SHIFT)
+        | ((width_bits & CELL_WIDTH_MASK) << CELL_WIDTH_SHIFT)
+        | link_bit
+        | (style_id.to_u64() << CELL_STYLE_SHIFT)
+    Cell { raw }
+}
+
+/// Packs a codepoint cell; non-scalar values (surrogates or `> 0x10FFFF`) become `U+FFFD`.
+@inline(always)
+pub fn Cell.codepoint_styled(cp: u32, width: CellWidth, style_id: u16, has_link: bool) -> Cell {
+    cell_codepoint_raw(cp, width.to_bits(), style_id, has_link)
+}
+
+@inline(always)
+pub fn Cell.grapheme_styled(idx: u32, width: CellWidth, style_id: u16, has_link: bool) -> Cell {
+    cell_grapheme_raw(idx, width.to_bits(), style_id, has_link)
+}
+
+@inline(always)
+pub fn Cell.bg_palette(idx: u8) -> Cell {
+    Cell { raw: idx.to_u64() | (TAG_BG_PALETTE << CELL_TAG_SHIFT) }
+}
+
+@inline(always)
+pub fn Cell.bg_rgb(r: u8, g: u8, b: u8) -> Cell {
+    let rgb: u64 = (r.to_u64() << 16u64) | (g.to_u64() << 8u64) | b.to_u64()
+    Cell { raw: rgb | (TAG_BG_RGB << CELL_TAG_SHIFT) }
+}
+
+@inline(always)
+pub fn Cell.with_semantic(c: Cell, kind: SemanticKind) -> Cell {
+    let cleared: u64 = c.raw & ~(CELL_SEMANTIC_MASK << CELL_SEMANTIC_SHIFT)
+    Cell { raw: cleared | (kind.to_bits() << CELL_SEMANTIC_SHIFT) }
+}
+
+/// Replace the `CELL_PEN_MASK` bits of `c` with those of `pen`.
+@inline(always)
+priv fn cell_with_pen(c: Cell, pen: u64) -> Cell {
+    Cell { raw: (c.raw & ~CELL_PEN_MASK) | (pen & CELL_PEN_MASK) }
+}
+
+@inline(always)
+pub fn Cell.raw(c: Cell) -> u64 {
+    c.raw
+}
+
+@inline(always)
+pub fn Cell.tag_bits(c: Cell) -> u64 {
+    (c.raw >> CELL_TAG_SHIFT) & CELL_TAG_MASK
+}
+
+@inline(always)
+pub fn Cell.tag(c: Cell) -> ContentTag {
+    match c.tag_bits() {
+        0u64 => .Codepoint,
+        1u64 => .Grapheme,
+        2u64 => .BgPalette,
+        _ => .BgRgb,
+    }
+}
+
+@inline(always)
+pub fn Cell.content(c: Cell) -> CellContent {
+    match c.tag_bits() {
+        0u64 => {
+            let cp: u32 = (c.raw & CELL_SCALAR_MASK).to_u32()
+            if cp == 0u32 { .Empty } else { .Scalar(cp) }
+        },
+        1u64 => .Grapheme((c.raw & CELL_SCALAR_MASK).to_u32()),
+        2u64 => .BgPalette((c.raw & 0xFFu64).to_u8()),
+        _ => .BgRgb {
+            r: ((c.raw >> 16u64) & 0xFFu64).to_u8(),
+            g: ((c.raw >> 8u64) & 0xFFu64).to_u8(),
+            b: (c.raw & 0xFFu64).to_u8(),
+        },
+    }
+}
+
+@inline(always)
+pub fn Cell.width_bits(c: Cell) -> u64 {
+    (c.raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK
+}
+
+@inline(always)
+pub fn Cell.width(c: Cell) -> CellWidth {
+    match c.width_bits() {
+        0u64 => .Narrow,
+        1u64 => .Wide,
+        2u64 => .WideTail,
+        _ => .WideHead,
+    }
+}
+
+/// Unicode scalar for `Codepoint` cells, or `0` for empty and non-codepoint cells.
+@inline(always)
+pub fn Cell.codepoint(c: Cell) -> u32 {
+    if c.tag_bits() == TAG_CODEPOINT {
+        (c.raw & CELL_SCALAR_MASK).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Per-page grapheme pool index for `Grapheme` cells, or `0` otherwise.
+@inline(always)
+pub fn Cell.grapheme_index(c: Cell) -> u32 {
+    if c.tag_bits() == TAG_GRAPHEME {
+        (c.raw & CELL_SCALAR_MASK).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Raw 24-bit payload (`0..=255` palette index for `BgPalette`, `0xRRGGBB` for `BgRgb`).
+@inline(always)
+pub fn Cell.payload(c: Cell) -> u32 {
+    (c.raw & CELL_PAYLOAD_MASK).to_u32()
+}
+
+@inline(always)
+pub fn Cell.style_id(c: Cell) -> u16 {
+    ((c.raw >> CELL_STYLE_SHIFT) & CELL_STYLE_MASK).to_u16()
+}
+
+@inline(always)
+pub fn Cell.has_hyperlink(c: Cell) -> bool {
+    (c.raw & CELL_HYPERLINK_BIT) != 0u64
+}
+
+@inline(always)
+pub fn Cell.is_protected(c: Cell) -> bool {
+    (c.raw & CELL_PROTECTED_BIT) != 0u64
+}
+
+@inline(always)
+pub fn Cell.is_empty(c: Cell) -> bool {
+    let t: u64 = c.tag_bits()
+    if t == TAG_CODEPOINT {
+        (c.raw & CELL_SCALAR_MASK) == 0u64
+    } else {
+        t == TAG_BG_PALETTE || t == TAG_BG_RGB
+    }
+}
+
+@inline(always)
+pub fn Cell.semantic(c: Cell) -> SemanticKind {
+    match (c.raw >> CELL_SEMANTIC_SHIFT) & CELL_SEMANTIC_MASK {
+        1u64 => .Prompt,
+        2u64 => .Input,
+        3u64 => .Output,
+        _ => .None,
+    }
+}
+
+/// Precomputed high bits for writing a printable ASCII byte as `base | byte.to_u64()`.
+@inline(always)
+pub fn ascii_cell_base(style_id: u16, has_link: bool) -> u64 {
+    let link_bit: u64 = if has_link { CELL_HYPERLINK_BIT } else { 0u64 }
+    (style_id.to_u64() << CELL_STYLE_SHIFT) | link_bit
+}
+
+/// Precomputed high bits including the `CELL_PEN_MASK` bits from `screen_pen_bits`.
+@inline(always)
+priv fn ascii_cell_base_pen(style_id: u16, has_link: bool, pen: u64) -> u64 {
+    ascii_cell_base(style_id, has_link) | (pen & CELL_PEN_MASK)
+}
+
+/// Monotonic logical row identifier (disjoint between primary/alternate screens and resets).
+@derive(Copy, Eq, Hash, Show)
+pub struct RowId {
+    priv raw: u64,
+}
+
+@inline(always)
+pub fn RowId.new(raw: u64) -> RowId {
+    RowId { raw }
+}
+
+@inline(always)
+pub fn RowId.raw(id: RowId) -> u64 {
+    id.raw
+}
+
+/// Wrapping per-row mutation counter paired with `RowId` for row-cache invalidation.
+@derive(Copy, Eq, Hash, Show)
+pub struct RowGen {
+    priv raw: u32,
+}
+
+@inline(always)
+pub fn RowGen.new(raw: u32) -> RowGen {
+    RowGen { raw }
+}
+
+@inline(always)
+pub fn RowGen.raw(g: RowGen) -> u32 {
+    g.raw
+}
+
+/// Stable `(RowId, RowGen)` key for caching rendered row geometry and glyph runs.
+@derive(Copy, Eq, Hash, Show)
+pub struct RowKey {
+    pub id: RowId,
+    pub gen: RowGen,
+}
+
+@inline(always)
+pub fn RowKey.new(id: RowId, gen: RowGen) -> RowKey {
+    RowKey { id, gen }
+}
+
+/// Row metadata flags stored in `RowMeta.flags`.
+pub const ROW_WRAP: u16 = 1u16
+pub const ROW_HAS_GRAPHEME: u16 = 2u16
+pub const ROW_HAS_HYPERLINK: u16 = 4u16
+pub const ROW_STYLED: u16 = 8u16
+pub const ROW_HAS_WIDE: u16 = 16u16
+
+/// 16-byte per-row header stored alongside each page's cell slab.
+@derive(Copy, Eq)
+pub struct RowMeta {
+    pub id: u64,
+    pub gen: u32,
+    pub flags: u16,
+    pub used_cols: u16,
+}
+
+@inline(always)
+pub fn RowMeta.empty(id: u64) -> RowMeta {
+    RowMeta { id, gen: 1u32, flags: 0u16, used_cols: 0u16 }
+}
+
+@inline(always)
+pub fn RowMeta.is_wrapped(m: RowMeta) -> bool {
+    (m.flags & ROW_WRAP) != 0u16
+}
+
+@inline(always)
+pub fn RowMeta.row_id(m: RowMeta) -> RowId {
+    RowId.new(m.id)
+}
+
+@inline(always)
+pub fn RowMeta.row_gen(m: RowMeta) -> RowGen {
+    RowGen.new(m.gen)
+}
+
+@inline(always)
+pub fn RowMeta.key(m: RowMeta) -> RowKey {
+    RowKey { id: RowId.new(m.id), gen: RowGen.new(m.gen) }
+}

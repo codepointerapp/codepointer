@@ -1,0 +1,272 @@
+/// The dialogs: questions, choosing a file or a folder, and the settings. The toolkit has no file
+/// dialog on Linux, so this is the app's own.
+namespace codepointer.dialogs
+
+pub struct Entry {
+    pub name: str
+    pub dir: bool = false
+}
+
+// Files
+
+fn list_dir(dir: str, hidden: bool, only_dirs: bool) -> (Vec<Entry>, str) needs { std.sys.Fs } {
+    let dirs: Vec<Entry> = []
+    let files: Vec<Entry> = []
+    if dir != "/" { dirs.push(Entry { name: "..", dir: true }) }
+    let found = std.sys.Fs.list(dir) catch { e => return (move dirs, codepointer.files.why(e)) }
+    let names: Vec<str> = []
+    for f in found { if hidden || !f.name.starts_with(".") { names.push(f.name.clone()) } }
+    names.sort()
+    for n in names {
+        if codepointer.files.is_dir(std.path.join(dir, n)) { dirs.push(Entry { name: n.clone(), dir: true }) } else if !only_dirs { files.push(Entry { name: n.clone() }) }
+    }
+    dirs.append_move(move files)
+    (move dirs, "")
+}
+
+/// Opens the dialog in the folder of the current file, of the project, or at home.
+pub fn choose_file(mut a: codepointer.app.App, choosing: codepointer.app.Choosing, move rest: Vec<u64>) needs { std.sys.Fs, std.sys.Env } {
+    let dir = codepointer.files.home()
+    if !a.project_root().is_empty() { dir = a.project_root() }
+    if !a.current_file().is_empty() { dir = codepointer.files.folder_of(a.current_file()) }
+    if choosing is .Project && !a.project_root().is_empty() { dir = codepointer.files.folder_of(a.project_root()) }
+    let name = ""
+    if choosing is .SaveAs { id } && a.tab_index(id) is .Some(i) {
+        name = if a.tabs[i].doc.path.is_empty() { "${a.tabs[i].doc.title()}.txt" } else { codepointer.files.name_of(a.tabs[i].doc.path) }
+    }
+    a.popup = .None
+    a.chooser = codepointer.app.Chooser { choosing, rest: move rest }
+    a.dialog = .Some(.Files)
+    go(mut a, dir)
+    a.set_input(.Name, name)
+    a.focus_input(.Name)
+}
+
+/// Shows another folder.
+pub fn go(mut a: codepointer.app.App, to: str) needs { std.sys.Fs } {
+    let found = list_dir(to, a.chooser.hidden, a.chooser.choosing is .Project)
+    let widest: u64 = 0
+    for e in found.0 { widest = std.num.max(widest, e.name.str_width() + 2) }
+    a.chooser.dir = to.clone()
+    a.chooser.problem = found.1.clone()
+    let count = found.0.len()
+    a.chooser.entries = found.0.clone()
+    a.lists[7] = codepointer.lists.List {}
+    a.lists[7].set_count(count, widest.to_f32() * 8.0)
+}
+
+pub fn toggle_hidden(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    a.chooser.hidden = !a.chooser.hidden
+    go(mut a, a.chooser.dir.clone())
+}
+
+pub fn parent(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    go(mut a, codepointer.files.folder_of(a.chooser.dir))
+}
+
+/// A click fills in the name. A double click opens.
+pub fn picked(mut a: codepointer.app.App, row: u64, twice: bool) needs { std.sys.Fs, std.sys.Env } {
+    if row >= a.chooser.entries.len() { return }
+    let name = a.chooser.entries[row].name.clone()
+    let is_dir = a.chooser.entries[row].dir
+    let here = a.chooser.dir.clone()
+    if is_dir && twice { go(mut a, if name == ".." { codepointer.files.folder_of(here) } else { std.path.join(here, name) }) } else if name != ".." {
+        a.set_input(.Name, name)
+        if twice { accept(mut a) }
+    }
+}
+
+/// The button of the dialog, or Enter in its line. The line may hold a whole path.
+fn accept(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let typed = a.input(.Name).trim()
+    let here = a.chooser.dir.clone()
+    let what = a.chooser.choosing
+    let rest = a.chooser.rest.clone()
+    if (try typed.strip_prefix("~/")).ok() is .Some(tail) { typed = std.path.join(codepointer.files.home(), tail) }
+    let path = if typed.is_empty() { here.clone() } else { std.path.normalize(std.path.join(here, typed)) }
+    let is_dir = codepointer.files.is_dir(path)
+    match what {
+        .Project => {
+            if !is_dir { return complain(mut a, "There is no folder $path.") }
+            a.dialog = .None
+            codepointer.projects.open(mut a, path)
+        }
+        .Open => {
+            if is_dir {
+                go(mut a, path)
+                a.set_input(.Name, "")
+            } else if codepointer.files.is_file(path) {
+                a.dialog = .None
+                codepointer.tabs.open(mut a, path)
+            } else { complain(mut a, "There is no file $path.") }
+        }
+        .SaveAs { id } => {
+            if is_dir {
+                go(mut a, path)
+                a.set_input(.Name, "")
+            } else if codepointer.files.is_file(path) && a.tab_index(id) is .Some(i) && a.tabs[i].doc.path != path {
+                a.ask("Save As", "$path exists. Replace it?", "Replace", true, .Overwrite { id, path: move path })
+            } else {
+                a.dialog = .None
+                if codepointer.tabs.save_to(mut a, id, path) && !rest.is_empty() { codepointer.tabs.close(mut a, move rest) }
+            }
+        }
+    }
+}
+
+fn complain(mut a: codepointer.app.App, text: str) { a.chooser.problem = text.clone() }
+
+// Answers
+
+pub fn yes(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(d) = a.dialog.clone() else { return }
+    match d {
+        .Message { .. } => a.dialog = .None
+        .Ask { then, .. } => {
+            a.dialog = .None
+            go_on(mut a, then)
+        }
+        .Unsaved { id, rest } => {
+            a.dialog = .None
+            let all: Vec<u64> = [id]
+            for r in rest { all.push(r) }
+            if codepointer.tabs.save(mut a, id, all.clone()) { codepointer.tabs.close(mut a, move all) }
+        }
+        .Files => accept(mut a)
+        .Quick { found } => {
+            a.dialog = .None
+            if a.lists[7].selected is .Some(i) && i < found.len() && a.project is .Some(p) {
+                let path = std.path.join(a.projects[p].saved.root, a.projects[p].all[found[i]])
+                codepointer.tabs.open(mut a, path)
+            }
+        }
+        .NewBranch { .. } => codepointer.gitui.create_branch(mut a)
+        .DeleteBranch { .. } => codepointer.gitui.delete_branch(mut a)
+        .Settings { .. } => {
+            take_settings(mut a)
+            a.dialog = .None
+            a.before = .None
+            settings_changed(mut a)
+        }
+    }
+}
+
+pub fn no(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(d) = a.dialog.clone() else { return }
+    a.dialog = .None
+    if d is .Unsaved { id, rest } { codepointer.tabs.drop_and_close(mut a, id, rest.clone()) }
+}
+
+pub fn cancel(mut a: codepointer.app.App) {
+    if a.dialog is .Some(.Settings { .. }) && a.before is .Some(s) { a.settings = s.clone() }
+    a.before = .None
+    a.dialog = .None
+    if a.focus is .Edit { id } && id is .Input { .. } || a.focus is .List { .. } { a.focus = .Edit { id: .Text } }
+}
+
+fn go_on(mut a: codepointer.app.App, then: codepointer.app.Then) needs { std.sys.Fs, std.sys.Env } {
+    match then {
+        .Nothing => ()
+        .Reload { id } => codepointer.tabs.reload(mut a, id)
+        .Overwrite { id, path } => { let _ = codepointer.tabs.save_to(mut a, id, path) }
+        .Revert { root, restore, clean } => codepointer.gitui.revert(mut a, root, restore, clean)
+        .Push { root } => codepointer.gitui.push(mut a, root)
+        .Restart { role, line } => {
+            for i in 0..a.terms.len() {
+                if a.terms[i].role != role || !a.terms[i].running { continue }
+                a.wants.push(.KillTerm { id: a.terms[i].id })
+                a.terms[i].running = false
+            }
+            codepointer.projects.launch(mut a, role, line)
+        }
+        .DeleteFolder { path } => codepointer.projects.delete_folder(mut a, path)
+    }
+}
+
+// Settings
+
+/// The sections of the dialog: the window, and then each plugin.
+pub fn section_id(i: u64) -> str { if i == 0 { codepointer.settings.GLOBAL.clone() } else { codepointer.app.PLUGINS[i - 1].id() } }
+
+pub fn section_name(i: u64) -> str { if i == 0 { "Window" } else { codepointer.app.PLUGINS[i - 1].name() } }
+
+/// The indexes of the items that are shown. What the session writes itself is not a setting.
+pub fn items(a: codepointer.app.App, section: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let id = section_id(section)
+    for i in 0..a.settings.items.len() {
+        let item = a.settings.items[i]
+        if item.plugin == id && !(item.key == "width" || item.key == "height" || item.key == "current" || item.key == "current_project") { out.push(i) }
+    }
+    out
+}
+
+pub fn open_settings(mut a: codepointer.app.App) {
+    a.popup = .None
+    a.before = .Some(a.settings.clone())
+    a.settings.set_bool(codepointer.settings.GLOBAL, "hide_menus", a.hide_menus)
+    fill(mut a)
+    a.dialog = .Some(.Settings { section: 0 })
+    a.focus = .None
+}
+
+fn fill(mut a: codepointer.app.App) {
+    for i in 0..a.settings.items.len() {
+        let item = a.settings.items[i].clone()
+        a.set_input(.Item { i }, a.settings.shown(item))
+    }
+}
+
+/// What was typed becomes the settings. Text in place of a number changes nothing.
+fn take_settings(mut a: codepointer.app.App) {
+    for i in 0..a.settings.items.len() {
+        let item = a.settings.items[i].clone()
+        let text = a.input(.Item { i })
+        match item.default {
+            .Int { .. } => if (try std.num.parse_i64(text.trim())).ok() is .Some(n) { a.settings.set_int(item.plugin, item.key, n) }
+            .Text { .. } => if item.choices.is_empty() && text != a.settings.text(item.plugin, item.key) { a.settings.set_raw(item.plugin, item.key, text) }
+            .Bool { .. } => ()
+        }
+    }
+}
+
+pub fn flip(mut a: codepointer.app.App, i: u64) {
+    let item = a.settings.items[i].clone()
+    a.settings.set_bool(item.plugin, item.key, !a.settings.bool(item.plugin, item.key))
+}
+
+/// The next of the values to choose from.
+pub fn next(mut a: codepointer.app.App, i: u64) {
+    let item = a.settings.items[i].clone()
+    if item.choices.is_empty() { return }
+    let now = a.settings.text(item.plugin, item.key)
+    let at = item.choices.find_index({ c => c == now }) ?? 0
+    a.settings.set_raw(item.plugin, item.key, item.choices[(at + 1) % item.choices.len()])
+}
+
+pub fn defaults(mut a: codepointer.app.App) {
+    if a.dialog is .Some(.Settings { section }) {
+        take_settings(mut a)
+        a.settings.reset(section_id(section))
+        fill(mut a)
+    }
+}
+
+fn settings_changed(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    a.hide_menus = a.settings.bool(codepointer.settings.GLOBAL, "hide_menus")
+    a.apply_settings()
+    codepointer.term.recolor(mut a)
+    // The panel of a plugin that is off now goes away.
+    let gone = match a.bottom {
+        .Some(.Search) => !a.enabled(.Search)
+        .Some(.Term { .. }) => !a.enabled(.Terminal)
+        .Some(.Issues) => !a.enabled(.Build)
+        .Some(.Output) => !a.enabled(.Output)
+        .None => false
+    }
+    if gone { a.bottom = .None }
+    if !a.enabled(.Git) { a.git_on = false }
+    if !a.enabled(.Projects) { a.project_on = false }
+    a.event(.SettingsChanged)
+    codepointer.tabs.store_session(mut a)
+}

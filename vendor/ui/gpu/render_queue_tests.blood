@@ -1,0 +1,638 @@
+namespace ui.render_queue_tests
+
+fn pass(index: u32) -> ui.render_plan.PassId { ui.render_plan.PassId { index } }
+
+fn external_image(slot: ui.ExternalSlot) -> ui.engine.ImageInst {
+    ui.engine.image_inst(ui.Rect.zero(), ui.Rect.zero(), ui.ImageId.external(slot), 0u32, 1.0)
+}
+
+test "RenderQueue manual plan retries after BadPresent and clears error on success" {
+    let core = ui.engine.ShellCore.new(0u64, .Dark)
+    core.gpu.plan.passes.push(.Color)
+    assert core.begin_frame() is .None && core.gpu.error == .Some(.BadPresent)
+    core.gpu.plan.passes.push(.Present(pass(0u32)))
+    let .Some(fence) = core.begin_frame() else { assert false; return }
+    assert core.gpu.error is .None && core.gpu.complete(fence)
+
+    core.gpu.plan.passes = [.Color]
+    assert (try core.gpu.submit()) is .Err(.BadPresent) && core.gpu.error == .Some(.BadPresent)
+    core.gpu.plan.passes.push(.Present(pass(0u32)))
+    let .Ok(direct) = (try core.gpu.submit()) else { assert false; return }
+    assert core.gpu.error is .None && core.gpu.complete(direct)
+}
+
+test "RenderQueue recovers from Capacity once an in-flight fence completes" {
+    let core = ui.engine.ShellCore.new(0u64, .Dark)
+    core.gpu.plan.passes = [.Color, .Present(pass(0u32))]
+    let fences: Vec<gpu.Fence> = []
+    for _ in 0..8u64 {
+        let .Some(f) = core.begin_frame() else { assert false; return }
+        fences.push(f)
+    }
+    assert core.gpu.error is .None
+    assert core.begin_frame() is .None && core.gpu.error == .Some(.Capacity)
+    assert core.gpu.complete(fences[0u64])
+    let .Some(retry) = core.begin_frame() else { assert false; return }
+    assert core.gpu.error is .None && core.gpu.complete(retry)
+    for i in 1..8u64 { assert core.gpu.complete(fences[i]) }
+}
+
+test "only binding a slot the frame left empty invalidates its plan" {
+    let core = ui.engine.ShellCore.new(0, .Dark)
+    let slot = ui.ExternalSlot { raw: ui.MAX_EXTERNAL }
+    let overlay = external_image(slot)
+    overlay.flags |= ui.engine.QUAD_OVERLAY
+    core.fb.images.push(overlay)
+    core.plan_frame()
+
+    assert core.gpu.bind_external(ui.ExternalSlot { raw: 1 }) is .Some(_)
+    let .Some(first) = core.begin_frame() else { assert false; return }
+    assert core.gpu.complete(first)
+    let .Some(tex) = core.gpu.bind_external(slot) else { assert false; return }
+    assert (try core.gpu.submit()) is .Err(.StaleTexture)
+
+    core.plan_frame()
+    let .Some(next) = core.begin_frame() else { assert false; return }
+    assert core.gpu.retire_external(tex) && core.gpu.reclaim_external() is .None
+    assert core.gpu.complete(next) && core.gpu.reclaim_external() == .Some(tex)
+}
+
+test "RenderQueue keeps failed plan_frame sticky until rebuilt and drops failed auto-plan" {
+    let core = ui.engine.ShellCore.new(0u64, .Dark)
+    core.fb.images.push(external_image(ui.ExternalSlot { raw: 0 }))
+    core.plan_frame()
+    assert core.gpu.error == .Some(.StaleTexture)
+    assert (try core.gpu.submit()) is .Err(.StaleTexture)
+    assert core.begin_frame() is .None && core.gpu.error == .Some(.StaleTexture)
+
+    // Repairing the input and appending Present cannot rescue a partial plan.
+    let slot = ui.ExternalSlot { raw: 2 }
+    core.fb.images[0] = external_image(slot)
+    let .Some(tex) = core.gpu.bind_external(slot) else { assert false; return }
+    core.gpu.plan.passes.push(.Present(pass(0u32)))
+    assert (try core.gpu.submit()) is .Err(.StaleTexture)
+
+    core.plan_frame()
+    assert core.gpu.error is .None
+    let .Some(fence) = core.begin_frame() else { assert false; return }
+    assert core.gpu.error is .None && core.gpu.complete(fence)
+    assert core.gpu.retire_external(tex) && core.gpu.reclaim_external() == .Some(tex)
+
+    // A failed auto-plan is discarded and must not poison a subsequent manual plan.
+    core.fb.images[0] = external_image(ui.ExternalSlot { raw: ui.MAX_EXTERNAL + 1 })
+    core.gpu.plan.passes.clear()
+    assert core.begin_frame() is .None && core.gpu.error == .Some(.StaleTexture)
+    assert core.gpu.plan.passes.len() == 0u64
+    core.gpu.plan.passes = [.Color, .Present(pass(0u32))]
+    let .Some(manual) = core.begin_frame() else { assert false; return }
+    assert core.gpu.error is .None && core.gpu.complete(manual)
+}
+
+test "FakeShell counts presented frames across direct presents" {
+    let sh = ui.FakeShell {}
+    let decl = ui.engine.Decl.new(4u64)
+    let shown = ui.engine.Shown.new(4u64)
+    let out = ui.engine.Projected.new(4u64)
+    ui.engine.Backend.present(mut sh, decl, shown, out, .Paint)
+    ui.engine.Backend.present(mut sh, decl, shown, out, .Paint)
+    assert sh.presented == 2u64
+}
+
+test "View.open_list normalizes non-finite ListAt offsets and preserves finite negative ones" {
+    let v = ui.View.empty<u64>(200.0, 120.0)
+    v.col("root", ui.Box {}, |mut v| {
+        let g_nan = v.open_list(
+            "nan",
+            ui.Box {},
+            ui.ListAt { top: std.f32.NAN, sticky: .Some(ui.Sticky { row: 0u64, y: std.f32.NAN }), ..ui.ListAt.none() },
+        )
+        v.end(move g_nan)
+        let g_pos = v.open_list(
+            "pos",
+            ui.Box {},
+            ui.ListAt { top: std.f32.INFINITY, sticky: .Some(ui.Sticky { row: 1u64, y: std.f32.INFINITY }), ..ui.ListAt.none() },
+        )
+        v.end(move g_pos)
+        let g_neg = v.open_list(
+            "neg",
+            ui.Box {},
+            ui.ListAt { top: -std.f32.INFINITY, sticky: .Some(ui.Sticky { row: 2u64, y: -std.f32.INFINITY }), ..ui.ListAt.none() },
+        )
+        v.end(move g_neg)
+        let g_ok = v.open_list(
+            "ok",
+            ui.Box {},
+            ui.ListAt { top: -12.5, sticky: .Some(ui.Sticky { row: 3u64, y: -4.0 }), ..ui.ListAt.none() },
+        )
+        v.end(move g_ok)
+    })
+    v.finish_build()
+    assert v.decl.lists.len() == 4u64
+    for i in 0..3u64 {
+        let at = v.decl.lists[i]
+        assert std.f32.is_finite(at.top) && at.top == 0.0
+        assert at.sticky is .Some(s) && s.row == i && std.f32.is_finite(s.y) && s.y == 0.0
+    }
+    let ok = v.decl.lists[3u64]
+    assert ok.top == -12.5
+    assert ok.sticky is .Some(s) && s.row == 3u64 && s.y == -4.0
+}
+
+test "surfaces_differ and collect_surfaces stay stable on non-finite hidden placements" {
+    let p_nan = ui.engine.SurfacePlacement {
+        slot_id: 1u32
+        rect: ui.Rect.new(0.0, std.f32.NAN, 20.0, 20.0)
+        radii: ui.CornerRadii.zero()
+        clip: ui.Rect.new(std.f32.INFINITY, 0.0, 10.0, 10.0)
+        visible: false
+        overlay: false
+    }
+    let p_ninf = ui.engine.SurfacePlacement {
+        rect: ui.Rect.new(0.0, -std.f32.INFINITY, 20.0, 20.0)
+        ..p_nan
+    }
+    let p_fin = ui.engine.SurfacePlacement { rect: ui.Rect.zero(), clip: ui.Rect.zero(), ..p_nan }
+    let a: Vec<ui.engine.SurfacePlacement> = [p_nan]
+    let b: Vec<ui.engine.SurfacePlacement> = [p_nan]
+    let c: Vec<ui.engine.SurfacePlacement> = [p_ninf]
+    let d: Vec<ui.engine.SurfacePlacement> = [p_fin]
+    assert !ui.engine.surfaces_differ(a.view_of(), b.view_of())
+    assert ui.engine.surfaces_differ(a.view_of(), c.view_of())
+    assert ui.engine.surfaces_differ(a.view_of(), d.view_of())
+
+    let decl = ui.engine.Decl.new(4u64)
+    decl.surfaces.push(ui.engine.SurfaceAt { node: 0u32, slot_id: 7u32 })
+    let shown = ui.engine.Shown.new(4u64)
+    shown.presented.push(ui.Rect.new(0.0, std.f32.NAN, 20.0, 20.0))
+    shown.style.push(ui.Style {})
+    shown.clip.push(ui.Rect.new(std.f32.INFINITY, 0.0, 10.0, 10.0))
+    shown.alpha.push(1.0)
+    ui.engine.collect_surfaces(decl, mut shown)
+    assert shown.surfaces.len() == 1u64
+    let sp = shown.surfaces[0u64]
+    assert sp.slot_id == 7u32 && !sp.visible
+    assert std.f32.is_finite(sp.rect.x) && std.f32.is_finite(sp.rect.y)
+    assert std.f32.is_finite(sp.clip.x) && std.f32.is_finite(sp.clip.y)
+    assert !ui.engine.is_no_clip(sp.clip)
+}
+
+test "Window.begin_gpu drains settled native flights and reclaims retired external slots via private drain" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let slot = ui.ExternalSlot { raw: 1u32 }
+        let .Some(tex) = sh.core.gpu.bind_external(slot) else { assert false; return }
+        sh.core.fb.images.push(external_image(slot))
+        sh.core.plan_frame()
+        let .Some(fence) = sh.begin_gpu() else { assert false; return }
+        sh.core.gpu.settle(fence, 0u64, 11u64)
+        assert sh.core.gpu.native.len() == 1u64
+        assert sh.core.gpu.retire_external(tex)
+        assert sh.core.gpu.reclaim_external() is .None
+
+        // The next begin_gpu invokes priv RenderQueue.drain, completing the flight and reclaiming tex.
+        sh.core.fb.images.clear()
+        sh.core.gpu.plan.passes = [.Color, .Present(pass(0u32))]
+        let .Some(next_fence) = sh.begin_gpu() else { assert false; return }
+        assert sh.core.gpu.native.len() == 0u64
+        assert sh.core.gpu.reclaim_external() is .None
+        assert sh.core.gpu.complete(next_fence)
+    }
+}
+
+namespace ui.engine
+
+priv const INVALID_ZERO_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 0 }
+priv const INVALID_HIGH_SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: ui.MAX_EXTERNAL + 1 }
+priv const SLOT_ONE: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+priv const SLOT_TWO: ui.ExternalSlot = ui.ExternalSlot { raw: 2 }
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_render_queue_zero_alloc(mut core: ShellCore) {
+    let slot_max = ui.ExternalSlot { raw: ui.MAX_EXTERNAL }
+    let slot_one_index = SLOT_ONE.raw.to_u64()
+    let slot_two_index = SLOT_TWO.raw.to_u64()
+    let slot_max_mask = slot_mask(slot_max)
+
+    // bind_external, retire_external, reclaim_external, and retire_slot guards and lifecycle.
+    assert core.gpu.reclaim_external() is .None
+    assert core.gpu.bind_external(INVALID_ZERO_SLOT) is .None
+    assert core.gpu.bind_external(INVALID_HIGH_SLOT) is .None
+    assert !core.gpu.retire_slot(INVALID_ZERO_SLOT)
+    assert !core.gpu.retire_slot(INVALID_HIGH_SLOT)
+    assert core.gpu.retire_slot(SLOT_ONE)
+
+    let .Some(first_texture) = core.gpu.bind_external(SLOT_ONE) else { assert false; return }
+    assert first_texture.slot() == SLOT_ONE.raw
+    assert first_texture.device_gen() == 1
+    assert core.gpu.slots[slot_one_index] == .Some(first_texture)
+    assert core.gpu.build_error is .None
+    // Re-binding a live slot fails in LeaseTracker.bind without replacing the stored entry.
+    assert core.gpu.bind_external(SLOT_ONE) is .None
+    assert core.gpu.slots[slot_one_index] == .Some(first_texture)
+
+    assert core.gpu.retire_external(first_texture)
+    assert core.gpu.slots[slot_one_index] is .None
+    assert !core.gpu.retire_external(first_texture)
+    assert core.gpu.reclaim_external() == .Some(first_texture)
+    assert core.gpu.reclaim_external() is .None
+
+    // A stale texture left in slots makes retire_slot propagate retire_external's false return.
+    core.gpu.slots[slot_one_index] = .Some(first_texture)
+    assert !core.gpu.retire_slot(SLOT_ONE)
+    assert core.gpu.slots[slot_one_index] == .Some(first_texture)
+
+    let .Some(second_texture) = core.gpu.bind_external(SLOT_ONE) else { assert false; return }
+    assert second_texture.slot() == SLOT_ONE.raw
+    assert second_texture != first_texture
+    assert second_texture.device_gen() == 1
+    assert !core.gpu.retire_external(first_texture)
+    assert core.gpu.slots[slot_one_index] == .Some(second_texture)
+
+    // append_pass and layer: empty frame, glass/glyph toggles, filtering, dedup, and errors.
+    let color_pass = append_pass(mut core.gpu, .Color)
+    let atlas_pass = append_pass(mut core.gpu, .Atlas)
+    assert color_pass.index == 0
+    assert atlas_pass.index == 1
+    assert core.gpu.plan.passes.len() == 2
+    assert core.gpu.plan.passes[0] == .Color
+    assert core.gpu.plan.passes[1] == .Atlas
+
+    let plain_result = try layer(mut core.gpu, core.fb, 1, color_pass, atlas_pass)
+    let .Ok(plain_end) = plain_result else { assert false; return }
+    assert plain_end == color_pass
+    assert core.gpu.plan.passes.len() == 2
+    assert core.gpu.empty_slots == 0
+
+    let zero_rect = ui.Rect.zero()
+    let uploaded_image = image_inst(zero_rect, zero_rect, ui.ImageId { raw: 7 }, 0, 1.0)
+    let base_one_image = ui.render_queue_tests.external_image(SLOT_ONE)
+    let base_invalid_zero = ui.render_queue_tests.external_image(INVALID_ZERO_SLOT)
+    let base_invalid_high = ui.render_queue_tests.external_image(INVALID_HIGH_SLOT)
+    let overlay_max_image = image_inst(
+        zero_rect, zero_rect, ui.ImageId.external(slot_max), QUAD_OVERLAY, 1.0,
+    )
+    let overlay_one_image = image_inst(
+        zero_rect, zero_rect, ui.ImageId.external(SLOT_ONE), QUAD_OVERLAY, 1.0,
+    )
+    let overlay_invalid_image = image_inst(
+        zero_rect, zero_rect, ui.ImageId.external(INVALID_HIGH_SLOT), QUAD_OVERLAY, 1.0,
+    )
+
+    core.fb.glass_layers = 1
+    core.fb.glyph_layers = 3
+    core.fb.images.push(uploaded_image)
+    core.fb.images.push(base_one_image)
+    core.fb.images.push(base_one_image)
+    core.fb.images.push(overlay_max_image)
+    core.fb.images.push(overlay_max_image)
+    core.fb.images.push(overlay_one_image)
+    let valid_image_count = core.fb.images.len()
+    // An invalid overlay image is skipped by the base-layer filter, then rejected on overlay.
+    core.fb.images.push(overlay_invalid_image)
+
+    let pass_two = ui.render_queue_tests.pass(2)
+    let pass_three = ui.render_queue_tests.pass(3)
+    let pass_four = ui.render_queue_tests.pass(4)
+    let pass_five = ui.render_queue_tests.pass(5)
+    let pass_six = ui.render_queue_tests.pass(6)
+    let pass_seven = ui.render_queue_tests.pass(7)
+    let pass_eight = ui.render_queue_tests.pass(8)
+    let pass_nine = ui.render_queue_tests.pass(9)
+    let pass_ten = ui.render_queue_tests.pass(10)
+
+    let base_result = try layer(mut core.gpu, core.fb, 1, color_pass, atlas_pass)
+    let .Ok(base_end) = base_result else { assert false; return }
+    assert base_end == pass_five
+    assert core.gpu.plan.passes.len() == 6
+    assert core.gpu.plan.passes[2] == .Backdrop(color_pass)
+    assert core.gpu.plan.passes[3] == .Glass { color: color_pass, backdrop: pass_two }
+    assert core.gpu.plan.passes[4] == .External { color: pass_three, texture: second_texture }
+    assert core.gpu.plan.passes[5] == .Glyphs { color: pass_four, atlas: atlas_pass }
+    assert core.gpu.empty_slots == 0
+
+    let bad_overlay = try layer(mut core.gpu, core.fb, 2, base_end, atlas_pass)
+    assert bad_overlay is .Err(.StaleTexture)
+
+    core.fb.images.truncate(valid_image_count)
+    core.gpu.plan.passes.truncate(6)
+    core.gpu.empty_slots = 0
+    let overlay_result = try layer(mut core.gpu, core.fb, 2, base_end, atlas_pass)
+    let .Ok(overlay_end) = overlay_result else { assert false; return }
+    assert overlay_end == pass_seven
+    assert core.gpu.plan.passes.len() == 8
+    assert core.gpu.plan.passes[6] == .External { color: pass_five, texture: second_texture }
+    assert core.gpu.plan.passes[7] == .Glyphs { color: pass_six, atlas: atlas_pass }
+    assert core.gpu.empty_slots == slot_max_mask
+
+    core.fb.images.push(base_invalid_zero)
+    assert (try layer(mut core.gpu, core.fb, 1, color_pass, atlas_pass)) is .Err(.StaleTexture)
+    core.fb.images.truncate(valid_image_count)
+
+    // build clears dirty plan state, emits both layers with Atlas, and propagates each failure.
+    core.gpu.build_error = .Some(.StaleTexture)
+    core.fb.glass_layers = 3
+    assert (try core.gpu.build(core.fb)) is .Ok
+    assert core.gpu.build_error is .None
+    assert core.gpu.empty_slots == slot_max_mask
+    assert core.gpu.plan.passes.len() == 11
+    assert core.gpu.plan.passes[0] == .Color
+    assert core.gpu.plan.passes[1] == .Atlas
+    assert core.gpu.plan.passes[2] == .Backdrop(color_pass)
+    assert core.gpu.plan.passes[3] == .Glass { color: color_pass, backdrop: pass_two }
+    assert core.gpu.plan.passes[4] == .External { color: pass_three, texture: second_texture }
+    assert core.gpu.plan.passes[5] == .Glyphs { color: pass_four, atlas: atlas_pass }
+    assert core.gpu.plan.passes[6] == .Backdrop(pass_five)
+    assert core.gpu.plan.passes[7] == .Glass { color: pass_five, backdrop: pass_six }
+    assert core.gpu.plan.passes[8] == .External { color: pass_seven, texture: second_texture }
+    assert core.gpu.plan.passes[9] == .Glyphs { color: pass_eight, atlas: atlas_pass }
+    assert core.gpu.plan.passes[10] == .Present(pass_nine)
+
+    // Mismatched device_gen reaches validate after both layers and Present are appended.
+    core.gpu.plan.device_gen = 2
+    assert (try core.gpu.build(core.fb)) is .Err(.StaleTexture)
+    assert core.gpu.plan.passes.len() == 11
+    assert core.gpu.plan.passes[10] == .Present(pass_nine)
+    core.gpu.plan.device_gen = 1
+
+    core.fb.images.push(base_invalid_zero)
+    assert (try core.gpu.build(core.fb)) is .Err(.StaleTexture)
+    assert core.gpu.plan.passes.len() == 5
+    core.fb.images[valid_image_count] = overlay_invalid_image
+    assert (try core.gpu.build(core.fb)) is .Err(.StaleTexture)
+    assert core.gpu.plan.passes.len() == 9
+
+    // plan_from records build failure and clears both error fields on the next valid build.
+    core.gpu.plan_from(core.fb)
+    assert core.gpu.build_error == .Some(.StaleTexture)
+    assert core.gpu.error == .Some(.StaleTexture)
+    core.fb.images.truncate(valid_image_count)
+    core.gpu.plan_from(core.fb)
+    assert core.gpu.build_error is .None
+    assert core.gpu.error is .None
+    assert core.gpu.plan.passes.len() == 11
+    assert core.gpu.empty_slots == slot_max_mask
+
+    // Binding an unrelated slot keeps the plan valid; binding a skipped empty slot invalidates it.
+    let .Some(slot_two_texture) = core.gpu.bind_external(SLOT_TWO) else { assert false; return }
+    assert core.gpu.build_error is .None
+    assert core.gpu.retire_slot(SLOT_TWO)
+    assert core.gpu.slots[slot_two_index] is .None
+    assert core.gpu.reclaim_external() == .Some(slot_two_texture)
+
+    let .Some(max_texture) = core.gpu.bind_external(slot_max) else { assert false; return }
+    assert core.gpu.build_error == .Some(.StaleTexture)
+    assert core.gpu.error is .None
+    assert (try core.gpu.submit()) is .Err(.StaleTexture)
+    assert core.gpu.error == .Some(.StaleTexture)
+
+    // ShellCore.plan_frame covers both valid rebuild (now including slot_max) and failure.
+    core.plan_frame()
+    assert core.gpu.build_error is .None
+    assert core.gpu.error is .None
+    assert core.gpu.empty_slots == 0
+    assert core.gpu.plan.passes.len() == 12
+    assert core.gpu.plan.passes[8] == .External { color: pass_seven, texture: max_texture }
+    assert core.gpu.plan.passes[9] == .External { color: pass_eight, texture: second_texture }
+    assert core.gpu.plan.passes[10] == .Glyphs { color: pass_nine, atlas: atlas_pass }
+    assert core.gpu.plan.passes[11] == .Present(pass_ten)
+
+    core.fb.images.push(base_invalid_high)
+    core.plan_frame()
+    assert core.gpu.build_error == .Some(.StaleTexture)
+    assert core.gpu.error == .Some(.StaleTexture)
+
+    // build with glyph_layers == 0 omits Atlas and clears dirty empty_slots and build_error.
+    core.fb.images.clear()
+    core.fb.glass_layers = 0
+    core.fb.glyph_layers = 0
+    core.gpu.empty_slots = slot_max_mask
+    assert (try core.gpu.build(core.fb)) is .Ok
+    assert core.gpu.plan.passes.len() == 2
+    assert core.gpu.plan.passes[0] == .Color
+    assert core.gpu.plan.passes[1] == .Present(color_pass)
+    assert core.gpu.empty_slots == 0
+    assert core.gpu.build_error is .None
+
+    // set_auto and end_auto preserve manual plans and clear dirty auto-plans.
+    core.gpu.empty_slots = 1
+    core.gpu.build_error = .Some(.BadPresent)
+    core.gpu.set_auto(true)
+    assert core.gpu.auto_plan
+    core.gpu.set_auto(false)
+    assert !core.gpu.auto_plan
+    core.gpu.end_auto()
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.len() == 2
+    assert core.gpu.empty_slots == 1
+    assert core.gpu.build_error == .Some(.BadPresent)
+
+    core.gpu.set_auto(true)
+    assert core.gpu.auto_plan
+    core.gpu.end_auto()
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.is_empty()
+    assert core.gpu.empty_slots == 0
+    assert core.gpu.build_error is .None
+
+    // submit, begin_frame, complete, settle, and land across manual and auto-planned frames.
+    core.gpu.plan.passes.push(.Color)
+    assert (try core.gpu.submit()) is .Err(.BadPresent)
+    assert core.gpu.error == .Some(.BadPresent)
+
+    core.gpu.error = .None
+    assert core.begin_frame() is .None
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.len() == 1
+    assert core.gpu.error == .Some(.BadPresent)
+
+    core.gpu.plan.passes.push(.Present(color_pass))
+    let .Ok(direct_fence) = (try core.gpu.submit()) else { assert false; return }
+    assert core.gpu.error is .None
+    assert core.gpu.complete(direct_fence)
+    assert !core.gpu.complete(direct_fence)
+
+    let .Some(dropped_fence) = core.begin_frame() else { assert false; return }
+    assert !core.gpu.auto_plan
+    assert core.gpu.error is .None
+    core.gpu.settle(dropped_fence, 9, 9)
+    assert core.gpu.native.is_empty()
+    assert !core.gpu.complete(dropped_fence)
+    assert core.gpu.plan.passes.len() == 2
+
+    core.gpu.plan.passes.clear()
+    core.fb.images.push(base_invalid_zero)
+    assert core.begin_frame() is .None
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.is_empty()
+    assert core.gpu.build_error is .None
+    assert core.gpu.error == .Some(.StaleTexture)
+
+    core.fb.images[0] = base_one_image
+    let .Some(zero_token_fence) = core.begin_frame() else { assert false; return }
+    assert core.gpu.auto_plan
+    assert core.gpu.error is .None
+    assert core.gpu.plan.passes.len() == 3
+    core.gpu.settle(zero_token_fence, 5, 0)
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.is_empty()
+    assert core.gpu.native.is_empty()
+    assert !core.gpu.complete(zero_token_fence)
+
+    assert !core.gpu.land(11)
+    let .Some(flight_one) = core.begin_frame() else { assert false; return }
+    core.gpu.settle(flight_one, 0, 11)
+    assert !core.gpu.auto_plan
+    assert core.gpu.plan.passes.is_empty()
+    assert core.gpu.native.len() == 1
+
+    // Retiring a texture held by flight_one blocks reclaim and rejects the stale encoded plan.
+    core.plan_frame()
+    assert core.gpu.retire_external(second_texture)
+    assert core.gpu.reclaim_external() is .None
+    assert (try core.gpu.submit()) is .Err(.StaleTexture)
+    assert core.gpu.error == .Some(.StaleTexture)
+
+    core.fb.images.clear()
+    core.plan_frame()
+    let .Some(flight_two) = core.begin_frame() else { assert false; return }
+    core.gpu.settle(flight_two, 11, 22)
+    assert core.gpu.plan.passes.len() == 2
+    let .Some(flight_three) = core.begin_frame() else { assert false; return }
+    core.gpu.settle(flight_three, 22, 33)
+    assert core.gpu.native.len() == 3
+
+    assert !core.gpu.land(99)
+    assert core.gpu.native.len() == 3
+    // Landing the first entry shifts trailing flights in order and releases second_texture.
+    assert core.gpu.land(11)
+    assert core.gpu.native.len() == 2
+    assert core.gpu.native[0].token == 22
+    assert core.gpu.native[1].token == 33
+    assert core.gpu.reclaim_external() == .Some(second_texture)
+    assert !core.gpu.land(11)
+
+    // Landing the last entry skips shifting; a pre-completed fence is removed and returns false.
+    assert core.gpu.land(33)
+    assert core.gpu.native.len() == 1
+    assert core.gpu.native[0].token == 22
+    assert core.gpu.complete(flight_two)
+    assert !core.gpu.land(22)
+    assert core.gpu.native.is_empty()
+
+    assert core.gpu.retire_slot(slot_max)
+    assert core.gpu.reclaim_external() == .Some(max_texture)
+}
+
+test "render queue operations perform zero heap allocations" {
+    let core = ShellCore.new(0, .Dark)
+    exercise_render_queue_zero_alloc(mut core)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_render_queue_host_zero_alloc(mut window: ui.Window) needs { ui.WindowHost } {
+    let handle = window.core.host_handle()
+    assert handle == 0
+    let slot_three = ui.ExternalSlot { raw: 3 }
+    let slot_one_index = SLOT_ONE.raw.to_u64()
+    let slot_two_index = SLOT_TWO.raw.to_u64()
+    let slot_three_index = slot_three.raw.to_u64()
+
+    // Window.replace_slot: invalid slots, empty-queue drain, live binds, and capacity exhaustion.
+    assert !window.replace_slot(INVALID_ZERO_SLOT, true)
+    assert !window.replace_slot(INVALID_HIGH_SLOT, false)
+    assert window.replace_slot(SLOT_ONE, false)
+    assert window.core.gpu.slots[slot_one_index] is .None
+
+    assert window.replace_slot(SLOT_ONE, true)
+    let .Some(first_one) = window.core.gpu.slots[slot_one_index] else { assert false; return }
+    assert window.replace_slot(SLOT_TWO, true)
+    let .Some(first_two) = window.core.gpu.slots[slot_two_index] else { assert false; return }
+    assert !window.replace_slot(slot_three, true)
+    assert window.core.gpu.slots[slot_three_index] is .None
+
+    // Queue two native flights (filling flight_cap == 2) referencing both live textures.
+    window.core.fb.images.push(ui.render_queue_tests.external_image(SLOT_ONE))
+    window.core.fb.images.push(ui.render_queue_tests.external_image(SLOT_TWO))
+    window.core.plan_frame()
+    let .Some(fence_one) = window.begin_gpu() else { assert false; return }
+    window.core.gpu.settle(fence_one, 0, 101)
+    let .Some(fence_two) = window.core.begin_frame() else { assert false; return }
+    window.core.gpu.settle(fence_two, 101, 102)
+    assert window.core.gpu.native.len() == 2
+    assert (try window.core.gpu.submit()) is .Err(.Capacity)
+    assert window.core.gpu.error == .Some(.Capacity)
+
+    assert window.core.gpu.retire_external(first_two)
+    assert window.core.gpu.reclaim_external() is .None
+
+    // A stale slot entry makes replace_slot return false before invoking RenderQueue.drain.
+    window.core.gpu.slots[slot_two_index] = .Some(first_two)
+    assert !window.replace_slot(SLOT_TWO, true)
+    assert window.core.gpu.native.len() == 2
+    assert window.core.gpu.slots[slot_two_index] == .Some(first_two)
+
+    // Exercise file-local RenderQueue.drain transitively via replace_slot: headless gpu_fence
+    // returns 0 (WindowHost is an extern service, so the pending `i += 1` arm needs a live GPU),
+    // landing both flights and reclaiming both retired generations inside texture_cap == 2.
+    assert window.replace_slot(SLOT_ONE, true)
+    assert window.core.gpu.native.is_empty()
+    let .Some(second_one) = window.core.gpu.slots[slot_one_index] else { assert false; return }
+    assert second_one != first_one
+    let .Some(second_two) = window.core.gpu.bind_external(SLOT_TWO) else { assert false; return }
+    assert second_two != first_two
+
+    // replace_slot with bound == false retires, drains, and reclaims without rebinding.
+    window.core.plan_frame()
+    let .Some(fence_three) = window.core.begin_frame() else { assert false; return }
+    window.core.gpu.settle(fence_three, 102, 103)
+    assert window.replace_slot(SLOT_TWO, false)
+    assert window.core.gpu.native.is_empty()
+    assert window.core.gpu.slots[slot_two_index] is .None
+    assert window.core.gpu.reclaim_external() is .None
+
+    // Window.begin_gpu drains multiple flights and reclaims before returning .None on failure.
+    window.core.fb.images.truncate(1)
+    window.core.plan_frame()
+    let .Some(fence_four) = window.core.begin_frame() else { assert false; return }
+    window.core.gpu.settle(fence_four, 103, 104)
+    let .Some(fence_five) = window.core.begin_frame() else { assert false; return }
+    window.core.gpu.settle(fence_five, 104, 105)
+    assert window.core.gpu.retire_external(second_one)
+    assert window.core.gpu.reclaim_external() is .None
+    window.core.gpu.plan.passes.clear()
+    window.core.fb.images[0] = ui.render_queue_tests.external_image(INVALID_ZERO_SLOT)
+    assert window.begin_gpu() is .None
+    assert window.core.gpu.native.is_empty()
+    assert window.core.gpu.plan.passes.is_empty()
+    assert window.core.gpu.error == .Some(.StaleTexture)
+    // Both slots bind again, confirming drain reclaimed second_one and second_two.
+    assert window.core.gpu.bind_external(SLOT_ONE) is .Some
+    assert window.core.gpu.bind_external(SLOT_TWO) is .Some
+
+    // RenderQueue.finish reads gpu_fence(handle, 0) == 0 on headless hosts and delegates to settle.
+    window.core.fb.images.clear()
+    let .Some(auto_fence) = window.begin_gpu() else { assert false; return }
+    assert window.core.gpu.auto_plan
+    window.core.gpu.finish(handle, auto_fence, 0)
+    assert !window.core.gpu.auto_plan
+    assert window.core.gpu.plan.passes.is_empty()
+    assert window.core.gpu.native.is_empty()
+    assert !window.core.gpu.complete(auto_fence)
+
+    window.core.plan_frame()
+    let .Some(manual_fence) = window.begin_gpu() else { assert false; return }
+    assert !window.core.gpu.auto_plan
+    window.core.gpu.finish(handle, manual_fence, 7)
+    assert window.core.gpu.plan.passes.len() == 2
+    assert window.core.gpu.native.is_empty()
+    assert !window.core.gpu.complete(manual_fence)
+}
+
+test "render queue host operations perform zero heap allocations" {
+    provide { ui.WindowHost } {
+        let window = ui.Window.headless(.Dark)
+        // Cap leases tightly so drain reclamation, bind exhaustion, and Capacity are observable.
+        window.core.gpu.leases = ui.render_plan.LeaseTracker.new(2, 2, 4)
+        exercise_render_queue_host_zero_alloc(mut window)
+    }
+}

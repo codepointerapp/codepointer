@@ -1,0 +1,447 @@
+namespace verify.compare_tests
+
+priv struct DiffHit {
+    priv attempt: u64,
+    priv trial_seed: u64,
+    priv campaign_seed: Option<u64>,
+    priv rejected_before: u64,
+    priv draws: Vec<u64>,
+    priv token: Option<str>,
+    priv shrink: verify.ShrinkReport,
+    priv input: str,
+    priv fast: str,
+    priv oracle: str,
+    priv detail: str,
+}
+
+priv fn must_diverge(move p: verify.Proof<()>) -> DiffHit needs { std.test.Asserts } {
+    match p {
+        verify.Proof.Violated { id, detail, witness: verify.Witness.Tape { witness: tw }, .. } => {
+            assert id.op == "compare" && id.kind is verify.FailureKind.DiffDiverge
+            let verify.WitnessOrigin.Trial { attempt, trial_seed, campaign_seed, rejected_before, draws, token, .. } = tw.origin else {
+                std.test.fail_msg("expected WitnessOrigin.Trial")
+                return DiffHit {
+                    attempt: 0, trial_seed: 0, campaign_seed: .None, rejected_before: 0,
+                    draws: [], token: .None,
+                    shrink: verify.ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+                    input: "", fast: "", oracle: "", detail: "",
+                }
+            }
+            let .Some(verify.RenderedInput.Diff { input, fast, oracle }) = tw.rendered else {
+                std.test.fail_msg("expected RenderedInput.Diff")
+                return DiffHit {
+                    attempt: 0, trial_seed: 0, campaign_seed: .None, rejected_before: 0,
+                    draws: [], token: .None,
+                    shrink: verify.ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+                    input: "", fast: "", oracle: "", detail: "",
+                }
+            }
+            DiffHit { attempt, trial_seed, campaign_seed, rejected_before, draws, token, shrink: tw.shrink, input, fast, oracle, detail }
+        },
+        _ => {
+            std.test.fail_msg("expected Proof.Violated")
+            DiffHit {
+                attempt: 0, trial_seed: 0, campaign_seed: .None, rejected_before: 0,
+                draws: [], token: .None,
+                shrink: verify.ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+                input: "", fast: "", oracle: "", detail: "",
+            }
+        },
+    }
+}
+
+/// Up to eight values in `0..=1000`, each one marked as a span so a shrink drops whole elements.
+priv fn values(mut t: std.Tape) -> Vec<u64> {
+    t.vec<u64>(8u64, |mut inner: std.Tape| -> u64 { inner.uint_span(0u64, 1000u64) })
+}
+
+/// The obviously right maximum: `0` for an empty list.
+priv fn max_oracle(xs: Vec<u64>) -> u64 {
+    let best: u64 = 0u64
+    for i in 0..xs.len() { best = std.num.max<u64>(best, xs[i]) }
+    best
+}
+
+/// The same maximum, folded from the back, as a "fast" twin that agrees everywhere.
+priv fn max_fast(xs: Vec<u64>) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = xs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if xs[i] > best { best = xs[i] }
+    }
+    best
+}
+
+/// The planted bug: an off-by-one loop bound that never reads the last element.
+priv fn max_skips_last(xs: Vec<u64>) -> u64 {
+    let best: u64 = 0u64
+    if xs.len() > 0u64 {
+        for i in 0..xs.len() - 1u64 { best = std.num.max<u64>(best, xs[i]) }
+    }
+    best
+}
+
+/// A divide that answers `Ok(0)` where it must refuse: a fallible pair compared as values.
+priv fn quotient_fast(d: u64) -> Result<u64, str> {
+    if d == 0u64 { Result.Ok(0u64) } else { Result.Ok(100u64 / d) }
+}
+
+priv fn quotient_oracle(d: u64) -> Result<u64, str> {
+    if d == 0u64 { Result.Err("divide by zero") } else { Result.Ok(100u64 / d) }
+}
+
+test "a twin that agrees with its oracle on every trial is Sampled, never Proved" {
+    let p: verify.Proof<()> = verify.check_compare<Vec<u64>, u64>(
+        .{ name: "max", seed: 3u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_fast(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+    assert p is verify.Proof.Sampled { accepted: 128u64, rejected: 0u64, masked: 0u64 }
+    assert match verify.breaks("sound_twin", p, .{}) {
+        verify.BreakVerdict.Survived { kind, .. } => kind is verify.SurvivedKind.Sampled,
+        _ => false,
+    }
+    verify.compare<Vec<u64>, u64>(
+        .{ name: "max", seed: 5u64, trials: 64u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_fast(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+}
+
+test "a planted off-by-one shrinks to the one-element list that exposes it" {
+    let d: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ name: "skips_last", seed: 11u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    assert d.input == "[1]" && d.fast == "0" && d.oracle == "1"
+    assert d.draws == [1u64, 1u64] && d.shrink.draws_before >= d.draws.len()
+    assert !d.shrink.stopped && d.shrink.replays > 0u64 && d.shrink.replays <= 512u64
+    let .Some(tok) = d.token else { assert false; return }
+    assert tok.starts_with("bt1_")
+}
+
+test "a divergence above a threshold shrinks to the exact boundary" {
+    let d: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ name: "threshold", seed: 23u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 100000u64) },
+        |x: u64| -> u64 { if x >= 1000u64 { x - 1u64 } else { x } },
+        |x: u64| -> u64 { x },
+    ))
+    assert d.input == "1000" && d.fast == "999" && d.oracle == "1000"
+}
+
+test "the same seed finds the same divergence, and replay and regress re-run it strictly" {
+    let a: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ name: "replay", seed: 0xDEAD_BEEF_1234_5678u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    let b: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ name: "replay", seed: 0xDEAD_BEEF_1234_5678u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    assert a.token == b.token && a.attempt == b.attempt && a.input == b.input
+    let .Some(tok) = a.token else { assert false; return }
+
+    // replay reproduces the divergence (ignoring trials and regress).
+    let again: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ replay: tok.clone(), trials: 0u64, regress: ["bt1_bad"] },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    assert again.draws == a.draws && again.input == a.input && again.fast == a.fast && again.oracle == a.oracle
+
+    // replay passes once fixed.
+    let fixed: verify.Proof<()> = verify.check_compare<Vec<u64>, u64>(
+        .{ replay: tok.clone() },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_fast(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+    assert fixed is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+
+    // regress runs strictly before trials and stops on the first failing token.
+    let reg_fail: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ regress: [tok.clone()], trials: 0u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    assert reg_fail.draws == a.draws && reg_fail.detail.contains("regress[0]")
+    verify.compare<Vec<u64>, u64>(
+        .{ regress: [tok], trials: 10u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_fast(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+}
+
+test "a malformed or drifted token returns Unknown" {
+    assert verify.check_compare<u64, u64>(
+        .{ replay: "bt1_nope" },
+        |mut t: std.Tape| -> u64 { std.Draw.draw<u64>(mut t) },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x },
+    ) is verify.Proof.Unknown { reason: .InvalidSpec, .. }
+    assert verify.check_compare<u64, u64>(
+        .{ replay: std.tape.replay_token("cmp", 1u64, []) },
+        |mut t: std.Tape| -> u64 { std.Draw.draw<u64>(mut t) },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x },
+    ) is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+}
+
+test "fail-first: the planted divergence is caught under DiffDiverge and carries its bt1_ token" {
+    let bug: verify.Proof<()> = verify.check_compare<Vec<u64>, u64>(
+        .{ name: "skips_last", seed: 11u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+    let .Some(token) = bug.token() else { assert false; return }
+    verify.breaks("skips_last", bug.clone(), .{}).assert_caught()
+    verify.breaks("skips_last", bug.clone(), op: Option.Some("compare"), kind: Option.Some(verify.FailureKind.DiffDiverge)).assert_caught()
+    assert token.len() > 0u64
+    let caught: verify.BreakVerdict = verify.breaks("skips_last", bug, .{})
+    let rendered: str = caught.render()
+    assert rendered.contains("  replay token: ${token}\n") && !rendered.contains("blood test --replay")
+    assert verify.all_break([caught]) == Result.Ok(1u64)
+}
+
+test "detail names the input, both answers, the seed and the replay token" {
+    let d: DiffHit = must_diverge(verify.check_compare<Vec<u64>, u64>(
+        .{ name: "skips_last", seed: 11u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_skips_last(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    ))
+    let .Some(tok) = d.token else { assert false; return }
+    assert d.detail.starts_with("compare: skips_last diverged at trial ${d.attempt + 1u64} of 128")
+    assert d.detail.contains("smallest diverging input found [1]: fast 0, oracle 1 (2 draws")
+    assert d.detail.contains("seed 11; replay ${tok}")
+}
+
+test "a fallible answer diverges on the error its fast twin swallowed" {
+    let d: DiffHit = must_diverge(verify.check_compare<u64, Result<u64, str>>(
+        .{ name: "quotient", seed: 7u64, trials: 128u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 50u64) },
+        |x: u64| -> Result<u64, str> { quotient_fast(x) },
+        |x: u64| -> Result<u64, str> { quotient_oracle(x) },
+    ))
+    assert d.input == "0"
+    assert d.fast.contains("Ok") && d.oracle.contains("divide by zero")
+}
+
+test "a seeded twin agrees on every seed blood test --seeds sweeps" (seed: u64) {
+    verify.compare<Vec<u64>, u64>(
+        .{ name: "max_seeded", seed, trials: 32u64, shrink_replays: 512u64 },
+        |mut t: std.Tape| -> Vec<u64> { values(mut t) },
+        |xs: Vec<u64>| -> u64 { max_fast(xs) },
+        |xs: Vec<u64>| -> u64 { max_oracle(xs) },
+    )
+}
+
+test "check_compare witness uses failing trial seed, 0-based attempt, and compare protocol" {
+    let checked_later: bool = false
+    for base: u64 in 100u64..116u64 {
+        let p: verify.Proof<()> = verify.check_compare<u64, u64>(
+            .{ name: "trial_seed", seed: base, trials: 512u64, shrink_replays: 512u64 },
+            |mut t: std.Tape| -> u64 {
+                let n: u64 = t.uint_span(0u64, 9u64)
+                if n != 7u64 { t.reject() }
+                n
+            },
+            |x: u64| -> u64 { x + 1u64 },
+            |x: u64| -> u64 { x },
+        )
+        if p is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, .. } {
+            let verify.WitnessOrigin.Trial { trial_seed, campaign_seed, attempt: trial, token: .Some(token), steps, .. } = report.origin else { assert false; return }
+            assert campaign_seed == .Some(base)
+            let rp: std.tape.Replay = std.tape.decode_token(token)?
+            let bspec = verify.spec<verify.tests.BreakerSpec, verify.tests.BreakerMachine, verify.tests.BreakerAct>(verify.tests.BreakerSpec { mode: verify.tests.BreakerMode.Sound })
+            assert bspec.format_tape("trial_seed", p.clone(), .None).contains("compare protocol")
+            assert steps is Option.None
+            assert trial_seed == rp.seed
+            assert trial_seed == std.rand.splitmix_word(std.rand.splitmix_mix(base), trial)
+            if trial > 0u64 { checked_later = true; break }
+        } else {
+            assert false
+        }
+    }
+    assert checked_later
+}
+
+test "check_compare maps zero-trial and all-rejected to Unknown and omits empty replay token" {
+    let none_p: verify.Proof<()> = verify.check_compare<u64, u64>(
+        .{ trials: 0u64 },
+        |mut t: std.Tape| -> u64 { t.pick(2u64) },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x },
+    )
+    assert none_p is verify.Proof.Unknown { reason: verify.UnknownReason.NoTrials, .. }
+    assert verify.breaks("zero_trials", none_p, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Unknown, .. }
+
+    let rej_p: verify.Proof<()> = verify.check_compare<u64, u64>(
+        .{ trials: 5u64 },
+        |mut t: std.Tape| -> u64 { t.reject(); 0u64 },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x },
+    )
+    assert rej_p is verify.Proof.Unknown { reason: verify.UnknownReason.AllRejected, .. }
+    assert verify.breaks("all_rejected", rej_p, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Unknown, .. }
+
+    // Default empty name yields a valid non-empty-suite bt1_ token that round-trips.
+    let def_hit: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ trials: 1u64 },
+        |mut t: std.Tape| -> u64 { t.uint_span(1u64, 10u64) },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x + 1u64 },
+    ))
+    let .Some(def_tok) = def_hit.token else { assert false; return }
+    assert std.tape.decode_token(def_tok)?.suite == "compare"
+    (verify.check_compare<u64, u64>(
+        .{ replay: def_tok },
+        |mut t: std.Tape| -> u64 { t.uint_span(1u64, 10u64) },
+        |x: u64| -> u64 { x },
+        |x: u64| -> u64 { x + 1u64 },
+    )).assert_violated()
+
+    // Replaying an empty-suite token omits `; replay ` and sets token to None.
+    let empty_suite_tok: str = std.tape.replay_token("", 9u64, [1u64])
+    let empty_hit: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ replay: empty_suite_tok },
+        |mut t: std.Tape| -> u64 { t.uint_span(0u64, 10u64) },
+        |_x: u64| -> u64 { 0u64 },
+        |x: u64| -> u64 { x },
+    ))
+    assert empty_hit.token is .None
+    assert empty_hit.detail.ends_with("; seed 9") && !empty_hit.detail.contains("; replay ")
+}
+
+test "drifted strict replay and regress skip fast and full before returning Unknown(.DriftedReplay)" {
+    // Truncated token hitting draw_limit_hit() returns placeholder 999; fast/full would assert-trap if called.
+    let trunc_tok: str = std.tape.replay_token("drift_lim", 1u64, [0u64])
+    let p_lim = verify.check_compare<u64, u64>(
+        .{ replay: trunc_tok.clone() },
+        |mut t: std.Tape| -> u64 {
+            let k: u64 = 0u64
+            while k < 100u64 {
+                if t.draw_limit_hit() { return 999u64 }
+                k += 1u64
+                if t.pick(2u64) == 1u64 { break }
+            }
+            k
+        },
+        |_x: u64| -> u64 { assert false; 0u64 },
+        |_x: u64| -> u64 { assert false; 1u64 },
+    )
+    assert p_lim is verify.Proof.Unknown { reason: .DriftedReplay, detail } && detail.contains("recorded draw limit (1)")
+
+    // Same via regress:.
+    let p_reg = verify.check_compare<u64, u64>(
+        .{ regress: [trunc_tok], trials: 4u64 },
+        |mut t: std.Tape| -> u64 {
+            let k: u64 = 0u64
+            while k < 100u64 {
+                if t.draw_limit_hit() { return 999u64 }
+                k += 1u64
+                if t.pick(2u64) == 1u64 { break }
+            }
+            k
+        },
+        |_x: u64| -> u64 { assert false; 0u64 },
+        |_x: u64| -> u64 { assert false; 1u64 },
+    )
+    assert p_reg is verify.Proof.Unknown { reason: .DriftedReplay, detail } && detail.contains("recorded draw limit (1)")
+
+    // EOF overshoot without draw_limit_hit(), out-of-range draw, and trailing unread draw (undershoot).
+    let p_eof = verify.check_compare<u64, u64>(
+        .{ replay: std.tape.replay_token("drift_eof", 1u64, [0u64]) },
+        |mut t: std.Tape| -> u64 { t.pick(2u64) + t.pick(2u64) },
+        |_x: u64| -> u64 { assert false; 0u64 },
+        |_x: u64| -> u64 { assert false; 1u64 },
+    )
+    assert p_eof is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+
+    let p_wide = verify.check_compare<u64, u64>(
+        .{ replay: std.tape.replay_token("drift_wide", 1u64, [99u64]) },
+        |mut t: std.Tape| -> u64 { t.pick(2u64) },
+        |_x: u64| -> u64 { assert false; 0u64 },
+        |_x: u64| -> u64 { assert false; 1u64 },
+    )
+    assert p_wide is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+
+    let p_tail = verify.check_compare<u64, u64>(
+        .{ replay: std.tape.replay_token("drift_tail", 1u64, [0u64, 1u64]) },
+        |mut t: std.Tape| -> u64 { t.pick(2u64) },
+        |_x: u64| -> u64 { assert false; 0u64 },
+        |_x: u64| -> u64 { assert false; 1u64 },
+    )
+    assert p_tail is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+}
+
+test "check_compare keeps the diverging cache-miss output on replay without re-running" {
+    let cache = Map.new<u64, u64>()
+    let fast_calls: u64 = 0u64
+    let full_calls: u64 = 0u64
+    let d: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ replay: std.tape.replay_token("cache_replay", 1u64, [7u64]) },
+        { mut t => t.pick(10u64) },
+        { x =>
+            fast_calls += 1u64
+            if cache.lookup(x) is .Some(v) { return v }
+            cache.insert(x, x)
+            x + 1u64
+        },
+        { x =>
+            full_calls += 1u64
+            x
+        },
+    ))
+    assert fast_calls == 1u64 && full_calls == 1u64
+    assert d.input == "7" && d.fast == "8" && d.oracle == "7"
+    assert d.detail.contains("cache_replay diverged on replay: input 7: fast 8, oracle 7")
+}
+
+test "check_compare preserves the accepted witness outputs across cache-miss shrinking" {
+    // One-shot failure: every shrink probe passes, so the initial failing outputs stay captured.
+    let fired: bool = false
+    let once: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ name: "one_shot", seed: 17u64, trials: 8u64, shrink_replays: 16u64 },
+        { mut t => t.pick(50u64) },
+        { x =>
+            if fired { return x }
+            fired = true
+            x + 5u64
+        },
+        { x => x },
+    ))
+    assert once.draws.len() == 1u64
+    let first: u64 = once.draws[0]
+    assert once.input == "${first}" && once.fast == "${first + 5u64}" && once.oracle == "${first}"
+
+    // Per-key cache miss above a threshold: shrinking updates the witness to the smallest miss.
+    let cache = Map.new<u64, u64>()
+    let shrunk: DiffHit = must_diverge(verify.check_compare<u64, u64>(
+        .{ name: "cache_shrink", seed: 23u64, trials: 64u64, shrink_replays: 128u64 },
+        { mut t => t.uint_span(0u64, 100u64) },
+        { x =>
+            if x < 10u64 { return x }
+            if cache.lookup(x) is .Some(v) { return v }
+            cache.insert(x, x)
+            x + 100u64
+        },
+        { x => x },
+    ))
+    assert shrunk.input == "10" && shrunk.fast == "110" && shrunk.oracle == "10"
+    assert shrunk.detail.contains("smallest diverging input found 10: fast 110, oracle 10")
+}

@@ -1,0 +1,260 @@
+/// Decimal wheels keyed by place. Travel is continuous even when several
+/// turns are requested between display ticks. `x` and `v` are measured in faces.
+namespace motion
+
+@derive(Copy)
+priv struct Brake {
+    priv from: f32
+    priv speed: f32
+    priv elapsed: f32
+    priv span: f32
+}
+
+/// `wheels()[0]` is the units place, independent of how many columns are on
+/// screen. The formatted value is also available as one string via `label()`.
+pub struct Odometer {
+    priv wheels: Vec<Odometer.Wheel>
+    priv target: u64
+    priv label: str
+    /// Stagger base in seconds used for newly revealed digit delays in `Odometer.set`.
+    priv duration: f32
+    priv spring: Spring
+}
+
+/// One decimal digit column of an `Odometer`.
+@derive(Copy)
+pub struct Odometer.Wheel {
+    pub phase: Value
+    pub reveal: Value
+    pub delay: f32 = 0.0
+    priv brake: Option<Brake> = .None
+}
+
+/// The two adjacent decimal glyphs covering a wheel's window.
+@derive(Eq, Show, Copy)
+pub struct Odometer.Faces {
+    pub first: u64
+    pub second: u64
+    pub fraction: f32
+    pub reveal: f32
+}
+
+priv fn places(n: u64) -> u64 {
+    loop (q: u64 = n, count: u64 = 1) {
+        if q < 10 { break count }
+        continue(q / 10, count + 1)
+    }
+}
+
+priv fn wheel_moving(w: Odometer.Wheel) -> bool {
+    moving(w.phase) || moving(w.reveal) || w.delay > 0.0 || w.brake is .Some
+}
+
+/// Builds an odometer resting at `value` across `columns` decimal places, with `duration` in
+/// seconds (advancing with `Spring { duration: duration * 0.62831853, bounce: 0.0 }`; `omega`
+/// clamps scaled durations below `0.01` s, i.e. `duration` below `~0.0159` s, up to `0.01` s).
+/// Returns `.None` when `columns` is outside `1..=20`, `value` needs more than `columns` decimal
+/// digits, or `duration` is outside `[0.01, 10.0]` (including `NaN` and infinities).
+pub fn Odometer.new(value: u64, columns: u64, duration: f32) -> Option<Odometer> {
+    if columns == 0 || columns > 20 || places(value) > columns
+        || !(duration >= 0.01 && duration <= 10.0) {
+        return .None
+    }
+    let wheels = Vec.with_capacity<Odometer.Wheel>(columns)
+    let q = value
+    for i in 0..columns {
+        let shown: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
+        wheels.push(Odometer.Wheel { phase: rest((q % 10).to_f32()), reveal: rest(shown) })
+        q /= 10
+    }
+    // A u64 formats to at most 20 ASCII digits, which fits inline in the 23-byte SSO string.
+    let label: str = ""
+    label.push_u64(value)
+    .Some(Odometer {
+        wheels: move wheels, target: value, label: move label, duration
+        spring: Spring { duration: duration * 0.62831853, bounce: 0.0 }
+    })
+}
+
+/// Same wheels and `.None` bounds as `Odometer.new` (checked against `spring.duration`), but
+/// advancing uses `spring` without duration scaling. `spring.bounce` follows `Spring`'s clamping
+/// contract (`[-0.999, 0.999]`, `NaN` to `0.0`).
+pub fn Odometer.with_spring(value: u64, columns: u64, spring: Spring) -> Option<Odometer> {
+    let .Some(o) = Odometer.new(value, columns, spring.duration) else { return .None }
+    .Some(Odometer { spring, ..o })
+}
+
+/// Read-only view of the digit wheels, with index `0` as the units place.
+pub fn Odometer.wheels(o: Odometer) -> [Odometer.Wheel] from { o } { o.wheels.view_of() }
+
+/// Decimal text of the current target value.
+pub fn Odometer.label(o: Odometer) -> view str from { o } { o.label }
+
+/// Current target value.
+pub fn Odometer.target(o: Odometer) -> u64 { o.target }
+
+/// Returns whether any wheel is still moving, delayed, or braking.
+pub fn Odometer.is_moving(o: Odometer) -> bool {
+    for w in o.wheels {
+        if wheel_moving(w) { return true }
+    }
+    false
+}
+
+priv fn digit_at(place: i32) -> i32 { ((place % 10) + 10) % 10 }
+
+priv fn direct(from: i32, face: i32, trend: i32) -> i32 {
+    let travel = face - digit_at(from)
+    from + if trend > 0 && travel < 0 { travel + 10 } else if trend < 0 && travel > 0 { travel - 10 } else { travel }
+}
+
+priv fn brake(m: Value, span: f32) -> Brake {
+    let d = m.to - m.x
+    // A Hermite stop is monotone if v0 * duration <= 3 * distance. Never
+    // invent a velocity or change the painted pose on a retarget.
+    let limit = if m.v * d > 0.0 { 3.0 * d / m.v } else { span }
+    Brake { from: m.x, speed: m.v, elapsed: 0.0, span: if span < limit { span } else { limit } }
+}
+
+priv fn Odometer.Wheel.roll(mut w: Odometer.Wheel, digit: i32, direction: i32, omega: f32) {
+    let old = w.phase.to.to_i32()
+    let target = direct(old, digit, direction)
+    if target == old { return }
+    let moved = (target - old).to_f32()
+    let here = w.phase.x.round().to_i32()
+    let ahead = target - here
+    let lag = w.phase.to - w.phase.x
+    let v = w.phase.v
+    let remaining = target.to_f32() - w.phase.x
+    // A producer burst never builds an ever-growing queue of revolutions.
+    // On reversal brake toward the closer face instead of racing through it.
+    let sign: i32 = if ahead < 0 { -1 } else { 1 }
+    if v * moved < 0.0 && v * remaining > 0.0 && remaining.abs() > 5.0 {
+        target -= 10 * sign
+    } else if ahead.abs() > 14 {
+        target = here + sign * (5 + (ahead.abs() - 5) % 10)
+    }
+    retarget(mut w.phase, target.to_f32())
+    let d = w.phase.to - w.phase.x
+    let cruise = std.num.max<f32>(36.0, 1.8 * omega)
+    w.brake = if v * d > 0.0 && moved * d > 0.0 && lag * d > 0.0 && lag.abs() >= 1.5 && d.abs() * omega > 2.0 * cruise {
+        .Some(brake(w.phase, 1.5 * d.abs() / cruise))
+    } else { .None }
+}
+
+/// Retarget without dropping either position or velocity. A carry starts
+/// all existing columns on the same tick. Only new places cascade in.
+pub fn Odometer.set(mut o: Odometer, value: u64, reduced: bool) -> bool {
+    if places(value) > o.wheels.len() { return false }
+    if value == o.target && !reduced { return true }
+    let old_count = places(o.target)
+    let direction: i32 = if value < o.target { -1 } else { 1 }
+    let q = value
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let digit = (q % 10).to_i32()
+        let show: f32 = if i == 0 || q > 0 { 1.0 } else { 0.0 }
+        if reduced {
+            w = Odometer.Wheel { phase: rest(digit.to_f32()), reveal: rest(show) }
+        } else if show == 0.0 {
+            w.delay = 0.0
+            retarget(mut w.reveal, 0.0)
+        } else if w.reveal.to == 0.0 && w.reveal.x == 0.0 {
+            let newly = if i > old_count { (i - old_count).to_f32() } else { 0.0 }
+            w.phase = rest(digit.to_f32())
+            w.brake = .None
+            w.delay = o.duration * std.num.min<f32>(0.30, 0.14 + 0.045 * newly)
+            retarget(mut w.reveal, 1.0)
+        } else {
+            retarget(mut w.reveal, 1.0)
+            w.roll(digit, direction, omega(o.spring))
+        }
+        o.wheels[i] = w
+        q /= 10
+    }
+    o.target = value
+    o.label.clear()
+    o.label.push_u64(value)
+    true
+}
+
+/// A final sample is special: a continuously updating producer has stopped.
+/// Drop unseen full laps and brake into the nearest forward copy in `span`
+/// seconds. Leave quiet, already-arrived wheels alone.
+pub fn Odometer.finish(mut o: Odometer, span: f32) {
+    if !(span > 0.0 && std.f32.is_finite(span)) {
+        let _ = o.set(o.target, true)
+        return
+    }
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let d = w.phase.to - w.phase.x
+        if d.abs() > 10.0 {
+            let laps = (d.abs() / 10.0).floor() * 10.0
+            w.phase.to += if d > 0.0 { -laps } else { laps }
+        }
+        if moving(w.phase) { w.brake = .Some(brake(w.phase, span)) }
+        w.delay = 0.0
+        o.wheels[i] = w
+    }
+}
+
+priv fn Odometer.Wheel.tick(mut w: Odometer.Wheel, spring: Spring, dt: f32) -> bool {
+    let left = std.num.max<f32>(0.0, dt - w.delay)
+    w.delay = std.num.max<f32>(0.0, w.delay - dt)
+    if left == 0.0 { return wheel_moving(w) }
+    let _ = advance(mut w.reveal, spring, left, 0.0005)
+    if w.brake is .Some(b) {
+        let elapsed = b.elapsed + left
+        if elapsed >= b.span {
+            w.phase = rest(w.phase.to)
+            w.brake = .None
+        } else {
+            let u = elapsed / b.span
+            let inv = 1.0 - u
+            let dist = w.phase.to - b.from
+            w.phase.x = b.from + u * u * (3.0 - 2.0 * u) * dist + (u * inv * inv) * b.span * b.speed
+            w.phase.v = 6.0 * u * inv * dist / b.span + inv * (1.0 - 3.0 * u) * b.speed
+            w.brake = .Some(Brake { elapsed, ..b })
+        }
+    } else if moving(w.phase) {
+        let _ = advance(mut w.phase, spring, left, 0.0005)
+    }
+    // Keep fractional precision for long-running counters.
+    if w.phase.x.abs() > 512.0 {
+        let turns = (w.phase.x / 10.0).round() * 10.0
+        w.phase.x -= turns
+        w.phase.to -= turns
+        if w.brake is .Some(b) { w.brake = .Some(Brake { from: b.from - turns, ..b }) }
+    }
+    wheel_moving(w)
+}
+
+/// Advances every wheel by `dt` seconds (non-positive or non-finite `dt` advances by `0.0`).
+/// Returns `is_moving()` after the step.
+pub fn Odometer.advance(mut o: Odometer, dt: f32) -> bool {
+    let spring = o.spring
+    let active = false
+    let step = if dt > 0.0 && std.f32.is_finite(dt) { dt } else { 0.0 }
+    for i in 0..o.wheels.len() {
+        let w = o.wheels[i]
+        let more = w.tick(spring, step)
+        active = active || more
+        o.wheels[i] = w
+    }
+    active
+}
+
+/// Retarget to `value` and advance by `dt` seconds. Returns whether any wheel
+/// is still moving; with `reduced` set, wheels snap immediately.
+pub fn Odometer.update(mut o: Odometer, value: u64, dt: f32, reduced: bool) -> bool {
+    let _ = o.set(value, reduced)
+    o.advance(dt)
+}
+
+/// The two adjacent glyphs that cover the window. Works to the left of zero.
+pub fn Odometer.Wheel.faces(w: Odometer.Wheel) -> Odometer.Faces {
+    let x = w.phase.x.floor()
+    let a = digit_at(x.to_i32()).to_u64()
+    Odometer.Faces { first: a, second: (a + 1) % 10, fraction: w.phase.x - x, reveal: clamp01(w.reveal.x) }
+}

@@ -1,0 +1,351 @@
+/// A virtual list's row heights as a Fenwick (binary indexed) tree, so a row's top, the row
+/// under an offset and a change to one row's height each cost O(log N), at any length. Heights
+/// are `i64` units of 1/64 pt, so every sum is exact. Rows sit in slots `lo..hi` of the tree's
+/// slots, and the empty slots before `lo` are room to prepend: a prepend is one more update.
+namespace ui.engine
+
+/// Units in one point of a list's heights.
+pub const UNITS_PER_PT: f32 = 64.0
+
+pub fn require_fenwick(ok: bool) requires ok { () }
+
+priv fn clamp_height(h: i64) -> i64 { if h > 0 { h } else { 0 } }
+
+/// `pt` in signed list units, to the nearest unit (saturates large values, `NaN` -> `0`).
+pub fn units(pt: f32) -> i64 {
+    ui.tokens.Pt64.from_f32(pt).raw
+}
+
+/// Non-negative finite row/viewport height in list units (`NaN`, `±Inf`, and negative -> `0`).
+pub fn height_units(pt: f32) -> i64 {
+    if !std.f32.is_finite(pt) || !(pt > 0.0) { 0 } else { units(pt) }
+}
+
+pub fn points(u: i64) -> f32 { u.to_f32() / UNITS_PER_PT }
+
+/// The row an offset falls in, that row's top, and the tree levels the search walked.
+@derive(Copy)
+pub struct Seek { row: u64, top: i64, steps: u64 }
+
+pub struct Fenwick {
+    /// `sum[k]` totals slots `k - low(k)..k` for `k` in `1..=cap`; `sum[0]` is unused.
+    sum: Vec<i64>
+    /// Each slot's own height.
+    each: Vec<i64>
+    lo: u64
+    hi: u64
+    /// The highest power of two not above the slot count: where `seek` starts.
+    top_bit: u64
+}
+
+/// The lowest set bit of `k`: how many slots `sum[k]` covers.
+priv fn low(k: u64) -> u64 { 1u64 << k.trailing_zeros() }
+
+/// A tree of `cap` slots holding non-negative `heights` from slot `front`, built in O(cap).
+pub fn Fenwick.from(cap: u64, front: u64, heights: Vec<i64>) -> ui.engine.Fenwick {
+    let n = heights.len()
+    require_fenwick(cap < std.u64.MAX && front <= cap && n <= cap - front)
+    let zero: i64 = 0
+    let each = Vec.filled(cap, zero)
+    for r in 0..n { each[front + r] = clamp_height(heights[r]) }
+    let sum = Vec.filled(cap + 1, zero)
+    for k in 1..cap + 1 {
+        sum[k] = sum[k].saturating_add(each[k - 1])
+        let up = k + low(k)
+        if up <= cap { sum[up] = sum[up].saturating_add(sum[k]) }
+    }
+    let top_bit: u64 = if cap == 0 { 0 } else { 1u64 << (63 - cap.leading_zeros()) }
+    ui.engine.Fenwick { sum, each, lo: front, hi: front + n, top_bit }
+}
+
+pub fn Fenwick.len(f: ui.engine.Fenwick) -> u64 { f.hi - f.lo }
+
+/// Recomputes `f.sum[k]` from its disjoint Fenwick children when shrinking out of
+/// `std.i64.MAX` saturation.
+priv fn recompute_node(f: ui.engine.Fenwick, k: u64) -> i64 {
+    let span = low(k)
+    let acc: i64 = f.each[k - 1]
+    loop (b: u64 = 1u64) {
+        if b >= span { break acc } else {
+            acc = acc.saturating_add(f.sum[k - b])
+            continue(b << 1)
+        }
+    }
+}
+
+priv fn add(mut f: ui.engine.Fenwick, slot: u64, delta: i64) {
+    let cap = f.each.len()
+    loop (k: u64 = slot + 1) {
+        if k > cap { break () } else {
+            if f.sum[k] == std.i64.MAX && delta < 0 {
+                f.sum[k] = recompute_node(f, k)
+            } else {
+                f.sum[k] = f.sum[k].saturating_add(delta)
+            }
+            continue(k + low(k))
+        }
+    }
+}
+
+/// The total height of the slots before `slot`, saturating at `std.i64.MAX`.
+priv fn before(f: ui.engine.Fenwick, slot: u64) -> i64 {
+    let total: i64 = 0
+    loop (k: u64 = slot) {
+        if k == 0 { break () } else {
+            total = total.saturating_add(f.sum[k])
+            continue(k - low(k))
+        }
+    }
+    total
+}
+
+/// The top of row `row`: the heights of the rows before it. `top(len())` is the whole height.
+pub fn Fenwick.top(f: ui.engine.Fenwick, row: u64) -> i64 {
+    require_fenwick(row <= f.len())
+    before(f, f.lo + row)
+}
+
+pub fn Fenwick.total(f: ui.engine.Fenwick) -> i64 { before(f, f.hi) }
+
+pub fn Fenwick.height(f: ui.engine.Fenwick, row: u64) -> i64 {
+    require_fenwick(row < f.len())
+    f.each[f.lo + row]
+}
+
+/// Sets row `row`'s height (clamped non-negative); true when it changed.
+pub fn Fenwick.set(mut f: ui.engine.Fenwick, row: u64, h: i64) -> bool {
+    require_fenwick(row < f.len())
+    let clamped = clamp_height(h)
+    let slot = f.lo + row
+    let old = f.each[slot]
+    let delta = clamped.saturating_sub(old)
+    if delta == 0 { false } else {
+        f.each[slot] = clamped
+        add(mut f, slot, delta)
+        true
+    }
+}
+
+/// Adds a row after the last; false when no slot is left.
+pub fn Fenwick.push(mut f: ui.engine.Fenwick, h: i64) -> bool {
+    if f.hi >= f.each.len() { false } else {
+        f.hi = f.hi + 1
+        let _ = f.set(f.hi - f.lo - 1, h)
+        true
+    }
+}
+
+/// Adds a row before the first, which every row index then moves past; false when no slot is left.
+pub fn Fenwick.prepend(mut f: ui.engine.Fenwick, h: i64) -> bool {
+    if f.lo == 0 { false } else {
+        f.lo = f.lo - 1
+        let _ = f.set(0, h)
+        true
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SeekBound { Lower, Upper }
+
+priv fn seek_walk(f: ui.engine.Fenwick, y: i64, bound: SeekBound) -> (u64, i64, u64) {
+    let cap = f.each.len()
+    let pos: u64 = 0
+    let acc: i64 = 0
+    let steps: u64 = 0
+    loop (bit: u64 = f.top_bit) {
+        if bit == 0 { break () }
+        let k = pos + bit
+        if k <= cap {
+            let next = acc.saturating_add(f.sum[k])
+            let take = match bound { .Lower => next < y, .Upper => next <= y }
+            if take {
+                pos = k
+                acc = next
+            }
+        }
+        steps = steps + 1
+        continue(bit >> 1)
+    }
+    (pos, acc, steps)
+}
+
+/// Upper-bound walk skipping zero-weight slots (`prefix <= y`): used for locating group headers
+/// in `VList.heads` and including trailing zero-height rows at the bottom edge of `VList.shown`.
+priv fn seek_upper(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
+    let (pos, acc, steps) = seek_walk(f, y, .Upper)
+    if f.hi == f.lo || pos < f.lo { ui.engine.Seek { row: 0, top: 0, steps } }
+    else if pos >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
+    else { ui.engine.Seek { row: pos - f.lo, top: acc, steps } }
+}
+
+/// The first row that offset `y` falls in without skipping zero-height rows at `y`, clamped to
+/// the first and last rows: one walk down the tree.
+pub fn Fenwick.seek(f: ui.engine.Fenwick, y: i64) -> ui.engine.Seek {
+    if f.hi == f.lo || y <= 0 { return ui.engine.Seek { row: 0, top: 0, steps: 0 } }
+    let (pos, acc, steps) = seek_walk(f, y, .Lower)
+    if pos < f.lo { ui.engine.Seek { row: 0, top: 0, steps } }
+    else if pos >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
+    else if acc.saturating_add(f.each[pos]) == y {
+        if pos + 1 >= f.hi { ui.engine.Seek { row: f.len() - 1, top: f.top(f.len() - 1), steps } }
+        else { ui.engine.Seek { row: pos + 1 - f.lo, top: y, steps } }
+    } else { ui.engine.Seek { row: pos - f.lo, top: acc, steps } }
+}
+
+namespace ui
+
+/// Where a list is scrolled: the row at the viewport's top and how far that row's top lies
+/// above it. Kept as a row and not an offset, the rows on screen stay still when rows above
+/// them are added or change height.
+@derive(Eq, Show, Copy)
+pub struct Anchor { row: u64, within: i64 }
+
+/// The group header pinned over a list: its row, and its top against the viewport's top, below
+/// zero while the next header pushes it out.
+@derive(Copy)
+pub struct Sticky { row: u64, y: f32 }
+
+/// What `draw` needs to declare a list: the rows `first..end` to realize, the anchor row and
+/// its top against the list's top (layout places the other rows from it, so a wrong estimate
+/// above the anchor never moves it), the header to pin, and how many rows the list has in all,
+/// which a screen reader says as each row's set size.
+@derive(Copy)
+pub struct ListAt { first: u64, end: u64, anchor: u64, top: f32, sticky: Option<ui.Sticky>, count: u64 }
+
+pub fn ListAt.none() -> ui.ListAt {
+    ui.ListAt { first: 0, end: 0, anchor: 0, top: 0.0, sticky: Option<ui.Sticky>.None, count: 0 }
+}
+
+/// A virtual list: its row heights, a 1 in `heads` at each group header's row, where it is
+/// scrolled, its viewport's height and the rows it realizes beyond each edge (`over`).
+pub struct VList {
+    rows: ui.engine.Fenwick
+    heads: ui.engine.Fenwick
+    anchor: ui.Anchor
+    view: i64
+    over: i64
+}
+
+/// A list of `heights` (in list units), `heads` marking its group headers, with `front` free
+/// slots to prepend into and `cap` slots in all.
+pub fn VList.from(cap: u64, front: u64, heights: Vec<i64>, heads: Vec<bool>, view: f32, over: f32) -> ui.VList {
+    ui.engine.require_fenwick(heights.len() == heads.len())
+    let marks: Vec<i64> = [if h { 1 } else { 0 } for h in heads]
+    ui.VList {
+        rows: ui.engine.Fenwick.from(cap, front, heights)
+        heads: ui.engine.Fenwick.from(cap, front, marks)
+        anchor: ui.Anchor { row: 0, within: 0 }
+        view: ui.engine.height_units(view)
+        over: ui.engine.height_units(over)
+    }
+}
+
+pub fn VList.len(l: ui.VList) -> u64 { l.rows.len() }
+
+/// How far the content has moved up.
+pub fn VList.offset(l: ui.VList) -> i64 {
+    if l.len() == 0 { 0 } else { l.rows.top(l.anchor.row).saturating_add(l.anchor.within) }
+}
+
+/// Greatest valid scroll offset `max(total - view, 0)` in list units.
+priv fn VList.max_offset(l: ui.VList) -> i64 {
+    let most = l.rows.total().saturating_sub(l.view)
+    if most < 0 { 0 } else { most }
+}
+
+/// Scrolls to `y`, kept within the content; true when it moved.
+pub fn VList.scroll_to(mut l: ui.VList, y: i64) -> bool {
+    let most = l.max_offset()
+    let clamped = if y > most { most } else if y < 0 { 0 } else { y }
+    let s = l.rows.seek(clamped)
+    let next = ui.Anchor { row: s.row, within: clamped.saturating_sub(s.top) }
+    let moved = next != l.anchor
+    l.anchor = next
+    moved
+}
+
+pub fn VList.scroll_by(mut l: ui.VList, dy: f32) -> bool {
+    if !std.f32.is_finite(dy) { false } else { l.scroll_to(l.offset().saturating_add(ui.engine.units(dy))) }
+}
+
+pub fn VList.push(mut l: ui.VList, h: f32, head: bool) -> bool {
+    if l.rows.hi >= l.rows.each.len() || l.heads.hi >= l.heads.each.len() { return false }
+    let _ = l.rows.push(ui.engine.height_units(h))
+    let _ = l.heads.push(if head { 1 } else { 0 })
+    true
+}
+
+/// Adds a row above the first. The anchor moves down with its row so what is on screen stays,
+/// clamping the offset to `max(total - view, 0)` so short lists do not scroll past their end.
+pub fn VList.prepend(mut l: ui.VList, h: f32, head: bool) -> bool {
+    if l.rows.lo == 0 || l.heads.lo == 0 { return false }
+    let had = l.rows.len()
+    let _ = l.rows.prepend(ui.engine.height_units(h))
+    let _ = l.heads.prepend(if head { 1 } else { 0 })
+    if had > 0 {
+        l.anchor.row = l.anchor.row + 1
+        let limit = l.max_offset()
+        if l.offset() > limit { let _ = l.scroll_to(limit) }
+    }
+    true
+}
+
+/// Sets row `row`'s height. Rows above the anchor change the offset and leave the screen still;
+/// the anchor row re-seats when it shrinks past the viewport's top, and the scroll offset clamps
+/// to `max(total - view, 0)` whenever shrinking rows pull the total content past the bottom.
+pub fn VList.resize(mut l: ui.VList, row: u64, h: f32) -> bool {
+    let changed = l.rows.set(row, ui.engine.height_units(h))
+    if changed {
+        let shrunk_anchor = row == l.anchor.row && l.anchor.within >= l.rows.height(row)
+        if shrunk_anchor || l.offset() > l.max_offset() {
+            let _ = l.scroll_to(l.offset())
+        }
+    }
+    changed
+}
+
+/// The header of the group at the viewport's top, pushed up by the next header as it arrives.
+pub fn VList.sticky(l: ui.VList) -> Option<ui.Sticky> {
+    let k = if l.len() == 0 { 0 } else { l.heads.top(l.anchor.row + 1) }
+    if k == 0 { Option<ui.Sticky>.None } else {
+        let head = ui.engine.seek_upper(l.heads, k - 1).row
+        let pushed: i64 = if k < l.heads.total() {
+            l.rows.top(ui.engine.seek_upper(l.heads, k).row).saturating_sub(l.offset()).saturating_sub(l.rows.height(head))
+        } else { 0 }
+        Option<ui.Sticky>.Some { value: ui.Sticky { row: head, y: ui.engine.points(if pushed < 0 { pushed } else { 0 }) } }
+    }
+}
+
+/// The rows to realize this frame (the viewport and `over` beyond each edge) and the header to pin.
+pub fn VList.shown(l: ui.VList) -> ui.ListAt {
+    let off = l.offset()
+    let first = l.rows.seek(off.saturating_sub(l.over)).row
+    let end = if l.len() == 0 { 0 } else { ui.engine.seek_upper(l.rows, off.saturating_add(l.view).saturating_add(l.over)).row + 1 }
+    ui.ListAt { first, end, anchor: l.anchor.row, top: ui.engine.points(0i64.saturating_sub(l.anchor.within)), sticky: l.sticky(), count: l.len() }
+}
+
+/// Takes the heights layout gave list node `node`'s rows as theirs; true when any changed, and
+/// then the next layout places them from the corrected tops.
+pub fn VList.measured(mut l: ui.VList, decl: ui.engine.Decl, laid: ui.engine.Laid, node: u32) -> bool {
+    let i = node.to_u64()
+    let changed = false
+    if decl.kind[i] is ui.engine.Kind.List { at } {
+        let la = decl.lists[at.to_u64()]
+        let end = decl.end[i].to_u64()
+        let row = la.first
+        loop (j: u64 = i + 1) {
+            if j >= end { break () } else {
+                let next = decl.end[j].to_u64()
+                if next >= end && la.sticky is Option.Some(sticky) {
+                    if !(sticky.row >= la.first && sticky.row < la.end) && sticky.row < l.len() {
+                        if l.resize(sticky.row, laid.target[j].h) { changed = true }
+                    }
+                } else if row < l.len() {
+                    if l.resize(row, laid.target[j].h) { changed = true }
+                    row = row + 1
+                }
+                continue(next)
+            }
+        }
+    }
+    changed
+}

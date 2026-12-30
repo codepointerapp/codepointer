@@ -1,0 +1,593 @@
+namespace ui.paint_rect_tests
+
+fn ink() -> ui.Color { ui.Color { r: 0.25, g: 0.5, b: 1.0, a: 0.75 } }
+
+@derive(Copy)
+struct Track { widgets: bool = false, extra: bool = false }
+
+priv fn track_draw(t: Track, mut v: ui.View<u64>) {
+    let root = v.open_row("root", ui.Box {})
+    if t.extra { v.spacer("pad", .Fixed(17.0), .Fill) }
+    let rebuilt = false
+    let valid = true
+    if v.begin_memo("ink", 0) is .Some(m) {
+        rebuilt = true
+        let track_st = v.style(ui.Style { opacity: 0.5, overlay: true, clip_children: true })
+        let track = v.open_row("track", ui.Box { style: track_st, w: .Fixed(80.0), h: .Fill, gap: 2.0, align: .Center })
+        valid = v.live_box(0)
+        for i in 0..16u64 {
+            let h = 1.5 + i.to_f32() * 0.75
+            if t.widgets {
+                let bar_st = v.style(ui.Style { radius: 1.5, bg: .Some(ink()) })
+                v.col_ix(i, ui.Box { style: bar_st, w: .Fixed(3.0), h: .Fixed(h) }, |mut _v| {})
+            } else {
+                let at = ui.Rect.new(i.to_f32() * 5.0, 0.0, 3.0, h)
+                valid = v.paint_rect(ui.PaintRect { at, fill: ink(), radius: 1.5, pin_y: .Center }) && valid
+            }
+        }
+        v.end(move track)
+        v.end_memo(move m)
+    }
+    let tail = v.open_col("tail", ui.Box.fill())
+    valid = v.live_box(1) && valid
+    v.end(move tail)
+    v.end(move root)
+    assert valid && rebuilt != t.extra
+}
+
+priv fn track_on(mut t: Track, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    t.extra = msg != 0
+    cmds
+}
+
+fn sample(w: f32) -> ui.LiveBox {
+    ui.LiveBox { fill: ink(), rect: .Some(ui.Rect.new(0.0, 0.0, w, 18.0)) }
+}
+
+test "local paint matches laid out children, even when a memo shifts between live bindings" {
+    let a = Track { widgets: true }
+    let b = Track {}
+    let wa = ui.Scene.open<u64>(40, 144.0, 24.0)
+    let wb = ui.Scene.open<u64>(8, 144.0, 24.0)
+    wa.prefer(.Instant)
+    wb.prefer(.Instant)
+    let sa = ui.Window.headless(.Dark)
+    let sb = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let counts: u64 = 0
+    for i in 0..9u64 {
+        if i > 0 {
+            ui.dispatch_with(mut wa, mut a, i, track_draw, track_on)
+            ui.dispatch_with(mut wb, mut b, i, track_draw, track_on)
+        }
+        assert wa.step_with(a, mut sa, text, track_draw) == .Rebuild(.Msg) || i == 0
+        assert wb.step_with(b, mut sb, text, track_draw) == .Rebuild(.Msg) || i == 0
+        assert wa.slab.v.decl.len() == wb.slab.v.decl.len() + 16
+        assert sa.core.fb.apply_live([sample(6.0), sample(11.0)])
+        assert sb.core.fb.apply_live([sample(6.0), sample(11.0)])
+        assert sa.core.fb.quads.len() == 18 && sb.core.fb.quads.len() == 18
+        for j in 0..18u64 { assert ui.engine.same_instance(sa.core.fb.quads[j], sb.core.fb.quads[j]) }
+        assert sb.core.fb.quads[1].flags == ui.engine.QUAD_OVERLAY
+        if i == 3 { counts = std.perf.heap_allocs() }
+    }
+    assert std.perf.heap_allocs() == counts
+}
+
+struct Badge {}
+
+priv fn badge_draw(b: Badge, mut v: ui.View<u64>) {
+    let mark = ui.PaintRect { at: ui.Rect.new(-3.0, 1.0, 8.0, 5.0), fill: ink(), pin_y: .End }
+    assert !v.paint_rect(mark)
+    let badge_st = v.style(ui.Style { clip_children: true })
+    let badge = v.open_stack("badge", ui.Box { style: badge_st, w: .Fixed(20.0), h: .Fixed(12.0) })
+    let refused = !v.paint_rect(ui.PaintRect { radius: 70000.0, ..mark })
+    let first = v.paint_rect(mark)
+    let outside = v.paint_rect(ui.PaintRect { at: ui.Rect.new(31.0, 9.0, 2.0, 2.0), ..mark })
+    v.spacer("child", .Fixed(6.0), .Fixed(2.0))
+    let leaf = !v.paint_rect(mark)
+    v.end(move badge)
+    assert refused && first && outside && leaf
+}
+
+test "local marks clip without stretching and never contribute to layout or picking" {
+    let w = ui.Scene.open<u64>(8, 20.0, 12.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(Badge {}, mut sh, ui.OutlineText {}, badge_draw)
+    assert w.slab.v.decl.len() == 2 && sh.core.fb.quads.len() == 1
+    let q = sh.core.fb.quads[0]
+    let box = std.simd.f32x4.to_array(q.rect)
+    let clip = std.simd.f32x4.to_array(q.clip)
+    assert box[0] == -3.0 && box[1] == 8.0 && box[2] == 8.0 && box[3] == 5.0
+    assert clip[2] == 20.0 && clip[3] == 12.0
+    assert w.pick(.Control, 2.0, 9.0) is .None
+}
+
+test "closed groups reject local paint and live bindings instead of targeting the last empty child" {
+    let v = ui.View.new<u64>(8, 120.0, 20.0)
+    let mark = ui.PaintRect { at: ui.Rect.new(1.0, 2.0, 3.0, 4.0), fill: ink() }
+    v.begin()
+    let parent = v.open_stack("clip", ui.Box {})
+    let empty = v.open_col("empty", ui.Box {})
+    v.end(move empty)
+    let paint = v.paint_rect(mark)
+    let live = v.live_box(0)
+    v.end(move parent)
+    assert !paint && !live && !v.paint_rect(mark) && !v.live_box(1)
+    v.finish_build()
+    assert v.decl.paints.len() == 0 && v.decl.live_boxes.len() == 0
+}
+
+test "an outer group edit is never a closed memo even when the first mark is transparent" {
+    let v = ui.View.new<u64>(8, 120.0, 20.0)
+    for i in 0..3u64 {
+        v.begin()
+        let row = v.open_row("outer", ui.Box {})
+        let drew = false
+        if v.begin_memo("stripe", 0) is .Some(m) {
+            let color = if i == 0 { ui.Color.clear() } else { ink() }
+            drew = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 1.0, 5.0, 3.0), fill: color })
+            v.end_memo(move m)
+        }
+        v.end(move row)
+        v.finish_build()
+        assert drew && v.decl.paints.len() == (if i == 0 { 0u64 } else { 1u64 })
+    }
+}
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+priv fn premul_matches(got: simd<f16, 4>, expected: ui.Color, alpha: f32, eps: f32) -> bool {
+    let g = std.simd.f16x4.to_array(got)
+    let a = expected.a * alpha
+    near(g[0u64].to_f32(), expected.r * a, eps)
+        && near(g[1u64].to_f32(), expected.g * a, eps)
+        && near(g[2u64].to_f32(), expected.b * a, eps)
+        && near(g[3u64].to_f32(), a, eps)
+}
+
+struct BorderMarkApp {
+    mark: ui.PaintRect
+    opacity: f32 = 1.0
+    as_widget: bool = false
+    expect_ok: bool = true
+}
+
+priv fn border_mark_app_draw(s: BorderMarkApp, mut v: ui.View<u64>) {
+    let ok = true
+    let host_st = v.style(ui.Style { opacity: s.opacity })
+    let host = v.open_stack("host", ui.Box { style: host_st, w: .Fixed(80.0), h: .Fixed(40.0) })
+    if s.as_widget {
+        let w_st = v.style(ui.Style {
+            radius: s.mark.radius
+            bg: .Some(s.mark.fill)
+            border_w: s.mark.border_w
+            border: .Some(s.mark.border_color)
+        })
+        v.col("w", ui.Box { style: w_st, w: .Fixed(s.mark.at.w), h: .Fixed(s.mark.at.h) }, |mut _v| {})
+    } else {
+        ok = v.paint_rect(s.mark) == s.expect_ok
+    }
+    v.end(move host)
+    assert ok
+}
+
+priv fn step_fake<A>(
+    cap: u64, size: (f32, f32), app: A, draw: (A, mut ui.View<u64>) -> (),
+) -> ui.Scene<u64> {
+    let w = ui.Scene.open<u64>(cap, size.0, size.1)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn encode_scene(w: ui.Scene<u64>, theme: ui.tokens.Theme) -> ui.engine.FrameBuffers {
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
+    fb
+}
+
+priv fn assert_warm_encode(
+    w: ui.Scene<u64>, want_len: u64, last_kind: Option<u32>,
+) needs { std.test.Asserts } {
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    let before = std.perf.heap_allocs()
+    for _i in 0u64..4u64 {
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+        assert fb.quads.len() == want_len
+        if last_kind is .Some(kind) { assert fb.quads[want_len - 1u64].kind == kind }
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn render_mark(app: BorderMarkApp) -> ui.engine.FrameBuffers {
+    let w = ui.Scene.open<u64>(8, 80.0, 40.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, border_mark_app_draw)
+    sh.core.fb
+}
+
+priv fn render_one_mark(app: BorderMarkApp) -> ui.engine.QuadInst needs { std.test.Asserts } {
+    let fb = render_mark(app)
+    std.test.assert_msg(fb.quads.len() == 1u64, "expected 1 quad, got ${fb.quads.len()}")
+    fb.quads[0u64]
+}
+
+priv fn assert_border(
+    q: ui.engine.QuadInst, width: f32, color: ui.Color, alpha: f32,
+) needs { std.test.Asserts } {
+    let got_w = std.simd.f16x4.to_array(q.border)[0u64].to_f32()
+    let eps = if color.a == 0.0 { 0.0 } else { 0.002 }
+    std.test.assert_msg(got_w == width, "border_w: got ${got_w}, want ${width}")
+    std.test.assert_msg(premul_matches(q.second_ink, color, alpha, eps), "border color mismatch")
+}
+
+test "PaintRect border defaults to zero and packs width and premultiplied color with opacity" {
+    let box = ui.Rect.new(0.0, 0.0, 24.0, 12.0)
+    let clear = ui.Color.clear()
+    let red = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    let semi = ui.Color { r: 0.8, g: 0.2, b: 0.4, a: 0.5 }
+
+    // Default PaintRect keeps border_w == 0 and clear second_ink.
+    let qd = render_one_mark(BorderMarkApp { mark: ui.PaintRect { at: box, fill: ink() } })
+    assert qd.kind == ui.engine.QUAD_RECT
+    assert_border(qd, 0.0, clear, 1.0)
+
+    // Opaque red border at full opacity and parent opacity 0.5 matches a flat Style quad.
+    let full_mark = ui.PaintRect { at: box, fill: ink(), radius: 2.0, border_w: 2.0, border_color: red }
+    for opacity in [1.0f32, 0.5] {
+        let q = render_one_mark(BorderMarkApp { mark: full_mark, opacity })
+        let qw = render_one_mark(BorderMarkApp { mark: full_mark, opacity, as_widget: true })
+        assert_border(q, 2.0, red, opacity)
+        std.test.assert_msg(premul_matches(q.fill, ink(), opacity, 0.002), "fill at ${opacity}")
+        std.test.assert_msg(ui.engine.same_instance(q, qw), "widget parity at ${opacity}")
+    }
+
+    // Translucent border color premultiplies with both its own alpha and inherited opacity.
+    let semi_mark = ui.PaintRect { at: box, fill: clear, border_w: 1.5, border_color: semi }
+    let qs = render_one_mark(BorderMarkApp { mark: semi_mark, opacity: 0.5 })
+    assert premul_matches(qs.fill, clear, 1.0, 0.0)
+    assert_border(qs, 1.5, semi, 0.5)
+
+    // Huge finite border_w saturates to PAINT_HALF_MAX in binary16, matching Style.border_w.
+    let big_mark = ui.PaintRect { at: box, fill: clear, border_w: 1.0e35, border_color: red }
+    let qb = render_one_mark(BorderMarkApp { mark: big_mark })
+    let big_bw = std.simd.f16x4.to_array(qb.border)[0u64].to_f32()
+    assert std.f32.is_finite(big_bw) && big_bw == ui.PAINT_HALF_MAX
+}
+
+test "PaintRect border visibility skips invisible marks, normalizes bad widths, and rejects invalid border colors" {
+    let box = ui.Rect.new(2.0, 2.0, 20.0, 10.0)
+    let clear = ui.Color.clear()
+    let red = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let pinf = std.f32.from_bits(0x7f800000u32)
+    let ninf = std.f32.from_bits(0xff800000u32)
+
+    // Clear fill with visible border is emitted.
+    let ring = ui.PaintRect { at: box, fill: clear, border_w: 2.0, border_color: red }
+    assert_border(render_one_mark(BorderMarkApp { mark: ring }), 2.0, red, 1.0)
+
+    // Invisible borders skip clear-fill marks and normalize opaque-fill borders to 0.0 and clear.
+    let invisible = [
+        (2.0f32, clear), (0.0, red), (-0.0, red), (-1.0, red), (nan, red), (pinf, red), (ninf, red),
+    ]
+    for (border_w, border_color) in invisible {
+        let skip = ui.PaintRect { at: box, fill: clear, border_w, border_color }
+        let skipped = render_mark(BorderMarkApp { mark: skip }).quads.len()
+        std.test.assert_msg(skipped == 0u64, "expected skip for border_w=${border_w}")
+        let kept = ui.PaintRect { at: box, fill: ink(), border_w, border_color }
+        assert_border(render_one_mark(BorderMarkApp { mark: kept }), 0.0, clear, 1.0)
+    }
+
+    // Invalid border_color is refused by View.paint_rect (matching fill validation).
+    for (r, a) in [(1.0f32, 1.5f32), (1.0, nan), (70000.0, 1.0)] {
+        let border_color = ui.Color { r, g: 0.0, b: 0.0, a }
+        let mark = ui.PaintRect { at: box, fill: ink(), border_w: 1.0, border_color }
+        let _ = render_mark(BorderMarkApp { mark, expect_ok: false })
+    }
+
+    // Direct field_paints also skip invisible marks and emit normalized bordered marks.
+    let empty = BorderMarkApp { mark: ui.PaintRect { at: box, fill: clear } }
+    let w = step_fake(8, (80.0, 40.0), empty, border_mark_app_draw)
+    for (border_w, border_color) in [(nan, red), (-2.0, red), (2.0, clear), (2.0, red)] {
+        let mark = ui.PaintRect { at: box, fill: clear, border_w, border_color }
+        w.slab.shown.field_paints.push(ui.engine.PaintAt { node: 0u32, mark })
+    }
+    let fb = encode_scene(w, .Dark)
+    assert fb.quads.len() == 1u64
+    assert_border(fb.quads[0u64], 2.0, red, 1.0)
+}
+
+@derive(Copy)
+struct GradBorderApp {
+    border_w: f32 = 1.5
+    border: Option<ui.Color> = .None
+    rim_alpha: f32 = 0.0
+    opacity: f32 = 1.0
+    count: u64 = 1u64
+}
+
+priv fn grad_border_app_draw(s: GradBorderApp, mut v: ui.View<u64>) {
+    let g = ui.Gradient {
+        from: ui.Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 }
+        to: ui.Color { r: 0.3, g: 0.4, b: 0.6, a: 1.0 }
+        vertical: false
+        rim_alpha: s.rim_alpha
+    }
+    v.col("root", ui.Box { gap: 2.0 }, |mut v| {
+        for i in 0u64..s.count {
+            let card_st = v.style(ui.Style {
+                gradient: .Some(g)
+                border_w: s.border_w
+                border: s.border
+                opacity: s.opacity
+                radius: 4.0
+            })
+            let card = v.open_col_ix(i, ui.Box { style: card_st, w: .Fixed(80.0), h: .Fixed(20.0) })
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(2.0, 2.0, 12.0, 8.0)
+                fill: ui.Color.clear()
+                border_w: 1.0
+                border_color: ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+            })
+            v.end(move card)
+        }
+    })
+}
+
+priv fn render_grad_border(app: GradBorderApp, theme: ui.tokens.Theme) -> ui.engine.FrameBuffers {
+    encode_scene(step_fake(16, (200.0, 240.0), app, grad_border_app_draw), theme)
+}
+
+test "gradient honors explicit Style.border and clear fallback with zero warm allocs" {
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let pinf = std.f32.from_bits(0x7f800000u32)
+    let red = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
+    let dark_border = ui.Theme.dark().border
+    let light_border = ui.Theme.light().border
+
+    // Explicit Style.border emits a follow-up border quad and suppresses white rim_alpha.
+    let fb_dark = render_grad_border(GradBorderApp { border_w: 1.5, border: .Some(dark_border), rim_alpha: 0.25 }, .Dark)
+    assert fb_dark.quads.len() == 3u64
+    let gq_d = fb_dark.quads[0u64]
+    let bq_d = fb_dark.quads[1u64]
+    assert gq_d.kind == ui.engine.QUAD_GRADIENT
+    assert std.simd.f16x4.to_array(gq_d.border)[0u64].to_f32() == 0.0
+    assert std.simd.f16x4.to_array(gq_d.shadow)[1u64].to_f32() == 0.0
+    assert bq_d.kind == ui.engine.QUAD_RECT
+    assert premul_matches(bq_d.fill, ui.Color.clear(), 1.0, 0.0)
+    assert_border(bq_d, 1.5, dark_border, 1.0)
+
+    let fb_light = render_grad_border(GradBorderApp { border_w: 1.5, border: .Some(light_border), opacity: 0.5 }, .Light)
+    assert fb_light.quads.len() == 3u64
+    assert premul_matches(fb_light.quads[1u64].second_ink, light_border, 0.5, 0.002)
+
+    let fb_red = render_grad_border(GradBorderApp { border_w: 1.5, border: .Some(red) }, .Dark)
+    assert fb_red.quads.len() == 3u64
+    assert premul_matches(fb_red.quads[1u64].second_ink, red, 1.0, 0.002)
+
+    // Explicit clear border suppresses the extra quad and keeps the single gradient quad with rim_alpha.
+    let fb_clear = render_grad_border(GradBorderApp {
+        border_w: 1.5
+        border: .Some(ui.Color.clear())
+        rim_alpha: 0.25
+    }, .Dark)
+    assert fb_clear.quads.len() == 2u64
+    assert fb_clear.quads[0u64].kind == ui.engine.QUAD_GRADIENT
+    assert near(std.simd.f16x4.to_array(fb_clear.quads[0u64].shadow)[1u64].to_f32(), 0.25, 0.01)
+
+    // Default .None border emits no extra border quad.
+    let fb_none = render_grad_border(GradBorderApp { border_w: 1.5, border: .None }, .Dark)
+    assert fb_none.quads.len() == 2u64 && fb_none.quads[0u64].kind == ui.engine.QUAD_GRADIENT
+
+    // Non-positive or non-finite border_w emits no extra border quad even with border set.
+    for bad in [0.0f32, -1.0, nan, pinf] {
+        let fb_bad = render_grad_border(GradBorderApp { border_w: bad, border: .Some(dark_border) }, .Dark)
+        assert fb_bad.quads.len() == 2u64 && fb_bad.quads[0u64].kind == ui.engine.QUAD_GRADIENT
+    }
+
+    // ensure_for reserves all bordered gradient quads and bordered PaintRects: 0 allocs warm.
+    let warm = GradBorderApp { border_w: 1.5, border: .Some(dark_border), count: 8u64 }
+    let w = step_fake(4, (200.0, 400.0), warm, grad_border_app_draw)
+    assert_warm_encode(w, 24u64, .None)
+}
+
+@derive(Copy)
+struct MaterialCase { slot: u32, w: f32 = 16.0, h: f32 = 12.0, clear_fill: bool = true, ok: bool = true }
+
+priv fn material_case_draw(c: MaterialCase, mut v: ui.View<u64>) {
+    let root = v.open_row("root", ui.Box.fill())
+    let fill = if c.clear_fill { ui.Color.clear() } else { ink() }
+    let accepted = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, 3.0, c.w, c.h), fill, material: c.slot })
+    v.end(move root)
+    assert accepted == c.ok
+}
+
+priv fn run_material_case(c: MaterialCase) -> (u64, u64) {
+    let fb = encode_scene(step_fake(4, (64.0, 64.0), c, material_case_draw), .Dark)
+    let n = fb.quads.len()
+    let last_kind = if n == 0u64 { 0u64 } else { fb.quads[n - 1u64].kind.to_u64() }
+    (n, last_kind)
+}
+
+test "PaintRect material slot encodes QUAD_MATERIAL_BASE + slot and rejects out-of-range slots" {
+    // Slot 0 with opaque fill emits QUAD_RECT; slot 0 with clear fill emits one fewer quad (culled).
+    let (base_n, base_kind) = run_material_case(MaterialCase { slot: 0u32, clear_fill: false })
+    assert base_n >= 1u64 && base_kind == ui.engine.QUAD_RECT.to_u64()
+    let (clear_n, _) = run_material_case(MaterialCase { slot: 0u32, clear_fill: true })
+    assert clear_n == base_n - 1u64
+
+    // Slots 1 and MAX_MATERIALS emit QUAD_MATERIAL_BASE + slot even with transparent fill.
+    let (n1, k1) = run_material_case(MaterialCase { slot: 1u32 })
+    assert n1 == base_n && k1 == (ui.engine.QUAD_MATERIAL_BASE + 1u32).to_u64()
+    let (nm, km) = run_material_case(MaterialCase { slot: ui.engine.MAX_MATERIALS })
+    assert nm == base_n && km == (ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS).to_u64()
+
+    // Zero-size rect with material slot is accepted (memo edit) without emitting a quad.
+    let wz = step_fake(4, (64.0, 64.0), MaterialCase { slot: 1u32, w: 0.0 }, material_case_draw)
+    assert wz.slab.v.decl.paints.is_empty()
+
+    // Out-of-range slot is rejected by View.paint_rect and skipped if injected directly.
+    let bad = MaterialCase { slot: ui.engine.MAX_MATERIALS + 1u32, ok: false }
+    let wb = step_fake(4, (64.0, 64.0), bad, material_case_draw)
+    assert wb.slab.v.decl.paints.is_empty()
+    wb.slab.v.decl.paints.push(ui.engine.PaintAt {
+        node: 0u32,
+        mark: ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 8.0, 8.0), fill: ui.Color.clear(), material: ui.engine.MAX_MATERIALS + 1u32 },
+    })
+    assert encode_scene(wb, .Dark).quads.len() == base_n - 1u64
+
+    // Warm encode_gpu with a material PaintRect performs zero heap allocations.
+    let wm = step_fake(4, (64.0, 64.0), MaterialCase { slot: 2u32 }, material_case_draw)
+    assert_warm_encode(wm, base_n, .Some(ui.engine.QUAD_MATERIAL_BASE + 2u32))
+}
+
+priv fn material_contrast_draw(mode: u8, mut v: ui.View<u64>) {
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color { r: 0.1, g: 0.1, b: 0.1, a: 1.0 }) })
+    let root = v.open_stack("root", ui.Box { w: .Fixed(80.0), h: .Fixed(32.0), style: bg_st })
+    if mode == 1u8 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 80.0, 32.0), fill: ui.Color.clear(), material: 1u32 })
+    }
+    let st = v.style(ui.Style { color: .Some(ui.Color { r: 0.11, g: 0.11, b: 0.11, a: 1.0 }) })
+    v.text("t", "Dim", st)
+    if mode == 2u8 {
+        let ov_st = v.style(ui.Style { overlay: true })
+        let ov = v.open_stack("ov", ui.Box { w: .Fixed(80.0), h: .Fixed(32.0), style: ov_st })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 80.0, 32.0), fill: ui.Color.clear(), material: 1u32 })
+        v.end(move ov)
+    }
+    v.end(move root)
+}
+
+priv fn count_low_contrast(mode: u8) -> u64 {
+    let w = step_fake(8, (80.0, 32.0), mode, material_contrast_draw)
+    let out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig {}, mut out)
+    let n: u64 = 0u64
+    for f in out {
+        if f.rule == ui.LayoutRule.LowContrast { n += 1u64 }
+    }
+    w.close()
+    n
+}
+
+test "transparent PaintRect material is visible to audit_frame_panes and treated as unknown by lint_contrast" {
+    let vp = ui.Rect.new(0.0, 0.0, 64.0, 64.0)
+    let fb = ui.engine.FrameBuffers.new()
+    let extra: Vec<ui.engine.IconRun> = []
+    let advs: Vec<f32> = []
+    let items: Vec<ui.AuditItem> = []
+    let panes: Vec<ui.AuditPane> = []
+    let clear = ui.Color.clear()
+
+    // Clear QUAD_RECT overflowing the viewport is invisible and produces no ClipViolation.
+    fb.quads.push(ui.engine.quad(ui.Rect.new(50.0, 10.0, 40.0, 20.0), vp, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0))
+    let out_clear: Vec<ui.AuditWarning> = []
+    let qp1: Vec<i32> = [ui.NO_AUDIT_PANE]
+    ui.audit_frame_panes(fb, extra.view_of(), advs.view_of(), items.view_of(), panes.view_of(), qp1.view_of(), [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut out_clear)
+    assert out_clear.len() == 0u64
+
+    // Clear custom material quad (slot 1) counts as visible and flags ClipViolation.
+    assert !ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE)
+    assert ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + 1u32)
+    assert ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS)
+    assert !ui.engine.is_material_kind(ui.engine.QUAD_MATERIAL_BASE + ui.engine.MAX_MATERIALS + 1u32)
+    fb.quads.push(ui.engine.quad(ui.Rect.new(50.0, 10.0, 40.0, 20.0), vp, ui.engine.QUAD_MATERIAL_BASE + 1u32, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0))
+    let out_mat: Vec<ui.AuditWarning> = []
+    let qp2: Vec<i32> = [ui.NO_AUDIT_PANE, ui.NO_AUDIT_PANE]
+    ui.audit_frame_panes(fb, extra.view_of(), advs.view_of(), items.view_of(), panes.view_of(), qp2.view_of(), [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut out_mat)
+    assert out_mat.len() >= 1u64 && out_mat[0u64].kind == ui.AuditKind.ClipViolation
+
+    // Without a material, dim text over dark bg triggers LowContrast; a transparent material behind
+    // it sets unknown_bg, and an overlay material above it skips the check conservatively.
+    assert count_low_contrast(0u8) == 1u64
+    assert count_low_contrast(1u8) == 0u64
+    assert count_low_contrast(2u8) == 0u64
+}
+
+@derive(Copy)
+priv enum FieldBackdrop { Image, Plain }
+
+priv struct FieldOverImageApp {
+    priv backdrop: FieldBackdrop
+    priv text: str
+}
+
+priv fn field_over_image_draw(s: FieldOverImageApp, mut v: ui.View<u64>) {
+    let fg = ui.Color.from_rgb(0xffffff, 1.0)
+    let clear = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        color: .Some(fg),
+        caret_ink: .Some(fg),
+    })
+    v.stack("root", ui.Box { w: .Fixed(260.0), h: .Fixed(40.0) }) { mut v =>
+        if s.backdrop is .Image {
+            v.image("pic", ui.Size { w: 260.0, h: 40.0 }, ui.ImageId { raw: 1 })
+        }
+        let spec = ui.FieldSpec { h: .Fixed(40.0), style: clear }
+        v.field("field", "", s.text, spec) { move _value => 0 }
+    }
+}
+
+priv fn field_over_image_on(
+    mut _s: FieldOverImageApp, move _msg: u64, move cmds: ui.Cmds<u64>,
+) -> ui.Cmds<u64> {
+    cmds
+}
+
+priv fn quad_draw_band(flags: u32) -> u32 {
+    (flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+}
+
+priv fn text_run_draw_band(tr: ui.engine.TextRun) -> u32 {
+    let mask = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX
+    if (tr.align & mask) != mask { return 0 }
+    std.simd.f32x4.to_array(tr.clip)[1].to_bits() & ui.engine.MAX_DRAW_BAND
+}
+
+priv fn check_field_mark_bands(
+    backdrop: FieldBackdrop, text: str, want_marks: u64, want_band: u32,
+) {
+    let app = FieldOverImageApp { backdrop, text: text.clone() }
+    let w = ui.Scene.open<u64>(16, 260.0, 40.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, field_over_image_draw)
+    let fid = ui.key("root").child("field")
+    let end = app.text.len().to_u32()
+    w.input_with(mut app, .Down { x: 10.0, y: 20.0 }, field_over_image_draw, field_over_image_on)
+    w.input_with(mut app, .Up { x: 10.0, y: 20.0 }, field_over_image_draw, field_over_image_on)
+    w.eph.focus = fid
+    w.eph.caret = .Some(ui.engine.Caret { field: fid, at: end })
+    if end > 0 {
+        w.eph.selection = .Some(ui.engine.Selection { field: fid, anchor: 0, head: end })
+    }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, field_over_image_draw)
+    if backdrop is .Image {
+        assert sh.core.fb.images.len() == 1
+        assert quad_draw_band(sh.core.fb.images[0].flags) == 0
+    }
+    let marks: u64 = 0
+    for q in sh.core.fb.quads {
+        if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0 {
+            assert quad_draw_band(q.flags) == want_band
+            marks += 1
+        }
+    }
+    assert marks == want_marks
+    if end > 0 {
+        assert sh.core.fb.runs.len() == 1
+        assert text_run_draw_band(sh.core.fb.runs[0]) == want_band
+    }
+}
+
+test "transparent field caret and selection draw above an image and behind own text" {
+    check_field_mark_bands(.Image, "typed", 2, 1)
+    check_field_mark_bands(.Image, "", 1, 1)
+    check_field_mark_bands(.Plain, "typed", 2, 0)
+}

@@ -1,0 +1,1270 @@
+namespace verify.tests
+
+/// A protocol enum with initial, terminal, custom label, static edges and an unreachable state.
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum BreakerState {
+    @verify.Statechart(initial: true, label: "Closed (Healthy)", to: "Open", via: "trip")
+    Closed { failures: u64 },
+    @verify.Statechart(to: "HalfOpen", via: "cooldown")
+    Open { since: u64 },
+    @verify.Statechart(to: "Closed, Open", via: "probe")
+    HalfOpen,
+    @verify.Statechart(terminal: true, label: "Fused Off")
+    Fused,
+}
+
+/// Struct state automatically projecting onto its single `Statechart` field (`phase`).
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct BreakerMachine {
+    pub phase: BreakerState,
+    pub budget: u64,
+}
+
+/// Struct with two `Statechart` fields, disambiguated with `@verify.Statechart(phase: true)`.
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum SubRole { Primary, Replica }
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct DualPhaseState {
+    @verify.Statechart(phase: true)
+    pub primary: SubRole,
+    pub backup: SubRole,
+    pub epoch: u64,
+}
+
+/// Heap-owning (non-`copy`) enum and struct payloads also derive `verify.Statechart` cleanly.
+@derive(Eq, Hash, verify.Statechart)
+pub enum JobPhase {
+    @verify.Statechart(initial: true)
+    Queued { queue: str },
+    @verify.Statechart(terminal: true)
+    Done { note: str },
+}
+
+/// Flat struct with no nested `Statechart` field: each state gets a distinct Mermaid node id.
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct FlatCounter { pub count: u64 }
+
+@derive(Eq, Hash, Copy)
+pub enum BreakerAct { Fail, Trip, Cooldown, ProbeOk, ProbeFail }
+
+@derive(Eq, Copy)
+pub enum BreakerMode { Sound, PrematureCloseBug }
+
+@derive(Copy)
+pub struct BreakerSpec { pub mode: BreakerMode }
+
+impl verify.Model<BreakerMachine, BreakerAct> for BreakerSpec {
+    fn init(_m: Self, mut out: Vec<BreakerMachine>) {
+        out.push(BreakerMachine { phase: BreakerState.Closed { failures: 0 }, budget: 2 })
+    }
+    fn actions(m: Self, s: BreakerMachine, mut out: Vec<BreakerAct>) {
+        match s.phase {
+            BreakerState.Closed { failures } => {
+                if failures < s.budget { out.push(BreakerAct.Fail) }
+                if failures >= s.budget || m.mode is BreakerMode.PrematureCloseBug { out.push(BreakerAct.Trip) }
+            },
+            BreakerState.Open { .. } => {
+                out.push(BreakerAct.Cooldown)
+                if m.mode is BreakerMode.PrematureCloseBug { out.push(BreakerAct.ProbeOk) }
+            },
+            BreakerState.HalfOpen => {
+                out.push(BreakerAct.ProbeOk)
+                out.push(BreakerAct.ProbeFail)
+            },
+            BreakerState.Fused => (),
+        }
+    }
+    fn step(m: Self, s: BreakerMachine, a: BreakerAct) -> Option<BreakerMachine> {
+        match (s.phase, a) {
+            (BreakerState.Closed { failures }, BreakerAct.Fail) => {
+                if failures < s.budget {
+                    .Some(BreakerMachine { phase: BreakerState.Closed { failures: failures + 1 }, budget: s.budget })
+                } else { .None }
+            },
+            (BreakerState.Closed { failures }, BreakerAct.Trip) => {
+                if failures >= s.budget || m.mode is BreakerMode.PrematureCloseBug {
+                    .Some(BreakerMachine { phase: BreakerState.Open { since: failures }, budget: s.budget })
+                } else { .None }
+            },
+            (BreakerState.Open { .. }, BreakerAct.Cooldown) => {
+                .Some(BreakerMachine { phase: BreakerState.HalfOpen, budget: s.budget })
+            },
+            (BreakerState.Open { since }, BreakerAct.ProbeOk) => {
+                if m.mode is BreakerMode.PrematureCloseBug {
+                    // Bug: skips HalfOpen and leaves failures above budget while Closed!
+                    .Some(BreakerMachine { phase: BreakerState.Closed { failures: since + 3 }, budget: s.budget })
+                } else { .None }
+            },
+            (BreakerState.HalfOpen, BreakerAct.ProbeOk) => {
+                .Some(BreakerMachine { phase: BreakerState.Closed { failures: 0 }, budget: s.budget })
+            },
+            (BreakerState.HalfOpen, BreakerAct.ProbeFail) => {
+                .Some(BreakerMachine { phase: BreakerState.Open { since: s.budget }, budget: s.budget })
+            },
+            _ => .None,
+        }
+    }
+    fn check(_m: Self, s: BreakerMachine, mut broken: Vec<verify.FailureId>) {
+        if s.phase is BreakerState.Closed { failures } {
+            if failures > s.budget {
+                broken.push(verify.FailureId.invariant("closed", verify.FailureKind.Custom("over_budget")))
+            }
+        }
+    }
+}
+
+impl verify.Named<BreakerAct> for BreakerSpec {
+    fn action_name(_m: Self, a: BreakerAct) -> str {
+        match a {
+            BreakerAct.Fail => "fail",
+            BreakerAct.Trip => "trip",
+            BreakerAct.Cooldown => "cooldown",
+            BreakerAct.ProbeOk => "probe_ok",
+            BreakerAct.ProbeFail => "probe_fail",
+        }
+    }
+}
+
+test "derive(verify.Statechart) reflects enum variants, struct phase projection, heap payloads, dual-phase attrs, and flat structs" {
+    let nodes = verify.Statechart.chart_nodes<BreakerState>()
+    assert nodes.len() == 4
+    assert nodes[0].id == "Closed" && nodes[0].label == "Closed (Healthy)" && nodes[0].mark is verify.ChartMark.Initial
+    assert nodes[2].id == "HalfOpen" && nodes[2].targets == ["Closed", "Open"] && nodes[2].via == "probe"
+    assert nodes[3].id == "Fused" && nodes[3].mark is verify.ChartMark.Terminal
+
+    assert verify.Statechart.chart_id(BreakerState.Closed { failures: 2 }) == "Closed"
+    assert verify.Statechart.chart_detail(BreakerState.Closed { failures: 2 }) == "failures=2"
+    assert verify.Statechart.chart_detail(BreakerState.HalfOpen) == ""
+
+    // Struct auto-projects onto its single Statechart field (`phase`) and appends its own fields.
+    let m_state = BreakerMachine { phase: BreakerState.Closed { failures: 1 }, budget: 2 }
+    assert verify.Statechart.chart_nodes<BreakerMachine>() == nodes
+    assert verify.Statechart.chart_id(m_state) == "Closed"
+    assert verify.Statechart.chart_detail(m_state) == "failures=1, budget=2"
+
+    // Explicit `@verify.Statechart(phase: true)` disambiguates multiple Statechart fields.
+    let dual = DualPhaseState { primary: SubRole.Primary, backup: SubRole.Replica, epoch: 9 }
+    assert verify.Statechart.chart_id(dual) == "Primary"
+    assert verify.Statechart.chart_detail(dual) == "backup=Replica, epoch=9"
+
+    // Heap-owning enum payload formats without requiring `copy`.
+    let job = JobPhase.Queued { queue: "ingest" }
+    assert verify.Statechart.chart_id(job.clone()) == "Queued"
+    assert verify.Statechart.chart_detail(job) == "queue=ingest"
+
+    // Flat struct derives distinct reversible Mermaid-safe node ids per state.
+    let fc = FlatCounter { count: 42 }
+    assert verify.Statechart.chart_id(fc) == "FlatCounter_count_3d42"
+    assert verify.Statechart.chart_detail(fc) == "count=42"
+
+    let static_chart: str = verify.render_enum_statechart<BreakerState>("circuit_breaker")
+    assert static_chart.starts_with("stateDiagram-v2\n")
+    assert static_chart.contains("state \"Closed (Healthy)\" as Closed\n")
+    assert static_chart.contains("[*] --> Closed\n")
+    assert static_chart.contains("HalfOpen --> Closed : probe\n")
+    assert static_chart.contains("HalfOpen --> Open : probe\n")
+    assert static_chart.contains("Fused --> [*]\n")
+}
+
+test "render_statechart preserves Proved vs Bounded vs Sampled vs Unknown verdict honesty and flags unreachable states" {
+    let spec = BreakerSpec { mode: BreakerMode.Sound }
+    let bspec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(spec)
+    let proved = bspec.try_explore(.{ name: "breaker" })
+    assert proved.verdict is verify.Proof.Proved { .. }
+    let m_proved: str = verify.Spec.render_statechart(spec, "breaker", proved)
+    assert m_proved.contains("%% verdict: PROVED breaker")
+    assert m_proved.contains("[*] --> Closed\n")
+    assert m_proved.contains("Closed --> Open : trip\n")
+    assert m_proved.contains("Open --> HalfOpen : cooldown\n")
+    assert m_proved.contains("HalfOpen --> Closed : probe_ok\n")
+    assert m_proved.contains("%% unreachable: Fused\n")
+    assert !m_proved.contains("not a proof")
+
+    // Bounded walk MUST say BOUNDED / NOT A PROOF and mark Fused `unvisited within bound`, never `unreachable`!
+    let shallow = bspec.try_explore(.{ name: "breaker", max_depth: .Some(1) })
+    assert shallow.verdict is verify.Proof.Bounded { .. }
+    let m_bounded: str = verify.Spec.render_statechart(spec, "breaker", shallow)
+    assert m_bounded.contains("%% verdict: BOUNDED breaker")
+    assert m_bounded.contains("NOT A PROOF")
+    assert m_bounded.contains("note right of Closed : BOUNDED (max depth):")
+    assert m_bounded.contains("%% unvisited within bound: Fused\n")
+    assert !m_bounded.contains("%% unreachable: Fused")
+
+    // Sampled campaign verdict MUST say SAMPLED / EVIDENCE, NOT A PROOF!
+    let camp = bspec.try_campaign(.{ name: "breaker", seed: 11, trials: 24, max_steps: 8, shrink_replays: 32 })
+    assert camp is verify.Proof.Sampled { accepted: 24, rejected: 0, .. }
+    let sampled_found = verify.Explored { space: proved.space.clone(), verdict: verify.Proof.Sampled { accepted: 24, rejected: 0, masked: 0 } }
+    let m_sampled: str = verify.Spec.render_statechart(spec, "breaker", sampled_found)
+    assert m_sampled.contains("%% verdict: SAMPLED breaker (24 accepted, 0 rejected")
+    assert m_sampled.contains("EVIDENCE, NOT A PROOF")
+    assert m_sampled.contains("note right of Closed : SAMPLED: 24 accepted — evidence, not a proof")
+    let t_sampled: str = bspec.format_tape("breaker", camp, .Some(8))
+    assert t_sampled == "SAMPLED breaker: 24 accepted, 0 rejected (0 masked); evidence, not a proof\n"
+    let t_bounded: str = bspec.format_proof("breaker", bspec.try_explore(.{ name: "breaker", max_states: .Some(2) }).verdict, .Some(8))
+    assert t_bounded.contains("BOUNDED breaker:") && t_bounded.contains("(max states); not a proof")
+
+    // Unknown verdict MUST say UNKNOWN / NOT A PROOF!
+    let unk: verify.Proof<BreakerAct> = verify.Proof.Unknown { reason: .FoldedLiveness, detail: "folded walk" }
+    let unk_found = verify.Explored { space: proved.space, verdict: unk.clone() }
+    let m_unk: str = verify.Spec.render_statechart(spec, "breaker", unk_found)
+    assert m_unk.contains("%% verdict: UNKNOWN breaker (folded liveness: folded walk — NOT A PROOF)")
+    assert bspec.format_proof("breaker", unk, .Some(8)) == "UNKNOWN breaker (folded liveness): folded walk; not a proof\n"
+}
+
+test "ModelJudge shrinks a planted bug to a minimal bt1_ token and replay_trace formats the statechart counterexample" {
+    let buggy = BreakerSpec { mode: BreakerMode.PrematureCloseBug }
+    let buggy_spec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(buggy)
+    let camp = buggy_spec.try_campaign(.{ name: "breaker_bug", seed: 1, trials: 64, max_steps: 12, shrink_replays: 128 })
+    verify.breaks("premature_close", camp.clone(), op: Option.Some("closed"), kind: Option.Some(verify.FailureKind.Custom("over_budget"))).assert_caught()
+    let Option.Some(tok) = camp.clone().token() else { assert false; return }
+    assert tok.starts_with("bt1_11_breaker_bug_")
+    let sound_spec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(BreakerSpec { mode: BreakerMode.Sound })
+    let verify.Replay.Fails { info: fmt_info, .. } = buggy_spec.replay_trace(tok.clone(), .Some(12)) else { assert false; return }
+    let formatted: str = fmt_info.text
+    assert formatted.starts_with("TRACE breaker_bug (trial_seed ")
+    assert formatted.contains("0. [*] --> Closed(failures=0, budget=2)\n")
+    assert formatted.contains("-- trip --> Open(")
+    assert formatted.contains("-- probe_ok --> Closed(")
+    assert formatted.contains("FAIL breaker_bug closed custom:over_budget")
+    assert formatted.contains("  replay token: ${tok}\n") && !formatted.contains("blood test --replay")
+
+    let via_campaign: str = buggy_spec.format_tape("breaker_bug", camp.clone(), .Some(12))
+    assert via_campaign.contains("trial_seed ") && via_campaign.contains("campaign_seed 1")
+    assert via_campaign.contains("FAIL breaker_bug closed custom:over_budget")
+    assert via_campaign.contains("  replay token: ${tok}\n")
+    let found_bug = buggy_spec.try_explore(.{ name: "breaker_bug" })
+    let verify.Proof.Violated { id: camp_id, detail: camp_det, witness: verify.Witness.Tape { witness: camp_tw }, .. } = camp else { assert false; return }
+    let viol_chart: str = verify.Spec.render_statechart(buggy, "breaker_bug", verify.Explored {
+        space: found_bug.space.clone(),
+        verdict: verify.Proof.Violated { id: camp_id, detail: camp_det, witness: verify.Witness.Tape { witness: camp_tw }, secondary: [] },
+    })
+    assert viol_chart.contains("%% verdict: VIOLATED breaker_bug closed custom:over_budget")
+    assert viol_chart.contains("%% replay token: ${tok}\n") && !viol_chart.contains("blood test --replay")
+
+    let bfs_trace: str = buggy_spec.format_proof("breaker_bug", found_bug.verdict.clone(), .Some(12))
+    assert bfs_trace.contains("1. Closed(failures=0, budget=2) -- trip --> Open(since=0, budget=2)\n")
+    assert bfs_trace.contains("2. Open(since=0, budget=2) -- probe_ok --> Closed(failures=3, budget=2)\n")
+    let bfs_chart: str = verify.Spec.render_statechart(buggy, "breaker_bug", found_bug)
+    assert bfs_chart.contains("%% counterexample: trip -> probe_ok\n")
+
+    // Lasso witness formatting in `format_verdict_trace`.
+    let lasso_proof: verify.Proof<BreakerAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("breaker", "<>", verify.FailureKind.Custom("starved")),
+        witness: verify.Witness.Lasso {
+            stem: [BreakerAct.Fail, BreakerAct.Fail, BreakerAct.Trip],
+            cycle: [BreakerAct.Cooldown, BreakerAct.ProbeFail],
+        },
+        detail: "never closes",
+        secondary: [],
+    }
+    let lasso_txt: str = sound_spec.format_proof("breaker", lasso_proof, .Some(8))
+    assert lasso_txt.contains(">>> LOOP START Open(since=2, budget=2) <<<\n")
+    assert lasso_txt.contains("-- probe_fail --> Open(since=2, budget=2)\n")
+
+    // Replaying a buggy token on Sound (whose action width shrank from 2 to 1) MUST fail strictly, never silently clamp!
+    assert match sound_spec.replay_trace(tok.clone(), .Some(12)) {
+        verify.Replay.Refused { reason: .Drifted, why } => why.contains("does not fit width"),
+        _ => false,
+    }
+    // Truncated and over-long tokens also fail strictly.
+    assert buggy_spec.replay_trace(std.tape.replay_token("breaker_bug", 1, [2]), .Some(12)) is verify.Replay.Refused { .. }
+    assert buggy_spec.replay_trace(std.tape.replay_token("breaker_bug", 1, [1, 0, 0]), .Some(12)) is verify.Replay.Refused { .. }
+    // Clean token matching Sound's exact action width replays strictly to Passes.
+    let sound_tok: str = std.tape.replay_token("breaker", 1, [2, 0, 0])
+    assert sound_spec.replay_trace(sound_tok, .Some(12)) is verify.Replay.Passes
+    assert buggy_spec.replay_trace("not_a_token", .Some(12)) is verify.Replay.Refused { reason: .MalformedToken, .. }
+    assert buggy_spec.replay_trace("bt1_1_s_0", .Some(0)) is verify.Replay.Refused { .. }
+}
+
+test "derive_statechart refuses linear types and empty enums cleanly" {
+    let lin_schema = std.meta.Schema {
+        target: std.meta.Def { id: 0 },
+        trait_def: std.meta.Def { id: 1 },
+        defs: [
+            std.meta.DefInfo {
+                name: "LinHandle",
+                has_origin: true,
+                shape: std.meta.DefShape.Struct { linear: true, fields: [] },
+                path: "t.LinHandle",
+                generic_path: "",
+                type_args: [],
+            },
+            std.meta.DefInfo {
+                name: "Statechart",
+                has_origin: true,
+                shape: std.meta.DefShape.Trait { fns: [] },
+                path: "verify.Statechart",
+                generic_path: "",
+                type_args: [],
+            },
+        ],
+        types: [],
+        implemented: [],
+        uses: [],
+    }
+    assert match verify.derive_statechart(lin_schema) {
+        std.meta.DerivePlan.Refuse { reason, .. } => reason.contains("linear"),
+        _ => false,
+    }
+}
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct MultiRootState { pub lane: u8, pub step: u8 }
+
+@derive(Eq, Hash, Copy)
+pub enum MultiRootAct { Tick }
+
+@derive(Copy)
+pub struct MultiRootSpec { pub mode: u8 }
+
+impl verify.Model<MultiRootState, MultiRootAct> for MultiRootSpec {
+    fn init(_m: Self, mut out: Vec<MultiRootState>) {
+        out.push(MultiRootState { lane: 0, step: 0 })
+        out.push(MultiRootState { lane: 1, step: 0 })
+    }
+    fn actions(m: Self, s: MultiRootState, mut out: Vec<MultiRootAct>) {
+        if m.mode == 1 && s.lane == 1 && s.step == 1 { return }
+        out.push(MultiRootAct.Tick)
+    }
+    fn step(m: Self, s: MultiRootState, _a: MultiRootAct) -> Option<MultiRootState> {
+        if m.mode == 1 && s.lane == 1 && s.step == 1 { return .None }
+        if m.mode == 2 && s.lane == 1 && s.step == 1 { return .Some(MultiRootState { lane: 1, step: 1 }) }
+        if s.step >= 3 { .None } else { .Some(MultiRootState { lane: s.lane, step: s.step + 1 }) }
+    }
+    fn check(m: Self, s: MultiRootState, mut broken: Vec<verify.FailureId>) {
+        if m.mode == 0 && s.lane == 1 && s.step == 2 {
+            broken.push(verify.FailureId.invariant("lane", verify.FailureKind.Custom("boom")))
+        }
+    }
+}
+
+impl verify.Named<MultiRootAct> for MultiRootSpec {
+    fn action_name(_m: Self, _a: MultiRootAct) -> str { "tick" }
+}
+
+test "P1 statechart: multi-root start_of picks the actual failing/deadlocked/closing root and refuses unreplayable traces" {
+    let m_safe = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(MultiRootSpec { mode: 0 })
+    let found_safe = m_safe.try_explore(.{ name: "mr" })
+    let txt_safe: str = m_safe.format_proof("mr", found_safe.verdict, .Some(8))
+    assert txt_safe.contains("0. [*] --> MultiRootState_lane_3d1_2c_20step_3d0(lane=1, step=0)\n")
+    assert !txt_safe.contains("lane=0")
+
+    let m_dead = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(MultiRootSpec { mode: 1 })
+    let found_dead = m_dead.try_explore(.{ name: "mrd", deadlock: true })
+    let txt_dead: str = m_dead.format_proof("mrd", found_dead.verdict, .Some(8))
+    assert txt_dead.contains("0. [*] --> MultiRootState_lane_3d1_2c_20step_3d0(lane=1, step=0)\n")
+
+    let m_lasso = MultiRootSpec { mode: 2 }
+    let lasso_v: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mrl", "[]<>", verify.FailureKind.Liveness),
+        witness: verify.Witness.Lasso { stem: [MultiRootAct.Tick], cycle: [MultiRootAct.Tick] },
+        detail: "loop on lane 1",
+        secondary: [],
+    }
+    let txt_lasso: str = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(m_lasso).format_proof("mrl", lasso_v, .Some(8))
+    assert txt_lasso.contains("0. [*] --> MultiRootState_lane_3d1_2c_20step_3d0(lane=1, step=0)\n")
+
+    let unreplayable: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "lane", verify.FailureKind.Custom("boom")),
+        witness: verify.Witness.Trace { steps: [MultiRootAct.Tick, MultiRootAct.Tick, MultiRootAct.Tick, MultiRootAct.Tick] },
+        detail: "too long",
+        secondary: [],
+    }
+    let txt_none: str = m_safe.format_proof("mr", unreplayable, .Some(8))
+    assert txt_none.contains("no initial state matches witness trace")
+}
+
+/// A model whose `actions` offers an action its own `step` refuses: state 0 takes `Good`, and
+/// `Nope` is legal to offer but goes nowhere.
+@derive(Copy)
+pub enum StuckAct { Good, Nope }
+
+/// A model that names no initial state: it cannot have started a trial, let alone passed one.
+@derive(Copy)
+pub struct NoInitSpec {}
+
+impl verify.Model<u8, StuckAct> for NoInitSpec {
+    fn init(_m: Self, mut out: Vec<u8>) { out.clear() }
+    fn actions(_m: Self, _s: u8, mut out: Vec<StuckAct>) { out.push(StuckAct.Good) }
+    fn step(_m: Self, s: u8, _a: StuckAct) -> Option<u8> { Option.Some { value: s } }
+}
+
+impl verify.Named<StuckAct> for NoInitSpec {
+    fn action_name(_m: Self, _a: StuckAct) -> str { "good" }
+}
+
+test "a campaign over a model with no initial state is Violated, never a silent pass" {
+    let out: verify.Proof<verify.StepFrame> = verify.spec<NoInitSpec, u8, StuckAct>(NoInitSpec {})
+        .try_campaign(.{ name: "ninit", seed: 3u64, trials: 4u64, max_steps: 6u64, shrink_replays: 8u64 })
+    if out is verify.Proof.Violated { id, .. } {
+        assert id.op == "model" && id.kind == verify.FailureKind.InitNone
+    } else {
+        assert false
+    }
+}
+
+/// The same refusal on a state that can be charted: `Spec.replay_trace` needs a `Statechart` state,
+/// and a plain `u8` has none to name.
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct RefuseState { pub n: u8 }
+
+@derive(Copy)
+pub struct RefuseSpec {}
+
+impl verify.Model<RefuseState, StuckAct> for RefuseSpec {
+    fn init(_m: Self, mut out: Vec<RefuseState>) { out.push(RefuseState { n: 0u8 }) }
+    fn actions(_m: Self, _s: RefuseState, mut out: Vec<StuckAct>) { out.push(StuckAct.Good); out.push(StuckAct.Nope) }
+    fn step(_m: Self, s: RefuseState, a: StuckAct) -> Option<RefuseState> {
+        match (a) {
+            StuckAct.Good => Option.Some { value: RefuseState { n: if s.n == 0u8 { 1u8 } else { 1u8 } } },
+            StuckAct.Nope => Option.None,
+        }
+    }
+}
+
+impl verify.Named<StuckAct> for RefuseSpec {
+    fn action_name(_m: Self, a: StuckAct) -> str {
+        match (a) { StuckAct.Good => "good", StuckAct.Nope => "nope" }
+    }
+}
+
+test "replay_trace formats a refused step as a step.none failure instead of PASS" {
+    let token: str = std.tape.replay_token("refuse", 3u64, [1u64, 1u64])
+    let verify.Replay.Fails { info: ref_info, .. } = verify.spec<RefuseSpec, RefuseState, StuckAct>(RefuseSpec {}).replay_trace(token, .Some(10u64)) else { assert false; return }
+    let trace: str = ref_info.text
+    assert !trace.contains("PASS")
+    assert trace.contains("step.none") && trace.contains("-x refused")
+}
+
+test "replay_trace rejects trailing draw on refusal and format_tape preserves original failure" {
+    // Overlong refusal tape [1, 1, 1] leaves one unread draw after Nope is refused.
+    let over: str = std.tape.replay_token("refuse", 3u64, [1u64, 1u64, 1u64])
+    let ref_spec = verify.spec<RefuseSpec, RefuseState, StuckAct>(RefuseSpec {})
+    let snd_spec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(BreakerSpec { mode: BreakerMode.Sound })
+    assert ref_spec.replay_trace(over, .Some(10u64)) is verify.Replay.Refused { .. }
+
+    // Non-ModelJudge simulate tape [0] must never turn into PASS against a safe single-root model.
+    let sim_proof: verify.Proof<verify.StepFrame> = verify.simulate("sim_zero", verify.CampaignOptions { seed: 1u64, trials: 1u64, shrink_replays: 4u64 }, |mut t: std.Tape, mut _rt: verify.ReachTracker| -> verify.Check {
+        let _ = t.pick(1u64)
+        verify.Check.Fail { op: "sim", kind: verify.FailureKind.Custom("boom"), detail: "simulate failed" }
+    })
+    let sim_fmt: str = snd_spec.format_tape("sim_zero", sim_proof, .Some(4u64))
+    assert sim_fmt.contains("FAIL sim_zero sim custom:boom") && !sim_fmt.contains("PASS ") && sim_fmt.contains("simulate protocol")
+
+    // Synthetic CampaignEnd and non-reproducing ModelJudge TapeWitness checks live in internal_tests.blood.
+}
+
+@derive(Copy, std.Eq, std.Hash, verify.Statechart)
+pub enum TwoRootState { A, B }
+@derive(Copy, std.Eq)
+pub enum TwoRootAct { Go }
+@derive(Copy)
+pub struct TwoRootSpec {}
+impl verify.Model<TwoRootState, TwoRootAct> for TwoRootSpec {
+    fn init(_m: Self, mut out: Vec<TwoRootState>) { out.push(TwoRootState.A); out.push(TwoRootState.B) }
+    fn actions(_m: Self, _s: TwoRootState, mut out: Vec<TwoRootAct>) { out.push(TwoRootAct.Go) }
+    fn step(_m: Self, s: TwoRootState, _a: TwoRootAct) -> Option<TwoRootState> { Option.Some { value: s } }
+}
+impl verify.Named<TwoRootAct> for TwoRootSpec {
+    fn action_name(_m: Self, _a: TwoRootAct) -> str { "Go" }
+}
+impl verify.Symmetric<TwoRootState> for TwoRootSpec {
+    fn canonical(_m: Self, _s: TwoRootState) -> TwoRootState { TwoRootState.A }
+}
+impl verify.Symmetric<u8> for NoInitSpec {
+    fn canonical(_m: Self, s: u8) -> u8 { s }
+}
+
+test "r2 rootless explore and linearizable fail closed, folded mermaid skips unreachable, unmatched witness warns" {
+    let ni = verify.spec<NoInitSpec, u8, StuckAct>(NoInitSpec {})
+    let f_ex = ni.try_explore(.{ name: "ni" })
+    assert !f_ex.space.is_exhausted() && (f_ex.verdict is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone)
+    let f_sym = ni.fold().try_explore(.{ name: "nis" })
+    assert !f_sym.space.is_exhausted() && (f_sym.verdict is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone)
+    let lin_empty = ni.try_linearizable([], name: "nil", max_configs: 64, shrink_replays: 8)
+    assert lin_empty is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone
+    let indet: Vec<verify.Call<StuckAct>> = [verify.Call<StuckAct> { client: 0u16, key: 0u64, invoke_t: 1u64, return_t: Option.None, op: StuckAct.Good }]
+    let lin_ind = ni.try_linearizable(indet, name: "nii", max_configs: 64, shrink_replays: 8)
+    assert lin_ind is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone
+
+    let tr = verify.spec<TwoRootSpec, TwoRootState, TwoRootAct>(TwoRootSpec {}).fold().try_explore(.{ name: "tr" })
+    assert tr.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { folded: 0u64, .. } }
+    let mmd: str = verify.Spec.render_statechart(TwoRootSpec {}, "tr", tr)
+    assert mmd.contains("representative-only") && !mmd.contains("unreachable: B")
+
+    let dead_stale: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "deadlock", verify.FailureKind.Custom("stuck")),
+        witness: verify.Witness.Trace { steps: [] },
+        detail: "stale", secondary: [],
+    }
+    let mr0 = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(MultiRootSpec { mode: 0u8 })
+    let dt: str = mr0.format_proof("mr", dead_stale, .Some(4u64))
+    assert dt.contains("warning: replay did not reproduce") && !dt.contains("deadlock at")
+    let lasso_stale: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "<>", verify.FailureKind.Custom("loop")),
+        witness: verify.Witness.Lasso { stem: [], cycle: [MultiRootAct.Tick] },
+        detail: "stale", secondary: [],
+    }
+    let lt: str = mr0.format_proof("mr", lasso_stale, .Some(4u64))
+    assert lt.contains("warning: replay did not reproduce") && !lt.contains(">>> LOOP START")
+    let sym_diag: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "symmetry", verify.FailureKind.SymmetryUnsound),
+        witness: verify.Witness.Trace { steps: [] },
+        detail: "bad canon", secondary: [],
+    }
+    let st: str = mr0.format_proof("mr", sym_diag, .Some(4u64))
+    assert st.contains("diagnostic failure") && !st.contains("warning: replay did not reproduce")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub struct R3Signed { pub d: i64 }
+
+@derive(Eq, Hash, Copy)
+pub enum R3FlipAct { Flip }
+
+@derive(Copy)
+pub struct R3FlipSpec {}
+
+impl verify.Model<R3Signed, R3FlipAct> for R3FlipSpec {
+    fn init(_m: Self, mut out: Vec<R3Signed>) { out.push(R3Signed { d: -1i64 }) }
+    fn actions(_m: Self, s: R3Signed, mut out: Vec<R3FlipAct>) {
+        if s.d == -1i64 { out.push(R3FlipAct.Flip) }
+    }
+    fn step(_m: Self, s: R3Signed, _a: R3FlipAct) -> Option<R3Signed> {
+        if s.d == -1i64 { .Some(R3Signed { d: 1i64 }) } else { .None }
+    }
+}
+
+impl verify.Named<R3FlipAct> for R3FlipSpec {
+    fn action_name(_m: Self, _a: R3FlipAct) -> str { "flip" }
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R3ChainState {
+    @verify.Statechart(initial: true)
+    A,
+    B,
+    @verify.Statechart(terminal: true)
+    C,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum R3StepAct { Step }
+
+@derive(Copy)
+pub struct R3StepSpec {}
+
+impl verify.Model<R3ChainState, R3StepAct> for R3StepSpec {
+    fn init(_m: Self, mut out: Vec<R3ChainState>) { out.push(R3ChainState.A) }
+    fn actions(_m: Self, s: R3ChainState, mut out: Vec<R3StepAct>) {
+        match s {
+            R3ChainState.A => out.push(R3StepAct.Step),
+            R3ChainState.B => out.push(R3StepAct.Step),
+            R3ChainState.C => (),
+        }
+    }
+    fn step(_m: Self, s: R3ChainState, _a: R3StepAct) -> Option<R3ChainState> {
+        match s {
+            R3ChainState.A => .Some(R3ChainState.B),
+            R3ChainState.B => .Some(R3ChainState.C),
+            R3ChainState.C => .None,
+        }
+    }
+}
+
+impl verify.Named<R3StepAct> for R3StepSpec {
+    fn action_name(_m: Self, _a: R3StepAct) -> str { "step" }
+}
+
+@derive(Copy)
+pub struct R3TwoRootBFirstSpec {}
+
+impl verify.Model<TwoRootState, TwoRootAct> for R3TwoRootBFirstSpec {
+    fn init(_m: Self, mut out: Vec<TwoRootState>) { out.push(TwoRootState.B); out.push(TwoRootState.A) }
+    fn actions(_m: Self, _s: TwoRootState, mut out: Vec<TwoRootAct>) { out.push(TwoRootAct.Go) }
+    fn step(_m: Self, _s: TwoRootState, _a: TwoRootAct) -> Option<TwoRootState> { .Some(TwoRootState.A) }
+}
+
+impl verify.Named<TwoRootAct> for R3TwoRootBFirstSpec {
+    fn action_name(_m: Self, _a: TwoRootAct) -> str { "Go" }
+}
+
+impl verify.Symmetric<TwoRootState> for R3TwoRootBFirstSpec {
+    fn canonical(_m: Self, _s: TwoRootState) -> TwoRootState { TwoRootState.A }
+}
+
+test "r3 chart_struct_id distinguishes signed values and punctuation without collapsing" {
+    let neg_id: str = verify.Statechart.chart_id(R3Signed { d: -1i64 })
+    let pos_id: str = verify.Statechart.chart_id(R3Signed { d: 1i64 })
+    assert neg_id != pos_id && neg_id == "R3Signed_d_3d_2d1" && pos_id == "R3Signed_d_3d1"
+    for i in 0..neg_id.len {
+        let c: u8 = neg_id.byte(i)
+        assert (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+    }
+    assert verify.internal.chart_struct_id("D", "d=a_1") != verify.internal.chart_struct_id("D", "d=a-1")
+    assert verify.internal.chart_struct_id("D", "d=a_5f1") != verify.internal.chart_struct_id("D", "d=a_1")
+    assert verify.internal.chart_struct_id("D", "d=a=") != verify.internal.chart_struct_id("D", "d=a")
+    assert verify.internal.chart_struct_id("D", "") == "D" && verify.internal.chart_struct_id("D", "") != verify.internal.chart_struct_id("D", "_")
+
+    let found = verify.spec<R3FlipSpec, R3Signed, R3FlipAct>(R3FlipSpec {}).try_explore(.{ name: "signed" })
+    let chart: str = verify.Spec.render_statechart(R3FlipSpec {}, "signed", found)
+    assert chart.contains("${neg_id} --> ${pos_id} : flip\n")
+    assert !chart.contains("${neg_id} --> ${neg_id}") && !chart.contains("${pos_id} --> ${pos_id}")
+}
+
+test "r3 render_statechart omits unexpanded edges and keeps terminal state unvisited on shallow walk" {
+    let shallow = verify.spec<R3StepSpec, R3ChainState, R3StepAct>(R3StepSpec {}).try_explore(.{ name: "chain", max_depth: .Some(1u64) })
+    assert shallow.verdict is verify.Proof.Bounded { reason: verify.StopReason.MaxDepth, .. }
+    let chart: str = verify.Spec.render_statechart(R3StepSpec {}, "chain", shallow)
+    assert chart.contains("[*] --> A\n")
+    assert chart.contains("A --> B : step\n")
+    assert !chart.contains("B --> C")
+    assert !chart.contains("C --> [*]")
+    assert chart.contains("%% unvisited within bound: C\n")
+    assert !chart.contains("%% unreachable: C")
+}
+
+test "r3 render_statechart draws folded transitions to stored representative" {
+    let found = verify.spec<R3TwoRootBFirstSpec, TwoRootState, TwoRootAct>(R3TwoRootBFirstSpec {}).fold().try_explore(.{ name: "tr_b" })
+    assert found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: 1u64, edges: 1u64, .. } }
+    let mmd: str = verify.Spec.render_statechart(R3TwoRootBFirstSpec {}, "tr_b", found)
+    assert mmd.contains("representative-only")
+    assert mmd.contains("[*] --> B\n")
+    assert mmd.contains("B --> B : Go\n")
+    assert !mmd.contains("B --> A")
+    assert mmd.contains("%% not a symmetry representative: A\n")
+    assert !mmd.contains("%% unreachable: A")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R4Utf8State {
+    @verify.Statechart(initial: true, label: "café α→β")
+    Start,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum R4Utf8Act { Go }
+
+@derive(Copy)
+pub struct R4Utf8Spec {}
+
+impl verify.Model<R4Utf8State, R4Utf8Act> for R4Utf8Spec {
+    fn init(_m: Self, mut out: Vec<R4Utf8State>) { out.push(R4Utf8State.Start) }
+    fn actions(_m: Self, _s: R4Utf8State, mut out: Vec<R4Utf8Act>) { out.push(R4Utf8Act.Go) }
+    fn step(_m: Self, _s: R4Utf8State, _a: R4Utf8Act) -> Option<R4Utf8State> { .Some(R4Utf8State.Start) }
+}
+
+impl verify.Named<R4Utf8Act> for R4Utf8Spec {
+    fn action_name(_m: Self, _a: R4Utf8Act) -> str { "α→β" }
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R4RootState { Bad, Good }
+
+@derive(Eq, Hash, Copy)
+pub enum R4RootAct { Drop }
+
+@derive(Copy)
+pub struct R4BadGoodSpec {}
+
+impl verify.Model<R4RootState, R4RootAct> for R4BadGoodSpec {
+    fn init(_m: Self, mut out: Vec<R4RootState>) {
+        out.push(R4RootState.Bad)
+        out.push(R4RootState.Good)
+    }
+    fn actions(_m: Self, s: R4RootState, mut out: Vec<R4RootAct>) {
+        if s is R4RootState.Good { out.push(R4RootAct.Drop) }
+    }
+    fn step(_m: Self, s: R4RootState, _a: R4RootAct) -> Option<R4RootState> {
+        if s is R4RootState.Good { .Some(R4RootState.Bad) } else { .None }
+    }
+    fn check(_m: Self, s: R4RootState, mut broken: Vec<verify.FailureId>) {
+        if s is R4RootState.Bad { broken.push(verify.FailureId.invariant("root", verify.FailureKind.Custom("bad"))) }
+    }
+}
+
+impl verify.Named<R4RootAct> for R4BadGoodSpec {
+    fn action_name(_m: Self, _a: R4RootAct) -> str { "drop" }
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R4RefState { Zero, One }
+
+@derive(Copy)
+pub struct R4RefModel {}
+
+impl verify.Model<R4RefState, RefAct> for R4RefModel {
+    fn init(_m: Self, mut out: Vec<R4RefState>) { out.push(R4RefState.Zero) }
+    fn actions(_m: Self, s: R4RefState, mut out: Vec<RefAct>) {
+        match s {
+            R4RefState.Zero => { out.push(RefAct.GoFast); out.push(RefAct.GoSlow) },
+            R4RefState.One => out.push(RefAct.Check),
+        }
+    }
+    fn step(_m: Self, s: R4RefState, a: RefAct) -> Option<R4RefState> {
+        match (s, a) {
+            (R4RefState.Zero, RefAct.GoFast) => .Some(R4RefState.One),
+            (R4RefState.Zero, RefAct.GoSlow) => .Some(R4RefState.One),
+            (R4RefState.One, RefAct.Check) => .Some(R4RefState.Zero),
+            _ => .None,
+        }
+    }
+}
+
+impl verify.Named<RefAct> for R4RefModel {
+    fn action_name(_m: Self, a: RefAct) -> str {
+        match a { RefAct.GoFast => "fast", RefAct.GoSlow => "slow", RefAct.Check => "check" }
+    }
+}
+
+@derive(Eq, Hash, verify.Statechart)
+pub struct R4FlatPair { pub a: str, pub b: str }
+
+@derive(Eq, Hash, Copy)
+pub enum R4SwapAct { Swap }
+
+@derive(Copy)
+pub struct R4FlatPairSpec {}
+
+impl verify.Model<R4FlatPair, R4SwapAct> for R4FlatPairSpec {
+    fn init(_m: Self, mut out: Vec<R4FlatPair>) {
+        out.push(R4FlatPair { a: "x, b=y", b: "z" })
+    }
+    fn actions(_m: Self, s: R4FlatPair, mut out: Vec<R4SwapAct>) {
+        if s.b == "z" { out.push(R4SwapAct.Swap) }
+    }
+    fn step(_m: Self, s: R4FlatPair, _a: R4SwapAct) -> Option<R4FlatPair> {
+        if s.b == "z" { .Some(R4FlatPair { a: "x", b: "y, b=z" }) } else { .None }
+    }
+    fn check(_m: Self, s: R4FlatPair, mut broken: Vec<verify.FailureId>) {
+        if s.a == "x" { broken.push(verify.FailureId.invariant("pair", verify.FailureKind.Custom("swapped"))) }
+    }
+}
+
+impl verify.Named<R4SwapAct> for R4FlatPairSpec {
+    fn action_name(_m: Self, _a: R4SwapAct) -> str { "swap" }
+}
+
+test "r4 mermaid_clean preserves multibyte UTF-8 in titles, labels, suites, and actions" {
+    assert verify.render_enum_statechart<BreakerState>("é").contains("%% title: é\n")
+    let static_chart: str = verify.render_enum_statechart<R4Utf8State>("é\n\"α→β\"")
+    assert static_chart.contains("%% title: é 'α→β'\n")
+    assert static_chart.contains("state \"café α→β\" as Start\n")
+
+    let found = verify.spec<R4Utf8Spec, R4Utf8State, R4Utf8Act>(R4Utf8Spec {}).try_explore(.{ name: "suite_é" })
+    let chart: str = verify.Spec.render_statechart(R4Utf8Spec {}, "suite_é", found)
+    assert chart.contains("%% suite: suite_é\n")
+    assert chart.contains("Start --> Start : α→β\n")
+}
+
+test "r4 shrink trims unread tail on zero-frame ModelJudge init failure for strict replay" {
+    let bg_spec = verify.spec<R4BadGoodSpec, R4RootState, R4RootAct>(R4BadGoodSpec {})
+    let camp = bg_spec.try_campaign(.{ name: "bg", seed: 1u64, trials: 16u64, max_steps: 1u64, shrink_replays: 32u64 })
+    let Option.Some(tok) = camp.token() else { assert false; return }
+    let rp: std.tape.Replay = std.tape.decode_token(tok.clone())?
+    assert std.Eq.eq(rp.draws, [0u64, 0u64])
+    assert bg_spec.replay_trace(tok, .Some(1u64)) is verify.Replay.Fails { .. }
+}
+
+test "r4 format_verdict_trace renders nonfinal refused Edge steps and unmatched action lists" {
+    let sp = verify.spec<R4RefModel, R4RefState, RefAct>(R4RefModel {})
+    let g = sp.explore(.{ name: "r4_ref" })
+    let sut = RefSut { bug: RefBug.PoisonOnRefuse, ab: 0u8, poisoned: false, counter: 0u64 }
+    let proof: verify.Proof<RefAct> = sp.try_refine_out(
+        g, mut sut, .{ name: "r4_ref" },
+        |i: RefSnap| -> R4RefState { if i.ab == 0u8 { R4RefState.Zero } else { R4RefState.One } },
+        |_s: R4RefState, _a: RefAct, code: RefSut| -> bool { code.last_out == 1u8 },
+    )
+    let txt: str = sp.format_proof("r4_ref", proof, .Some(8u64))
+    assert !txt.contains("no initial state matches witness trace")
+    assert txt.contains("1. Zero -- check -x refused (stayed at Zero)\n")
+    assert txt.contains("2. Zero -- fast --> One\n")
+
+    // When no initial state matches at all, the concrete action list is still printed.
+    let unreplayable: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "lane", verify.FailureKind.Custom("boom")),
+        witness: verify.Witness.Trace { steps: [MultiRootAct.Tick, MultiRootAct.Tick, MultiRootAct.Tick, MultiRootAct.Tick] },
+        detail: "too long",
+        secondary: [],
+    }
+    let txt_none: str = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(MultiRootSpec { mode: 0u8 }).format_proof("mr", unreplayable, .Some(8u64))
+    assert txt_none.contains("no initial state matches witness trace") && txt_none.contains("  4. tick\n")
+}
+
+test "r4 ModelJudge campaign and token share one suite identity and replay_trace accepts max_steps 0" {
+    let buggy = BreakerSpec { mode: BreakerMode.PrematureCloseBug }
+    let bspec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(buggy)
+    let camp = bspec.try_campaign(.{ name: "judge", seed: 1u64, trials: 64u64, max_steps: 12u64, shrink_replays: 128u64 })
+    let Option.Some(tok) = camp.clone().token() else { assert false; return }
+    let verify.Replay.Fails { info: fmt_info, .. } = bspec.replay_trace(tok, .Some(12u64)) else { assert false; return }
+    assert fmt_info.text.contains("FAIL judge closed custom:over_budget")
+    let via_campaign: str = bspec.format_tape("camp", camp.clone(), .Some(12u64))
+    assert via_campaign.contains("FAIL judge closed custom:over_budget") && via_campaign.contains("campaign_seed 1") && !via_campaign.contains("replay reproduced a different failure")
+    if camp is verify.Proof.Violated { id: camp_id, witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token(report.token() ?? "")?
+        assert camp_id.suite_name() == .Some(rp.suite)
+    } else {
+        assert false
+    }
+
+    // replay_trace accepts max_steps == .Some(0) for a valid 0-step token and rejects width drift.
+    let zero_ok: str = std.tape.replay_token("s", 1u64, [0u64])
+    assert bspec.replay_trace(zero_ok, .Some(0u64)) is verify.Replay.Passes
+    let zero_wide: str = std.tape.replay_token("s", 1u64, [1u64])
+    assert bspec.replay_trace(zero_wide, .Some(0u64)) is verify.Replay.Refused { .. }
+}
+
+test "r4 render_statechart disambiguates colliding flat-struct states and marks non-bounded unvisited variants accurately" {
+    let base_id: str = verify.Statechart.chart_id(R4FlatPair { a: "x, b=y", b: "z" })
+    let found = verify.spec<R4FlatPairSpec, R4FlatPair, R4SwapAct>(R4FlatPairSpec {}).try_explore(.{ name: "flat_pair" })
+    let trace: str = verify.spec<R4FlatPairSpec, R4FlatPair, R4SwapAct>(R4FlatPairSpec {}).format_proof("flat_pair", found.verdict.clone(), .Some(4u64))
+    assert trace.contains("${base_id}(a=x, b=y, b=z) -- swap --> ${base_id}(a=x, b=y, b=z) #2\n")
+
+    let chart: str = verify.Spec.render_statechart(R4FlatPairSpec {}, "flat_pair", found)
+    assert chart.contains("${base_id} --> ${base_id}_s1 : swap\n")
+    assert !chart.contains("${base_id} --> ${base_id} :")
+
+    // Unbounded walk stopped on a violation must not claim "unvisited within bound".
+    let buggy = BreakerSpec { mode: BreakerMode.PrematureCloseBug }
+    let found_bug = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(buggy).try_explore(.{ name: "breaker_bug" })
+    let bug_chart: str = verify.Spec.render_statechart(buggy, "breaker_bug", found_bug)
+    assert bug_chart.contains("%% not reached before stop: Fused\n")
+    assert !bug_chart.contains("unvisited within bound")
+    assert !bug_chart.contains("%% unreachable: Fused")
+}
+
+@derive(Copy)
+pub struct R5InitFailSpec {}
+
+impl verify.Model<RefuseState, StuckAct> for R5InitFailSpec {
+    fn init(_m: Self, mut out: Vec<RefuseState>) { out.push(RefuseState { n: 0u8 }) }
+    fn actions(_m: Self, _s: RefuseState, mut out: Vec<StuckAct>) { out.push(StuckAct.Good) }
+    fn step(_m: Self, s: RefuseState, _a: StuckAct) -> Option<RefuseState> { Option.Some { value: s } }
+    fn check(_m: Self, _s: RefuseState, mut broken: Vec<verify.FailureId>) {
+        broken.push(verify.FailureId.invariant("init", verify.FailureKind.Custom("broken")))
+    }
+}
+
+impl verify.Named<StuckAct> for R5InitFailSpec {
+    fn action_name(_m: Self, _a: StuckAct) -> str { "good" }
+}
+
+@derive(Copy)
+pub struct R5NoInitChartSpec {}
+
+impl verify.Model<RefuseState, StuckAct> for R5NoInitChartSpec {
+    fn init(_m: Self, mut out: Vec<RefuseState>) { out.clear() }
+    fn actions(_m: Self, _s: RefuseState, mut out: Vec<StuckAct>) { out.push(StuckAct.Good) }
+    fn step(_m: Self, s: RefuseState, _a: StuckAct) -> Option<RefuseState> { Option.Some { value: s } }
+}
+
+impl verify.Named<StuckAct> for R5NoInitChartSpec {
+    fn action_name(_m: Self, _a: StuckAct) -> str { "good" }
+}
+
+test "r5 format_tape with .None replays unshrunk init failure while replay_trace stays strict" {
+    let r5_spec = verify.spec<R5InitFailSpec, RefuseState, StuckAct>(R5InitFailSpec {})
+    let camp: verify.Proof<verify.StepFrame> = r5_spec.try_campaign(.{ name: "r5_init", seed: 1u64, trials: 1u64, max_steps: 5u64, shrink_replays: 0u64 })
+    let Option.Some(tok) = camp.token() else { assert false; return }
+    let rp: std.tape.Replay = std.tape.decode_token(tok)?
+    assert std.Eq.eq(rp.draws, [5u64])
+    let via_zero: str = r5_spec.format_tape("r5_init", camp, .None)
+    let via_five: str = r5_spec.format_tape("r5_init", camp, .Some(5u64))
+    assert via_zero == via_five
+    assert via_zero.contains("FAIL r5_init init custom:broken at initial state") && !via_zero.contains("token error")
+
+    // Explicit replay_trace(..., .Some(0)) stays strict against count width 1.
+    assert r5_spec.replay_trace(tok, .Some(0u64)) is verify.Replay.Refused { .. }
+    assert match r5_spec.replay_trace(tok, .Some(5u64)) {
+        verify.Replay.Fails { info, .. } => info.text.contains("FAIL r5_init init custom:broken at initial state"),
+        _ => false,
+    }
+
+    // Synthetic u64.MAX and empty-draws TapeWitness checks live in internal_tests.blood.
+}
+
+test "r5 rootless ModelJudge witness replays as model/init.none instead of a token error" {
+    let ni_spec = verify.spec<R5NoInitChartSpec, RefuseState, StuckAct>(R5NoInitChartSpec {})
+    let camp0: verify.Proof<verify.StepFrame> = ni_spec.try_campaign(.{ name: "r5_ninit", seed: 1u64, trials: 1u64, max_steps: 0u64, shrink_replays: 0u64 })
+    let Option.Some(tok0) = camp0.token() else { assert false; return }
+    let rp0: std.tape.Replay = std.tape.decode_token(tok0)?
+    assert std.Eq.eq(rp0.draws, [0u64])
+    let fmt0: str = ni_spec.format_tape("r5_ninit", camp0, .None)
+    assert fmt0.contains("FAIL r5_ninit model init.none") && !fmt0.contains("token error")
+    assert !fmt0.contains("different failure") && !fmt0.contains("PASS ")
+    assert match ni_spec.replay_trace(tok0, .Some(0u64)) {
+        verify.Replay.Fails { info, .. } => info.text.contains("FAIL r5_ninit model init.none"),
+        _ => false,
+    }
+
+    let camp5: verify.Proof<verify.StepFrame> = ni_spec.try_campaign(.{ name: "r5_ninit", seed: 1u64, trials: 1u64, max_steps: 5u64, shrink_replays: 0u64 })
+    let fmt5: str = ni_spec.format_tape("r5_ninit", camp5, .None)
+    assert fmt5.contains("FAIL r5_ninit model init.none") && !fmt5.contains("token error")
+
+    // Missing, overlong, and out-of-width rootless witnesses are still rejected strictly.
+    assert ni_spec.replay_trace(std.tape.replay_token("r5_ninit", 1u64, []), .Some(0u64)) is verify.Replay.Refused { .. }
+    assert ni_spec.replay_trace(std.tape.replay_token("r5_ninit", 1u64, [0u64, 0u64]), .Some(0u64)) is verify.Replay.Refused { .. }
+    assert ni_spec.replay_trace(std.tape.replay_token("r5_ninit", 1u64, [1u64]), .Some(0u64)) is verify.Replay.Refused { .. }
+}
+
+test "split statechart modules keep derive, mermaid, ModelJudge, and trace parity with typed FailureKind" {
+    let static_chart: str = verify.render_enum_statechart<BreakerMachine>("breaker")
+    assert static_chart.starts_with("stateDiagram-v2") && static_chart.contains("Closed")
+
+    let buggy: BreakerSpec = BreakerSpec { mode: BreakerMode.PrematureCloseBug }
+    let bspec = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(buggy)
+    let found = bspec.try_explore(.{ name: "split_parity" })
+    assert match found.verdict.clone() {
+        verify.Proof.Violated { id, .. } => id.suite_name() == .Some("split_parity") && id.kind == verify.FailureKind.Custom("over_budget"),
+        _ => false,
+    }
+    let rendered: str = verify.Spec.render_statechart(buggy, "split_parity", found.clone())
+    assert rendered.contains("VIOLATED split_parity closed custom:over_budget")
+    let trace_txt: str = bspec.format_proof("split_parity", found.verdict, .Some(12u64))
+    assert trace_txt.contains("FAIL split_parity closed custom:over_budget")
+
+    let camp: verify.Proof<verify.StepFrame> = bspec.try_campaign(.{ name: "split_parity", seed: 1u64, trials: 64u64, max_steps: 12u64, shrink_replays: 128u64 })
+    assert bspec.format_tape("split_parity", camp, .Some(12u64)).contains("FAIL split_parity closed custom:over_budget")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R7StutState {
+    @verify.Statechart(initial: true)
+    Zero,
+    One,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum R7StutAct { A, B, C }
+
+@derive(Copy)
+pub struct R7StutModel {}
+
+impl verify.Model<R7StutState, R7StutAct> for R7StutModel {
+    fn init(_m: Self, mut out: Vec<R7StutState>) { out.push(R7StutState.Zero) }
+    fn actions(_m: Self, s: R7StutState, mut out: Vec<R7StutAct>) {
+        match s {
+            R7StutState.Zero => { out.push(R7StutAct.A); out.push(R7StutAct.B) },
+            R7StutState.One => out.push(R7StutAct.C),
+        }
+    }
+    fn step(_m: Self, s: R7StutState, a: R7StutAct) -> Option<R7StutState> {
+        match (s, a) {
+            (R7StutState.Zero, R7StutAct.A) => Option.Some(R7StutState.One),
+            (R7StutState.Zero, R7StutAct.B) => Option.Some(R7StutState.Zero),
+            (R7StutState.One, R7StutAct.C) => Option.Some(R7StutState.One),
+            _ => Option.None,
+        }
+    }
+}
+
+impl verify.Named<R7StutAct> for R7StutModel {
+    fn action_name(_m: Self, a: R7StutAct) -> str {
+        match a { R7StutAct.A => "A", R7StutAct.B => "B", R7StutAct.C => "C" }
+    }
+}
+
+@derive(Copy)
+priv enum R8DupPred { P }
+
+@derive(Copy, Eq)
+priv enum R8DupLaw { L1, L2 }
+
+impl verify.Temporal<R7StutState, R7StutAct, R8DupPred, R8DupLaw> for R7StutModel {
+    fn holds(_m: Self, _p: R8DupPred, _s: R7StutState) -> bool { false }
+    fn law(_m: Self, a: R7StutAct) -> Option<R8DupLaw> {
+        match a { R7StutAct.A => Option.Some(R8DupLaw.L1), _ => Option.Some(R8DupLaw.L2) }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<R8DupPred>>, mut fair: Vec<verify.Fairness<R8DupLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: R8DupPred.P })
+        fair.push(verify.Fairness.Weak { law: R8DupLaw.L1 })
+        fair.push(verify.Fairness.Weak { law: R8DupLaw.L2 })
+    }
+}
+
+@derive(Copy, Eq)
+pub struct R7StutSut { pub st: R7StutState, pub armed: bool }
+
+impl verify.Sut<R7StutSut, R7StutAct> for R7StutSut {
+    fn reset(mut sut: Self) { sut.st = R7StutState.Zero; sut.armed = false }
+    fn apply(mut sut: Self, a: R7StutAct) fails { verify.Refused } {
+        match (sut.st, a) {
+            (R7StutState.Zero, R7StutAct.A) => if sut.armed { sut.st = R7StutState.One; sut.armed = false } else { sut.armed = true },
+            (R7StutState.Zero, R7StutAct.B) => { if sut.armed { sut.st = R7StutState.One; sut.armed = false }; () },
+            (R7StutState.One, R7StutAct.C) => (),
+            _ => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> R7StutSut { sut }
+}
+
+impl verify.Snapshot<R7StutSut> for R7StutSut {
+    fn save(sut: Self) -> R7StutSut { sut }
+    fn restore(mut sut: Self, move snap: R7StutSut) { sut.st = snap.st; sut.armed = snap.armed }
+}
+
+test "r7 format_verdict_trace renders accepted stutter staying at state 0 instead of advancing" {
+    let r7_spec = verify.spec<R7StutModel, R7StutState, R7StutAct>(R7StutModel {})
+    let g = r7_spec.explore(.{ name: "r7_stut" })
+    let sut = R7StutSut { st: R7StutState.Zero, armed: false }
+    let res = r7_spec.try_refine(
+        g, mut sut, .{ name: "r7_stut", max_stutter: 1u64 },
+        |i: R7StutSut| -> R7StutState { i.st },
+    )
+    assert match res.clone() {
+        verify.Proof.Violated { id, witness: verify.Witness.Edge { steps: trace, stutters, .. }, .. } => {
+            id.op == "B" && id.kind == verify.FailureKind.ConformDrift
+                && trace.len() == 2u64 && (trace[0] is R7StutAct.A) && (trace[1] is R7StutAct.B)
+                && std.Eq.eq(stutters, [0u64])
+        },
+        _ => false,
+    }
+    let txt: str = r7_spec.format_proof("r7_stut", res, .Some(4u64))
+    assert txt.contains("  1. Zero -- A ~> stutter (stayed at Zero)\n")
+    assert txt.contains("  2. Zero -- B --> Zero\n")
+    assert !txt.contains("Zero -- A --> One")
+    assert !txt.contains("One -- B")
+
+    // Custom/built-in diagnostic FailureKind check: DuplicateLawBit is treated as diagnostic, not fallback warning.
+    let dup_diag: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "fairness", verify.FailureKind.DuplicateLawBit),
+        witness: verify.Witness.Trace { steps: [] },
+        detail: "dup bit",
+        secondary: [],
+    }
+    let mr0 = verify.spec<MultiRootSpec, MultiRootState, MultiRootAct>(MultiRootSpec { mode: 0u8 })
+    let dt: str = mr0.format_proof("mr", dup_diag, .Some(4u64))
+    assert dt.contains("diagnostic failure") && !dt.contains("warning: replay did not reproduce")
+    let dup_lasso: verify.Proof<MultiRootAct> = verify.Proof.Violated {
+        id: verify.FailureId.in_suite("mr", "fairness", verify.FailureKind.DuplicateLawBit),
+        witness: verify.Witness.Lasso { stem: [], cycle: [] },
+        detail: "dup bit lasso",
+        secondary: [],
+    }
+    let dl: str = mr0.format_proof("mr", dup_lasso, .Some(4u64))
+    assert dl.contains("diagnostic failure") && !dl.contains("warning: replay did not reproduce")
+    let live_dup: verify.Proof<R7StutAct> = r7_spec.try_liveness(g, .{ name: "r7_stut" })
+    assert live_dup is verify.Proof.Violated { witness: verify.Witness.Lasso { .. }, .. }
+    let ldt: str = r7_spec.format_proof("r7_stut", live_dup, .Some(4u64))
+    assert ldt.contains("diagnostic failure") && !ldt.contains("warning: replay did not reproduce")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+pub enum R7MrState {
+    @verify.Statechart(initial: true)
+    Root0,
+    Root1,
+    Done,
+}
+
+@derive(Copy)
+priv struct R7MrModel {}
+
+impl verify.Model<R7MrState, R7StutAct> for R7MrModel {
+    fn init(_m: Self, mut out: Vec<R7MrState>) {
+        out.push(R7MrState.Root0)
+        out.push(R7MrState.Root1)
+    }
+    fn actions(_m: Self, s: R7MrState, mut out: Vec<R7StutAct>) {
+        match s {
+            R7MrState.Root0 => out.push(R7StutAct.A),
+            R7MrState.Root1 => { out.push(R7StutAct.A); out.push(R7StutAct.B) },
+            R7MrState.Done => (),
+        }
+    }
+    fn step(_m: Self, s: R7MrState, a: R7StutAct) -> Option<R7MrState> {
+        match (s, a) {
+            (R7MrState.Root0, R7StutAct.A) => .Some(R7MrState.Done),
+            (R7MrState.Root1, R7StutAct.A) => .Some(R7MrState.Done),
+            (R7MrState.Root1, R7StutAct.B) => .Some(R7MrState.Done),
+            _ => .None,
+        }
+    }
+}
+
+impl verify.Named<R7StutAct> for R7MrModel {
+    fn action_name(_m: Self, a: R7StutAct) -> str {
+        match a { R7StutAct.A => "A", R7StutAct.B => "B", R7StutAct.C => "C" }
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct R7MrSnap { priv st: R7MrState, priv armed: bool }
+
+@derive(Copy, std.Eq)
+priv struct R7MrSut { priv st: R7MrState, priv armed: bool, priv last_out: u8 = 0u8 }
+
+impl verify.Sut<R7MrSnap, R7StutAct> for R7MrSut {
+    fn reset(mut s: Self) { s.st = R7MrState.Root1; s.armed = false; s.last_out = 0u8 }
+    fn observe(s: Self) -> R7MrSnap { R7MrSnap { st: s.st, armed: s.armed } }
+    fn apply(mut s: Self, a: R7StutAct) fails { verify.Refused } {
+        match (s.st, a) {
+            (R7MrState.Root1, R7StutAct.A) => {
+                if !s.armed { s.armed = true } else { s.st = R7MrState.Done }
+                s.last_out = 1u8
+            },
+            (R7MrState.Root1, R7StutAct.B) => {
+                s.st = R7MrState.Done
+                s.last_out = if s.armed { 9u8 } else { 1u8 }
+            },
+            _ => fail verify.Refused {},
+        }
+    }
+}
+
+impl verify.Snapshot<R7MrSnap> for R7MrSut {
+    fn save(s: Self) -> R7MrSnap { R7MrSnap { st: s.st, armed: s.armed } }
+    fn restore(mut s: Self, move snap: R7MrSnap) { s.st = snap.st; s.armed = snap.armed; s.last_out = 0u8 }
+}
+
+test "r7 Witness.Edge records root_idx so format_verdict_trace replays from the actual reset root" {
+    let sp = verify.spec<R7MrModel, R7MrState, R7StutAct>(R7MrModel {})
+    let g = sp.explore(.{ name: "r7_mr" })
+    let sut = R7MrSut { st: R7MrState.Root1, armed: false }
+    let res = sp.try_refine_out(
+        g, mut sut, .{ name: "r7_mr", max_stutter: 1u64 },
+        |i: R7MrSnap| -> R7MrState { i.st },
+        |_s: R7MrState, _a: R7StutAct, code: R7MrSut| -> bool { code.last_out == 1u8 },
+    )
+    assert match res.clone() {
+        verify.Proof.Violated { id, witness: verify.Witness.Edge { steps: trace, stutters, root: root_idx }, .. } => {
+            id.op == "B" && id.kind == verify.FailureKind.ConformOutput
+                && root_idx == Option.Some(1u64)
+                && trace.len() == 2u64 && (trace[0] is R7StutAct.A) && (trace[1] is R7StutAct.B)
+                && std.Eq.eq(stutters, [0u64])
+        },
+        _ => false,
+    }
+    let txt: str = sp.format_proof("r7_mr", res, .Some(4u64))
+    assert txt.contains("Root1 -- A ~> stutter (stayed at Root1)")
+    assert txt.contains("Root1 -- B --> Done")
+    assert !txt.contains("Root0") && !txt.contains("refused")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+priv enum IsoDefaultState {
+    @verify.Statechart(initial: true)
+    Start,
+    Orphan,
+    @verify.Statechart(label: "Custom Label")
+    Labeled,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum IsoDefaultAct { Stay }
+
+@derive(Copy)
+priv struct IsoDefaultSpec {}
+
+impl verify.Model<IsoDefaultState, IsoDefaultAct> for IsoDefaultSpec {
+    fn init(_m: Self, mut out: Vec<IsoDefaultState>) { out.push(IsoDefaultState.Start) }
+    fn actions(_m: Self, _s: IsoDefaultState, mut _out: Vec<IsoDefaultAct>) {}
+    fn step(_m: Self, _s: IsoDefaultState, _a: IsoDefaultAct) -> Option<IsoDefaultState> { .None }
+}
+
+impl verify.Named<IsoDefaultAct> for IsoDefaultSpec {
+    fn action_name(_m: Self, _a: IsoDefaultAct) -> str { "stay" }
+}
+
+test "render_statechart declares isolated default-labeled states without phantom flat-struct placeholders" {
+    let found = verify.spec<IsoDefaultSpec, IsoDefaultState, IsoDefaultAct>(IsoDefaultSpec {}).try_explore(.{ name: "iso" })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let chart: str = verify.Spec.render_statechart(IsoDefaultSpec {}, "iso", found)
+    assert chart.contains("    state \"Start\" as Start\n")
+    assert chart.contains("    state \"Orphan\" as Orphan\n")
+    assert chart.contains("    %% unreachable: Orphan\n")
+    assert chart.contains("    state \"Custom Label\" as Labeled\n")
+    assert !chart.contains("    state \"Labeled\" as Labeled\n")
+
+    // Flat struct with fields must not emit a phantom node for its synthetic type-name placeholder.
+    let flat = verify.spec<R3FlipSpec, R3Signed, R3FlipAct>(R3FlipSpec {}).try_explore(.{ name: "signed_iso" })
+    let flat_chart: str = verify.Spec.render_statechart(R3FlipSpec {}, "signed_iso", flat)
+    assert !flat_chart.contains("    state \"R3Signed\" as R3Signed\n")
+    assert !flat_chart.contains("    state R3Signed\n")
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+priv enum OneShotState {
+    @verify.Statechart(initial: true, terminal: true, to: " Done , , Retry ", via: "go")
+    Start,
+    @verify.Statechart(terminal: true)
+    Done,
+    Retry,
+}
+
+test "chart_node takes ChartMark, target slice, and Option<str> via and matches derive output" {
+    let n_init_term = verify.internal.chart_node("Start", "Start", verify.ChartMark.InitialTerminal, ["Done", "Retry"], Option.Some("go"))
+    let n_term = verify.internal.chart_node("Done", "Done", verify.ChartMark.Terminal, [], Option.None)
+    let n_plain = verify.internal.chart_node("Retry", "Retry", verify.ChartMark.Plain, [], Option.None)
+    let n_init = verify.internal.chart_node("A", "Label A", verify.ChartMark.Initial, ["B", "C"], Option.Some("step"))
+    assert n_init.id == "A" && n_init.label == "Label A" && n_init.mark is verify.ChartMark.Initial
+    assert n_init.targets == ["B", "C"] && n_init.via == "step"
+    assert n_term.targets.len() == 0 && n_term.via == ""
+    assert verify.Statechart.chart_nodes<OneShotState>() == [n_init_term, n_term, n_plain]
+}
+
+@derive(Eq, Hash, verify.Statechart, Copy)
+priv enum PosUnitChart { Lead((), u64), Trail(u64, ()), Mid(u64, (), u32), Only(()) }
+
+test "derive_statechart keeps full positional arity when skipping unit fields" {
+    let rows: [(PosUnitChart, str); 4] = [
+        (.Lead((), 7), "1=7"), (.Trail(8, ()), "0=8"), (.Mid(1, (), 2), "0=1, 2=2"), (.Only(()), ""),
+    ]
+    for (val, want_detail) in rows { assert verify.Statechart.chart_detail(val) == want_detail }
+
+    let mk: fn(str, u64) -> std.meta.Field = { name, tid => std.meta.Field { name: name.clone(), ty: std.meta.Ty { id: tid }, born: name.clone(), attrs: [], refined: .None } }
+    let variants: Vec<std.meta.Variant> = [
+        std.meta.Variant { name: "Lead", fields: [mk("0", 1), mk("1", 2)], attrs: [], positional: true },
+        std.meta.Variant { name: "Trail", fields: [mk("0", 2), mk("1", 1)], attrs: [], positional: true },
+        std.meta.Variant { name: "Mid", fields: [mk("0", 2), mk("1", 1), mk("2", 2)], attrs: [], positional: true },
+        std.meta.Variant { name: "Only", fields: [mk("0", 1)], attrs: [], positional: true },
+        std.meta.Variant { name: "Named", fields: [mk("pad", 1), mk("x", 2)], attrs: [] },
+    ]
+    let str_ty = std.meta.Ty { id: 0 }
+    let fns: Vec<std.meta.FnSig> = [
+        std.meta.FnSig { name: n.clone(), params: [], return_type: str_ty, fails: [], needs: [] }
+        for n in ["chart_nodes", "chart_id", "chart_detail"]
+    ]
+    let defs: Vec<std.meta.DefInfo> = [
+        std.meta.DefInfo { name: "S", has_origin: false, shape: .Enum { linear: false, variants }, path: "t.S", generic_path: "", type_args: [] },
+        std.meta.DefInfo { name: "Statechart", has_origin: false, shape: .Trait { fns }, path: "verify.Statechart", generic_path: "", type_args: [] },
+    ]
+    let uses: Vec<std.meta.Def> = []
+    for path in ["verify.ChartMark", "std.Option", "verify.internal.chart_node", "verify.internal.chart_push_nested", "verify.internal.chart_struct_id", "std.Show"] {
+        uses.push(std.meta.Def { id: defs.len() })
+        defs.push(std.meta.DefInfo { name: path.clone(), has_origin: false, shape: .Other, path: path.clone(), generic_path: "", type_args: [] })
+    }
+    let schema = std.meta.Schema {
+        target: std.meta.Def { id: 0 }, trait_def: std.meta.Def { id: 1 },
+        defs, types: [.Str, .Unit, .Scalar { kind: .U64 }], implemented: [], uses,
+    }
+    let assert .Emit { pats, .. } = verify.derive_statechart(schema)
+    // (variant, expected non-empty pattern (field_name, "_" for Wildcard or Bind name))
+    let want: Vec<(str, Vec<(str, str)>)> = [
+        ("Lead", [("0", "_"), ("1", "d_1")]),
+        ("Trail", [("0", "d_0"), ("1", "_")]),
+        ("Mid", [("0", "d_0"), ("1", "_"), ("2", "d_2")]),
+        ("Only", []),
+        ("Named", [("x", "d_x")]),
+    ]
+    for (vname, slots) in want {
+        let seen: u64 = 0
+        for p in pats {
+            if p is .Variant { variant, fields, .. } && variant == vname && fields.len() > 0 {
+                seen = seen + 1
+                assert fields.len() == slots.len()
+                for k in 0..slots.len() {
+                    let (fname, expect_pat) = slots[k]
+                    assert fields[k].name == fname
+                    if expect_pat == "_" {
+                        assert pats[fields[k].pat.id] is .Wildcard
+                    } else {
+                        let assert .Bind { name } = pats[fields[k].pat.id]
+                        assert name == expect_pat
+                    }
+                }
+            }
+        }
+        assert seen == (if slots.is_empty() { 0 } else { 1 })
+    }
+}

@@ -1,0 +1,958 @@
+namespace verify.pbt_tests
+
+/// Extracts `(attempt, trial_seed, campaign_seed, rejected_before, draws, token, shrink, detail)`
+/// from a `Proof.Violated` carrying a `Witness.Tape`.
+priv struct TrialHit {
+    priv attempt: u64,
+    priv trial_seed: u64,
+    priv campaign_seed: Option<u64>,
+    priv rejected_before: u64,
+    priv draws: Vec<u64>,
+    priv token: Option<str>,
+    priv shrink: verify.ShrinkReport,
+    priv id: verify.FailureId,
+    priv detail: str,
+}
+
+priv fn must_fail(move p: verify.Proof<()>) -> TrialHit needs { std.test.Asserts } {
+    match p {
+        verify.Proof.Violated { id, detail, witness: verify.Witness.Tape { witness: tw }, .. } => {
+            let verify.WitnessOrigin.Trial { attempt, trial_seed, campaign_seed, rejected_before, draws, token, .. } = tw.origin else {
+                std.test.fail_msg("expected WitnessOrigin.Trial")
+                return TrialHit {
+                    attempt: 0, trial_seed: 0, campaign_seed: .None, rejected_before: 0,
+                    draws: [], token: .None,
+                    shrink: verify.ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+                    id: verify.FailureId.invariant("none", .Custom("none")), detail: "",
+                }
+            }
+            TrialHit { attempt, trial_seed, campaign_seed, rejected_before, draws, token, shrink: tw.shrink, id, detail }
+        },
+        _ => {
+            std.test.fail_msg("expected Proof.Violated")
+            TrialHit {
+                attempt: 0, trial_seed: 0, campaign_seed: .None, rejected_before: 0,
+                draws: [], token: .None,
+                shrink: verify.ShrinkReport { draws_before: 0u64, draws_after: 0u64, replays: 0u64, stopped: false },
+                id: verify.FailureId.invariant("none", .Custom("none")), detail: "",
+            }
+        },
+    }
+}
+
+priv fn must_sampled(p: verify.Proof<()>) -> (u64, u64) needs { std.test.Asserts } {
+    match p {
+        verify.Proof.Sampled { accepted, rejected, masked } => {
+            assert masked == 0u64
+            (accepted, rejected)
+        },
+        _ => {
+            std.test.fail_msg("expected Proof.Sampled");
+            (0u64, 0u64)
+        },
+    }
+}
+
+/// `s` through `std.json.encode` and back.
+priv fn json_roundtrip(s: str) -> bool {
+    let back: str = try { std.json.decode<str>(std.json.encode<str>(s))? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    back == s
+}
+
+/// `b` through the standard base64 encoder and back, byte for byte.
+priv fn b64_roundtrip(b: Vec<u8>) -> bool {
+    let coded: str = ""
+    std.enc.push_base64(mut coded, b.view_of(), b.len(), std.enc.Base64.Standard)
+    let coded_bytes: Vec<u8> = std.bytes.of_str(coded)
+    let out: buf<u8> = std.buf.new<u8>()
+    let n: u64 = try { std.enc.base64_decode(coded_bytes.view_of(), std.enc.Base64.Standard, mut out)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    if n != b.len() { return false }
+    for i in 0..n {
+        if out.get(i) != b[i] { return false }
+    }
+    true
+}
+
+/// The total bytes across every row of a nested slice.
+priv fn nested_bytes(rows: Vec<Vec<u8>>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..rows.len() { total = total + rows[i].len() }
+    total
+}
+
+test "the same seed and trials replay the same shrunk witness exactly" {
+    let a: TrialHit = must_fail(verify.check(name: "replay", seed: 0xDEAD_BEEF_1234_5678u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        std.Draw.draw<u64>(mut t) < 50u64
+    })
+    let b: TrialHit = must_fail(verify.check(name: "replay", seed: 0xDEAD_BEEF_1234_5678u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        std.Draw.draw<u64>(mut t) < 50u64
+    })
+    assert a.campaign_seed == .Some(0xDEAD_BEEF_1234_5678)
+    assert a.campaign_seed == b.campaign_seed && a.attempt == b.attempt
+    assert a.draws == b.draws && a.token == b.token && a.detail == b.detail
+    let rt: std.Tape = std.Tape.replaying_strict(a.draws)
+    assert std.Draw.draw<u64>(mut rt) == 50u64 && std.tape.check_exact(rt) is .None
+    assert a.draws.len() == 1u64
+    assert !a.shrink.stopped && a.shrink.replays > 0u64 && a.shrink.replays <= 512u64
+    assert a.id == verify.FailureId.in_suite("replay", "property", .Custom("falsified"))
+}
+
+test "a property that only holds above zero shrinks to exactly zero" {
+    let w: TrialHit = must_fail(verify.check(name: "zero", seed: 11u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        t.uint_span(0u64, 10u64) != 0u64
+    })
+    assert w.draws == [0u64]
+}
+
+test "an integer threshold shrinks to the exact boundary, not a neighbour" {
+    let w: TrialHit = must_fail(verify.check(name: "threshold", seed: 23u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        t.uint_span(0u64, 100000u64) < 1000u64
+    })
+    assert w.draws == [1000u64]
+}
+
+test "a byte slice shrinks to its one simplest element" {
+    let w: TrialHit = must_fail(verify.check(name: "bytes", seed: 5u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        std.draw.bytes(mut t, 8u64).len() < 1u64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    let b: Vec<u8> = std.draw.bytes(mut rt, 8u64)
+    assert b == [0u8] && w.draws.len() == 2u64 && std.tape.check_exact(rt) is .None
+}
+
+test "a string shrinks to the empty string" {
+    let w: TrialHit = must_fail(verify.check(name: "empty", seed: 3u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        std.draw.ascii_str(mut t, 8u64).len() > 1000u64
+    })
+    assert w.draws == [0u64]
+}
+
+test "a string length threshold shrinks to exactly that many characters" {
+    let w: TrialHit = must_fail(verify.check(name: "five", seed: 9u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        std.draw.ascii_str(mut t, 8u64).len() < 5u64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    assert std.draw.ascii_str(mut rt, 8u64).len() == 5u64 && w.draws.len() == 6u64
+}
+
+test "the 23-byte SSO line is crossed by shrink to exactly 24 bytes" {
+    let w: TrialHit = must_fail(verify.check(name: "sso", seed: 41u64, trials: 200u64, shrink_replays: 512u64) { mut t =>
+        std.draw.ascii_str(mut t, 64u64).len() < 24u64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    assert std.draw.ascii_str(mut rt, 64u64).len() == 24u64 && w.draws.len() == 25u64
+}
+
+test "a nested slice shrinks to one row of one byte" {
+    let w: TrialHit = must_fail(verify.check(name: "nested", seed: 17u64, trials: 200u64, shrink_replays: 512u64) { mut t =>
+        let rows: Vec<Vec<u8>> = std.draw.vec_of<Vec<u8>>(mut t, 3u64, |mut inner: std.Tape| -> Vec<u8> { std.draw.bytes(mut inner, 4u64) })
+        nested_bytes(rows) == 0u64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    let rows: Vec<Vec<u8>> = std.draw.vec_of<Vec<u8>>(mut rt, 3u64, |mut inner: std.Tape| -> Vec<u8> { std.draw.bytes(mut inner, 4u64) })
+    assert "${rows}" == "[[0]]" && w.draws.len() == 3u64
+}
+
+test "a rejected trial is counted, not passed off as a held one" {
+    let (accepted, rejected) = must_sampled(verify.check(name: "assume", seed: 2u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        let v: u64 = t.uint_span(0u64, 1000u64)
+        if !(v >= 500u64) { t.reject(); return false }
+        v >= 500u64
+    })
+    assert accepted + rejected == 64u64 && rejected > 0u64 && accepted > 0u64
+}
+
+test "utf8 strings stay well-formed and shrink to the byte boundary" {
+    let w: TrialHit = must_fail(verify.check(name: "utf8", seed: 37u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        std.draw.utf8_str(mut t, 8u64).len() < 3u64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    let s: str = std.draw.utf8_str(mut rt, 8u64)
+    assert s.len() == 3u64
+    assert std.bytes.is_valid_utf8(s)
+}
+
+test "derived and branching generators still shrink on the tape" {
+    let w: TrialHit = must_fail(verify.check(name: "mapped", seed: 13u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        t.uint_span(0u64, 100u64) * 2u64 < 20u64
+    })
+    assert w.draws == [10u64]
+    let chosen: TrialHit = must_fail(verify.check(name: "chosen", seed: 19u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        let x: u64 = if t.pick(2u64) == 0u64 { t.uint_span(0u64, 10u64) } else { t.uint_span(100u64, 110u64) }
+        x < 50u64
+    })
+    assert chosen.draws == [1u64, 0u64]
+}
+
+test "every primitive generator draws a value of its own type" {
+    let shared: verify.TrialOptions = .{ seed: 31u64, trials: 64u64, shrink_replays: 512u64 }
+    verify.property(shared) { mut t => let b: bool = std.Draw.draw<bool>(mut t); !b || b }
+    verify.property(shared) { mut t => std.Draw.draw<u8>(mut t).to_u64() < 256u64 }
+    verify.property(shared) { mut t => std.Draw.draw<i64>(mut t) >= std.i64.MIN }
+    verify.property(shared) { mut t => t.uint_span(0u64, 16u64) <= 16u64 }
+    verify.property(shared) { mut t =>
+        let items: Vec<u64> = [1u64, 2u64, 3u64]
+        let v: u64 = items[t.pick(items.len())]
+        v >= 1u64 && v <= 3u64
+    }
+}
+
+test "json round-trips every utf8 string a generator draws" {
+    verify.property(name: "json_roundtrip", seed: 7u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        json_roundtrip(std.draw.utf8_str(mut t, 16u64))
+    }
+}
+
+test "base64 round-trips every byte slice a generator draws" {
+    verify.property(name: "base64_roundtrip", seed: 71u64, trials: 128u64, shrink_replays: 512u64) { mut t =>
+        b64_roundtrip(std.draw.bytes(mut t, 32u64))
+    }
+}
+
+test "a branch that reads fewer draws trims the unread tail" {
+    let w: TrialHit = must_fail(verify.check(name: "unread_tail", seed: 1u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        let x: u64 = if t.pick(2u64) == 0u64 { 999u64 } else { 100u64 + t.uint_span(0u64, 1u64) + t.uint_span(0u64, 1u64) }
+        x < 50u64
+    })
+    assert w.draws == [0u64]
+}
+
+test "i64 shrinks toward zero and lands on the negative boundary" {
+    let w: TrialHit = must_fail(verify.check(name: "i64_gate", seed: 1u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        std.draw.signed_i64(mut t) > -10i64
+    })
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    assert std.draw.signed_i64(mut rt) == -10i64 && w.draws.len() == 2u64
+}
+
+test "signed_i64 covers full i64.MIN..=i64.MAX including i64.MIN without overflow" {
+    let t_min: std.Tape = std.Tape.replaying_strict([1u64, 0x7FFF_FFFF_FFFF_FFFFu64])
+    assert std.draw.signed_i64(mut t_min) == std.i64.MIN
+    let t_neg1: std.Tape = std.Tape.replaying_strict([1u64, 0u64])
+    assert std.draw.signed_i64(mut t_neg1) == -1i64
+    let t_zero: std.Tape = std.Tape.replaying_strict([0u64, 0u64])
+    assert std.draw.signed_i64(mut t_zero) == 0i64
+    let t_max: std.Tape = std.Tape.replaying_strict([0u64, 0x7FFF_FFFF_FFFF_FFFFu64])
+    assert std.draw.signed_i64(mut t_max) == std.i64.MAX
+}
+
+test "detail reports consistent 1-based attempt and rejection count after reject" {
+    let w: TrialHit = must_fail(verify.check(name: "rejected", seed: 0u64, trials: 100u64, shrink_replays: 512u64) { mut t =>
+        let n: u64 = t.uint_span(0u64, 9u64)
+        if n != 7u64 { t.reject(); return false }
+        n != 7u64
+    })
+    let assert .Some(w_seed) = w.campaign_seed
+    assert w_seed != 0
+    assert w.attempt < 100u64
+    assert w.rejected_before == w.attempt
+    assert w.trial_seed == std.rand.splitmix_word(std.rand.splitmix_mix(w_seed), w.attempt)
+    assert w.detail.contains("failed at trial ${w.attempt + 1u64} of 100")
+    if w.rejected_before > 0u64 {
+        assert w.detail.contains("(${w.rejected_before} rejected)")
+    } else {
+        assert !w.detail.contains("rejected)")
+    }
+    let .Some(tok) = w.token else { assert false; return }
+    let again = verify.check(replay: tok) { mut t =>
+        let n: u64 = t.uint_span(0u64, 9u64)
+        if n != 7u64 { t.reject(); return false }
+        n != 7u64
+    }
+    again.assert_violated()
+}
+
+test "trailing-brace labeled-arg and default syntax work across property and check" {
+    verify.property(trials: 20u64) { mut t =>
+        let x: u64 = t.uint_span(0u64, 100u64)
+        x <= 100u64
+    }
+    verify.property(.{}) { mut t =>
+        let b: bool = std.Draw.draw<bool>(mut t)
+        b == b
+    }
+    let hit: TrialHit = must_fail(verify.check(seed: 77u64, trials: 64u64) { mut t =>
+        std.Draw.draw<u64>(mut t) < 50u64
+    })
+    let .Some(tok) = hit.token else { assert false; return }
+    verify.property(regress: [tok.clone()]) { mut t =>
+        let _ = std.Draw.draw<u64>(mut t)
+        true
+    }
+    verify.property(replay: tok.clone()) { mut t =>
+        let _ = std.Draw.draw<u64>(mut t)
+        true
+    }
+    (verify.check(replay: tok) { mut t =>
+        std.Draw.draw<u64>(mut t) < 50u64
+    }).assert_violated()
+}
+
+test "default seed 0 is deterministic and non-zero, and default name produces round-tripping bt1 token" {
+    let a: TrialHit = must_fail(verify.check(trials: 64u64) { mut t => std.Draw.draw<u64>(mut t) < 50u64 })
+    let b: TrialHit = must_fail(verify.check(trials: 64u64) { mut t => std.Draw.draw<u64>(mut t) < 50u64 })
+    let assert .Some(a_seed) = a.campaign_seed
+    assert a_seed != 0
+    assert a.campaign_seed == b.campaign_seed
+    assert a.attempt == b.attempt && a.draws == b.draws && a.token == b.token
+    let .Some(tok) = a.token else { assert false; return }
+    assert tok.starts_with("bt1_")
+    let rp: std.tape.Replay = std.tape.decode_token(tok)?
+    assert rp.suite == "property" && rp.draws == a.draws
+    let replayed: TrialHit = must_fail(verify.check(replay: tok.clone()) { mut t => std.Draw.draw<u64>(mut t) < 50u64 })
+    assert replayed.draws == a.draws && replayed.token == .Some(tok)
+
+    // Distinct explicit names derive distinct default seeds when seed == 0.
+    let s1: TrialHit = must_fail(verify.check(name: "suite_alpha", trials: 1u64) { mut _t => false })
+    let s2: TrialHit = must_fail(verify.check(name: "suite_beta", trials: 1u64) { mut _t => false })
+    let assert .Some(s1_seed) = s1.campaign_seed
+    let assert .Some(s2_seed) = s2.campaign_seed
+    assert s1_seed != 0
+    assert s2_seed != 0
+    assert s1_seed != s2_seed
+
+    // Special characters in explicit names round-trip via length-prefixed bt1_ codec.
+    let special: TrialHit = must_fail(verify.check(name: "pkg/foo:42\\bar.blood", trials: 16u64) { mut t => t.pick(2u64) == 0u64 })
+    let .Some(stok) = special.token else { assert false; return }
+    assert std.tape.decode_token(stok)?.suite == "pkg/foo:42\\bar.blood"
+    (verify.check(replay: stok) { mut t => t.pick(2u64) == 0u64 }).assert_violated()
+}
+
+test "replay mode ignores trials and regress and maps pass, fail, malformed, drifted, and rejected" {
+    let ok_tok: str = std.tape.replay_token("rep", 12u64, [3u64])
+    let fail_tok: str = std.tape.replay_token("rep", 12u64, [9u64])
+    let calls: u64 = 0u64
+    let passed = verify.check(trials: 500u64, regress: ["bt1_not_valid", fail_tok.clone()], replay: ok_tok.clone()) { mut t =>
+        calls += 1u64
+        t.uint_span(0u64, 10u64) < 5u64
+    }
+    assert calls == 1u64
+    assert passed is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+
+    // Even with trials == 0, replay executes the single token.
+    let failed_hit: TrialHit = must_fail(verify.check(trials: 0u64, replay: fail_tok.clone()) { mut t =>
+        t.uint_span(0u64, 10u64) < 5u64
+    })
+    assert failed_hit.draws == [9u64] && failed_hit.trial_seed == 12u64 && failed_hit.token == .Some(fail_tok)
+    assert failed_hit.shrink.replays == 0u64
+
+    // Empty-suite replay token omits `; replay ` and sets token to None.
+    let empty_suite_tok: str = std.tape.replay_token("", 19u64, [9u64])
+    let empty_hit: TrialHit = must_fail(verify.check(replay: empty_suite_tok) { mut t =>
+        t.uint_span(0u64, 10u64) < 5u64
+    })
+    assert empty_hit.token is .None && empty_hit.detail.ends_with("; seed 19") && !empty_hit.detail.contains("; replay ")
+
+    // Malformed & overflow tokens -> Unknown(.InvalidSpec).
+    assert verify.check(replay: "bt1_nope") { mut _t => true } is verify.Proof.Unknown { reason: .InvalidSpec, .. }
+    assert verify.check(replay: "bt1_99999999999999999999999_x_1") { mut _t => true } is verify.Proof.Unknown { reason: .InvalidSpec, .. }
+
+    // Drifted (width mismatch, EOF, unread tail) -> Unknown(.DriftedReplay).
+    let wide_tok: str = std.tape.replay_token("rep", 1u64, [99u64])
+    assert verify.check(replay: wide_tok) { mut t => t.pick(2u64) < 2u64 } is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+    let short_tok: str = std.tape.replay_token("rep", 1u64, [])
+    assert verify.check(replay: short_tok) { mut t => t.pick(2u64) < 2u64 } is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+    let long_tok: str = std.tape.replay_token("rep", 1u64, [0u64, 1u64])
+    assert verify.check(replay: long_tok) { mut t => t.pick(2u64) < 2u64 } is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+
+    // Self-rejecting token -> Unknown(.AllRejected).
+    assert verify.check(replay: ok_tok) { mut t => let _ = t.uint_span(0u64, 10u64); t.reject(); true } is verify.Proof.Unknown { reason: .AllRejected, .. }
+}
+
+test "regress runs strictly before trials, stops on first failure, and vacuous runs return Unknown" {
+    let ok1: str = std.tape.replay_token("rg", 1u64, [2u64])
+    let ok2: str = std.tape.replay_token("rg", 2u64, [4u64])
+    let bad: str = std.tape.replay_token("rg", 3u64, [9u64])
+
+    // Two passing regress tokens with trials == 0 yields Sampled { accepted: 2 }.
+    let order: Vec<u64> = []
+    let p_ok = verify.check(trials: 0u64, regress: [ok1.clone(), ok2.clone()]) { mut t =>
+        let v: u64 = t.uint_span(0u64, 10u64)
+        order.push(v)
+        v < 5u64
+    }
+    assert p_ok is verify.Proof.Sampled { accepted: 2u64, rejected: 0u64, masked: 0u64 }
+    assert order == [2u64, 4u64]
+
+    // Regress runs before fresh trials and adds to accepted.
+    let order2: Vec<u64> = []
+    let p_both = verify.check(seed: 5u64, trials: 3u64, regress: [ok1.clone()]) { mut t =>
+        let v: u64 = t.uint_span(0u64, 10u64)
+        order2.push(v)
+        true
+    }
+    assert p_both is verify.Proof.Sampled { accepted: 4u64, rejected: 0u64, masked: 0u64 }
+    assert order2.len() == 4u64 && order2[0] == 2u64
+
+    // Stops on first failing regress token before running later tokens or trials (plus one final trace replay).
+    let seen_fail: u64 = 0u64
+    let seen_traced: u64 = 0u64
+    let hit: TrialHit = must_fail(verify.check(trials: 50u64, regress: [ok1.clone(), bad.clone(), ok2.clone()]) { mut t =>
+        if t.tracing { seen_traced += 1u64 } else { seen_fail += 1u64 }
+        t.uint_span(0u64, 10u64) < 5u64
+    })
+    assert seen_fail == 2u64 && seen_traced == 1u64 && hit.attempt == 1u64 && hit.draws == [9u64]
+    assert hit.detail.contains("regress[1]")
+
+    // Stops on first malformed, empty, or drifted regress token.
+    let seen_bad: u64 = 0u64
+    let p_empty_tok = verify.check(trials: 10u64, regress: ["", bad.clone()]) { mut _t => seen_bad += 1u64; true }
+    assert seen_bad == 0u64 && p_empty_tok is verify.Proof.Unknown { reason: .InvalidSpec, .. }
+
+    let drifted: str = std.tape.replay_token("rg", 4u64, [99u64])
+    let seen_drift: u64 = 0u64
+    let p_drift = verify.check(trials: 10u64, regress: [ok1.clone(), drifted, bad]) { mut t =>
+        seen_drift += 1u64
+        t.uint_span(0u64, 10u64) < 5u64
+    }
+    assert seen_drift == 2u64 && p_drift is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+
+    // Vacuous runs: trials == 0 with empty regress -> NoTrials; all rejected -> AllRejected.
+    assert verify.check(trials: 0u64) { mut _t => true } is verify.Proof.Unknown { reason: .NoTrials, .. }
+    assert verify.check(trials: 5u64) { mut t => t.reject(); true } is verify.Proof.Unknown { reason: .AllRejected, .. }
+}
+
+test "trace notes capture on a single final strict replay of a shrunk failure and stay absent without show" {
+    let traced_calls: u64 = 0u64
+    let untraced_calls: u64 = 0u64
+    let hit: TrialHit = must_fail(verify.check(name: "trace_shrunk", seed: 0xDEAD_BEEF_1234_5678u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        if t.tracing { traced_calls += 1u64 } else { untraced_calls += 1u64 }
+        let n: u64 = t.draw<u64>()
+        t.assume(n >= 5u64)
+        t.show<u64>("n", n)
+        n < 50u64
+    })
+    assert untraced_calls > 1u64 && traced_calls == 1u64
+    assert hit.shrink.replays > 0u64 && hit.draws == [50u64]
+    assert hit.detail.contains("; trace: n=50; seed ")
+    assert hit.detail.contains("; replay bt1_")
+
+    let plain: TrialHit = must_fail(verify.check(name: "trace_shrunk", seed: 0xDEAD_BEEF_1234_5678u64, trials: 64u64, shrink_replays: 512u64) { mut t =>
+        let n: u64 = t.draw<u64>()
+        t.assume(n >= 5u64)
+        n < 50u64
+    })
+    assert plain.draws == hit.draws
+    assert !plain.detail.contains("; trace:")
+    assert plain.detail.contains("shrink replays); seed ")
+    let pos: u64 = std.text.find_from(hit.detail, "; trace: n=50", 0u64)?
+    assert "${hit.detail[0..pos]}${hit.detail[pos + 13u64..hit.detail.len()]}" == plain.detail
+
+    let zero_traced: u64 = 0u64
+    let zero_hit: TrialHit = must_fail(verify.check(name: "zero_draws", seed: 1u64, trials: 1u64) { mut t =>
+        if t.tracing { zero_traced += 1u64 }
+        t.show<str>("why", "always")
+        false
+    })
+    assert zero_traced == 1u64 && zero_hit.draws == [] && zero_hit.shrink.replays == 1u64
+    assert zero_hit.detail.contains("(0 draws, 1 shrink replays); trace: why=always; seed 1; replay ")
+}
+
+test "passing, all-rejected, empty, and drifted runs never enable tracing" {
+    let traced: u64 = 0u64
+    let (accepted, rejected) = must_sampled(verify.check(name: "tr_pass", seed: 1u64, trials: 16u64) { mut t =>
+        if t.tracing { traced += 1u64 }
+        let x: u64 = t.uint_span(0u64, 10u64)
+        t.show<u64>("x", x)
+        true
+    })
+    assert accepted == 16u64 && rejected == 0u64 && traced == 0u64
+
+    verify.property(name: "tr_prop_pass", seed: 2u64, trials: 16u64) { mut t =>
+        if t.tracing { traced += 1u64 }
+        let b: bool = t.bool()
+        t.show<bool>("b", b)
+        true
+    }
+    assert traced == 0u64
+
+    assert verify.check(name: "tr_rej", seed: 3u64, trials: 8u64) { mut t =>
+        if t.tracing { traced += 1u64 }
+        t.assume(false)
+        t.show<u64>("never", 1u64)
+        false
+    } is verify.Proof.Unknown { reason: .AllRejected, .. }
+    assert traced == 0u64
+
+    assert verify.check(trials: 0u64) { mut t =>
+        if t.tracing { traced += 1u64 }
+        false
+    } is verify.Proof.Unknown { reason: .NoTrials, .. }
+    assert traced == 0u64
+
+    let wide_tok: str = std.tape.replay_token("tr_drift", 1u64, [99u64])
+    assert verify.check(replay: wide_tok) { mut t =>
+        if t.tracing { traced += 1u64 }
+        let _ = t.pick(2u64)
+        false
+    } is verify.Proof.Unknown { reason: .DriftedReplay, .. }
+    assert traced == 0u64
+}
+
+test "multiple trace notes appear in order for replay and regress failures and stay silent on pass" {
+    let ok_tok: str = std.tape.replay_token("rep_tr", 12u64, [1u64, 2u64])
+    let fail_tok: str = std.tape.replay_token("rep_tr", 12u64, [3u64, 7u64])
+
+    let rep_untraced: u64 = 0u64
+    let rep_traced: u64 = 0u64
+    let rep_hit: TrialHit = must_fail(verify.check(replay: fail_tok.clone()) { mut t =>
+        if t.tracing { rep_traced += 1u64 } else { rep_untraced += 1u64 }
+        let a: u64 = t.uint_span(0u64, 10u64)
+        let b: u64 = t.uint_span(0u64, 10u64)
+        t.show<u64>("a", a)
+        t.show<str>("tag", "hi")
+        t.show<u64>("b", b)
+        a + b < 5u64
+    })
+    assert rep_untraced == 1u64 && rep_traced == 1u64
+    assert rep_hit.detail.contains("failed on replay: draws [3, 7] (2 draws); trace: a=3, tag=hi, b=7; seed 12; replay ")
+
+    let ok_untraced: u64 = 0u64
+    let ok_traced: u64 = 0u64
+    let ok_proof = verify.check(replay: ok_tok.clone()) { mut t =>
+        if t.tracing { ok_traced += 1u64 } else { ok_untraced += 1u64 }
+        let a: u64 = t.uint_span(0u64, 10u64)
+        let b: u64 = t.uint_span(0u64, 10u64)
+        t.show<u64>("a", a)
+        a + b < 5u64
+    }
+    assert ok_proof is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+    assert ok_untraced == 1u64 && ok_traced == 0u64
+
+    let reg_untraced: u64 = 0u64
+    let reg_traced: u64 = 0u64
+    let reg_hit: TrialHit = must_fail(verify.check(trials: 10u64, regress: [ok_tok, fail_tok]) { mut t =>
+        if t.tracing { reg_traced += 1u64 } else { reg_untraced += 1u64 }
+        let a: u64 = t.uint_span(0u64, 10u64)
+        let b: u64 = t.uint_span(0u64, 10u64)
+        t.show<u64>("a", a)
+        t.show<str>("tag", "hi")
+        t.show<u64>("b", b)
+        a + b < 5u64
+    })
+    assert reg_untraced == 2u64 && reg_traced == 1u64
+    assert reg_hit.detail.contains("failed on regress[1]: draws [3, 7] (2 draws); trace: a=3, tag=hi, b=7; seed 12; replay ")
+
+    let empty_tok: str = std.tape.replay_token("", 19u64, [9u64])
+    let empty_hit: TrialHit = must_fail(verify.check(replay: empty_tok) { mut t =>
+        let x: u64 = t.uint_span(0u64, 10u64)
+        t.show<u64>("x", x)
+        x < 5u64
+    })
+    assert empty_hit.token is .None
+    assert empty_hit.detail.ends_with("(1 draws); trace: x=9; seed 19")
+    assert !empty_hit.detail.contains("; replay ")
+}
+
+test "std.Tape convenience methods work inside verify.property and verify.check" {
+    verify.property(name: "tape_conv", seed: 99u64, trials: 32u64) { mut t =>
+        let _n: u64 = t.draw<u64>()
+        let b: bool = t.bool()
+        let raw: Vec<u8> = t.bytes(8u64)
+        let s_ascii: str = t.ascii(8u64)
+        let s_utf8: str = t.utf8(8u64)
+        let v: Vec<u8> = t.vec<u8>(4u64, |mut inner: std.Tape| -> u8 { inner.draw<u8>() })
+        raw.len() <= 8u64 && s_ascii.len() <= 8u64 && std.bytes.is_valid_utf8(s_utf8) && v.len() <= 4u64 && (!b || b)
+    }
+    let (accepted, rejected) = must_sampled(verify.check(name: "tape_assume", seed: 12u64, trials: 64u64) { mut t =>
+        let keep: bool = t.bool()
+        t.assume(keep)
+        keep
+    })
+    assert accepted > 0u64 && rejected > 0u64 && accepted + rejected == 64u64
+}
+
+test "non-deterministic or drifting trace replay drops notes without altering Violated" {
+    let flip_traced: u64 = 0u64
+    let flip_hit: TrialHit = must_fail(verify.check(name: "nd_flip", seed: 1u64, trials: 1u64, shrink_replays: 4u64) { mut t =>
+        if t.tracing {
+            flip_traced += 1u64
+            t.show<u64>("bogus", 999u64)
+            true
+        } else {
+            false
+        }
+    })
+    assert flip_traced == 1
+    assert flip_hit.detail.contains("; trace: did not reproduce (passed); seed ")
+    assert !flip_hit.detail.contains("bogus")
+
+    let rej_traced: u64 = 0u64
+    let rej_hit: TrialHit = must_fail(verify.check(name: "nd_rej", seed: 1u64, trials: 1u64, shrink_replays: 4u64) { mut t =>
+        if t.tracing {
+            rej_traced += 1u64
+            t.show<u64>("bogus", 999u64)
+            t.reject()
+        }
+        false
+    })
+    assert rej_traced == 1
+    assert rej_hit.detail.contains("; trace: did not reproduce (rejected); seed ")
+    assert !rej_hit.detail.contains("bogus")
+
+    // Rejection takes precedence over returning true, even with no `show` notes recorded.
+    let rej_pass = must_fail(verify.check(
+        name: "nd_rej_pass", seed: 1, trials: 1, shrink_replays: 4,
+    ) { mut t =>
+        if t.tracing {
+            t.reject()
+            true
+        } else {
+            false
+        }
+    })
+    assert rej_pass.detail.contains("; trace: did not reproduce (rejected); seed ")
+
+    let tok: str = std.tape.replay_token("nd", 1u64, [0u64])
+    let eof_traced: u64 = 0u64
+    let eof_hit: TrialHit = must_fail(verify.check(replay: tok.clone()) { mut t =>
+        let _ = t.pick(2u64)
+        if t.tracing {
+            eof_traced += 1u64
+            let _ = t.pick(2u64)
+            t.show<u64>("bogus", 999u64)
+        }
+        false
+    })
+    assert eof_traced == 1
+    assert eof_hit.detail.contains("; trace: did not reproduce (drifted); seed ")
+    assert !eof_hit.detail.contains("bogus")
+
+    let short_traced: u64 = 0u64
+    let short_hit: TrialHit = must_fail(verify.check(replay: tok.clone()) { mut t =>
+        if t.tracing {
+            short_traced += 1u64
+            t.show<u64>("bogus", 999u64)
+        } else {
+            let _ = t.pick(2u64)
+        }
+        false
+    })
+    assert short_traced == 1
+    assert short_hit.detail.contains("; trace: did not reproduce (drifted); seed ")
+    assert !short_hit.detail.contains("bogus")
+
+    let lim_traced: u64 = 0u64
+    let lim_hit: TrialHit = must_fail(verify.check(replay: tok) { mut t =>
+        let _ = t.pick(2u64)
+        if t.tracing {
+            lim_traced += 1u64
+            let _ = t.draw_limit_hit()
+            t.show<u64>("bogus", 999u64)
+        }
+        false
+    })
+    assert lim_traced == 1
+    assert lim_hit.detail.contains("; trace: did not reproduce (draw limit); seed ")
+    assert !lim_hit.detail.contains("bogus")
+}
+
+test "initial tape spans survive a rejected seed replay so shrink deletes a span" {
+    let seen_fail: bool = false
+    let skipped_seed: bool = false
+    let w: TrialHit = must_fail(verify.check(name: "span_budget", seed: 17u64, trials: 16u64, shrink_replays: 2u64) { mut t =>
+        let xs: Vec<u64> = std.Draw.draw<Vec<u64>>(mut t)
+        let bad: bool = xs.len() > 0u64 && xs[xs.len() - 1u64] >= 0x8000_0000_0000_0000u64
+        if !t.tracing && bad && (seen_fail || xs.len() >= 2u64) {
+            if !seen_fail {
+                seen_fail = true
+                false
+            } else if !skipped_seed {
+                skipped_seed = true
+                t.reject()
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    })
+    assert seen_fail && skipped_seed
+    let before: u64 = w.shrink.draws_before
+    assert before >= 3u64
+    let after_elems: u64 = before - 2u64
+    assert w.draws.len() == before - 1u64 && w.draws[0u64] == after_elems
+    assert w.draws[after_elems] >= 0x8000_0000_0000_0000u64
+    assert w.shrink.replays == 2u64
+    let rt: std.Tape = std.Tape.replaying_strict(w.draws)
+    let xs: Vec<u64> = std.Draw.draw<Vec<u64>>(mut rt)
+    assert xs.len() == after_elems && xs[after_elems - 1u64] >= 0x8000_0000_0000_0000u64
+    assert std.tape.check_exact(rt) is Option.None
+}
+
+namespace verify
+
+test "Proof.assert_ok accepts Proved and Sampled and rejects Violated, Unknown, and Bounded" {
+    let proved: Proof<()> = .Proved { stats: .Linear { calls: 1u64, configs: 1u64, keys: 1u32 } }
+    let sampled: Proof<()> = .Sampled { accepted: 3u64, rejected: 0u64, masked: 0u64 }
+    let violated: Proof<()> = check(name: "ok_neg", seed: 7u64, trials: 1u64) { mut _t => false }
+    let unknown: Proof<()> = .Unknown { reason: .NoTrials, detail: "none" }
+    let bounded: Proof<()> = .Bounded { states: 10u64, edges: 12u64, depth: 3u32, reason: .MaxStates }
+
+    proved.assert_ok()
+    sampled.assert_ok()
+    assert proof_ok_error(proved) is .None
+    assert proof_ok_error(sampled) is .None
+    let expected_seed = derive_trial_seed(7, 0)
+    assert match proof_ok_error(violated) {
+        .Some(msg) => msg.contains("expected proved or sampled, got violated")
+            && msg.contains("trial_seed ${expected_seed}, campaign_seed 7")
+            && msg.contains("replay token:"),
+        .None => false,
+    }
+    assert match proof_ok_error(unknown) {
+        .Some(msg) => msg.contains("expected proved or sampled, got unknown (no trials): none"),
+        .None => false,
+    }
+    assert match proof_ok_error(bounded) {
+        .Some(msg) => msg.contains("expected proved or sampled, got bounded at 10 states"),
+        .None => false,
+    }
+}
+
+priv fn assert_replay_seed_only(
+    proof: Proof<()>,
+    trial_seed: u64,
+    token: str,
+) needs { std.test.Asserts } {
+    let assert .Violated { witness: .Tape { witness: rw }, .. } = proof
+    assert rw.origin is .Trial { campaign_seed: .None, .. }
+    let assert .Some(msg) = proof_ok_error(proof)
+    assert msg.ends_with(" (trial_seed ${trial_seed})\n  replay token: ${token}\n")
+    assert !msg.contains("campaign_seed")
+}
+
+test "property replay and regress omit campaign_seed while fresh runs keep it" {
+    let fresh = check(name: "seed_lbl", seed: 7, trials: 64, shrink_replays: 64) { mut t =>
+        t.uint_span(0, 100) < 50
+    }
+    let assert .Violated { witness: .Tape { witness: fw }, .. } = fresh
+    let assert .Trial {
+        attempt, trial_seed, campaign_seed: .Some(7), token: .Some(tok), ..
+    } = fw.origin
+    assert trial_seed == derive_trial_seed(7, attempt)
+    assert trial_seed != 7
+    let assert .Some(fresh_msg) = proof_ok_error(fresh)
+    let want_fresh = " (trial_seed ${trial_seed}, campaign_seed 7)\n  replay token: ${tok}\n"
+    assert fresh_msg.ends_with(want_fresh)
+
+    let replayed = check(replay: tok.clone()) { mut t => t.uint_span(0, 100) < 50 }
+    assert_replay_seed_only(replayed, trial_seed, tok)
+    // Structural cloning preserves `campaign_seed: .None`.
+    let cloned = replayed.clone()
+    assert_replay_seed_only(cloned, trial_seed, tok)
+
+    // An explicit options.seed must not be attributed to a replayed bt1_ token.
+    let replayed_seeded = check(seed: 99, replay: tok.clone()) { mut t =>
+        t.uint_span(0, 100) < 50
+    }
+    assert_replay_seed_only(replayed_seeded, trial_seed, tok)
+
+    let empty_tok = std.tape.replay_token("", 19, [9])
+    let empty_rep = check(seed: 99, replay: empty_tok) { mut t => t.uint_span(0, 10) < 5 }
+    let assert .Violated { witness: .Tape { witness: ew }, .. } = empty_rep
+    assert ew.origin is .Trial { trial_seed: 19, campaign_seed: .None, token: .None, .. }
+    let assert .Some(empty_msg) = proof_ok_error(empty_rep)
+    assert empty_msg.ends_with(" (trial_seed 19)")
+    assert !empty_msg.contains("campaign_seed")
+    assert !empty_msg.contains("replay token:")
+
+    let ok_tok = std.tape.replay_token("seed_lbl", 12, [3])
+    let reg_fail = check(seed: 99, trials: 8, regress: [ok_tok.clone(), tok.clone()]) { mut t =>
+        t.uint_span(0, 100) < 50
+    }
+    let assert .Some(reg_msg) = proof_ok_error(reg_fail)
+    assert reg_msg.contains("failed on regress[1]:")
+    assert_replay_seed_only(reg_fail, trial_seed, tok)
+
+    // Once regress tokens pass, a later fresh failure still reports its campaign_seed.
+    let after_reg = check(
+        name: "seed_lbl", seed: 7, trials: 64, regress: [ok_tok.clone()],
+    ) { mut t => t.uint_span(0, 100) < 50 }
+    let assert .Some(after_msg) = proof_ok_error(after_reg)
+    assert after_msg.contains(" (trial_seed ${trial_seed}, campaign_seed 7)\n")
+
+    let passed = check(replay: ok_tok) { mut t => t.uint_span(0, 100) < 50 }
+    assert proof_ok_error(passed) is .None
+    let drifted = check(replay: std.tape.replay_token("seed_lbl", 12, [999])) { mut t =>
+        t.uint_span(0, 100) < 50
+    }
+    let assert .Some(drift_msg) = proof_ok_error(drifted)
+    assert drift_msg.contains("unknown (drifted replay):")
+    assert !drift_msg.contains("campaign_seed")
+
+    let sp = spec<verify.tests.BreakerSpec, verify.tests.BreakerMachine, verify.tests.BreakerAct>(
+        verify.tests.BreakerSpec { mode: .Sound },
+    )
+    let rep_fmt = sp.format_tape("seed_lbl", replayed, .None)
+    assert rep_fmt.contains("(trial_seed ${trial_seed}; tape uses custom protocol;")
+    assert !rep_fmt.contains("campaign_seed")
+    let empty_fmt = sp.format_tape("seed_lbl", empty_rep, .None)
+    assert empty_fmt.contains("(trial_seed 19; no replay token recorded)")
+    assert !empty_fmt.contains("campaign_seed")
+}
+
+priv fn run_seed_label_compare(options: TrialOptions) -> Proof<()> {
+    check_compare<u64, u64>(
+        options,
+        { mut t => t.uint_span(0, 100) },
+        { x => if x >= 50 { x + 1 } else { x } },
+        { x => x },
+    )
+}
+
+test "compare replay and regress omit campaign_seed while fresh runs keep it" {
+    let fresh = run_seed_label_compare(.{ name: "cmp_lbl", seed: 11, trials: 64 })
+    let assert .Violated { witness: .Tape { witness: fw }, .. } = fresh
+    let assert .Trial {
+        attempt, trial_seed, campaign_seed: .Some(11), token: .Some(tok), ..
+    } = fw.origin
+    assert trial_seed == derive_trial_seed(11, attempt)
+    assert trial_seed != 11
+    let assert .Some(fresh_msg) = proof_ok_error(fresh)
+    let want_fresh = " (trial_seed ${trial_seed}, campaign_seed 11)\n  replay token: ${tok}\n"
+    assert fresh_msg.ends_with(want_fresh)
+
+    let replayed = run_seed_label_compare(.{ seed: 99, replay: tok.clone() })
+    assert_replay_seed_only(replayed, trial_seed, tok)
+    let reg_fail = run_seed_label_compare(.{ seed: 99, trials: 4, regress: [tok.clone()] })
+    assert_replay_seed_only(reg_fail, trial_seed, tok)
+
+    let sp = spec<verify.tests.BreakerSpec, verify.tests.BreakerMachine, verify.tests.BreakerAct>(
+        verify.tests.BreakerSpec { mode: .Sound },
+    )
+    let rep_fmt = sp.format_tape("cmp_lbl", replayed, .None)
+    assert rep_fmt.contains("(trial_seed ${trial_seed}; tape uses compare protocol;")
+    assert !rep_fmt.contains("campaign_seed")
+}
+
+test "fresh campaign and simulate witnesses keep campaign_seed 0" {
+    let zero_ts = derive_trial_seed(0, 0)
+    let zero_opts = CampaignOptions { seed: 0, trials: 1, shrink_replays: 0 }
+    let zero_camp = campaign("zero_camp", zero_opts, UniqueSeedJudge {})
+    let assert .Violated { witness: .Tape { witness: cw }, .. } = zero_camp
+    assert cw.origin is .Trial { campaign_seed: .Some(0), .. }
+    let assert .Some(camp_msg) = proof_ok_error(zero_camp)
+    assert camp_msg.contains(" (trial_seed ${zero_ts}, campaign_seed 0)\n")
+
+    let zero_sim = simulate("zero_sim", zero_opts) { mut _t, mut _rt =>
+        Check.fail("sim", .Custom("boom"), "boom")
+    }
+    let assert .Violated { witness: .Tape { witness: sw }, .. } = zero_sim
+    assert sw.origin is .Trial { campaign_seed: .Some(0), .. }
+    let assert .Some(sim_msg) = proof_ok_error(zero_sim)
+    assert sim_msg.contains(" (trial_seed ${zero_ts}, campaign_seed 0)\n")
+
+    let zero_end = simulate("zero_end", zero_opts) { mut _t, mut rt =>
+        let _ = rt.sometimes("hit", false)
+        .Pass
+    }
+    let assert .Some(end_msg) = proof_ok_error(zero_end)
+    assert end_msg.ends_with(" (campaign_seed 0, 1 attempted)")
+}
+
+@derive(Copy)
+priv struct UniqueSeedJudge {}
+
+impl Judge for UniqueSeedJudge {
+    fn run(_j: Self, mut tr: Trial) -> Check {
+        let hi = tr.pick(0x1_0000_0000)
+        let lo = tr.pick(0x1_0000_0000)
+        Check.fail("seed", .Custom("${hi}_${lo}"), "distinct")
+    }
+}
+
+test "derive_trial_seed gives distinct trial seeds across consecutive and gamma-spaced seeds" {
+    let derived: Vec<u64> = []
+    for seed in 0u64..8 {
+        for attempt in 0u64..64 {
+            derived.push(derive_trial_seed(seed, attempt))
+        }
+    }
+    derived.sort()
+    derived.dedup()
+    assert derived.len() == 512
+
+    let gamma_pair: Vec<u64> = []
+    let base: u64 = 42
+    let shifted = base.wrapping_add(std.rand.SPLITMIX_GAMMA)
+    for attempt in 0u64..64 {
+        gamma_pair.push(derive_trial_seed(base, attempt))
+        gamma_pair.push(derive_trial_seed(shifted, attempt))
+    }
+    gamma_pair.sort()
+    gamma_pair.dedup()
+    assert gamma_pair.len() == 128
+
+    let check_seeds: Vec<u64> = []
+    for seed in 1u64..9 {
+        for target in 0u64..64 {
+            let seen: u64 = 0
+            let p = check(name: "seed_check", seed: seed, trials: 64, shrink_replays: 0) { mut _t =>
+                let cur = seen
+                seen = seen + 1
+                cur != target
+            }
+            let .Violated { witness: .Tape { witness }, .. } = p else { assert false; return }
+            let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+            assert attempt == target && trial_seed == derive_trial_seed(seed, target)
+            check_seeds.push(trial_seed)
+        }
+    }
+    check_seeds.sort()
+    check_seeds.dedup()
+    assert check_seeds.len() == 512
+
+    let camp_seeds: Vec<u64> = []
+    for seed in 0u64..8 {
+        let h = sweep("seed_sweep", CampaignOptions { seed, trials: 64, shrink_replays: 0 }, .HarvestAll, UniqueSeedJudge {})
+        assert h.reports.len() == 64
+        for r in h.reports {
+            let .Trial { trial_seed, attempt, .. } = r.witness.origin else { assert false; return }
+            assert trial_seed == derive_trial_seed(seed, attempt)
+            camp_seeds.push(trial_seed)
+        }
+        let cp = campaign("seed_camp", CampaignOptions { seed, trials: 4, shrink_replays: 0 }, UniqueSeedJudge {})
+        let .Violated { witness: .Tape { witness }, .. } = cp else { assert false; return }
+        let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+        assert attempt == 0 && trial_seed == derive_trial_seed(seed, 0)
+    }
+    camp_seeds.sort()
+    camp_seeds.dedup()
+    assert camp_seeds.len() == 512
+
+    let sim_rt = ReachTracker.new()
+    for seed in 0u64..8 {
+        let sp = simulate_with(
+            "seed_sim",
+            CampaignOptions { seed, trials: 64, shrink_replays: 0 },
+            mut sim_rt,
+            { mut t, mut rt =>
+                let word = t.uint_span(0, std.u64.MAX)
+                rt.reachable("${word}")
+                return .Pass
+            },
+        )
+        assert sp is .Sampled { accepted: 64, .. }
+        let fp = simulate(
+            "seed_sim_fail",
+            CampaignOptions { seed, trials: 64, shrink_replays: 0 },
+            { mut t, mut _rt =>
+                if t.pick(4) == 0 {
+                    Check.fail("sim", .Custom("hit"), "hit")
+                } else {
+                    .Pass
+                }
+            },
+        )
+        let .Violated { witness: .Tape { witness }, .. } = fp else { assert false; return }
+        let .Trial { trial_seed, attempt, .. } = witness.origin else { assert false; return }
+        assert trial_seed == derive_trial_seed(seed, attempt)
+    }
+    assert sim_rt.sites_len() == 512
+}

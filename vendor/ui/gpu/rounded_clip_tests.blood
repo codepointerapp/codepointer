@@ -1,0 +1,1093 @@
+/// Regression tests for the 32-byte rounded-rect `ClipRect` ABI, conservative nested clip
+/// intersection, rounded-clip pointer hit-testing, iOS flag masking,
+/// `tools/ui-preview/build.sh` companion-package staging, and live headless Metal clipping.
+namespace ui.rounded_clip_tests
+
+@derive(Copy, Eq)
+struct ClipApp {
+    radius: f32 = 20.0
+    use_asym: bool = false
+}
+
+priv fn clip_app_draw(s: ClipApp, mut v: ui.View<u64>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.0)) })
+    let card_st = v.style(ui.Style {
+        radius: s.radius
+        radii: if s.use_asym { .Some(ui.CornerRadii.new(24.0, 0.0, 24.0, 0.0)) } else { .None }
+        clip_children: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.0))
+    })
+    let child_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(240u8, 40u8, 40u8, 1.0))
+    })
+    v.stack("root", ui.Box { style: root_st }, |mut v| {
+        v.stack("card", ui.Box { w: .Fixed(80.0), h: .Fixed(80.0), style: card_st }, |mut v| {
+            v.button_box("child_btn", "", .Fill, .Fill, child_st, 1u64)
+        })
+    })
+}
+
+priv fn read_frame(mut gsh: ui.Window, mut px: buf<u8>, nbytes: u64) -> u64 needs { ui.WindowHost } {
+    let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+    gsh.read_pixels(mut dst)
+}
+
+priv fn px_rgba(bgra: buf<u8>, w: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let base = (y * w + x) * 4u64
+    (bgra[base + 2u64], bgra[base + 1u64], bgra[base], bgra[base + 3u64])
+}
+
+test "rounded_clip_abi_nested_hit_and_metal" {
+    // 1. ClipRect ABI size/alignment (32 B, 16-aligned) + exact derived headers.
+    assert std.mem.size_of<ui.engine.ClipRect>() == 32u64
+    assert std.mem.align_of<ui.engine.ClipRect>() == 16u64
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemStdio, ui.WindowHost } {
+        let c_hdr: str = std.sys.Fs.read_text("pkg/ui/mac/ui_types.h")?
+        let m_hdr: str = std.sys.Fs.read_text("pkg/ui/mac/ui_types.metal.inc")?
+        assert c_hdr == ui.engine.abi_c_header()
+        assert m_hdr == ui.engine.abi_metal_header()
+        assert c_hdr.contains("_Static_assert(sizeof(ClipRect) == 32, \"ClipRect: size\");")
+        assert c_hdr.contains("_Static_assert(_Alignof(ClipRect) == 16, \"ClipRect: align\");")
+        assert c_hdr.contains("_Static_assert(offsetof(ClipRect, radii) == 16, \"ClipRect.radii: offset\");")
+        assert m_hdr.contains("static_assert(sizeof(ClipRect) == 32, \"ClipRect: size\");")
+
+        // 2. ui-preview/build.sh companion packages and iOS flag mask (shader parity and
+        //    metallib manifest checks run in apps/bdev/ui/ui_tests.blood via blood-dev ui).
+        let preview_sh: str = std.sys.Fs.read_text("tools/ui-preview/build.sh")?
+        for pkg in ["pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan"] {
+            assert preview_sh.contains(pkg)
+        }
+        let ios_vc: str = std.sys.Fs.read_text("pkg/ui/ios/BloodViewController.m")?
+        assert ios_vc.contains("UI_PRESENT_SYNC_TX") && ios_vc.contains("UI_PRESENT_OFFSCREEN")
+        assert ios_vc.contains("(flags & ~known_flags) != 0uLL")
+
+        // 3. Nested clip intersection: never expands past parent AABB or parent rounded arc.
+        let parent_r = ui.Rect.new(10.0, 10.0, 100.0, 100.0)
+        let (same_c, same_rad) = ui.engine.clip_rounded_to(parent_r, [20.0, 20.0, 20.0, 20.0], ui.Rect.new(10.0, 10.0, 100.0, 100.0), [8.0, 28.0, 0.0, 10.0])
+        assert same_c == parent_r
+        assert same_rad[0u64] == 20.0 && same_rad[1u64] == 28.0 && same_rad[2u64] == 20.0 && same_rad[3u64] == 20.0
+        // Inset child corner inside parent arc (12, 12 from (10,10): (20-12)^2 + (20-12)^2 = 128 <= 400) -> 0.
+        let (in_c, in_rad) = ui.engine.clip_rounded_to(parent_r, [20.0, 0.0, 0.0, 0.0], ui.Rect.new(22.0, 22.0, 60.0, 60.0), [0.0, 0.0, 0.0, 0.0])
+        assert in_c == ui.Rect.new(22.0, 22.0, 60.0, 60.0) && in_rad[0u64] == 0.0
+        // Slightly inset child (dx=4, dy=0) tightens conservatively to r - 4 = 16.
+        let (edge_c, edge_rad) = ui.engine.clip_rounded_to(parent_r, [20.0, 0.0, 0.0, 0.0], ui.Rect.new(14.0, 10.0, 80.0, 80.0), [0.0, 0.0, 0.0, 0.0])
+        assert edge_c == ui.Rect.new(14.0, 10.0, 80.0, 80.0) && edge_rad[0u64] == 16.0
+        // Child cannot escape parent AABB.
+        let (clamped_c, clamped_rad) = ui.engine.clip_rounded_to(parent_r, [20.0, 20.0, 20.0, 20.0], ui.Rect.new(0.0, 0.0, 200.0, 200.0), [0.0, 0.0, 0.0, 0.0])
+        assert clamped_c == parent_r && clamped_rad[0u64] == 20.0
+
+        // 4. Rounded-clip hit-testing (uniform radius = 20 and asymmetric [24, 0, 24, 0]).
+        let app = ClipApp { radius: 20.0, use_asym: false }
+        let w = ui.Scene.open<u64>(64, 120.0, 120.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_app_draw)
+        let btn_id = w.slab.v.decl.id[2u64]
+        let btn_at = w.slab.shown.presented[2u64]
+        // Outside radius=20 TL arc: (x+1, y+1) must NOT hit child button; (x+12, y+12) MUST hit.
+        assert w.pick(.Control, btn_at.x + 1.0, btn_at.y + 1.0) is .None
+        assert w.pick(.Control, btn_at.x + 12.0, btn_at.y + 12.0) == w.control(btn_id)
+        // Other three corners also reject outside arc.
+        assert w.pick(.Control, btn_at.x + 78.5, btn_at.y + 1.0) is .None
+        assert w.pick(.Control, btn_at.x + 78.5, btn_at.y + 78.5) is .None
+        assert w.pick(.Control, btn_at.x + 1.0, btn_at.y + 78.5) is .None
+        // Check encoded child quad references a rounded ClipRect in fb.clips.
+        assert sh.core.fb.clips.len() >= 1u64
+        let child_q = sh.core.fb.quads[sh.core.fb.quads.len() - 1u64]
+        assert (child_q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+        let slot = (child_q.flags >> 16u32).to_u64()
+        assert slot < sh.core.fb.clips.len()
+        assert std.simd.f32x4.lane(sh.core.fb.clips[slot].radii, 0) == 20.0
+
+        // Asymmetric [24, 0, 24, 0]: TL/BR rejected outside arc, TR/BL sharp and accepted.
+        let asym_app = ClipApp { radius: 0.0, use_asym: true }
+        let wa = ui.Scene.open<u64>(64, 120.0, 120.0)
+        wa.prefer(.Instant)
+        let sha = ui.Window.headless(.Dark)
+        let _ = wa.step_with(asym_app, mut sha, ui.OutlineText {}, clip_app_draw)
+        let abtn_id = wa.slab.v.decl.id[2u64]
+        let ab = wa.slab.shown.presented[2u64]
+        assert wa.pick(.Control, ab.x + 1.0, ab.y + 1.0) is .None
+        assert wa.pick(.Control, ab.x + 78.5, ab.y + 1.0) == wa.control(abtn_id)
+        assert wa.pick(.Control, ab.x + 78.5, ab.y + 78.5) is .None
+        assert wa.pick(.Control, ab.x + 1.0, ab.y + 78.5) == wa.control(abtn_id)
+        assert wa.pick(.Control, ab.x + 12.0, ab.y + 12.0) == wa.control(abtn_id)
+
+        // 5. Live headless Metal rendering check (when a native renderer is available).
+        if ui.host_capabilities().is_empty() { return }
+
+        let gsh = ui.Window.open(120.0, 120.0, "RoundedClipJudge", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer gsh.close()
+        assert gsh.is_open()
+        let nbytes = 120u64 * 120u64 * 4u64
+        let px: buf<u8> = std.buf.filled<u8>(120 * 120 * 4, 0u8)
+        let empty_txt: [u8; 0] = []
+        let bright = ui.Color.srgb(240u8, 40u8, 40u8, 1.0)
+        let box = ui.Rect.new(20.0, 20.0, 80.0, 80.0)
+
+        // 5a. Uniform radius = 20 clip via ClipRect on a sharp child quad (and transparent clear).
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.clip_rect_uniform(box, 20.0))
+        let q_u = ui.engine.quad(box, box, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+            .with_clip_ix(0u32)
+        gsh.core.fb.quads.push(q_u)
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        let r1 = {
+            let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+            gsh.read_pixels(mut dst)
+        }
+        assert r1 == nbytes
+        let u_out = px_rgba(px, 120u64, 21u64, 21u64)
+        let u_in = px_rgba(px, 120u64, 32u64, 32u64)
+        // (25.5, 25.5) sits at d = +0.506 outside the r=20 arc; (26.5, 25.5) sits at d = -0.188 inside the 1 px AA ramp.
+        let u_arc = px_rgba(px, 120u64, 26u64, 25u64)
+        let u_edge = px_rgba(px, 120u64, 20u64, 60u64)
+        assert u_out.3 <= 4u8 && u_out.0 <= 4u8
+        assert u_in.3 >= 250u8 && u_in.0 >= 230u8
+        assert u_arc.3 > 4u8 && u_arc.3 < 254u8
+        assert u_edge.3 >= 254u8
+
+        // 5b. Asymmetric [24, 0, 24, 0] clip: TL/BR clipped, TR/BL sharp and full.
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.clip_rect_rounded(box, 24.0, 0.0, 24.0, 0.0))
+        let q_a = ui.engine.quad(box, box, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+            .with_clip_ix(0u32)
+        gsh.core.fb.quads.push(q_a)
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        let r2 = {
+            let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+            gsh.read_pixels(mut dst)
+        }
+        assert r2 == nbytes
+        let a_tl = px_rgba(px, 120u64, 21u64, 21u64)
+        let a_tr = px_rgba(px, 120u64, 98u64, 21u64)
+        let a_br = px_rgba(px, 120u64, 98u64, 98u64)
+        let a_bl = px_rgba(px, 120u64, 21u64, 98u64)
+        assert a_tl.3 <= 4u8 && a_br.3 <= 4u8
+        assert a_tr.3 >= 250u8 && a_tr.0 >= 230u8
+        assert a_bl.3 >= 250u8 && a_bl.0 >= 230u8
+
+        // 5c. Out-of-range clip_ix fails closed (never draws unclipped).
+        gsh.core.fb.clear()
+        let bad_q = ui.engine.QuadInst {
+            flags: ui.engine.QUAD_CLIP_INDEX | (7u32 << 16u32)
+            ..ui.engine.quad(box, box, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+        }
+        gsh.core.fb.quads.push(bad_q)
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        let r3 = {
+            let dst: [u8] = std.buf.slice_mut<u8>(mut px, 0u64, nbytes)
+            gsh.read_pixels(mut dst)
+        }
+        assert r3 == nbytes
+        let bad_mid = px_rgba(px, 120u64, 60u64, 60u64)
+        assert bad_mid.3 == 0u8
+        // 5d. Round 2: unshrunk nested 10x10 inside 100x100 (r_tl=40) -> (8,8) clipped to 0 alpha.
+        let (nest_r, nest_rad) = ui.engine.clip_rounded_to(ui.Rect.new(0.0, 0.0, 100.0, 100.0), [40.0, 0.0, 0.0, 0.0], ui.Rect.new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 0.0, 0.0])
+        assert nest_r == ui.Rect.new(0.0, 0.0, 10.0, 10.0) && nest_rad[0u64] == 40.0
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.clip_rect_rounded(nest_r, nest_rad[0u64], nest_rad[1u64], nest_rad[2u64], nest_rad[3u64]))
+        gsh.core.fb.quads.push(ui.engine.quad(nest_r, nest_r, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32))
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        assert read_frame(mut gsh, mut px, nbytes) == nbytes
+        let nest_8_8 = px_rgba(px, 120u64, 8u64, 8u64)
+        assert nest_8_8.3 == 0u8
+
+        // 5e. Round 2: top 200x16 text-run sub-rect inside 200x100 (r_tl=24) keeps r_tl=24; (3,8) clipped.
+        let (line_r, line_rad) = ui.engine.clip_rounded_to(ui.Rect.new(0.0, 0.0, 200.0, 100.0), [24.0, 0.0, 0.0, 0.0], ui.Rect.new(0.0, 0.0, 200.0, 16.0), [0.0, 0.0, 0.0, 0.0])
+        assert line_r == ui.Rect.new(0.0, 0.0, 200.0, 16.0) && line_rad[0u64] == 24.0
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.clip_rect_rounded(line_r, line_rad[0u64], 0.0, 0.0, 0.0))
+        gsh.core.fb.quads.push(ui.engine.quad(line_r, line_r, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32))
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        assert read_frame(mut gsh, mut px, nbytes) == nbytes
+        let line_3_8 = px_rgba(px, 120u64, 3u64, 8u64)
+        let line_12_8 = px_rgba(px, 120u64, 12u64, 8u64)
+        assert line_3_8.3 == 0u8 && line_12_8.3 >= 250u8
+
+        // 5f. Round 2: asymmetric 80x30 with [29, 0, 0, 0] — no midline cliff across y=15.
+        let asym30 = ui.Rect.new(0.0, 0.0, 80.0, 30.0)
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.clip_rect_rounded(asym30, 29.0, 0.0, 0.0, 0.0))
+        gsh.core.fb.quads.push(ui.engine.quad(asym30, asym30, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32))
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        assert read_frame(mut gsh, mut px, nbytes) == nbytes
+        let mid_1_14 = px_rgba(px, 120u64, 1u64, 14u64)
+        let mid_1_16 = px_rgba(px, 120u64, 1u64, 16u64)
+        let mid_2_14 = px_rgba(px, 120u64, 2u64, 14u64)
+        let mid_2_16 = px_rgba(px, 120u64, 2u64, 16u64)
+        let mid_in = px_rgba(px, 120u64, 20u64, 15u64)
+        assert mid_1_14.3 == 0u8 && mid_1_16.3 == 0u8 && mid_2_14.3 == 0u8 && mid_2_16.3 < 100u8 && mid_in.3 >= 250u8
+
+        // 5g. Round 2: non-finite / negative radii (+inf, -5, NaN) never produce NaN coverage.
+        let zero_f: f32 = 0.0
+        let inf_f: f32 = 1.0 / zero_f
+        let nan_f: f32 = zero_f / zero_f
+        let r80 = ui.Rect.new(0.0, 0.0, 80.0, 80.0)
+        gsh.core.fb.clear()
+        gsh.core.fb.clips.push(ui.engine.ClipRect {
+            rect: std.simd.f32x4.from_array([0.0, 0.0, 80.0, 80.0])
+            radii: std.simd.f32x4.from_array([inf_f, -5.0, nan_f, 0.0])
+        })
+        gsh.core.fb.quads.push(ui.engine.quad(r80, r80, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bright, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32))
+        let _ = gsh.flush_offscreen(empty_txt, ui.engine.FrameKind.Paint, false)
+        assert read_frame(mut gsh, mut px, nbytes) == nbytes
+        let nf_10_10 = px_rgba(px, 120u64, 10u64, 10u64)
+        assert nf_10_10.3 >= 250u8
+
+        std.sys.Stdio.eprintln("rounded_clip px: u_out=(${u_out.0},${u_out.1},${u_out.2},${u_out.3}) u_arc=(${u_arc.0},${u_arc.1},${u_arc.2},${u_arc.3}) u_in=(${u_in.0},${u_in.1},${u_in.2},${u_in.3}) a_tl=(${a_tl.0},${a_tl.1},${a_tl.2},${a_tl.3}) a_tr=(${a_tr.0},${a_tr.1},${a_tr.2},${a_tr.3}) a_br=(${a_br.0},${a_br.1},${a_br.2},${a_br.3}) a_bl=(${a_bl.0},${a_bl.1},${a_bl.2},${a_bl.3}) bad=(${bad_mid.0},${bad_mid.1},${bad_mid.2},${bad_mid.3}) nest=(${nest_8_8.0},${nest_8_8.1},${nest_8_8.2},${nest_8_8.3}) line=(${line_3_8.3}/${line_12_8.3}) mid=(${mid_1_14.3},${mid_1_16.3},${mid_2_14.3},${mid_2_16.3},${mid_in.3}) nf=${nf_10_10.3}")    }
+}
+@derive(Copy, Eq)
+struct LiveClipApp {}
+
+priv fn live_clip_app_draw(_s: LiveClipApp, mut v: ui.View<u64>) {
+    let card_st = v.style(ui.Style {
+        radius: 20.0
+        clip_children: true
+        bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0))
+    })
+    let meter_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(200u8, 60u8, 60u8, 1.0))
+        shadow_alpha: 0.5
+        shadow_blur: 8.0
+    })
+    v.stack("root", ui.Box {}, |mut v| {
+        v.stack("card", ui.Box { w: .Fixed(80.0), h: .Fixed(80.0), style: card_st }, |mut v| {
+            v.stack("meter", ui.Box { w: .Fixed(60.0), h: .Fixed(20.0), style: meter_st }, |mut v| {
+                let bound = v.live_box(0u32)
+                let _ = bound
+            })
+        })
+    })
+}
+
+priv fn slot_vec(cix: u32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([std.f32.from_bits(cix), 0.0, 0.0, 0.0])
+}
+
+priv fn pick_target(k: u64) -> ui.authority.Target {
+    ui.authority.Target { owner: ui.authority.Owner { key: k, gen: 1 }, window: 1, epoch: 1, action: 1 }
+}
+
+priv fn count_kind(ws: Vec<ui.AuditWarning>, want: ui.AuditKind) -> u64 {
+    let n: u64 = 0u64
+    for w in ws {
+        if w.kind == want { n += 1u64 }
+    }
+    n
+}
+
+test "round2_audit_frame_panes_indexed_clips_picking_and_live_box" {
+    let vp = ui.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let inside_clip = ui.Rect.new(10.0, 10.0, 100.0, 100.0)
+    let spill_clip = ui.Rect.new(150.0, 10.0, 100.0, 30.0)
+    let red = ui.Color.srgb(240u8, 40u8, 40u8, 1.0)
+    let img_id = ui.ImageId { raw: 1u32 }
+
+    // 1a. Slot 0 (cix == 0): scrolled run (wide hscroll_input), icon, quad, image, and prewarm icon
+    // clipped inside viewport must produce 0 warnings (never treated as unclipped / c.w == 0).
+    let fb0 = ui.engine.FrameBuffers.new()
+    fb0.clips.push(ui.engine.clip_rect_uniform(inside_clip, 16.0))
+    fb0.clips.push(ui.engine.clip_rect_uniform(spill_clip, 16.0))
+    let run0 = ui.engine.TextRun {
+        align: ui.engine.RUN_CLIP_INDEX
+        clip: slot_vec(0u32)
+        ..ui.engine.text_run(ui.Rect.new(10.0, 20.0, 240.0, 16.0), ui.Rect.zero(), 0u32, 10u32, 14.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    }
+    fb0.runs.push(run0)
+    let ic0 = ui.engine.IconRun {
+        kind: ui.engine.ICON_SYMBOL | ui.engine.ICON_CLIP_INDEX
+        clip: slot_vec(0u32)
+        ..ui.engine.icon_symbol(ui.Rect.new(180.0, 20.0, 40.0, 20.0), ui.Rect.zero(), 0u32, 4u32, 16.0, 0u8, false, 255u8, 255u8, 255u8, 255u8)
+    }
+    fb0.icons.push(ic0)
+    let prewarm = ui.engine.IconRun {
+        kind: ui.engine.ICON_PREWARM | ui.engine.ICON_CLIP_INDEX
+        clip: slot_vec(1u32)
+        rgba: [255u8, 255u8, 255u8, 255u8]
+        rect: std.simd.f32x4.from_array([250.0, 10.0, 20.0, 20.0])
+        ..ui.engine.icon_prewarm(0u32, 4u32)
+    }
+    fb0.icons.push(prewarm)
+    fb0.quads.push(ui.engine.quad(ui.Rect.new(10.0, 20.0, 260.0, 20.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, red, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32))
+    fb0.images.push(ui.engine.image_inst(ui.Rect.new(10.0, 20.0, 260.0, 20.0), ui.Rect.zero(), img_id, 0u32, 1.0).with_clip_ix(0u32))
+    let adv0: Vec<f32> = [260.0]
+    let extra0: Vec<ui.engine.IconRun> = []
+    let items0: Vec<ui.AuditItem> = []
+    let out0: Vec<ui.AuditWarning> = []
+    let cfg_all = ui.AuditConfig { viewport: vp, check_all_text_runs: true }
+    ui.audit_frame_panes(fb0, extra0.view_of(), adv0.view_of(), items0.view_of(), [], [], [], [], [], [], [], cfg_all, mut out0)
+    assert out0.len() == 0u64
+
+    // 1b. Slot 1 (cix == 1): fb.clips[1].rect spills outside viewport; run, icon, quad, image
+    // (even when quad/image inline .clip lies inside viewport) must all raise ClipViolation.
+    let fb1 = ui.engine.FrameBuffers.new()
+    fb1.clips.push(ui.engine.clip_rect_uniform(inside_clip, 16.0))
+    fb1.clips.push(ui.engine.clip_rect_uniform(spill_clip, 16.0))
+    fb1.runs.push(ui.engine.TextRun {
+        align: ui.engine.RUN_CLIP_INDEX
+        clip: slot_vec(1u32)
+        ..ui.engine.text_run(ui.Rect.new(160.0, 12.0, 80.0, 16.0), ui.Rect.zero(), 0u32, 8u32, 14.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    })
+    fb1.icons.push(ui.engine.IconRun {
+        kind: ui.engine.ICON_SYMBOL | ui.engine.ICON_CLIP_INDEX
+        clip: slot_vec(1u32)
+        ..ui.engine.icon_symbol(ui.Rect.new(190.0, 12.0, 30.0, 16.0), ui.Rect.zero(), 0u32, 4u32, 16.0, 0u8, false, 255u8, 255u8, 255u8, 255u8)
+    })
+    fb1.quads.push(ui.engine.quad(ui.Rect.new(160.0, 12.0, 80.0, 16.0), inside_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, red, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(1u32))
+    fb1.images.push(ui.engine.image_inst(ui.Rect.new(160.0, 12.0, 80.0, 16.0), inside_clip, img_id, 0u32, 1.0).with_clip_ix(1u32))
+    let adv1: Vec<f32> = [40.0]
+    let out1: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb1, extra0.view_of(), adv1.view_of(), items0.view_of(), [], [], [], [], [], [], [], cfg_all, mut out1)
+    assert count_kind(out1, ui.AuditKind.ClipViolation) == 4u64
+
+    // 1c. Out-of-range cix (99): dropped fail-closed -> 0 warnings (no crash, no false clip/overflow).
+    let fb_oob = ui.engine.FrameBuffers.new()
+    fb_oob.runs.push(ui.engine.TextRun {
+        align: ui.engine.RUN_CLIP_INDEX
+        clip: slot_vec(99u32)
+        ..ui.engine.text_run(ui.Rect.new(160.0, 12.0, 200.0, 16.0), ui.Rect.zero(), 0u32, 8u32, 14.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8)
+    })
+    fb_oob.icons.push(ui.engine.IconRun {
+        kind: ui.engine.ICON_SYMBOL | ui.engine.ICON_CLIP_INDEX
+        clip: slot_vec(99u32)
+        ..ui.engine.icon_symbol(ui.Rect.new(190.0, 12.0, 80.0, 16.0), ui.Rect.zero(), 0u32, 4u32, 16.0, 0u8, false, 255u8, 255u8, 255u8, 255u8)
+    })
+    fb_oob.quads.push(ui.engine.QuadInst {
+        flags: ui.engine.QUAD_CLIP_INDEX | (99u32 << 16u32)
+        ..ui.engine.quad(ui.Rect.new(160.0, 12.0, 200.0, 16.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, red, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+    })
+    fb_oob.images.push(ui.engine.ImageInst {
+        flags: ui.engine.IMAGE_CLIP_INDEX | (99u32 << 16u32)
+        ..ui.engine.image_inst(ui.Rect.new(160.0, 12.0, 200.0, 16.0), ui.Rect.zero(), img_id, 0u32, 1.0)
+    })
+    let adv_oob: Vec<f32> = [400.0]
+    let out_oob: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb_oob, extra0.view_of(), adv_oob.view_of(), items0.view_of(), [], [], [], [], [], [], [], cfg_all, mut out_oob)
+    assert out_oob.len() == 0u64
+
+    // 2. Picking & own-vs-inherited radius clamping (including +inf / -5 / NaN safety).
+    let (_, own_clamped) = ui.engine.clip_rounded_to(ui.Rect.zero(), [0.0, 0.0, 0.0, 0.0], ui.Rect.new(0.0, 0.0, 80.0, 30.0), [29.0, 0.0, 0.0, 0.0])
+    assert own_clamped[0u64] == 15.0
+    let (_, inh_kept) = ui.engine.clip_rounded_to(ui.Rect.new(0.0, 0.0, 100.0, 100.0), [29.0, 0.0, 0.0, 0.0], ui.Rect.new(0.0, 0.0, 80.0, 30.0), [0.0, 0.0, 0.0, 0.0])
+    assert inh_kept[0u64] == 29.0
+
+    let tgt = pick_target(42u64)
+    let rt_nest = ui.authority.RouteTable { stamp: ui.authority.Stamp { window: 1, rev: 1 } }
+    rt_nest.rows.push(ui.authority.Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0, target: .Some(tgt), clip_x: 0.0, clip_y: 0.0, clip_w: 10.0, clip_h: 10.0, r_tl: 40.0 })
+    assert ui.authority.pick(rt_nest, .Control, 8.0, 8.0) is .None
+
+    let rt_mid = ui.authority.RouteTable { stamp: ui.authority.Stamp { window: 1, rev: 1 } }
+    rt_mid.rows.push(ui.authority.Region { x: 0.0, y: 0.0, w: 80.0, h: 30.0, target: .Some(tgt), clip_x: 0.0, clip_y: 0.0, clip_w: 80.0, clip_h: 30.0, r_tl: 29.0 })
+    assert ui.authority.pick(rt_mid, .Control, 2.0, 14.0) is .None
+    assert ui.authority.pick(rt_mid, .Control, 2.0, 16.0) is .None
+    assert ui.authority.pick(rt_mid, .Control, 20.0, 15.0) is .Some(_)
+
+    let zero_f: f32 = 0.0
+    let inf_f: f32 = 1.0 / zero_f
+    let nan_f: f32 = zero_f / zero_f
+    let (_, nf_rad) = ui.engine.clip_rounded_to(ui.Rect.new(0.0, 0.0, 100.0, 100.0), [inf_f, -5.0, nan_f, 0.0], ui.Rect.new(0.0, 0.0, 50.0, 50.0), [0.0, 0.0, 0.0, 0.0])
+    assert nf_rad[0u64] == 0.0 && nf_rad[1u64] == 0.0 && nf_rad[2u64] == 0.0 && nf_rad[3u64] == 0.0
+    let rt_nf = ui.authority.RouteTable { stamp: ui.authority.Stamp { window: 1, rev: 1 } }
+    rt_nf.rows.push(ui.authority.Region { x: 0.0, y: 0.0, w: 80.0, h: 80.0, target: .Some(tgt), r_tl: inf_f, r_tr: -5.0, r_br: nan_f })
+    assert ui.authority.pick(rt_nf, .Control, 5.0, 5.0) is .Some(_)
+
+    // 3. LiveBox hide/unhide inside a rounded clip clears QUAD_CLIP_INDEX when hidden and restores it.
+    let lw = ui.Scene.open<u64>(64, 120.0, 120.0)
+    lw.prefer(.Instant)
+    let lsh = ui.Window.headless(.Dark)
+    let _ = lw.step_with(LiveClipApp {}, mut lsh, ui.OutlineText {}, live_clip_app_draw)
+    let qix = lsh.core.fb.quads.len() - 1u64
+    let orig_flags = lsh.core.fb.quads[qix].flags
+    assert (orig_flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+    assert lsh.core.fb.apply_live([ui.LiveBox { fill: red, rect: .Some(ui.Rect.new(0.0, 0.0, 0.0, 10.0)) }])
+    let q_hid = lsh.core.fb.quads[qix]
+    assert (q_hid.flags & ui.engine.QUAD_CLIP_INDEX) == 0u32
+    let hc = std.simd.f32x4.to_array(q_hid.clip)
+    assert hc[0u64] == -1.0 && hc[1u64] == -1.0 && hc[2u64] == 0.0 && hc[3u64] == 0.0
+    assert lsh.core.fb.apply_live([ui.LiveBox { fill: red, rect: .None }])
+    assert lsh.core.fb.quads[qix].flags == orig_flags
+}
+
+@derive(Copy, Eq)
+struct BorderClipApp {
+    border_w: f32 = 2.0
+    radius: f32 = 10.0
+    clear_border: bool = false
+    card_w: f32 = 80.0
+    card_h: f32 = 80.0
+    use_scroll: bool = false
+    with_inner: bool = false
+    with_edge_prims: bool = false
+}
+
+@derive(Copy)
+struct BorderClipSnap {
+    pres: ui.Rect
+    clip: ui.Rect
+    radii: [f32; 4]
+    btn_pres: ui.Rect
+    cv: ui.canvas.Rec
+    cv_r: [f32; 4]
+    live_len: u64
+    tris_len: u64
+    fb_strokes_len: u64
+    fb_tris_len: u64
+    stroke_cix: u32
+    tri_cix: u32
+}
+
+fn paint_border_canvas(s: u64, mut c: ui.canvas.Ctx) {
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    c.line(ui.canvas.Pt.new(10.0, 20.0), ui.canvas.Pt.new(30.0, 20.0), ui.canvas.StrokeStyle.plain(ink))
+    c.tri_solid(ui.canvas.Pt.new(12.0, 12.0), ui.canvas.Pt.new(28.0, 12.0), ui.canvas.Pt.new(20.0, 28.0), ink, 0u32)
+    if s == 1u64 {
+        c.line(ui.canvas.Pt.new(0.5, 10.0), ui.canvas.Pt.new(1.0, 20.0), ui.canvas.StrokeStyle.plain(ink))
+        c.tri_solid(ui.canvas.Pt.new(0.5, 0.5), ui.canvas.Pt.new(1.5, 0.5), ui.canvas.Pt.new(1.0, 1.5), ink, 0u32)
+    }
+}
+
+priv fn border_clip_app_draw(s: BorderClipApp, mut v: ui.View<u64>) {
+    let st = ui.Style {
+        border_w: s.border_w
+        border: if s.clear_border { .Some(ui.Color.clear()) } else { .None }
+        radius: s.radius
+        clip_children: !s.use_scroll
+    }
+    v.stack("root", ui.Box {}, |mut v| {
+        let card_st = v.style(st)
+        if s.use_scroll {
+            v.scroll("card", ui.Box { w: .Fixed(s.card_w), h: .Fixed(s.card_h), style: card_st }, |mut v| {
+                v.button_box("btn", "", .Fill, .Fill, ui.StyleId.none(), 1u64)
+            })
+        } else {
+            v.stack("card", ui.Box { w: .Fixed(s.card_w), h: .Fixed(s.card_h), style: card_st }, |mut v| {
+                v.button_box("btn", "", .Fill, .Fill, ui.StyleId.none(), 1u64)
+                if s.with_inner {
+                    let inner_st = v.style(ui.Style { border_w: 4.0, radius: 6.0, clip_children: true })
+                    v.stack("inner", ui.Box { w: .Fixed(40.0), h: .Fixed(s.card_h), style: inner_st }, |mut v| {
+                        v.spacer("leaf", .Fill, .Fill)
+                    })
+                }
+            })
+        }
+        let mode: u64 = if s.with_edge_prims { 1u64 } else { 0u64 }
+        let cv_st = v.style(ui.Style { border_w: s.border_w, radius: s.radius, clip_children: true })
+        v.canvas_styled("cv", ui.Size { w: 40.0, h: 40.0 }, cv_st, |mut c, _| { paint_border_canvas(mode, mut c) })
+    })
+}
+
+fn step_border_clip(app: BorderClipApp) -> BorderClipSnap {
+    let w = ui.Scene.open<u64>(64, 120.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, border_clip_app_draw)
+    let card_ix = (w.slab.v.decl.find(ui.key("root").child("card")) ?? 0u32).to_u64()
+    let btn_ix = (w.slab.v.decl.find(ui.key("root").child("card").child("btn")) ?? 0u32).to_u64()
+    let rec = w.slab.shown.lives[0u64]
+    let cv_r: [f32; 4] = if rec.clip_ix != ui.engine.NO_CLIP {
+        w.slab.shown.clip_slot_radii_at(rec.clip_ix.to_u64())
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+    let live_len = w.slab.shown.live.len()
+    let tris_len = w.slab.shown.tris.len()
+    let stroke_cix = if live_len > 0u64 { ui.canvas.stroke_clip_ix(w.slab.shown.live[0u64]) } else { ui.engine.NO_CLIP }
+    let tri_cix = if tris_len > 0u64 { std.simd.u32x4.to_array(w.slab.shown.tris[0u64].meta)[0u64] } else { ui.engine.NO_CLIP }
+    BorderClipSnap {
+        pres: w.slab.shown.presented[card_ix]
+        clip: w.slab.shown.clip[btn_ix]
+        radii: w.slab.shown.clip_radii_at(btn_ix)
+        btn_pres: w.slab.shown.presented[btn_ix]
+        cv: rec
+        cv_r
+        live_len
+        tris_len
+        fb_strokes_len: sh.core.fb.strokes.len()
+        fb_tris_len: sh.core.fb.tris.len()
+        stroke_cix
+        tri_cix
+    }
+}
+
+@derive(Copy, Eq)
+struct BorderA11yScrollApp { border_w: f32 }
+
+priv fn border_a11y_scroll_app_draw(s: BorderA11yScrollApp, mut v: ui.View<u64>) {
+    v.scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0) }, |mut v| {
+        let ic_st = v.style(ui.Style { clip_children: true, border_w: s.border_w })
+        v.col("ic", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: ic_st }, |mut v| {
+            v.button_box("vis", "Vis", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), 1u64)
+            v.spacer("gap", .Fixed(1.0), .Fixed(18.0))
+            v.button_box("edge", "Edge", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), 2u64)
+        })
+    })
+}
+
+@derive(Copy)
+struct BorderPaintRectApp {
+    border_w: f32 = 2.0
+    clip: bool = true
+    with_mark: bool = true
+}
+
+priv fn border_paint_rect_app_draw(s: BorderPaintRectApp, mut v: ui.View<u64>) {
+    let ok = true
+    v.stack("root", ui.Box {}, |mut v| {
+        let card_st = v.style(ui.Style { border_w: s.border_w, radius: 10.0, clip_children: s.clip })
+        let card = v.open_stack("card", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: card_st })
+        ok = if s.with_mark {
+            v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(10.0, 10.0, 10.0, 10.0)
+                fill: ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+            })
+        } else {
+            true
+        }
+        v.end(move card)
+    })
+    assert ok
+}
+
+@derive(Copy)
+struct BorderScrollApp {
+    border_w: f32 = 4.0
+    pad_y: f32 = 0.0
+    fill_child: bool = false
+}
+
+priv fn border_scroll_app_draw(s: BorderScrollApp, mut v: ui.View<u64>) {
+    let pad = if s.pad_y > 0.0 { ui.Insets.xy(0.0, s.pad_y) } else { ui.Insets.unset() }
+    v.stack("root", ui.Box {}, |mut v| {
+        let sc_st = v.style(ui.Style { pad, border_w: s.border_w })
+        v.scroll("sc", ui.Box { w: .Fixed(100.0), h: .Fixed(100.0), style: sc_st }, |mut v| {
+            if s.fill_child {
+                v.spacer("fill", .Fill, .Fill)
+            } else {
+                v.button_box("top", "", .Fill, .Fixed(4.0), ui.StyleId.none(), 1u64)
+                v.spacer("mid", .Fill, .Fixed(92.0))
+                v.button_box("bot", "", .Fill, .Fixed(4.0), ui.StyleId.none(), 2u64)
+            }
+        })
+    })
+}
+
+priv fn border_scroll_app_on(mut s: BorderScrollApp, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    let _ = (s, msg)
+    cmds
+}
+
+@derive(Copy)
+struct BorderStickyListApp {
+    border_w: f32 = 4.0
+    pad_y: f32 = 0.0
+    sticky_y: f32 = 0.0
+}
+
+priv fn border_sticky_list_app_draw(s: BorderStickyListApp, mut v: ui.View<u64>) {
+    let pad = if s.pad_y > 0.0 { ui.Insets.xy(0.0, s.pad_y) } else { ui.Insets.unset() }
+    let at = ui.ListAt {
+        first: 0u64
+        end: 3u64
+        anchor: 0u64
+        top: 0.0
+        sticky: .Some(ui.Sticky { row: 0u64, y: s.sticky_y })
+        count: 3u64
+    }
+    v.stack("root", ui.Box {}, |mut v| {
+        let rows_st = v.style(ui.Style { pad, border_w: s.border_w })
+        v.list("rows", ui.Box { w: .Fixed(200.0), h: .Fixed(100.0), style: rows_st }, at, |mut v| {
+            for r in 0..3u64 {
+                v.col_ix(r, ui.Box { h: .Fixed(20.0) }, |mut _v| {})
+            }
+            v.col("pin", ui.Box { h: .Fixed(20.0) }, |mut _v| {})
+        })
+    })
+}
+
+@derive(Copy)
+struct BorderA11yCollapseApp {
+    border_w: f32 = 4.0
+    outer_h: f32 = 100.0
+    use_list: bool = false
+}
+
+priv fn border_a11y_collapse_app_draw(s: BorderA11yCollapseApp, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        let outer_st = v.style(ui.Style { clip_children: true })
+        v.col("outer", ui.Box { w: .Fixed(200.0), h: .Fixed(s.outer_h), style: outer_st }, |mut v| {
+            if s.use_list {
+                let at = ui.ListAt { first: 0u64, end: 1u64, anchor: 0u64, top: 0.0, sticky: .None, count: 1u64 }
+                let lst_st = v.style(ui.Style { border_w: s.border_w })
+                v.list("lst", ui.Box { w: .Fixed(200.0), h: .Fixed(40.0), style: lst_st }, at, |mut v| {
+                    v.item(0u64, "Row", ui.Font.body())
+                })
+            } else {
+                let sc_st = v.style(ui.Style { border_w: s.border_w })
+                v.scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(40.0), style: sc_st }, |mut v| {
+                    v.button_box("on", "On", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), 1u64)
+                    v.spacer("gap", .Fixed(1.0), .Fixed(100.0))
+                    v.button_box("off", "Off", .Fixed(80.0), .Fixed(20.0), ui.StyleId.none(), 2u64)
+                })
+            }
+        })
+    })
+}
+
+@derive(Copy)
+struct BorderEncodeApp {
+    border_w: f32
+    with_fill: bool = false
+    with_grad: bool = false
+}
+
+priv fn border_encode_app_draw(s: BorderEncodeApp, mut v: ui.View<u64>) {
+    let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+    let blue = ui.Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+    v.stack("root", ui.Box {}, |mut v| {
+        let st = if s.with_grad {
+            let g = ui.Gradient { from: blue, to: red, vertical: false, rim_alpha: 0.25 }
+            v.style(ui.Style { gradient: .Some(g), border_w: s.border_w, border: .Some(red) })
+        } else {
+            v.style(ui.Style {
+                border_w: s.border_w
+                border: .Some(red)
+                bg: if s.with_fill { .Some(blue) } else { .None }
+            })
+        }
+        v.stack("card", ui.Box { w: .Fixed(80.0), h: .Fixed(40.0), style: st }, |mut _v| {})
+    })
+}
+
+test "clip_children, scroll, canvas self-clip, and a11y inset clip box and radii by border_w" {
+    // 1. Rounded bordered card insets child clip by border_w and uses concentric radii (r - bw),
+    //    under the deliberate width-reservation rule (both .None tone fallback and .Some(clear)),
+    //    for Scroll containers (insetting Fill child too), and for self-clipping canvas strokes
+    //    and triangles sharing the same clip slot.
+    let s2 = step_border_clip(BorderClipApp { border_w: 2.0, radius: 10.0 })
+    assert s2.clip == ui.Rect.new(s2.pres.x + 2.0, s2.pres.y + 2.0, s2.pres.w - 4.0, s2.pres.h - 4.0)
+    assert s2.radii[0u64] == 8.0 && s2.radii[1u64] == 8.0 && s2.radii[2u64] == 8.0 && s2.radii[3u64] == 8.0
+    assert s2.cv.clip == ui.Rect.new(2.0, 2.0, 36.0, 36.0)
+    assert s2.cv_r[0u64] == 8.0 && s2.cv_r[1u64] == 8.0 && s2.cv_r[2u64] == 8.0 && s2.cv_r[3u64] == 8.0
+    assert s2.live_len == 1u64 && s2.tris_len == 1u64 && s2.fb_strokes_len == 1u64 && s2.fb_tris_len == 1u64
+    assert s2.stroke_cix == s2.cv.clip_ix && s2.tri_cix == s2.cv.clip_ix
+
+    // Border-strip primitives on a 40x40 canvas with a 5 pt border are culled identically for both
+    // strokes and triangles, leaving only the interior pair; at 20 pt both are dropped completely.
+    let s5 = step_border_clip(BorderClipApp { border_w: 5.0, radius: 10.0, with_edge_prims: true })
+    assert s5.live_len == 1u64 && s5.tris_len == 1u64
+    assert s5.cv.clip == ui.Rect.new(5.0, 5.0, 30.0, 30.0) && s5.cv_r[0u64] == 5.0
+    assert s5.stroke_cix == s5.cv.clip_ix && s5.tri_cix == s5.cv.clip_ix
+    let s20 = step_border_clip(BorderClipApp { border_w: 20.0, radius: 10.0, with_edge_prims: true })
+    assert s20.cv.clip == ui.engine.empty_clip() && !ui.engine.is_no_clip(s20.cv.clip)
+    assert s20.live_len == 0u64 && s20.tris_len == 0u64 && s20.fb_strokes_len == 0u64 && s20.fb_tris_len == 0u64
+
+    let sc = step_border_clip(BorderClipApp { border_w: 2.0, radius: 10.0, clear_border: true })
+    assert sc.clip == ui.Rect.new(sc.pres.x + 2.0, sc.pres.y + 2.0, sc.pres.w - 4.0, sc.pres.h - 4.0)
+    assert sc.radii[0u64] == 8.0 && sc.radii[1u64] == 8.0 && sc.radii[2u64] == 8.0 && sc.radii[3u64] == 8.0
+
+    let ss = step_border_clip(BorderClipApp { border_w: 3.0, radius: 12.0, use_scroll: true })
+    assert ss.clip == ui.Rect.new(ss.pres.x + 3.0, ss.pres.y + 3.0, ss.pres.w - 6.0, ss.pres.h - 6.0)
+    assert ss.radii[0u64] == 9.0 && ss.radii[1u64] == 9.0 && ss.radii[2u64] == 9.0 && ss.radii[3u64] == 9.0
+    assert ss.btn_pres.y == ss.pres.y + 3.0 && ss.btn_pres.h == ss.pres.h - 6.0
+
+    // Fractional border widths inset both rect and concentric radii exactly.
+    let sf = step_border_clip(BorderClipApp { border_w: 1.5, radius: 4.25 })
+    assert sf.clip == ui.Rect.new(1.5, 1.5, 77.0, 77.0)
+    assert sf.radii[0u64] == 2.75 && sf.radii[1u64] == 2.75 && sf.radii[2u64] == 2.75 && sf.radii[3u64] == 2.75
+    assert sf.cv.clip == ui.Rect.new(1.5, 1.5, 37.0, 37.0) && sf.cv_r[0u64] == 2.75
+    let sf2 = step_border_clip(BorderClipApp { border_w: 1.5, radius: 1.0 })
+    assert sf2.radii[0u64] == 0.0 && sf2.radii[1u64] == 0.0 && sf2.radii[2u64] == 0.0 && sf2.radii[3u64] == 0.0
+
+    // Hit-testing rejects points on the border strip and outside the inset inner corner arc.
+    let wh = ui.Scene.open<u64>(64, 120.0, 120.0)
+    wh.prefer(.Instant)
+    let shh = ui.Window.headless(.Dark)
+    let _ = wh.step_with(BorderClipApp { border_w: 2.0, radius: 10.0, with_inner: true }, mut shh, ui.OutlineText {}, border_clip_app_draw)
+    let btn_id = ui.key("root").child("card").child("btn")
+    assert wh.pick(.Control, 1.0, 40.0) is .None
+    assert wh.pick(.Control, 4.0, 4.0) is .None
+    assert wh.pick(.Control, 10.0, 10.0) == wh.control(btn_id)
+    // Nested bordered container intersects outer (2,2,76,76) r=8 with inner (4,4,32,72) r=2.
+    let leaf_ix = (wh.slab.v.decl.find(ui.key("root").child("card").child("inner").child("leaf")) ?? 0u32).to_u64()
+    assert wh.slab.shown.clip[leaf_ix] == ui.Rect.new(4.0, 4.0, 32.0, 72.0)
+    let lr = wh.slab.shown.clip_radii_at(leaf_ix)
+    assert lr[0u64] == 6.0 && lr[1u64] == 2.0 && lr[2u64] == 2.0 && lr[3u64] == 6.0
+
+    // 2. Sharp (r == 0) and small-radius (r < bw) clamp inner radii cleanly to 0.0;
+    //    oversized outer radii clamp to min(w, h) * 0.5 before subtracting bw.
+    let s_sharp = step_border_clip(BorderClipApp { border_w: 2.0, radius: 0.0 })
+    assert s_sharp.radii[0u64] == 0.0 && s_sharp.radii[1u64] == 0.0 && s_sharp.radii[2u64] == 0.0 && s_sharp.radii[3u64] == 0.0
+    let s_small = step_border_clip(BorderClipApp { border_w: 2.0, radius: 1.0 })
+    assert s_small.radii[0u64] == 0.0 && s_small.radii[1u64] == 0.0 && s_small.radii[2u64] == 0.0 && s_small.radii[3u64] == 0.0
+    let s_big = step_border_clip(BorderClipApp { border_w: 2.0, radius: 50.0, card_w: 40.0, card_h: 20.0 })
+    assert s_big.clip == ui.Rect.new(2.0, 2.0, 36.0, 16.0)
+    assert s_big.radii[0u64] == 8.0 && s_big.radii[1u64] == 8.0 && s_big.radii[2u64] == 8.0 && s_big.radii[3u64] == 8.0
+
+    // 3. Zero, negative, NaN, and +/-Inf border_w leave the clip rect, radii, and canvas primitives unchanged.
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let pinf = std.f32.from_bits(0x7f80_0000u32)
+    let ninf = std.f32.from_bits(0xff80_0000u32)
+    for bw in [0.0f32, -0.0, -4.0, nan, pinf, ninf] {
+        let sn = step_border_clip(BorderClipApp { border_w: bw, radius: 10.0 })
+        assert sn.clip == sn.pres
+        assert sn.radii[0u64] == 10.0 && sn.radii[1u64] == 10.0 && sn.radii[2u64] == 10.0 && sn.radii[3u64] == 10.0
+        assert sn.cv.clip == ui.Rect.new(0.0, 0.0, 40.0, 40.0) && sn.cv_r[0u64] == 10.0
+        assert sn.live_len == 1u64 && sn.tris_len == 1u64 && sn.tri_cix == sn.cv.clip_ix
+    }
+
+    // 4. Borders covering the full width or height collapse to empty_clip() (never Rect.zero()).
+    for bw in [40.0f32, 55.0, 1.0e35] {
+        let se = step_border_clip(BorderClipApp { border_w: bw, radius: 10.0 })
+        assert se.clip == ui.engine.empty_clip() && !ui.engine.is_no_clip(se.clip)
+        assert se.radii[0u64] == 0.0 && se.radii[1u64] == 0.0 && se.radii[2u64] == 0.0 && se.radii[3u64] == 0.0
+        assert se.cv.clip == ui.engine.empty_clip() && !ui.engine.is_no_clip(se.cv.clip)
+        assert se.live_len == 0u64 && se.tris_len == 0u64
+    }
+    let sh_col = step_border_clip(BorderClipApp { border_w: 15.0, radius: 10.0, card_w: 80.0, card_h: 30.0 })
+    assert sh_col.clip == ui.engine.empty_clip() && !ui.engine.is_no_clip(sh_col.clip)
+    let (z_in, z_r) = ui.engine.inner_clip_box(ui.Style { border_w: 2.0, radius: 4.0 }, ui.Rect.new(-2.0, -2.0, 4.0, 4.0))
+    assert z_in == ui.engine.empty_clip() && !ui.engine.is_no_clip(z_in) && z_r[0u64] == 0.0
+
+    // 5. GPU encoding normalizes +Inf border_w to 0.0 (matching clipping) and caps huge finite widths to f16 max.
+    let we0 = ui.Scene.open<u64>(16, 120.0, 80.0)
+    we0.prefer(.Instant)
+    let she0 = ui.Window.headless(.Dark)
+    let _ = we0.step_with(BorderEncodeApp { border_w: pinf, with_fill: false }, mut she0, ui.OutlineText {}, border_encode_app_draw)
+    assert she0.core.fb.quads.len() == 0u64
+    let we1 = ui.Scene.open<u64>(16, 120.0, 80.0)
+    we1.prefer(.Instant)
+    let she1 = ui.Window.headless(.Dark)
+    let _ = we1.step_with(BorderEncodeApp { border_w: pinf, with_fill: true }, mut she1, ui.OutlineText {}, border_encode_app_draw)
+    assert she1.core.fb.quads.len() == 1u64
+    assert std.simd.f16x4.to_array(she1.core.fb.quads[0u64].border)[0u64].to_f32() == 0.0
+    let weg = ui.Scene.open<u64>(16, 120.0, 80.0)
+    weg.prefer(.Instant)
+    let sheg = ui.Window.headless(.Dark)
+    let _ = weg.step_with(BorderEncodeApp { border_w: pinf, with_grad: true }, mut sheg, ui.OutlineText {}, border_encode_app_draw)
+    assert sheg.core.fb.quads.len() == 1u64
+    assert std.simd.f16x4.to_array(sheg.core.fb.quads[0u64].border)[0u64].to_f32() == 0.0
+    let q_inf = ui.engine.quad(ui.Rect.new(0.0, 0.0, 40.0, 40.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, pinf, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+    assert std.simd.f16x4.to_array(q_inf.border)[0u64].to_f32() == 0.0
+    let q_big = ui.engine.quad(ui.Rect.new(0.0, 0.0, 40.0, 40.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32, 0.0, 1.0e35, ui.Color.clear(), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0)
+    let q_big_bw = std.simd.f16x4.to_array(q_big.border)[0u64].to_f32()
+    assert std.f32.is_finite(q_big_bw) && q_big_bw == ui.PAINT_HALF_MAX
+    let gq_inf = ui.engine.gradient_quad(ui.Rect.new(0.0, 0.0, 40.0, 40.0), ui.Rect.zero(), 0u32, 0.0, ui.Color.clear(), ui.Color.clear(), false, pinf, 0.2, 1.0)
+    assert std.simd.f16x4.to_array(gq_inf.border)[0u64].to_f32() == 0.0
+
+    // 6. Clipped group paint_rect marks inset by border_w and drop when collapsed; field_paints (own_clip) stay on the outer rounded box.
+    let wp = ui.Scene.open<u64>(16, 80.0, 80.0)
+    wp.prefer(.Instant)
+    let shp = ui.Window.headless(.Dark)
+    let _ = wp.step_with(BorderPaintRectApp { border_w: 2.0, clip: true, with_mark: true }, mut shp, ui.OutlineText {}, border_paint_rect_app_draw)
+    assert shp.core.fb.quads.len() == 2u64
+    let mq = shp.core.fb.quads[1u64]
+    assert (mq.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+    let mslot = (mq.flags >> 16u32).to_u64()
+    let mrect = std.simd.f32x4.to_array(shp.core.fb.clips[mslot].rect)
+    let mrad = std.simd.f32x4.to_array(shp.core.fb.clips[mslot].radii)
+    assert mrect[0u64] == 2.0 && mrect[1u64] == 2.0 && mrect[2u64] == 36.0 && mrect[3u64] == 36.0
+    assert mrad[0u64] == 8.0 && mrad[1u64] == 8.0 && mrad[2u64] == 8.0 && mrad[3u64] == 8.0
+    let wp_col = ui.Scene.open<u64>(16, 80.0, 80.0)
+    wp_col.prefer(.Instant)
+    let shp_col = ui.Window.headless(.Dark)
+    let _ = wp_col.step_with(BorderPaintRectApp { border_w: 20.0, clip: true, with_mark: true }, mut shp_col, ui.OutlineText {}, border_paint_rect_app_draw)
+    assert shp_col.core.fb.quads.len() == 1u64
+    let wp_f = ui.Scene.open<u64>(16, 80.0, 80.0)
+    wp_f.prefer(.Instant)
+    let shp_f = ui.Window.headless(.Dark)
+    let _ = wp_f.step_with(BorderPaintRectApp { border_w: 2.0, clip: true, with_mark: false }, mut shp_f, ui.OutlineText {}, border_paint_rect_app_draw)
+    let fcard_ix = wp_f.slab.v.decl.find(ui.key("root").child("card")) ?? 1u32
+    wp_f.slab.shown.field_paints.push(ui.engine.PaintAt {
+        node: fcard_ix
+        mark: ui.PaintRect { at: ui.Rect.new(1.0, 10.0, 2.0, 10.0), fill: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+    })
+    let fbf = ui.engine.FrameBuffers.new()
+    fbf.ensure_for(wp_f.slab.v.decl, wp_f.slab.shown)
+    ui.engine.encode_gpu(wp_f.slab.v.decl, wp_f.slab.shown, ui.tokens.Theme.Dark, mut fbf)
+    assert fbf.quads.len() == 2u64
+    let fq = fbf.quads[1u64]
+    assert (fq.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+    let fslot = (fq.flags >> 16u32).to_u64()
+    let frect = std.simd.f32x4.to_array(fbf.clips[fslot].rect)
+    let frad = std.simd.f32x4.to_array(fbf.clips[fslot].radii)
+    assert frect[0u64] == 0.0 && frect[1u64] == 0.0 && frect[2u64] == 40.0 && frect[3u64] == 40.0
+    assert frad[0u64] == 10.0 && frad[1u64] == 10.0 && frad[2u64] == 10.0 && frad[3u64] == 10.0
+
+    // 7. Inner bordered clip_children inside Scroll matches commit in a11y_local_area, and collapsed Scroll/List viewports hide children.
+    let wa = ui.Scene.open<u64>(64, 200.0, 100.0)
+    wa.prefer(.Instant)
+    let sha = ui.FakeShell {}
+    let _ = wa.step_with(BorderA11yScrollApp { border_w: 2.0 }, mut sha, ui.OutlineText {}, border_a11y_scroll_app_draw)
+    let ic = ui.key("sc").child("ic")
+    assert wa.a11y.node(ic.child("vis")) is .Some(_)
+    assert wa.a11y.node(ic.child("edge")) is .None
+    wa.pending = .Rebuild(.Msg)
+    let _ = wa.step_with(BorderA11yScrollApp { border_w: 20.0 }, mut sha, ui.OutlineText {}, border_a11y_scroll_app_draw)
+    assert wa.a11y.node(ic.child("vis")) is .None
+
+    let wac = ui.Scene.open<u64>(64, 200.0, 100.0)
+    wac.prefer(.Instant)
+    let shac = ui.FakeShell {}
+    let _ = wac.step_with(BorderA11yCollapseApp { border_w: 4.0, outer_h: 100.0 }, mut shac, ui.OutlineText {}, border_a11y_collapse_app_draw)
+    let sc_id = ui.key("root").child("outer").child("sc")
+    assert wac.a11y.node(sc_id) is .Some(_) && wac.a11y.node(sc_id.child("on")) is .Some(_) && wac.a11y.node(sc_id.child("off")) is .Some(_)
+    let sc_ix = (wac.slab.v.decl.find(sc_id) ?? 0u32).to_u64()
+    wac.slab.shown.style[sc_ix].border_w = 20.0
+    wac.a11y.sync(wac.slab.v.decl, wac.slab.shown, wac.eph, false)
+    assert wac.a11y.node(sc_id) is .Some(_) && wac.a11y.node(sc_id.child("on")) is .None && wac.a11y.node(sc_id.child("off")) is .None
+    wac.invalidate()
+    let _ = wac.step_with(BorderA11yCollapseApp { border_w: 20.0, outer_h: 100.0 }, mut shac, ui.OutlineText {}, border_a11y_collapse_app_draw)
+    assert wac.a11y.node(sc_id) is .Some(_) && wac.a11y.node(sc_id.child("on")) is .None && wac.a11y.node(sc_id.child("off")) is .None
+    // Outer clip leaving only the 4 pt border peeking out also collapses the viewport in A11y.
+    wac.invalidate()
+    let _ = wac.step_with(BorderA11yCollapseApp { border_w: 4.0, outer_h: 3.0 }, mut shac, ui.OutlineText {}, border_a11y_collapse_app_draw)
+    assert wac.a11y.node(sc_id) is .Some(_) && wac.a11y.node(sc_id.child("on")) is .None && wac.a11y.node(sc_id.child("off")) is .None
+    // Collapsed List viewport hides its row items too while keeping the List node.
+    let wal = ui.Scene.open<u64>(64, 200.0, 100.0)
+    wal.prefer(.Instant)
+    let shal = ui.FakeShell {}
+    let _ = wal.step_with(BorderA11yCollapseApp { border_w: 4.0, use_list: true }, mut shal, ui.OutlineText {}, border_a11y_collapse_app_draw)
+    let lst_id = ui.key("root").child("outer").child("lst")
+    assert wal.a11y.node(lst_id) is .Some(_) && wal.a11y.node(lst_id.index(0u64)) is .Some(_)
+    wal.invalidate()
+    let _ = wal.step_with(BorderA11yCollapseApp { border_w: 20.0, use_list: true }, mut shal, ui.OutlineText {}, border_a11y_collapse_app_draw)
+    assert wal.a11y.node(lst_id) is .Some(_) && wal.a11y.node(lst_id.index(0u64)) is .None
+}
+
+test "bordered scroll endpoints and sticky list rows inset by border_w" {
+    let app = BorderScrollApp { border_w: 4.0 }
+    let w = ui.Scene.open<u64>(32, 160.0, 160.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, border_scroll_app_draw)
+    let sc_id = ui.key("root").child("sc")
+    let top_id = sc_id.child("top")
+    let bot_id = sc_id.child("bot")
+    let top_ix = (w.slab.v.decl.find(top_id) ?? 0u32).to_u64()
+    let bot_ix = (w.slab.v.decl.find(bot_id) ?? 0u32).to_u64()
+    let .Some(sr) = w.scroll_range(50.0, 50.0) else { assert false; return }
+    assert sr.height == 92.0 && sr.most == 8.0
+    assert w.slab.shown.presented[top_ix].y == 4.0
+    assert w.slab.shown.presented[bot_ix].y == 100.0
+    assert w.pick(.Control, 50.0, 2.0) is .None
+    assert w.pick(.Control, 50.0, 5.0) == w.control(top_id)
+    assert w.pick(.Control, 50.0, 94.0) is .None
+
+    w.input_with(mut app, ui.Input.Wheel { x: 50.0, y: 50.0, dy: 50.0 }, border_scroll_app_draw, border_scroll_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, border_scroll_app_draw)
+    assert w.eph.scroll_at(sc_id, w.now_ns).x == 8.0
+    assert w.slab.shown.presented[top_ix].y == -4.0
+    assert w.slab.shown.presented[bot_ix].y == 92.0 && w.slab.shown.presented[bot_ix].y + w.slab.shown.presented[bot_ix].h == 96.0
+    assert w.pick(.Control, 50.0, 94.0) == w.control(bot_id)
+    assert w.pick(.Control, 50.0, 97.5) is .None
+
+    w.input_with(mut app, ui.Input.Wheel { x: 50.0, y: 50.0, dy: -50.0 }, border_scroll_app_draw, border_scroll_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, border_scroll_app_draw)
+    assert w.eph.scroll_at(sc_id, w.now_ns).x == 0.0
+    assert w.slab.shown.presented[top_ix].y == 4.0
+
+    // Padding stacks inside border_w; Fill children size to inner viewport with zero overshoot.
+    let wp = ui.Scene.open<u64>(32, 160.0, 160.0)
+    wp.prefer(.Instant)
+    let shp = ui.FakeShell {}
+    let _ = wp.step_with(BorderScrollApp { border_w: 4.0, pad_y: 6.0 }, mut shp, ui.OutlineText {}, border_scroll_app_draw)
+    let .Some(srp) = wp.scroll_range(50.0, 50.0) else { assert false; return }
+    assert srp.height == 92.0 && srp.most == 20.0
+    let ptop_ix = (wp.slab.v.decl.find(top_id) ?? 0u32).to_u64()
+    assert wp.slab.shown.presented[ptop_ix].y == 10.0
+
+    let wf = ui.Scene.open<u64>(32, 160.0, 160.0)
+    wf.prefer(.Instant)
+    let shf = ui.FakeShell {}
+    let _ = wf.step_with(BorderScrollApp { border_w: 4.0, fill_child: true }, mut shf, ui.OutlineText {}, border_scroll_app_draw)
+    let .Some(srf) = wf.scroll_range(50.0, 50.0) else { assert false; return }
+    assert srf.height == 92.0 && srf.most == 0.0
+    let fill_ix = (wf.slab.v.decl.find(sc_id.child("fill")) ?? 0u32).to_u64()
+    assert wf.slab.laid.target[fill_ix].y == 4.0 && wf.slab.laid.target[fill_ix].h == 92.0
+
+    // Collapsed bordered scroll viewport reports zero height and zero scroll limit.
+    let wc = ui.Scene.open<u64>(32, 160.0, 160.0)
+    wc.prefer(.Instant)
+    let shc = ui.FakeShell {}
+    let _ = wc.step_with(BorderScrollApp { border_w: 50.0 }, mut shc, ui.OutlineText {}, border_scroll_app_draw)
+    let .Some(src) = wc.scroll_range(50.0, 50.0) else { assert false; return }
+    assert src.height == 0.0 && src.most == 0.0
+
+    // Sticky virtual list rows and pinned header inset by border_w + pad.top; duplicate stays above outer top.
+    let wl = ui.Scene.open<u64>(32, 240.0, 160.0)
+    wl.prefer(.Instant)
+    let shl = ui.FakeShell {}
+    let _ = wl.step_with(BorderStickyListApp { border_w: 4.0, pad_y: 0.0, sticky_y: 0.0 }, mut shl, ui.OutlineText {}, border_sticky_list_app_draw)
+    let rows = ui.key("root").child("rows")
+    let r0 = (wl.slab.v.decl.find(rows.index(0u64)) ?? 0u32).to_u64()
+    let r1 = (wl.slab.v.decl.find(rows.index(1u64)) ?? 0u32).to_u64()
+    let pin = (wl.slab.v.decl.find(rows.child("pin")) ?? 0u32).to_u64()
+    assert wl.slab.laid.target[pin].y == 4.0
+    assert wl.slab.laid.target[r1].y == 24.0
+    assert wl.slab.laid.target[r0].y <= -20.0
+    wl.invalidate()
+    let _ = wl.step_with(BorderStickyListApp { border_w: 4.0, pad_y: 2.0, sticky_y: -6.0 }, mut shl, ui.OutlineText {}, border_sticky_list_app_draw)
+    let r1b = (wl.slab.v.decl.find(rows.index(1u64)) ?? 0u32).to_u64()
+    let pinb = (wl.slab.v.decl.find(rows.child("pin")) ?? 0u32).to_u64()
+    assert wl.slab.laid.target[pinb].y == 0.0
+    assert wl.slab.laid.target[r1b].y == 26.0
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_clip_index_zero_alloc(
+    mut index: ClipIndex,
+    mut tiny_index: ClipIndex,
+    mut clips: Vec<ClipRect>,
+    mut tiny_clips: Vec<ClipRect>,
+    mut full_clips: Vec<ClipRect>,
+) {
+    let base = clip_rect_rounded(ui.Rect.new(0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let negative_zero = clip_rect_rounded(ui.Rect.new(-0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let other_radii = clip_rect_rounded(ui.Rect.new(0.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 5.0)
+    // Both clips hash to slot CLIP_INDEX_SLOTS - 1 (32767) to force wrap-around linear probing.
+    let wrap_first = clip_rect_rounded(ui.Rect.new(6179.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+    let wrap_second = clip_rect_rounded(ui.Rect.new(27549.0, 0.0, 10.0, 20.0), 1.0, 2.0, 3.0, 4.0)
+
+    assert same_f32x4_bits(base.rect, base.rect)
+    assert !same_f32x4_bits(base.rect, negative_zero.rect)
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 1.0, 10.0, 20.0]))
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 0.0, 11.0, 20.0]))
+    assert !same_f32x4_bits(base.rect, std.simd.f32x4.from_array([0.0, 0.0, 10.0, 21.0]))
+    let nan_first = std.f32.from_bits(0x7FC0_0001)
+    let nan_second = std.f32.from_bits(0x7FC0_0002)
+    let nan_first_lanes = std.simd.f32x4.from_array([nan_first, 0.0, 0.0, 0.0])
+    let nan_second_lanes = std.simd.f32x4.from_array([nan_second, 0.0, 0.0, 0.0])
+    assert same_f32x4_bits(nan_first_lanes, nan_first_lanes)
+    assert !same_f32x4_bits(nan_first_lanes, nan_second_lanes)
+
+    assert same_clip_bits(base, base)
+    assert !same_clip_bits(base, negative_zero)
+    assert !same_clip_bits(base, other_radii)
+
+    let base_hash = clip_hash(base)
+    assert clip_hash(base) == base_hash
+    assert clip_hash(negative_zero) != base_hash
+    assert clip_hash(other_radii) != base_hash
+    let index_mask = CLIP_INDEX_SLOTS - 1
+    let clip_slot_mask: u64 = 0xFFFF_FFFF
+    let base_slot = base_hash & index_mask
+    let other_slot = clip_hash(other_radii) & index_mask
+    assert (clip_hash(wrap_first) & index_mask) == index_mask
+    assert (clip_hash(wrap_second) & index_mask) == index_mask
+
+    // Exercise file-local ClipIndex.probe transitively: miss, hit, wrap-around miss, and
+    // wrap-around hit.
+    assert index.intern(mut clips, wrap_first) == 0
+    assert (index.slots[index_mask] >> 32) == 1
+    assert (index.slots[index_mask] & clip_slot_mask) == 0
+    assert index.intern(mut clips, wrap_first) == 0
+    assert index.intern(mut clips, wrap_second) == 1
+    assert (index.slots[0] >> 32) == 1
+    assert (index.slots[0] & clip_slot_mask) == 1
+    assert index.intern(mut clips, wrap_second) == 1
+    assert index.intern(mut clips, base) == 2
+    assert index.intern(mut clips, negative_zero) == 3
+    assert clips.len() == 4
+
+    // ClipIndex.probe skips out-of-range current-generation slots and stops at steps > mask.
+    let tiny_tag = tiny_index.gen.to_u64() << 32
+    tiny_index.slots[0] = tiny_tag | 99
+    tiny_index.slots[1] = tiny_tag | 99
+    assert tiny_index.intern(mut tiny_clips, base) == 0
+    assert tiny_index.intern(mut tiny_clips, base) == 0
+    assert tiny_index.intern(mut tiny_clips, negative_zero) == 1
+    assert tiny_index.intern(mut tiny_clips, negative_zero) == 1
+    assert tiny_clips.len() == 2
+
+    // Normal reset bumps generation without sweeping prior-generation slots.
+    index.reset()
+    assert index.gen == 2
+    assert (index.slots[index_mask] >> 32) == 1
+    clips.clear()
+
+    // Seeding an empty clip table is a no-op and leaves the stale slot untouched.
+    let before_empty_seed = index.slots[base_slot]
+    index.seed(clips, 0)
+    assert index.slots[base_slot] == before_empty_seed
+
+    // Seed keeps the first duplicate slot and probes past collisions over stale-generation entries.
+    clips.push(base)
+    clips.push(base)
+    clips.push(negative_zero)
+    clips.push(wrap_first)
+    clips.push(wrap_second)
+    for position in 0..clips.len() {
+        index.seed(clips, position)
+    }
+    assert (index.slots[base_slot] >> 32) == 2
+    assert (index.slots[base_slot] & clip_slot_mask) == 0
+    // Seeding past the end of the clip table is a no-op.
+    let before_past_end_seed = index.slots[other_slot]
+    index.seed(clips, clips.len())
+    assert index.slots[other_slot] == before_past_end_seed
+    assert index.intern(mut clips, base) == 0
+    assert index.intern(mut clips, negative_zero) == 2
+    assert index.intern(mut clips, wrap_first) == 3
+    assert index.intern(mut clips, wrap_second) == 4
+    assert clips.len() == 5
+
+    // Unsized index handles seed, reset (including wrap), and linear-scan intern without slots.
+    let unsized = ClipIndex {}
+    // Seeding an unsized index is a no-op and does not allocate slots.
+    unsized.seed(clips, 0)
+    assert unsized.slots.is_empty()
+    assert unsized.gen == 0
+    unsized.reset()
+    assert unsized.gen == 1
+    unsized.gen = std.u32.MAX
+    unsized.reset()
+    assert unsized.gen == 1
+    assert unsized.slots.is_empty()
+    assert unsized.intern(mut clips, negative_zero) == 2
+    assert unsized.intern(mut clips, other_radii) == 5
+    assert clips.len() == 6
+
+    // Wrapping reset at u32 MAX clears every dirty slot and restarts generation at 1.
+    index.gen = std.u32.MAX
+    assert index.intern(mut clips, wrap_first) == 6
+    assert index.intern(mut clips, wrap_second) == 7
+    assert index.slots[index_mask] != 0
+    assert index.slots[0] != 0
+    assert index.slots[base_slot] != 0
+    index.reset()
+    assert index.gen == 1
+    let nonzero: u64 = 0
+    for slot in index.slots {
+        if slot != 0 { nonzero += 1 }
+    }
+    assert nonzero == 0
+    assert index.intern(mut clips, wrap_first) == 8
+    assert clips.len() == 9
+
+    // Both unsized and sized intern still find existing entries and fail closed at MAX_CLIPS.
+    full_clips[0] = base
+    assert unsized.intern(mut full_clips, base) == 0
+    assert unsized.intern(mut full_clips, other_radii) == MAX_CLIPS.to_u32()
+    assert full_clips.len() == MAX_CLIPS
+    index.reset()
+    assert index.gen == 2
+    index.seed(full_clips, 0)
+    assert index.intern(mut full_clips, base) == 0
+    assert index.intern(mut full_clips, other_radii) == MAX_CLIPS.to_u32()
+    assert (index.slots[other_slot] >> 32) != 2
+    assert full_clips.len() == MAX_CLIPS
+}
+
+test "clip index operations perform zero heap allocations" {
+    let index = ClipIndex.new()
+    let tiny_index = ClipIndex { slots: Vec.filled(2, 0), gen: 1 }
+    let clips = Vec.with_capacity<ClipRect>(16)
+    let tiny_clips = Vec.with_capacity<ClipRect>(4)
+    let full_clips = Vec.filled(MAX_CLIPS, clip_rect(ui.Rect.zero()))
+    exercise_clip_index_zero_alloc(
+        mut index, mut tiny_index, mut clips, mut tiny_clips, mut full_clips,
+    )
+}

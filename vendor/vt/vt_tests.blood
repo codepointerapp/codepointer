@@ -1,0 +1,2053 @@
+/// Direct unit tests for pkg/vt: cell packing, styles, parser states, screen editing, events,
+/// scrollback, dirty rows, resize, chunk-boundary equivalence, and zero-allocation steady feed.
+namespace vt
+priv fn vt_push_4(mut b: std.bytes.Bytes, n: u64) {
+    b.push_byte(48u8 + ((n / 1000u64) % 10u64).to_u8())
+    b.push_byte(48u8 + ((n / 100u64) % 10u64).to_u8())
+    b.push_byte(48u8 + ((n / 10u64) % 10u64).to_u8())
+    b.push_byte(48u8 + (n % 10u64).to_u8())
+}
+priv fn vt_plain_term(rows: u64, cols: u64) -> Terminal {
+    Terminal.with_config(Config { size: GridSize { rows, cols }, scrollback: .Disabled, color_scheme: .Dark })
+}
+priv fn vt_append_mixed_line(mut b: std.bytes.Bytes, i: u64) {
+    let kind: u64 = i % 4u64
+    let pre: str = if kind == 1u64 {
+        "\x1b[1mL"
+    } else if kind == 2u64 {
+        "\x1b[38;5;196mL"
+    } else if kind == 3u64 {
+        "\x1b[48;2;10;20;30mL"
+    } else {
+        "L"
+    }
+    let post: str = if kind == 0u64 { "\r\n" } else { "\x1b[0m\r\n" }
+    b.push_str(pre)
+    vt_push_4(mut b, i)
+    b.push_str(post)
+}
+priv fn vt_take_reply(mut t: Terminal) -> str {
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 1u64
+    let out: str = ""
+    for ev in move evs {
+        match ev {
+            .Reply(reply) => { out = reply.to_str() ?? "" },
+            _ => { assert false },
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vt_warm_feed_zero_alloc(mut t: Terminal, data: [u8]) -> bool {
+    t.feed(data)
+    t.scrollback_len() > 0u64 && t.page_count() <= t.max_pages() + 1u64
+}
+priv fn vt_push_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    for x in xs { b.push_byte(x) }
+}
+priv fn vt_nasty_stream() -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("\x1b[?7hplain ascii café 中 😀\r\n")
+    vt_push_bytes(mut b, [0xC0u8, 0xAFu8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8, 0xF4u8, 0x90u8, 0x80u8, 0x80u8, 0xF5u8, 0xC3u8, 0x41u8])
+    b.push_str("\r\n\x1b[1;3;4;31;42mstyled\x1b[0m \x1b[38;5;196;48;5;21m256\x1b[0m ")
+    b.push_str("\x1b[38;2;10;20;30;48;2;40;50;60mrgb\x1b[0m \x1b[4:3mcurly\x1b[0m \x1b[38;9;1mmalformed\x1b[0m\r\n")
+    b.push_str("e")
+    vt_push_bytes(mut b, [0xCCu8, 0x81u8])
+    b.push_str(" \x1b[2;12H中\x1b[3;1H")
+    b.push_str("abcde\x1b[3@Z\x1b[2P\x1b[2X\x1b[2;4r\x1b[2;1Hxy\x1b[S\x1b[T\x1b[L\x1b[M\x1b[2b\x1b[1;1H")
+    b.push_str("\x1b(0qjx\x1b(Bq\x1b]2;Title ST\x1b\\")
+    b.push_str("\x1b]8;id=foo;https://example.com\x07link\x1b]8;;\x07")
+    b.push_str("\x1b]8;id=bar;https://b.example\x1b\\st\x1b]8;;\x1b\\")
+    b.push_str("\x1b]2;Dropped\x1b[34mblue\x1b[35")
+    b.push_byte(0x18u8)
+    b.push_str("Q\x1b]2;Lost2")
+    b.push_byte(0x1Au8)
+    b.push_str("R\x1bP1;2qignored\x1b\\\x1b[?1049hALT\x1b[?1049l\r\nend\x1b[3b")
+    b
+}
+priv fn vt_event_tag_and_text(ev: Event) -> str {
+    match ev {
+        .Bell => "B:",
+        .Title(s) => "T:${s}",
+        .IconTitle(s) => "I:${s}",
+        .Cwd(s) => "C:${s}",
+        .Reply(r) => {
+            let txt: str = r.to_str() ?? ""
+            "R:${txt}"
+        },
+        .PromptMark(_) => "P:",
+        .PaletteChanged { .. } => "L:",
+        .OscExt(_) => "X:",
+        .TmuxControl(_) => "M:",
+    }
+}
+
+priv fn vt_feed_slow_bytes(mut t: Terminal, data: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        match t.modes.screen {
+            .Alternate => {
+                let before: u64 = t.alt.generation
+                feed_one_byte(mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data[i])
+                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
+            },
+            .Primary => {
+                let before: u64 = t.primary.generation
+                feed_one_byte(mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data[i])
+                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
+            },
+        }
+        if !(t.sink.action is .None) {
+            term_flush_action(mut t)
+        }
+        i += 1u64
+    }
+}
+
+priv fn assert_terms_equal(mut a: Terminal, mut b: Terminal) {
+    assert a.rows() == b.rows() && a.cols() == b.cols() && a.total_rows() == b.total_rows()
+    let ca: Cursor = a.cursor()
+    let cb: Cursor = b.cursor()
+    assert ca.row == cb.row && ca.col == cb.col && ca.shape == cb.shape
+    assert ca.pending_wrap == cb.pending_wrap && ca.visible == cb.visible && ca.blink == cb.blink
+    assert a.modes() == b.modes() && a.is_alt_screen() == b.is_alt_screen()
+    assert a.title() == b.title() && a.icon_title() == b.icon_title() && a.cwd() == b.cwd()
+    assert a.scrollback_len() == b.scrollback_len() && a.viewport_offset() == b.viewport_offset()
+    assert a.has_dirty() == b.has_dirty() && a.generation() == b.generation()
+    assert a.primary.last_cp == b.primary.last_cp && a.alt.last_cp == b.alt.last_cp
+    assert a.primary.protected == b.primary.protected && a.alt.protected == b.alt.protected
+    let rows: u64 = a.rows()
+    let cols: u64 = a.cols()
+    for r in 0..rows {
+        assert a.is_dirty(r) == b.is_dirty(r) && a.row_wrapped(r) == b.row_wrapped(r)
+        assert a.row_gen(r) == b.row_gen(r)
+        assert a.row_text(r) == b.row_text(r)
+        for c in 0..cols {
+            let cell_a: Cell = a.cell(r, c)
+            let cell_b: Cell = b.cell(r, c)
+            assert cell_a.codepoint() == cell_b.codepoint() && cell_a.tag() == cell_b.tag()
+            assert cell_a.width() == cell_b.width() && cell_a.has_hyperlink() == cell_b.has_hyperlink()
+            assert cell_a.is_protected() == cell_b.is_protected()
+            assert a.style_at(r, c) == b.style_at(r, c)
+            assert a.hyperlink_at(r, c) == b.hyperlink_at(r, c)
+            assert a.grapheme_at(r, c) == b.grapheme_at(r, c)
+        }
+    }
+    let sb_len: u64 = a.scrollback_len()
+    for sr in 0..sb_len {
+        assert a.scrollback_row_text(sr) == b.scrollback_row_text(sr)
+        for c in 0..cols {
+            let sc_a: Cell = a.scrollback_cell(sr, c)
+            let sc_b: Cell = b.scrollback_cell(sr, c)
+            assert sc_a.codepoint() == sc_b.codepoint() && sc_a.tag() == sc_b.tag()
+            assert sc_a.width() == sc_b.width() && sc_a.has_hyperlink() == sc_b.has_hyperlink()
+            assert sc_a.is_protected() == sc_b.is_protected()
+            assert sc_a.style_id() == sc_b.style_id()
+        }
+    }
+    let ea: Vec<Event> = Vec.new<Event>()
+    let eb: Vec<Event> = Vec.new<Event>()
+    a.drain_events(mut ea)
+    b.drain_events(mut eb)
+    assert ea.len() == eb.len()
+    let ei: u64 = 0u64
+    let en: u64 = ea.len()
+    while ei < en {
+        if ea.get_view(ei) is .Some(va) && eb.get_view(ei) is .Some(vb) {
+            assert vt_event_tag_and_text(va) == vt_event_tag_and_text(vb)
+        } else {
+            assert false
+        }
+        ei += 1u64
+    }
+}
+test "Cell and RowMeta sizes, tags, widths, and raw round trip" {
+    assert std.mem.size_of<Cell>() == 8u64 && std.mem.align_of<Cell>() == 8u64
+    assert std.mem.size_of<RowMeta>() == 16u64 && std.mem.align_of<RowMeta>() == 8u64
+    assert std.mem.size_of<Style>() == 16u64
+    let empty: Cell = Cell.empty()
+    assert empty.is_empty() && Cell.from_raw(empty.raw()) == empty
+    let narrow: Cell = Cell.codepoint_styled(0x41u32, .Narrow, 3u16, false)
+    assert narrow.codepoint() == 0x41u32 && narrow.tag() == ContentTag.Codepoint
+    assert narrow.tag_bits() == TAG_CODEPOINT && narrow.width() == CellWidth.Narrow
+    assert narrow.width_bits() == WIDE_NARROW && narrow.style_id() == 3u16
+    assert !narrow.has_hyperlink() && !narrow.is_empty() && Cell.from_raw(narrow.raw()) == narrow
+    let wide: Cell = Cell.codepoint_styled(0x4e2du32, .Wide, 7u16, true)
+    assert wide.width() == CellWidth.Wide && wide.width_bits() == WIDE_PRIMARY
+    assert wide.has_hyperlink() && wide.style_id() == 7u16
+    let tail: Cell = Cell.codepoint_styled(0u32, .WideTail, 7u16, true)
+    assert tail.width() == CellWidth.WideTail && tail.width_bits() == WIDE_TAIL
+    let head: Cell = Cell.codepoint_styled(0u32, .WideHead, 7u16, false)
+    assert head.width() == CellWidth.WideHead && head.width_bits() == WIDE_HEAD
+    let grapheme: Cell = Cell.grapheme_styled(5u32, .Narrow, 2u16, false)
+    assert grapheme.tag() == ContentTag.Grapheme && grapheme.tag_bits() == TAG_GRAPHEME
+    assert grapheme.grapheme_index() == 5u32 && grapheme.payload() == 5u32 && !grapheme.is_empty()
+    let bp: Cell = Cell.bg_palette(9u8)
+    assert bp.tag() == ContentTag.BgPalette && bp.tag_bits() == TAG_BG_PALETTE
+    let br: Cell = Cell.bg_rgb(10u8, 20u8, 30u8)
+    assert br.tag() == ContentTag.BgRgb && br.tag_bits() == TAG_BG_RGB
+    let rm0: RowMeta = RowMeta.empty(42u64)
+    assert rm0 == RowMeta.empty(42u64) && rm0 != RowMeta.empty(43u64) && !rm0.is_wrapped()
+}
+test "SGR attributes, colors, and underline forms round trip" {
+    let t: Terminal = Terminal.new(3u64, 24u64)
+    t.feed_str("\x1b[1;3;4;7;9;31;42mA")
+    let st: Style = t.style_at(0u64, 0u64)
+    assert st.has_attr(ATTR_BOLD) && st.has_attr(ATTR_ITALIC)
+    assert !st.has_attr(ATTR_UNDERLINE) && !st.has_attr(ATTR_UNDERCURL) && st.has_attr(ATTR_REVERSE)
+    assert st.has_attr(ATTR_STRIKE) && st.underline() == Underline.Single
+    assert st.fg() == Color.Indexed(1u8) && st.bg() == Color.Indexed(2u8)
+    t.feed_str("\x1b[0mB")
+    assert t.style_at(0u64, 1u64).is_default()
+    t.feed_str("\x1b[38;5;196;48;5;21mC\x1b[0m")
+    let st2: Style = t.style_at(0u64, 2u64)
+    assert st2.fg() == Color.Indexed(196u8) && st2.bg() == Color.Indexed(21u8)
+    t.feed_str("\x1b[38;2;10;20;30;48;2;40;50;60mD\x1b[0m")
+    let st3: Style = t.style_at(0u64, 3u64)
+    assert st3.fg() == Color.Rgb { r: 10u8, g: 20u8, b: 30u8 }
+    assert st3.bg() == Color.Rgb { r: 40u8, g: 50u8, b: 60u8 }
+    t.feed_str("\x1b[4:3mE\x1b[4:4mF\x1b[4:5mG\x1b[0m")
+    assert t.style_at(0u64, 4u64).underline() == Underline.Curly
+    assert t.style_at(0u64, 5u64).underline() == Underline.Dotted
+    assert t.style_at(0u64, 6u64).underline() == Underline.Dashed
+    t.feed_str("\x1b[38;9;1mH\x1b[0m")
+    assert t.cell(0u64, 7u64).codepoint() == 0x48u32 && t.row_text(0u64) == "ABCDEFGH"
+}
+test "UTF-8 decoding follows strict RFC 3629 maximal subpart" {
+    let u: Terminal = Terminal.new(2u64, 24u64)
+    u.feed([0xC3u8, 0xA9u8])
+    assert u.cell(0u64, 0u64).codepoint() == 0xE9u32 && u.row_text(0u64) == "é"
+    let cjk: Terminal = Terminal.new(2u64, 24u64)
+    cjk.feed([0xE4u8, 0xB8u8, 0xADu8])
+    assert cjk.cell(0u64, 0u64).codepoint() == 0x4E2Du32 && cjk.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert cjk.cell(0u64, 1u64).width() == CellWidth.WideTail
+    let emoji: Terminal = Terminal.new(2u64, 24u64)
+    emoji.feed([0xF0u8, 0x9Fu8, 0x98u8, 0x80u8])
+    assert emoji.cell(0u64, 0u64).codepoint() == 0x1F600u32 && emoji.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert emoji.cell(0u64, 1u64).width() == CellWidth.WideTail
+    let bad: Terminal = Terminal.new(3u64, 24u64)
+    bad.feed([0xC0u8, 0xAFu8])
+    assert bad.row_text(0u64) == "��"
+    assert bad.cell(0u64, 0u64).codepoint() == 0xFFFDu32 && bad.cell(0u64, 1u64).codepoint() == 0xFFFDu32
+    bad.feed_str("\x1b[2;1H")
+    bad.feed([0xE0u8, 0x80u8, 0xAFu8])
+    assert bad.row_text(1u64) == "���"
+    bad.feed_str("\x1b[3;1H")
+    bad.feed([0xEDu8, 0xA0u8, 0x80u8])
+    assert bad.row_text(2u64) == "���"
+    let more: Terminal = Terminal.new(3u64, 24u64)
+    more.feed([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert more.row_text(0u64) == "����"
+    more.feed_str("\x1b[2;1H")
+    more.feed([0xC3u8, 0x41u8])
+    assert more.row_text(1u64) == "�A"
+    assert more.cell(1u64, 0u64).codepoint() == 0xFFFDu32 && more.cell(1u64, 1u64).codepoint() == 0x41u32
+    more.feed_str("\x1b[3;1H")
+    more.feed([0x80u8])
+    assert more.row_text(2u64) == "�"
+    let last: Terminal = Terminal.new(1u64, 8u64)
+    last.feed([0xF5u8])
+    assert last.row_text(0u64) == "�"
+}
+test "autowrap, pending wrap, BS, and wide wrapping at the right edge" {
+    let t: Terminal = Terminal.new(4u64, 5u64)
+    t.feed_str("\x1b[?7habcde")
+    assert t.row_text(0u64) == "abcde" && !t.row_wrapped(0u64)
+    assert t.cursor().row == 0u64 && t.cursor().col == 4u64 && t.cursor().pending_wrap
+    t.feed_str("f")
+    assert t.row_wrapped(0u64) && t.row_text(1u64) == "f"
+    assert t.cursor().row == 1u64 && t.cursor().col == 1u64 && !t.cursor().pending_wrap
+    let bs: Terminal = Terminal.new(2u64, 4u64)
+    bs.feed_str("\x1b[?7habcd")
+    assert bs.cursor().pending_wrap && bs.cursor().col == 3u64
+    bs.feed_str("\x08")
+    assert !bs.cursor().pending_wrap && bs.cursor().col == 2u64
+    bs.feed_str("X")
+    assert bs.row_text(0u64) == "abXd" && !bs.row_wrapped(0u64)
+    let off: Terminal = Terminal.new(2u64, 4u64)
+    off.feed_str("\x1b[?7labcde")
+    assert off.row_text(0u64) == "abce" && off.cursor().pending_wrap && !off.row_wrapped(0u64)
+    let wide: Terminal = Terminal.new(3u64, 4u64)
+    wide.feed_str("\x1b[?7h\x1b[1;4H中")
+    assert wide.cell(0u64, 3u64).width() == CellWidth.WideHead && wide.row_wrapped(0u64)
+    assert wide.cell(1u64, 0u64).width() == CellWidth.Wide && wide.cell(1u64, 0u64).codepoint() == 0x4E2Du32
+    assert wide.cell(1u64, 1u64).width() == CellWidth.WideTail
+    let orphan: Terminal = Terminal.new(2u64, 4u64)
+    orphan.feed_str("中")
+    assert orphan.cell(0u64, 0u64).width() == CellWidth.Wide && orphan.cell(0u64, 1u64).width() == CellWidth.WideTail
+    orphan.feed_str("\x1b[1;1Hx")
+    assert orphan.cell(0u64, 1u64).is_empty() && orphan.cell(0u64, 0u64).codepoint() == 0x78u32
+    let orphan2: Terminal = Terminal.new(2u64, 4u64)
+    orphan2.feed_str("中\x1b[1;2Hx")
+    assert orphan2.cell(0u64, 0u64).is_empty() && orphan2.cell(0u64, 1u64).codepoint() == 0x78u32
+}
+test "combining marks pool graphemes and OSC 8 hyperlinks attach to cells" {
+    let t: Terminal = Terminal.new(3u64, 40u64)
+    t.feed([0x65u8, 0xCCu8, 0x81u8])
+    assert t.cell(0u64, 0u64).tag() == ContentTag.Grapheme && t.grapheme_at(0u64, 0u64) == "é"
+    assert t.row_text(0u64) == "é"
+    let h: Terminal = Terminal.new(3u64, 40u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\x1b]8;id=foo;https://example.com\x07")
+    b.push_str("link")
+    b.push_str("\x1b]8;;\x07")
+    b.push_str("plain")
+    h.feed(b.view_of())
+    assert h.cell(0u64, 0u64).has_hyperlink() && h.cell(0u64, 3u64).has_hyperlink()
+    let link = h.hyperlink_at(0u64, 0u64)
+    if link is .Some(v) {
+        assert v.id == "foo" && v.uri == "https://example.com"
+    } else {
+        assert false
+    }
+    assert !h.cell(0u64, 4u64).has_hyperlink() && h.hyperlink_at(0u64, 4u64) is .None
+    let s: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.push_str("\x1b]8;id=bar;https://b.example\x1b\\")
+    s.push_str("x")
+    s.push_str("\x1b]8;;\x1b\\")
+    s.push_str("y")
+    h.feed(s.view_of())
+    let link2 = h.hyperlink_at(0u64, 9u64)
+    if link2 is .Some(v) {
+        assert v.id == "bar" && v.uri == "https://b.example"
+    } else {
+        assert false
+    }
+    assert !h.cell(0u64, 10u64).has_hyperlink()
+}
+test "OSC 0/1/2/7 emit ordered events, BEL, and update metadata" {
+    let t: Terminal = Terminal.new(3u64, 24u64)
+    t.feed_str("\x1b]0;Main Title\x07")
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 2u64
+    let idx: u64 = 0u64
+    for ev in move evs {
+        if idx == 0u64 {
+            match ev { .Title(s) => assert s == "Main Title", _ => assert false }
+        } else {
+            match ev { .IconTitle(s) => assert s == "Main Title", _ => assert false }
+        }
+        idx += 1u64
+    }
+    assert t.title() == "Main Title" && t.icon_title() == "Main Title"
+    t.feed_str("\x1b]2;New Title\x1b\\")
+    let evs2: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs2)
+    assert evs2.len() == 1u64
+    for ev in move evs2 {
+        match ev { .Title(s) => assert s == "New Title", _ => assert false }
+    }
+    assert t.title() == "New Title" && t.icon_title() == "Main Title"
+    t.feed_str("\x1b]1;Icon One\x07")
+    let evs3: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs3)
+    assert evs3.len() == 1u64
+    for ev in move evs3 {
+        match ev { .IconTitle(s) => assert s == "Icon One", _ => assert false }
+    }
+    assert t.icon_title() == "Icon One"
+    t.feed_str("\x1b]7;file:///tmp/work\x07")
+    let evs4: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs4)
+    assert evs4.len() == 1u64
+    for ev in move evs4 {
+        match ev { .Cwd(s) => assert s == "file:///tmp/work", _ => assert false }
+    }
+    assert t.cwd() == "file:///tmp/work"
+    t.feed_str("\x07")
+    let evs5: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs5)
+    assert evs5.len() == 1u64
+    for ev in move evs5 { assert ev is .Bell }
+}
+test "OSC larger than MAX_OSC_BYTES is ignored and parsing recovers" {
+    let t: Terminal = Terminal.new(3u64, 24u64)
+    t.feed_str("\x1b]2;Keep\x07")
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_OSC_BYTES + 128u64)
+    b.push_str("\x1b]2;")
+    for _i in 0..(MAX_OSC_BYTES + 64u64) { b.push_byte(97u8) }
+    b.push_byte(7u8)
+    b.push_str("ok")
+    t.feed(b.view_of())
+    assert t.title() == "Keep" && t.row_text(0u64) == "ok"
+    let evs2: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs2)
+    assert evs2.len() == 0u64
+}
+test "DA1, DA2, XTVERSION, DSR, and DECRQM replies" {
+    let t: Terminal = Terminal.new(4u64, 20u64)
+    t.feed_str("\x1b[c")
+    assert vt_take_reply(mut t) == "\x1b[?62;22c"
+    t.feed_str("\x1b[>c")
+    assert vt_take_reply(mut t) == "\x1b[>1;10;0c"
+    t.feed_str("\x1b[>0q")
+    assert vt_take_reply(mut t) == "\x1bP>|blood-vt 0.1\x1b\\"
+    t.feed_str("\x1b[5n")
+    assert vt_take_reply(mut t) == "\x1b[0n"
+    t.feed_str("\x1b[3;7H\x1b[6n")
+    assert vt_take_reply(mut t) == "\x1b[3;7R"
+    let q: std.bytes.Bytes = std.bytes.Bytes.new()
+    q.push_str("\x1b[?25")
+    q.push_byte(36u8)
+    q.push_byte(112u8)
+    t.feed(q.view_of())
+    let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected.push_str("\x1b[?25;1")
+    expected.push_byte(36u8)
+    expected.push_byte(121u8)
+    assert vt_take_reply(mut t) == (expected.to_str() ?? "")
+}
+test "DECSTBM sets margins and homes cursor; DECOM makes CPR relative" {
+    let t: Terminal = vt_plain_term(6u64, 6u64)
+    t.feed_str("top\x1b[6;1Hbottom\x1b[2;4r")
+    assert t.cursor().row == 0u64 && t.cursor().col == 0u64
+    t.feed_str("\x1b[2;1HT\x1b[3;1HM\x1b[4;1HB\n")
+    assert t.row_text(0u64) == "top" && t.row_text(1u64) == "M" && t.row_text(2u64) == "B"
+    assert t.row_text(3u64) == "" && t.row_text(5u64) == "bottom"
+    t.feed_str("\x1b[?6h")
+    assert t.cursor().row == 1u64 && t.cursor().col == 0u64
+    t.feed_str("\x1b[6n")
+    assert vt_take_reply(mut t) == "\x1b[1;1R"
+    t.feed_str("\x1b[2;3H\x1b[6n")
+    assert vt_take_reply(mut t) == "\x1b[2;3R"
+    t.feed_str("\x1b[?6l")
+    assert t.cursor().row == 0u64 && t.cursor().col == 0u64
+    t.feed_str("\x1b[6n")
+    assert vt_take_reply(mut t) == "\x1b[1;1R"
+}
+test "CAN and SUB cancel controls; ESC dispatches OSC into CSI; DCS is ignored" {
+    let t: Terminal = Terminal.new(4u64, 16u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("\x1b[31")
+    b.push_byte(0x18u8)
+    b.push_str("A")
+    t.feed(b.view_of())
+    assert t.row_text(0u64) == "A" && t.style_at(0u64, 0u64).is_default()
+    let c: std.bytes.Bytes = std.bytes.Bytes.new()
+    c.push_str("\x1b]2;Lost")
+    c.push_byte(0x1Au8)
+    c.push_str("B")
+    t.feed(c.view_of())
+    assert t.title() == "" && t.row_text(0u64) == "AB"
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 0u64
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.push_byte(0x1Bu8)
+    d.push_byte(0x18u8)
+    d.push_str("Z")
+    t.feed(d.view_of())
+    assert t.row_text(0u64) == "ABZ"
+    t.feed_str("\x1b]2;Bye\x1b\\")
+    assert t.title() == "Bye"
+    // Paul Williams VT500 / libghostty-vt: exiting OscString on ESC dispatches the OSC, then enters Escape.
+    let e: std.bytes.Bytes = std.bytes.Bytes.new()
+    e.push_str("\x1b]2;DispatchedOnEsc")
+    e.push_str("\x1b[31mC")
+    t.feed(e.view_of())
+    assert t.title() == "DispatchedOnEsc" && t.row_text(0u64) == "ABZC"
+    assert t.style_at(0u64, 3u64).fg() == Color.Indexed(1u8)
+    t.feed_str("\x1bP1;2qignored\x1b\\Q")
+    assert t.row_text(0u64) == "ABZCQ"
+    let evs2: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs2)
+    assert evs2.len() == 2u64
+}
+test "DECSC/DECRC, CSI s/u, HTS, TBC, CHT, and CBT" {
+    let t: Terminal = vt_plain_term(3u64, 10u64)
+    t.feed_str("ab\x1b7cd\x1b8X")
+    assert t.row_text(0u64) == "abXd" && t.cursor().row == 0u64 && t.cursor().col == 3u64
+    t.feed_str("\x1b[2;3H\x1b[s\x1b[3;1H\x1b[uZ")
+    assert t.row_text(1u64) == "  Z" && t.cursor().row == 1u64 && t.cursor().col == 3u64
+    let tabs: Terminal = vt_plain_term(2u64, 20u64)
+    tabs.feed_str("\x1b[1;4H\x1bH\x1b[1;1H\x1b[I")
+    assert tabs.cursor().col == 3u64
+    tabs.feed_str("\x1b[0g\x1b[1;1H\x1b[I")
+    assert tabs.cursor().col == 8u64
+    tabs.feed_str("\x1b[1;11H\x1b[Z")
+    assert tabs.cursor().col == 8u64
+    tabs.feed_str("\x1b[3g\x1b[1;1H\x1b[I")
+    assert tabs.cursor().col == 19u64
+}
+test "IND, NEL, RI, SU, and SD move text and cursor correctly" {
+    let t: Terminal = vt_plain_term(4u64, 8u64)
+    t.feed_str("a\x1bD")
+    t.feed_str("b")
+    assert t.row_text(0u64) == "a" && t.row_text(1u64) == " b"
+    assert t.cursor().row == 1u64 && t.cursor().col == 2u64
+    t.feed_str("\x1bE")
+    t.feed_str("c")
+    assert t.row_text(2u64) == "c" && t.cursor().row == 2u64 && t.cursor().col == 1u64
+    t.feed_str("\x1b[3;5H\x1bM")
+    assert t.cursor().row == 1u64 && t.cursor().col == 4u64
+    let s: Terminal = vt_plain_term(4u64, 8u64)
+    s.feed_str("A\r\nB\r\nC\r\nD")
+    s.feed_str("\x1b[1S")
+    assert s.row_text(0u64) == "B" && s.row_text(1u64) == "C" && s.row_text(2u64) == "D"
+    assert s.row_text(3u64) == ""
+    s.feed_str("\x1b[1T")
+    assert s.row_text(0u64) == "" && s.row_text(1u64) == "B" && s.row_text(2u64) == "C" && s.row_text(3u64) == "D"
+}
+test "ICH, DCH, ECH, IL, DL, and REP edit rows in place" {
+    let t: Terminal = vt_plain_term(3u64, 8u64)
+    t.feed_str("abcd\x1b[1;2H\x1b[2@")
+    assert t.row_text(0u64) == "a  bcd"
+    t.feed_str("\x1b[2P")
+    assert t.row_text(0u64) == "abcd"
+    t.feed_str("\x1b[1;2H\x1b[2X")
+    assert t.row_text(0u64) == "a  d"
+    let il: Terminal = vt_plain_term(4u64, 8u64)
+    il.feed_str("A\r\nB\r\nC\r\nD")
+    il.feed_str("\x1b[2;1H\x1b[1L")
+    assert il.row_text(0u64) == "A" && il.row_text(1u64) == "" && il.row_text(2u64) == "B" && il.row_text(3u64) == "C"
+    il.feed_str("\x1b[2;1H\x1b[1M")
+    assert il.row_text(0u64) == "A" && il.row_text(1u64) == "B" && il.row_text(2u64) == "C" && il.row_text(3u64) == ""
+    let r: Terminal = vt_plain_term(2u64, 8u64)
+    r.feed_str("x\x1b[3b")
+    assert r.row_text(0u64) == "xxxx"
+}
+test "DECALN, DECSTR, DECSCUSR, and DEC Special Graphics" {
+    let aln: Terminal = vt_plain_term(2u64, 3u64)
+    aln.feed_str("\x1b#8")
+    assert aln.row_text(0u64) == "EEE" && aln.row_text(1u64) == "EEE"
+    assert aln.cursor().row == 0u64 && aln.cursor().col == 0u64
+    let soft: Terminal = Terminal.new(3u64, 6u64)
+    soft.feed_str("\x1b[?6h\x1b[?7l\x1b[2;3r\x1b[1;31m")
+    soft.feed_str("\x1b[!p")
+    assert soft.cursor().row == 1u64 && soft.cursor().col == 0u64 && soft.modes() == Modes.default()
+    soft.feed_str("x")
+    assert soft.row_text(1u64) == "x" && soft.style_at(1u64, 0u64).is_default()
+    let cur: Terminal = Terminal.new(2u64, 8u64)
+    cur.feed_str("\x1b[1 q")
+    assert cur.cursor().shape == CursorShape.Block && cur.cursor().blink
+    cur.feed_str("\x1b[2 q")
+    assert cur.cursor().shape == CursorShape.Block && !cur.cursor().blink
+    cur.feed_str("\x1b[3 q")
+    assert cur.cursor().shape == CursorShape.Underline && cur.cursor().blink
+    cur.feed_str("\x1b[4 q")
+    assert cur.cursor().shape == CursorShape.Underline && !cur.cursor().blink
+    cur.feed_str("\x1b[5 q")
+    assert cur.cursor().shape == CursorShape.Bar && cur.cursor().blink
+    cur.feed_str("\x1b[6 q")
+    assert cur.cursor().shape == CursorShape.Bar && !cur.cursor().blink
+    cur.feed_str("\x1b[?25l")
+    assert !cur.cursor().visible
+    cur.feed_str("\x1b[?25h")
+    assert cur.cursor().visible
+    let g: Terminal = Terminal.new(2u64, 8u64)
+    g.feed_str("\x1b(0q\x1b(Bq")
+    assert g.cell(0u64, 0u64).codepoint() == 0x2500u32 && g.cell(0u64, 1u64).codepoint() == 0x71u32
+    assert map_dec_graphics(0x71u32) == 0x2500u32 && map_dec_graphics(0x42u32) == 0x42u32
+}
+test "RIS hard reset returns to a blank primary screen with default modes" {
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 3u64, cols: 6u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    t.feed_str("hello\r\n\x1b[31m\x1b[?1049hworld")
+    assert t.is_alt_screen()
+    t.feed_str("\x1bc")
+    assert t.rows() == 3u64 && t.cols() == 6u64 && !t.is_alt_screen()
+    assert t.cursor().row == 0u64 && t.cursor().col == 0u64
+    assert t.row_text(0u64) == "" && t.row_text(1u64) == "" && t.row_text(2u64) == ""
+    assert t.scrollback_len() == 0u64 && t.modes() == Modes.default()
+    assert t.style_at(0u64, 0u64).is_default()
+}
+test "alt screen modes save primary cursor and clear the alternate buffer" {
+    let t: Terminal = vt_plain_term(3u64, 10u64)
+    t.feed_str("primary\x1b[2;3H")
+    assert t.cursor().row == 1u64 && t.cursor().col == 2u64
+    t.feed_str("\x1b[?1049h")
+    assert t.is_alt_screen() && t.row_text(0u64) == ""
+    t.feed_str("\x1b[1;1Halt")
+    assert t.row_text(0u64) == "alt"
+    t.feed_str("\x1b[?1049l")
+    assert !t.is_alt_screen() && t.row_text(0u64) == "primary"
+    assert t.cursor().row == 1u64 && t.cursor().col == 2u64
+    t.feed_str("\x1b[?1049h")
+    assert t.is_alt_screen() && t.row_text(0u64) == ""
+    t.feed_str("\x1b[1;1Halt2\x1b[?1049;25l")
+    assert !t.is_alt_screen() && !t.cursor().visible && t.row_text(0u64) == "primary"
+    t.feed_str("\x1b[?25h")
+    assert t.cursor().visible
+    let u: Terminal = vt_plain_term(2u64, 8u64)
+    u.feed_str("P\x1b[?47h\x1b[1;1HA")
+    assert u.is_alt_screen() && u.row_text(0u64) == "A"
+    u.feed_str("\x1b[?47l")
+    assert !u.is_alt_screen() && u.row_text(0u64) == "P"
+    u.feed_str("\x1b[?1047h\x1b[1;1HB")
+    assert u.is_alt_screen() && u.row_text(0u64) == "B"
+    u.feed_str("\x1b[?1047l")
+    assert !u.is_alt_screen() && u.row_text(0u64) == "P"
+}
+test "BCE paints erased cells with their background style" {
+    let t: Terminal = Terminal.new(3u64, 6u64)
+    t.feed_str("\x1b[41m\x1b[2J")
+    let p: Cell = t.cell(1u64, 2u64)
+    assert p.tag() == ContentTag.BgPalette && t.style_at(1u64, 2u64).bg() == Color.Indexed(1u8)
+    t.feed_str("\x1b[0m\x1b[48;2;10;20;30m\x1b[2K")
+    let r: Cell = t.cell(0u64, 0u64)
+    assert r.tag() == ContentTag.BgRgb && t.style_at(0u64, 0u64).bg() == Color.Rgb { r: 10u8, g: 20u8, b: 30u8 }
+    t.feed_str("\x1b[2;1H\x1b[48;5;21m\x1b[K")
+    assert t.cell(1u64, 5u64).tag() == ContentTag.BgPalette && t.style_at(1u64, 5u64).bg() == Color.Indexed(21u8)
+}
+test "dirty rows track writes and row ids survive scroll and viewport shifts" {
+    let d: Terminal = vt_plain_term(4u64, 12u64)
+    d.clear_dirty()
+    assert !d.has_dirty() && !d.is_dirty(0u64) && !d.is_dirty(1u64) && !d.is_dirty(2u64) && !d.is_dirty(3u64)
+    d.feed_str("\x1b[3;1Hhello")
+    assert d.is_dirty(2u64) && d.has_dirty() && !d.is_dirty(0u64) && !d.is_dirty(1u64) && !d.is_dirty(3u64)
+    d.clear_dirty()
+    assert !d.has_dirty()
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 4u64, cols: 16u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    t.feed_str("A\r\nB\r\nC\r\nD")
+    let id0: RowId = t.row_id(0u64)
+    let id1: RowId = t.row_id(1u64)
+    let id2: RowId = t.row_id(2u64)
+    let id3: RowId = t.row_id(3u64)
+    assert id0 != id1 && id0 != id2 && id0 != id3 && id1 != id2 && id1 != id3 && id2 != id3
+    t.feed_str("\r\nE")
+    assert t.row_text(0u64) == "B" && t.row_text(1u64) == "C" && t.row_text(2u64) == "D" && t.row_text(3u64) == "E"
+    assert t.row_id(0u64) == id1 && t.row_id(1u64) == id2 && t.row_id(2u64) == id3 && t.scrollback_len() > 0u64
+    t.scroll(.Delta(1i64))
+    assert t.viewport_offset() == 1u64 && t.row_text(0u64) == "A" && t.row_id(0u64) == id0
+    t.scroll(.Delta(-1i64))
+    assert t.viewport_offset() == 0u64 && t.row_text(0u64) == "B" && t.row_id(0u64) == id1
+}
+test "scrollback respects byte caps, reuses pages, and clears on demand" {
+    let zero: Terminal = vt_plain_term(4u64, 16u64)
+    assert zero.scrollback_len() == 0u64
+    zero.feed_str("one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\nseven\r\neight\r\n")
+    assert zero.scrollback_len() == 0u64
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 10u64, cols: 80u64 }, scrollback: .Bytes(3u64 * 262144u64), color_scheme: .Dark })
+    assert t.scrollback_len() == 0u64 && t.viewport_offset() == 0u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64_000u64)
+    for i in 0..5000u64 {
+        b.push_str("L")
+        vt_push_4(mut b, i)
+        b.push_str("\r\n")
+    }
+    t.feed(b.view_of())
+    let sb: u64 = t.scrollback_len()
+    assert sb > 0u64 && t.page_count() <= t.max_pages() + 1u64
+    assert t.scrollback_row_text(sb - 1u64) == "L4990" && t.scrollback_row_text(0u64) != "L0000"
+    assert t.viewport_offset() == 0u64
+    t.scroll(.Delta(1i64))
+    assert t.viewport_offset() == 1u64 && t.row_text(0u64) == "L4990" && t.row_text(9u64) == "L4999"
+    t.scroll(.Delta(1_000_000_000i64))
+    assert t.viewport_offset() == sb && t.row_text(0u64) == t.scrollback_row_text(0u64)
+    t.scroll(.Delta(-1_000_000_000i64))
+    assert t.viewport_offset() == 0u64 && t.row_text(0u64) == "L4991"
+    t.scroll(.Delta(-5i64))
+    assert t.viewport_offset() == 0u64
+    t.clear_scrollback()
+    assert t.scrollback_len() == 0u64 && t.viewport_offset() == 0u64
+    let ed: Terminal = Terminal.with_config(Config { size: GridSize { rows: 4u64, cols: 10u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    ed.feed_str("r0\r\nr1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\r\nr7\r\nr8\r\nr9\r\n")
+    assert ed.scrollback_len() > 0u64
+    ed.feed_str("\x1b[3J")
+    assert ed.scrollback_len() == 0u64 && ed.viewport_offset() == 0u64
+}
+test "resize grows and shrinks rows and columns, clamping cursor and blanking split wide cells" {
+    let t: Terminal = vt_plain_term(3u64, 4u64)
+    t.feed_str("\x1b[?7lab中\x1b[2;1Hxy\x1b[3;4Hzz")
+    assert t.row_text(0u64) == "ab中" && t.row_text(1u64) == "xy"
+    assert t.cell(0u64, 2u64).width() == CellWidth.Wide && t.cell(0u64, 3u64).width() == CellWidth.WideTail
+    assert t.cursor().row == 2u64 && t.cursor().col == 3u64
+    t.resize(4u64, 6u64)
+    assert t.rows() == 4u64 && t.cols() == 6u64 && t.row_text(0u64) == "ab中" && t.row_text(1u64) == "xy"
+    assert t.cell(0u64, 2u64).width() == CellWidth.Wide && t.cell(0u64, 3u64).width() == CellWidth.WideTail
+    assert t.cursor().row == 2u64 && t.cursor().col == 4u64 && !t.cursor().pending_wrap
+    t.resize(2u64, 4u64)
+    assert t.rows() == 2u64 && t.cols() == 4u64 && t.cursor().row == 1u64 && t.cursor().col == 3u64
+    assert t.row_text(0u64) == "xy" && t.row_text(1u64) == "   z"
+    t.resize(2u64, 3u64)
+    assert t.rows() == 2u64 && t.cols() == 3u64 && t.cursor().row == 1u64 && t.cursor().col == 2u64
+    assert t.row_text(0u64) == "xy" && t.row_text(1u64) == ""
+    let sp: Terminal = vt_plain_term(2u64, 4u64)
+    sp.feed_str("\x1b[?7lab中")
+    sp.resize(2u64, 3u64)
+    assert sp.row_text(0u64) == "ab" && sp.cell(0u64, 2u64).is_empty() && sp.cell(0u64, 1u64).codepoint() == 0x62u32
+}
+test "chunk boundaries preserve parsed screen, styles, events, and SIMD equivalence" {
+    let stream: std.bytes.Bytes = vt_nasty_stream()
+    stream.push_str("\r\n\x1b[4hIRM\x1b[4l\x1b[?7lZZZZ\x1b[?7h\x1b[1;1H中B\x1b[1;2H\x1b[1@\x1b[2;1Habc中\x1b[2;1H\x1b[1P\x07\x1b[6n")
+    // Add long printable runs (>= 64 bytes) with controls at SIMD lane boundaries (31, 32, 33).
+    stream.push_str("\r\nabcdefghijklmnopqrstuvwxyz01234\x1b[32mABCDEFGHIJKLMNOPQRSTUVWXYZ567890\x1b[0m\r\n")
+    stream.push_str("0123456789abcdef0123456789abcdefX0123456789abcdef0123456789abcdefY0123456789abcdef\r\n")
+    stream.push_str("0123456789abcdef0123456789abcde\n0123456789abcdef0123456789abcdef\r")
+    let total: u64 = stream.len()
+    let view: [u8] = stream.view_of()
+    let widths: [u64; 5] = [1u64, 2u64, 12u64, 33u64, 80u64]
+    let sizes: [u64; 6] = [1u64, 2u64, 7u64, 31u64, 32u64, 33u64]
+    for w in widths {
+        let whole: Terminal = Terminal.new(10u64, w)
+        whole.clear_dirty()
+        whole.feed(view)
+        let slow_cmp: Terminal = Terminal.new(10u64, w)
+        slow_cmp.clear_dirty()
+        vt_feed_slow_bytes(mut slow_cmp, view)
+        assert_terms_equal(mut slow_cmp, mut whole)
+        for size in sizes {
+            let chunked: Terminal = Terminal.new(10u64, w)
+            chunked.clear_dirty()
+            let off: u64 = 0u64
+            while off < total {
+                let end: u64 = if off + size < total { off + size } else { total }
+                chunked.feed(view[off..end])
+                off = end
+            }
+            let ref_t: Terminal = Terminal.new(10u64, w)
+            ref_t.clear_dirty()
+            ref_t.feed(view)
+            assert_terms_equal(mut ref_t, mut chunked)
+        }
+    }
+}
+test "warm steady feed recycles scrollback pages with zero heap allocations" {
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 10u64, cols: 80u64 }, scrollback: .Bytes(3u64 * 262144u64), color_scheme: .Dark })
+    let warm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    for i in 0..2000u64 { vt_append_mixed_line(mut warm, i) }
+    t.feed(warm.view_of())
+    assert t.scrollback_len() > 0u64
+    let steady: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32_768u64)
+    for i in 2000u64..3000u64 { vt_append_mixed_line(mut steady, i) }
+    assert vt_warm_feed_zero_alloc(mut t, steady.view_of())
+    assert t.scrollback_len() > 0u64 && t.page_count() <= t.max_pages() + 1u64
+}
+test "C1 control scalars are ignored instead of glued onto preceding cells" {
+    let t: Terminal = Terminal.new(2u64, 16u64)
+    // 'A' followed by UTF-8 U+0085 (0xC2 0x85) and U+009B (0xC2 0x9B) then 'B'
+    t.feed([0x41u8, 0xC2u8, 0x85u8, 0xC2u8, 0x9Bu8, 0x42u8])
+    assert t.cell(0u64, 0u64).tag() == ContentTag.Codepoint
+    assert t.cell(0u64, 0u64).codepoint() == 0x41u32
+    assert t.cell(0u64, 1u64).codepoint() == 0x42u32
+    assert t.row_text(0u64) == "AB"
+}
+
+test "DCH slicing through a wide character clears the orphaned tail" {
+    let t: Terminal = vt_plain_term(2u64, 8u64)
+    t.feed_str("A中B\x1b[1;1H\x1b[2P")
+    assert t.cell(0u64, 0u64).is_empty()
+    assert t.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert t.cell(0u64, 1u64).codepoint() == 0x42u32
+    assert t.row_text(0u64) == " B"
+}
+
+test "SGR colon-separated 256, RGB, and underline colors" {
+    let t: Terminal = Terminal.new(2u64, 16u64)
+    t.feed_str("\x1b[38:5:42;48:2::40:50:60;58:2:0:1:2:3;4:2mZ\x1b[59mW\x1b[0m")
+    let st: Style = t.style_at(0u64, 0u64)
+    assert st.fg() == Color.Indexed(42u8)
+    assert st.bg() == Color.Rgb { r: 40u8, g: 50u8, b: 60u8 }
+    assert st.underline_color() == Color.Rgb { r: 1u8, g: 2u8, b: 3u8 }
+    assert st.underline() == Underline.Double
+    assert t.style_at(0u64, 1u64).underline_color() == Color.Default
+}
+
+test "resize shrink with scrollback keeps cursor visible when lower rows are blank" {
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 10u64, cols: 20u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    t.feed_str("hello\r\nworld")
+    assert t.cursor().row == 1u64 && t.cursor().col == 5u64
+    t.resize(4u64, 20u64)
+    assert t.row_text(0u64) == "hello" && t.row_text(1u64) == "world"
+    assert t.cursor().row == 1u64 && t.cursor().col == 5u64
+    assert t.scrollback_len() == 0u64
+}
+
+test "non-reflow shrink trims trailing rows blank within the cropped width" {
+    // ((old_rows, old_cols), (new_rows, new_cols), input, want_r0, want_last, (cur_row, cur_col), want_sb)
+    let cases: [((u64, u64), (u64, u64), str, str, str, (u64, u64), u64); 20] = [
+        // Alt screen: grapheme on row 0, bottom-row text cropped away (exact 6x18 -> 4x4 repro).
+        ((6, 18), (4, 4), "\x1b[?2027h\x1b[?1049he\u{0301}\x1b[6;14HZ\x1b[r", "e\u{0301}", "", (0, 0), 0),
+        // Alt screen: boundary at copy_cols (trimmed) vs copy_cols - 1 and col 0 (kept).
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;5HZ\x1b[H", "TOP", "", (0, 0), 0),
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;4HZ\x1b[H", "", "   Z", (0, 0), 0),
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;1HZ\x1b[H", "", "Z", (0, 0), 0),
+        // Split WIDE_PRIMARY at copy_cols - 1 (with hyperlink, and at col 0 for width 1) is erased.
+        ((4, 6), (2, 3), "\x1b[?1049hTOP\x1b[4;3H\x1b]8;;https://e.test\x07中\x1b]8;;\x07\x1b[H", "TOP", "", (0, 0), 0),
+        ((3, 4), (1, 1), "\x1b[?1049hA\x1b[3;1H中\x1b[H", "A", "A", (0, 0), 0),
+        // Split WIDE_PRIMARY with earlier text, and intact wide cell ending at copy_cols - 1, stay.
+        ((4, 6), (2, 3), "\x1b[?1049hTOP\x1b[4;1HA\x1b[4;3H中\x1b[H", "", "A", (0, 0), 0),
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;3H中\x1b[H", "", "  中", (0, 0), 0),
+        // Cursor row still anchors trimming even when its text is cropped away.
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;5HZ", "", "", (1, 3), 0),
+        // DECAWM-off (?7l) primary shrinks: cropped text, cropped space, kept space, BCE prefix, scrollback.
+        ((5, 8), (3, 4), "\x1b[?7l漢A\x1b[5;6HZ\x1b[1;4H", "漢A", "", (0, 3), 0),
+        ((5, 12), (2, 6), "\x1b[?7l\x1b[5;10H \x1bM", "", "", (1, 5), 2),
+        ((4, 6), (2, 4), "\x1b[?7lTOP\x1b[4;4H \x1b[H", "", "", (0, 0), 2),
+        ((4, 6), (2, 4), "\x1b[?7lTOP\x1b[4;1H\x1b[41m\x1b[K\x1b[0m\x1b[4;5HZ\x1b[H", "TOP", "", (0, 0), 0),
+        ((4, 6), (2, 4), "\x1b[?7lS\r\nTOP\r\n\r\n\r\n\x1b[4;5HZ\x1b[H", "TOP", "", (0, 0), 1),
+        // DECDWL rows crop to line_size_effective_cols(new_cols, .DoubleWidth).
+        ((4, 10), (2, 4), "\x1b[?1049hTOP\x1b[4;1H\x1b#6\x1b[4;3HZ\x1b[H", "TOP", "", (0, 0), 0),
+        ((4, 6), (2, 4), "\x1b[?1049hTOP\x1b[4;1H\x1b#6\x1b[4;2H中\x1b[H", "TOP", "", (0, 0), 0),
+        ((4, 4), (2, 2), "\x1b[?1049hA\x1b[4;1H\x1b#6中\x1b[H", "A", "", (0, 0), 0),
+        ((4, 10), (2, 4), "\x1b[?1049hTOP\x1b[4;1H\x1b#6\x1b[4;2HZ\x1b[H", "", " Z", (0, 0), 0),
+        // Widening keeps old_cols - 1; reflow (?7h) wraps text past new_cols instead of trimming.
+        ((4, 6), (2, 8), "\x1b[?1049hTOP\x1b[4;6HZ\x1b[H", "", "     Z", (0, 0), 0),
+        ((4, 6), (2, 4), "TOP\x1b[4;6HZ\x1b[H", "", " Z", (0, 0), 3),
+    ]
+    for c in cases {
+        let t: Terminal = Terminal.new(c.0.0, c.0.1)
+        t.feed_str(c.2)
+        t.resize(c.1.0, c.1.1)
+        assert t.row_text(0) == c.3
+        assert t.row_text(c.1.0 - 1) == c.4
+        assert t.cursor().row == c.5.0
+        assert t.cursor().col == c.5.1
+        assert t.scrollback_len() == c.6
+    }
+}
+
+test "overflow-safe scroll, config bounds, and tiny byte cap" {
+    let t: Terminal = Terminal.new(1u64, 2u64)
+    t.feed_str("A\r\nB\r\n")
+    let sb: u64 = t.scrollback_len()
+    assert sb >= 1u64
+    t.scroll(.Delta(1i64))
+    assert t.viewport_offset() == 1u64
+    t.scroll(.Delta(9223372036854775807i64))
+    assert t.viewport_offset() == sb
+    t.scroll(.Delta(9223372036854775807i64))
+    assert t.viewport_offset() == sb
+    t.scroll(.Delta(-9223372036854775807i64 - 1i64))
+    assert t.viewport_offset() == 0u64
+    t.scroll(.Delta(-9223372036854775807i64 - 1i64))
+    assert t.viewport_offset() == 0u64
+
+    let big_lines: Terminal = Terminal.with_config(Config { size: GridSize { rows: 1u64, cols: 1u64 }, scrollback: .Lines(0xFFFF_FFFF_FFFF_FFFFu64), color_scheme: .Dark })
+    assert big_lines.max_pages() <= MAX_SCROLLBACK_BYTES / PAGE_CELL_BYTES
+    let big_bytes: Terminal = Terminal.with_config(Config { size: GridSize { rows: 1u64, cols: 1u64 }, scrollback: .Bytes(0xFFFF_FFFF_FFFF_FFFFu64), color_scheme: .Dark })
+    assert big_bytes.max_pages() <= MAX_SCROLLBACK_BYTES / PAGE_CELL_BYTES
+    assert default_scrollback_bytes(0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64) <= MAX_SCROLLBACK_BYTES
+
+    let tiny: Terminal = Terminal.with_config(Config { size: GridSize { rows: 1u64, cols: 1u64 }, scrollback: .Bytes(1u64), color_scheme: .Dark })
+    tiny.feed_str("A\r\nB\r\nC\r\n")
+    assert tiny.scrollback_len() == 0u64
+
+    let sc: Screen = Screen.new(1u64, 4u64, 0u64, false, 1u64)
+    let _ = screen_resize(mut sc, 0u64, 0u64, Modes.default())
+    assert sc.rows == 1u64 && sc.cols == 1u64
+    let sc2: Screen = Screen.new(4u64, 4u64, 0u64, false, 1u64)
+    sc2.scroll_top = 2u64
+    sc2.scroll_bottom = 3u64
+    let m: Modes = Modes.default()
+    m.origin = true
+    screen_set_cursor(mut sc2, m, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64)
+    assert sc2.cursor.row == 3u64 && sc2.cursor.col == 0u64
+}
+
+test "alt screen entry clears with alt prior BCE, carries charset, and handles compound modes" {
+    // libghostty-vt 1.1.0 clears the alt screen with its own prior BCE before inheriting primary.style.
+    let t: Terminal = Terminal.new(2u64, 4u64)
+    t.feed_str("\x1b[?1049h\x1b[41m\x1b[?1049l\x1b[?1049h")
+    assert t.cell(0u64, 0u64).tag() == ContentTag.BgPalette && t.style_at(0u64, 0u64).bg() == Color.Indexed(1u8)
+    let t2: Terminal = Terminal.new(2u64, 4u64)
+    t2.feed_str("\x1b[?1049h\x1b(0\x1b[?1049l\x1b[?1049hq")
+    assert t2.cell(0u64, 0u64).codepoint() == 0x71u32
+    let t3: Terminal = Terminal.new(2u64, 4u64)
+    t3.feed_str("\x1b(0\x1b[?1049hq")
+    assert t3.cell(0u64, 0u64).codepoint() == 0x2500u32
+    let c1: Terminal = Terminal.new(4u64, 10u64)
+    c1.feed_str("\x1b[2;3H\x1b[?1049;6h\x1b[?1049l")
+    assert c1.cursor().row == 1u64 && c1.cursor().col == 2u64 && !c1.modes().origin
+    let c2: Terminal = Terminal.new(2u64, 4u64)
+    c2.feed_str("\x1b[?7h\x1b[?1049h\x1b[?1049;7lABCDE")
+    assert !c2.modes().autowrap && c2.row_text(0u64) == "ABCE"
+}
+
+test "wide-char edits, WideHead cleanup, wrap flag, and DECAWM-off wide" {
+    let ich: Terminal = vt_plain_term(2u64, 8u64)
+    ich.feed_str("\x1b[1;1H中B\x1b[1;2H\x1b[1@")
+    assert ich.cell(0u64, 0u64).is_empty() && ich.cell(0u64, 1u64).is_empty()
+    assert ich.cell(0u64, 2u64).is_empty() && ich.cell(0u64, 2u64).width() == CellWidth.Narrow
+    assert ich.row_text(0u64) == "   B"
+
+    let wf: Terminal = vt_plain_term(2u64, 4u64)
+    wf.feed_str("中a中")
+    assert wf.row_wrapped(0u64) && wf.cell(0u64, 3u64).width() == CellWidth.WideHead
+
+    let dch: Terminal = vt_plain_term(2u64, 4u64)
+    dch.feed_str("abc中\x1b[1;1H\x1b[1P\x1b[1;4Hx")
+    assert dch.cell(0u64, 2u64).width() == CellWidth.Narrow && dch.row_text(0u64) == "bc x"
+
+    let grow: Terminal = vt_plain_term(2u64, 4u64)
+    grow.feed_str("abc中")
+    let _ = screen_resize(mut grow.primary, 2u64, 6u64, grow.modes())
+    assert grow.cell(0u64, 3u64).width() == CellWidth.Narrow
+
+    let ov0: Terminal = vt_plain_term(2u64, 4u64)
+    ov0.feed_str("abc中\x1b[2;1HX")
+    assert ov0.cell(0u64, 3u64).width() == CellWidth.Narrow
+
+    let ov1: Terminal = vt_plain_term(2u64, 4u64)
+    ov1.feed_str("abc中\x1b[2;2HX")
+    assert ov1.cell(0u64, 3u64).width() == CellWidth.Narrow
+
+    let noawm: Terminal = vt_plain_term(2u64, 4u64)
+    noawm.feed_str("\x1b[?7labcd中")
+    assert noawm.row_text(0u64) == "abcd" && noawm.cursor().col == 3u64 && !noawm.cursor().pending_wrap
+    let noawm2: Terminal = vt_plain_term(2u64, 4u64)
+    noawm2.feed_str("\x1b[?7labc中")
+    assert noawm2.row_text(0u64) == "abc" && noawm2.cursor().col == 3u64
+}
+
+test "LinkPool compacts past 4096 unique links and ICH/DCH preserve hyperlinks" {
+    let t: Terminal = vt_plain_term(2u64, 16u64)
+    t.feed_str("\x1b[?1049h")
+    for i in 0..4200u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        b.push_str("\x1b[H\x1b]8;;https://x/")
+        vt_push_4(mut b, i)
+        b.push_str("\x07a\x1b]8;;\x07")
+        t.feed(b.view_of())
+    }
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.uri == "https://x/4199"
+    } else {
+        assert false
+    }
+
+    let s: Terminal = vt_plain_term(2u64, 8u64)
+    s.feed_str("A\x1b]8;;https://u\x07BC\x1b]8;;\x07\r\x1b[1@")
+    if s.hyperlink_at(0u64, 2u64) is .Some(hl) { assert hl.uri == "https://u" } else { assert false }
+    if s.hyperlink_at(0u64, 3u64) is .Some(hl) { assert hl.uri == "https://u" } else { assert false }
+    s.feed_str("\r\x1b[2P")
+    if s.hyperlink_at(0u64, 0u64) is .Some(hl) { assert hl.uri == "https://u" } else { assert false }
+    assert s.hyperlink_at(0u64, 2u64) is .None
+
+    let cw: Terminal = vt_plain_term(2u64, 2u64)
+    cw.feed_str("\x1b]8;;https://u\x07中")
+    cw.resize(2u64, 1u64)
+    let cloc: RowLoc = cw.primary.pages.locate(0u64)
+    assert cw.primary.pages.pages[cloc.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+}
+
+test "cross-page style and grapheme compaction remain coherent" {
+    // 9x4096 => rows_cap = 8, so rows 0..7 are page 0 and row 8 is page 1.
+    let t: Terminal = vt_plain_term(9u64, 4096u64)
+    t.feed_str("\x1b[9;1H\x1b[31mZ")
+    // Fill page 0 style table with 65535 distinct RGB styles overwriting (7, 0).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    for i in 1..65536u64 {
+        let r: u64 = (i >> 8u64) & 255u64
+        let g: u64 = i & 255u64
+        buf.push_str("\x1b[8;1H\x1b[38;2;")
+        buf.push_u64(r)
+        buf.push_byte(';')
+        buf.push_u64(g)
+        buf.push_str(";1mX")
+        if buf.len() >= 200_000u64 {
+            t.feed(buf.view_of())
+            buf.clear()
+        }
+    }
+    if buf.len() > 0u64 { t.feed(buf.view_of()) }
+    // CSI S copies row 8 (red) onto row 7, compacting page 0 and bumping epoch.
+    t.feed_str("\x1b[SY")
+    assert t.style_at(7u64, 1u64).fg() == Color.Rgb { r: 255u8, g: 255u8, b: 1u8 }
+
+    // Cross-page grapheme copy after filling page 0 grapheme pool with dead entries.
+    let g: Terminal = vt_plain_term(9u64, 4096u64)
+    g.feed_str("\x1b[9;1Ha")
+    g.feed([0xCCu8, 0x81u8])
+    let gb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    for i in 0..MAX_PAGE_GRAPHEMES {
+        gb.push_str("\x1b[8;1He")
+        gb.push_byte(0xCCu8)
+        gb.push_byte(0x81u8)
+        if gb.len() >= 60_000u64 {
+            g.feed(gb.view_of())
+            gb.clear()
+        }
+    }
+    if gb.len() > 0u64 { g.feed(gb.view_of()) }
+    let gloc0: RowLoc = g.primary.pages.locate(0u64)
+    assert g.primary.pages.pages[gloc0.page_id.to_u64()].graphemes.len() == MAX_PAGE_GRAPHEMES
+    g.feed_str("\x1b[S")
+    assert g.cell(7u64, 0u64).tag() == ContentTag.Grapheme
+    assert g.grapheme_at(7u64, 0u64) == "á"
+}
+
+test "dirty viewport coords, autowrap dirty, monotonic generation, row keys, and RIS" {
+    let d: Terminal = Terminal.new(2u64, 4u64)
+    d.feed_str("A\r\nB\r\nC")
+    d.scroll(.Delta(1i64))
+    d.clear_dirty()
+    d.feed_str("\x1b[HX")
+    assert !d.is_dirty(0u64) && d.is_dirty(1u64) && d.has_dirty()
+
+    let aw: Terminal = vt_plain_term(2u64, 2u64)
+    aw.feed_str("AB")
+    aw.clear_dirty()
+    let g0: RowGen = aw.row_gen(0u64)
+    aw.feed_str("C")
+    assert aw.row_wrapped(0u64) && aw.is_dirty(0u64) && aw.row_gen(0u64) != g0
+
+    let m: Terminal = Terminal.new(2u64, 4u64)
+    m.feed_str("A")
+    let id_a: RowId = m.row_id(0u64)
+    let gen_a: u64 = m.generation()
+    m.feed_str("B")
+    let gen_b: u64 = m.generation()
+    assert gen_b > gen_a
+    m.feed_str("\x1b[?47h")
+    let gen_alt: u64 = m.generation()
+    assert gen_alt > gen_b && m.row_id(0u64) != id_a
+    m.feed_str("\x1bcB")
+    let gen_ris: u64 = m.generation()
+    assert gen_ris > gen_alt && m.row_id(0u64) != id_a
+
+    let aln: Terminal = vt_plain_term(2u64, 4u64)
+    let rgen: RowGen = aln.row_gen(0u64)
+    aln.feed_str("\x1b#8")
+    assert aln.row_gen(0u64) != rgen
+
+    let rz: Terminal = vt_plain_term(2u64, 6u64)
+    rz.feed_str("ABCDEF")
+    let rz_id: RowId = rz.row_id(0u64)
+    let rz_g: RowGen = rz.row_gen(0u64)
+    rz.resize(2u64, 4u64)
+    assert rz.row_id(0u64) == rz_id && rz.row_gen(0u64) != rz_g
+
+    let zsb: Terminal = vt_plain_term(1u64, 4u64)
+    zsb.feed_str("\x1bc\n")
+    assert zsb.scrollback_len() == 0u64
+    zsb.reset()
+    zsb.feed_str("\n")
+    assert zsb.scrollback_len() == 0u64
+}
+
+test "resize cursor remap, used_cols erase, tab preservation, DL/SU, REP, DECRC, and reply cap" {
+    let t: Terminal = Terminal.new(2u64, 4u64)
+    t.feed_str("A\r\nB\r\nC\x1b[?1049h")
+    t.resize(3u64, 4u64)
+    t.feed_str("\x1b[?1049l")
+    assert t.cursor().row == 2u64 && t.cursor().col == 1u64
+
+    let uc: Terminal = Terminal.new(3u64, 4u64)
+    uc.feed_str("A\r\nB\x1b[3;2HX\x1b[3;2H\x1b[K\x1b[H")
+    uc.resize(2u64, 4u64)
+    assert uc.row_text(0u64) == "A" && uc.row_text(1u64) == "B" && uc.scrollback_len() == 0u64
+
+    let tb: Terminal = vt_plain_term(2u64, 20u64)
+    tb.feed_str("\x1b[3g")
+    tb.resize(3u64, 20u64)
+    tb.feed_str("\t")
+    assert tb.cursor().col == 19u64
+
+    let dl: Terminal = Terminal.new(2u64, 4u64)
+    dl.feed_str("A\r\nB\x1b[1;1H\x1b[1M")
+    assert dl.scrollback_len() == 0u64 && dl.row_text(0u64) == "B"
+    let su: Terminal = Terminal.new(2u64, 4u64)
+    su.feed_str("A\r\nB\x1b[1S")
+    assert su.scrollback_len() == 1u64
+
+    let rp: Terminal = Terminal.new(2u64, 3u64)
+    rp.feed_str("A\x1b[7b")
+    assert rp.scrollback_len() == 1u64 && rp.row_text(0u64) == "AAA" && rp.row_text(1u64) == "AA"
+
+    let dc: Terminal = vt_plain_term(4u64, 4u64)
+    dc.feed_str("\x1b[?6h\x1b7\x1b[2;4r\x1b8X")
+    assert dc.cursor().row == 1u64 && dc.row_text(1u64) == "X"
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1100u64)
+    for _ in 0..1024u64 { b.push_byte(0x07u8) }
+    b.push_str("\x1b[6n")
+    let eq: Terminal = vt_plain_term(2u64, 4u64)
+    eq.feed(b.view_of())
+    let evs: Vec<Event> = Vec.new<Event>()
+    eq.drain_events(mut evs)
+    let saw_reply: bool = false
+    for ev in move evs {
+        if ev is .Reply(_) { saw_reply = true }
+    }
+    assert saw_reply
+}
+
+test "round 2 regressions: remap, wide-wrap scrolling, leave-alt, BCE, DECRC, and link scroll" {
+    let sc0: Screen = Screen.new(2u64, 2u64, 0u64, false, 1u64)
+    let rmap0: ResizeMap = screen_resize(mut sc0, 0u64, 0u64, Modes.default())
+    let sv0: SavedCursor = SavedCursor {
+        row: 1u64,
+        col: 1u64,
+        style: Style.default(),
+        protected: false,
+        origin: false,
+        pending_wrap: false,
+        g0: .Ascii,
+        g1: .Ascii,
+        g2: .Ascii,
+        g3: .Ascii,
+        active_charset: .G0,
+        single_shift: .None,
+    }
+    remap_saved_cursor(mut sv0, 0u64, 0u64, rmap0)
+    assert sv0.row == 0u64 && sv0.col == 0u64
+
+    let rc: Terminal = Terminal.with_config(Config { size: GridSize { rows: 4u64, cols: 2u64 }, scrollback: .Bytes(1u64), color_scheme: .Dark })
+    rc.feed_str("A\r\nB\r\nC\r\nD\x1b[2;1H\x1b7")
+    rc.resize(2u64, 2u64)
+    assert rc.cursor().row == 0u64
+    rc.feed_str("\x1b8")
+    assert rc.cursor().row == 0u64
+
+    let wb: Terminal = vt_plain_term(2u64, 4u64)
+    wb.feed_str("\x1b[2;1H中a中")
+    assert wb.cell(0u64, 3u64).width() == CellWidth.WideHead && wb.row_wrapped(0u64)
+    assert wb.cell(1u64, 0u64).width() == CellWidth.Wide
+
+    let suw: Terminal = vt_plain_term(4u64, 4u64)
+    suw.feed_str("\x1b[2;1Habc中\x1b[1;2r\x1b[S")
+    assert suw.cell(0u64, 3u64).width() == CellWidth.Narrow && !suw.row_wrapped(0u64)
+
+    let sdw: Terminal = vt_plain_term(2u64, 4u64)
+    sdw.feed_str("abc中\x1b[T")
+    assert sdw.cell(1u64, 3u64).width() == CellWidth.Narrow && !sdw.row_wrapped(1u64)
+
+    let c2w: Terminal = vt_plain_term(3u64, 2u64)
+    c2w.feed_str("a中\x1b[2;2H中")
+    assert c2w.cell(0u64, 1u64).width() == CellWidth.Narrow && c2w.row_wrapped(0u64)
+
+    let below: Terminal = vt_plain_term(3u64, 4u64)
+    below.feed_str("\x1b[1;2r\x1b[3;4H中")
+    assert below.cell(2u64, 3u64).width() == CellWidth.Narrow && !below.row_wrapped(2u64)
+    assert below.cell(2u64, 0u64).width() == CellWidth.Wide
+
+    let irmw: Terminal = vt_plain_term(2u64, 4u64)
+    irmw.feed_str("\x1b[2;1H中\x1b[1;4H\x1b[4h中")
+    assert irmw.cell(0u64, 3u64).width() == CellWidth.WideHead && irmw.row_wrapped(0u64)
+
+    let ech: Terminal = Terminal.new(3u64, 4u64)
+    ech.feed_str("A\r\nB\r\n中\r\x1b[X\x1b[H")
+    ech.resize(2u64, 4u64)
+    assert ech.row_text(0u64) == "A" && ech.row_text(1u64) == "B" && ech.scrollback_len() == 0u64
+
+    let inv: Terminal = vt_plain_term(4u64, 4u64)
+    inv.feed_str("\x1b[2;3r\x1b[?6h\x1b8X")
+    assert !inv.modes().origin && inv.cursor().row == 0u64 && inv.row_text(0u64) == "X"
+
+    // Height-shrink trims trailing BCE-only (no-text) rows down to max(new_rows, cur_row + 1) (libghostty-vt 1.1.0).
+    let bce: Terminal = Terminal.new(2u64, 4u64)
+    bce.feed_str("A\r\nB\x1b[41m\r\n\x1b[H")
+    bce.resize(1u64, 4u64)
+    assert bce.scrollback_len() == 1u64
+
+    let a47: Terminal = vt_plain_term(4u64, 10u64)
+    a47.feed_str("\x1b[?47h\x1b[3;5H\x1b[31m\x1b[?47lX")
+    assert a47.cursor().row == 2u64 && a47.cell(2u64, 4u64).codepoint() == 0x58u32
+    assert a47.style_at(2u64, 4u64).fg() == Color.Indexed(1u8)
+
+    let shp: Terminal = vt_plain_term(2u64, 4u64)
+    shp.feed_str("\x1b[?1049h\x1b[5 q\x1b[?1049l")
+    assert shp.cursor().shape == CursorShape.Bar && shp.cursor().blink
+
+    let ls: Terminal = vt_plain_term(9u64, 4096u64)
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    lb.push_str("\x1b[8;1H")
+    for i in 0..4096u64 {
+        lb.push_str("\x1b]8;;https://u/")
+        vt_push_4(mut lb, i)
+        lb.push_str("\x07a")
+        if lb.len() >= 200_000u64 {
+            ls.feed(lb.view_of())
+            lb.clear()
+        }
+    }
+    lb.push_str("\x1b]8;;\x07\x1b[9;1H\x1b]8;;https://keep\x07K\x1b]8;;\x07")
+    ls.feed(lb.view_of())
+    ls.feed_str("\x1b[8S")
+    if ls.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.uri == "https://keep"
+    } else {
+        assert false
+    }
+}
+
+test "round 3 regressions: crop used_cols, 3-page link scroll, link byte-cap recovery, wrap, BCE meta" {
+    let cr: Terminal = Terminal.new(3u64, 4u64)
+    cr.feed_str("A\r\nB\x1b[3;4HX\x1b[H")
+    let _ = screen_resize(mut cr.primary, 3u64, 2u64, cr.modes())
+    let _ = screen_resize(mut cr.primary, 2u64, 2u64, cr.modes())
+    assert cr.row_text(0u64) == "A" && cr.row_text(1u64) == "B" && cr.scrollback_len() == 0u64
+
+    let lu: Terminal = vt_plain_term(17u64, 4096u64)
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    lb.push_str("\x1b[10;1H")
+    for i in 0..4096u64 {
+        lb.push_str("\x1b]8;;https://u/")
+        vt_push_4(mut lb, i)
+        lb.push_str("\x07a")
+        if lb.len() >= 200_000u64 { lu.feed(lb.view_of()); lb.clear() }
+    }
+    lb.push_str("\x1b]8;;\x07\x1b[17;1H\x1b]8;;https://keep-up\x07K\x1b]8;;\x07")
+    lu.feed(lb.view_of())
+    lu.feed_str("\x1b[8S")
+    if lu.hyperlink_at(8u64, 0u64) is .Some(hl) { assert hl.uri == "https://keep-up" } else { assert false }
+
+    let ld: Terminal = vt_plain_term(17u64, 4096u64)
+    lb.clear()
+    lb.push_str("\x1b[10;1H")
+    for i in 0..4096u64 {
+        lb.push_str("\x1b]8;;https://d/")
+        vt_push_4(mut lb, i)
+        lb.push_str("\x07a")
+        if lb.len() >= 200_000u64 { ld.feed(lb.view_of()); lb.clear() }
+    }
+    lb.push_str("\x1b]8;;\x07\x1b[1;1H\x1b]8;;https://keep-dn\x07K\x1b]8;;\x07")
+    ld.feed(lb.view_of())
+    ld.feed_str("\x1b[8T")
+    if ld.hyperlink_at(8u64, 0u64) is .Some(hl) { assert hl.uri == "https://keep-dn" } else { assert false }
+
+    let bc: Terminal = vt_plain_term(2u64, 200u64)
+    let pad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    pad.push_str("https://b/")
+    while pad.len() < 8188u64 { pad.push_byte('x') }
+    let pad_s: str = pad.to_str() ?? ""
+    for i in 0..128u64 {
+        let u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8220u64)
+        u.push_str("\x1b]8;;")
+        u.push_str(pad_s)
+        vt_push_4(mut u, i)
+        u.push_str("\x07a\x1b]8;;\x07")
+        bc.feed(u.view_of())
+    }
+    bc.feed_str("\x1b]8;;https://overflow\x07Z\x1b]8;;\x07")
+    bc.feed_str("\x1b[2J\x1b[H\x1b]8;;https://fresh\x07F\x1b]8;;\x07")
+    if bc.hyperlink_at(0u64, 0u64) is .Some(hl) { assert hl.uri == "https://fresh" } else { assert false }
+
+    let sw: Terminal = vt_plain_term(3u64, 4u64)
+    sw.feed_str("\x1b[1;2r\x1b[3;1HabcdX")
+    assert !sw.row_wrapped(2u64) && sw.row_text(2u64) == "Xbcd"
+
+    let sdw: Terminal = vt_plain_term(2u64, 4u64)
+    sdw.feed_str("abcde\x1b[T")
+    assert !sdw.row_wrapped(1u64)
+
+    let pb: Terminal = vt_plain_term(2u64, 6u64)
+    pb.feed_str("ABCD\r\x1b[41m\x1b[X")
+    let ploc: RowLoc = pb.primary.pages.locate(0u64)
+    let pm: RowMeta = std.buf.get<RowMeta>(pb.primary.pages.pages[ploc.page_id.to_u64()].meta, ploc.row_in_page.to_u64())
+    assert (pm.flags & ROW_STYLED) != 0u16
+    pb.resize(2u64, 8u64)
+    let ploc2: RowLoc = pb.primary.pages.locate(0u64)
+    let pm2: RowMeta = std.buf.get<RowMeta>(pb.primary.pages.pages[ploc2.page_id.to_u64()].meta, ploc2.row_in_page.to_u64())
+    assert (pm2.flags & ROW_STYLED) != 0u16
+
+    let al: Terminal = vt_plain_term(2u64, 6u64)
+    al.feed_str("\x1b]8;;https://u\x07\x1b[?1049h\x1b]8;;\x07\x1b[?1049lX")
+    assert al.hyperlink_at(0u64, 0u64) is .None && !al.cell(0u64, 0u64).has_hyperlink()
+}
+
+test "round 4 regressions: narrow scroll wrap, shrink trim cap, detached wrap, final-row wrap" {
+    let nw: Terminal = vt_plain_term(2u64, 4u64)
+    nw.feed_str("\x1b[2;1Habcde")
+    assert nw.row_text(0u64) == "abcd" && nw.row_text(1u64) == "e" && nw.row_wrapped(0u64)
+
+    let na: Terminal = Terminal.new(2u64, 4u64)
+    na.feed_str("\x1b[?1049h\x1b[2;1Habcde")
+    assert na.row_wrapped(0u64)
+
+    let nr: Terminal = Terminal.new(4u64, 4u64)
+    nr.feed_str("\x1b[2;3r\x1b[3;1Habcde")
+    assert nr.row_wrapped(1u64) && nr.row_text(1u64) == "abcd" && nr.row_text(2u64) == "e"
+
+    let sh: Terminal = Terminal.new(4u64, 4u64)
+    sh.feed_str("A\r\nB\r\nC\r\nD\r\n\r\n\r\n\x1b[H")
+    assert sh.scrollback_len() == 3u64
+    sh.resize(3u64, 4u64)
+    assert sh.scrollback_len() == 3u64 && sh.row_text(0u64) == "D" && sh.cursor().row == 0u64
+
+    let il: Terminal = vt_plain_term(3u64, 4u64)
+    il.feed_str("abcde\x1b[2;1H\x1b[L")
+    assert !il.row_wrapped(0u64)
+
+    let dl: Terminal = vt_plain_term(3u64, 4u64)
+    dl.feed_str("abcde\x1b[2;1H\x1b[M")
+    assert !dl.row_wrapped(0u64)
+
+    let fr: Terminal = vt_plain_term(2u64, 4u64)
+    fr.feed_str("abcde")
+    let fg: RowGen = fr.row_gen(0u64)
+    fr.resize(1u64, 4u64)
+    assert !fr.row_wrapped(0u64) && fr.row_gen(0u64) != fg
+}
+
+test "round 5 regression: height-only resize bumps row_gen when repacking drops a hyperlink" {
+    let t = Terminal.with_config(Config { scrollback: .Bytes(65_536), ..Config.new(9, 4096) })
+    t.feed_str("\x1b[S\x1b[3J\x1b[1;1H")
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    for i in 0..4096u64 {
+        lb.push_str("\x1b]8;;https://p/")
+        vt_push_4(mut lb, i)
+        lb.push_str("\x07a")
+        if lb.len() >= 200_000u64 { t.feed(lb.view_of()); lb.clear() }
+    }
+    lb.push_str("\x1b]8;;\x07\x1b[8;1H\x1b]8;;https://drop\x07K\x1b]8;;\x07")
+    t.feed(lb.view_of())
+    assert t.hyperlink_at(7u64, 0u64) is .Some(_)
+    let id7: RowId = t.row_id(7u64)
+    let g7: RowGen = t.row_gen(7u64)
+    // Growing within the same page cap (9 -> 10, rows_cap 8) stays in place and keeps row 7 on page 1.
+    t.resize(10, 4096)
+    assert t.row_id(7) == id7
+    assert t.hyperlink_at(7, 0) is .Some(_) && t.cell(7, 0).has_hyperlink()
+    assert t.row_gen(7) == g7
+    // Crossing a page boundary (10 -> 17) raises max_pages and forces a repack from head_skip 0,
+    // pulling row 7 onto page 0 where all 4096 hyperlink slots are already full.
+    t.resize(17, 4096)
+    assert t.row_id(7) == id7
+    assert t.hyperlink_at(7, 0) is .None && !t.cell(7, 0).has_hyperlink()
+    assert t.row_gen(7) != g7
+}
+
+test "round 6 regressions: refcounted single-slot link scroll, exact-4096 reuse, and CHT pending_wrap" {
+    let t: Terminal = vt_plain_term(9u64, 4096u64)
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    lb.push_str("\x1b[1;1H")
+    for i in 0..4095u64 {
+        lb.push_str("\x1b]8;;https://r/")
+        vt_push_4(mut lb, i)
+        lb.push_str("\x07a")
+        if lb.len() >= 200_000u64 { t.feed(lb.view_of()); lb.clear() }
+    }
+    lb.push_str("\x1b]8;;\x07\x1b[8;1H\x1b]8;;https://r/4095\x07b\x1b]8;;\x07")
+    // Trigger refusal while all 4096 links are live on page 0.
+    lb.push_str("\x1b[2;1H\x1b]8;;https://r/refused\x07r\x1b]8;;\x07")
+    lb.push_str("\x1b[9;1H\x1b]8;;https://r/keep\x07K\x1b]8;;\x07")
+    t.feed(lb.view_of())
+    assert t.hyperlink_at(1u64, 0u64) is .None
+    t.feed_str("\x1b[8;9r\x1b[S")
+    if t.hyperlink_at(7u64, 0u64) is .Some(hl) { assert hl.uri == "https://r/keep" } else { assert false }
+
+    // Exact-4096 in-place overwrite reclaims the freed slot immediately (no compaction thrash).
+    for j in 0..500u64 {
+        let u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        u.push_str("\x1b[1;1H\x1b]8;;https://o/")
+        vt_push_4(mut u, j)
+        u.push_str("\x07x\x1b]8;;\x07")
+        t.feed(u.view_of())
+    }
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) { assert hl.uri == "https://o/0499" } else { assert false }
+
+    let c1: Terminal = vt_plain_term(2u64, 4u64)
+    c1.feed_str("abcd\x1b[IX")
+    let c2: Terminal = vt_plain_term(2u64, 4u64)
+    c2.feed_str("abcd\tX")
+    assert c1.row_text(0) == "abcd" && c1.row_text(1) == "X" && c1.row_wrapped(0)
+    assert c2.row_text(0) == "abcd" && c2.row_text(1) == "X" && c2.row_wrapped(0)
+    assert c1.cursor().row == 1 && c1.cursor().col == 1 && !c1.cursor().pending_wrap
+    assert c2.cursor().row == 1 && c2.cursor().col == 1 && !c2.cursor().pending_wrap
+}
+
+test "round 7 regressions: LinkPool doubles near 70pct load and copy_row_between releases dst links" {
+    let lp: LinkPool = LinkPool.new()
+    for i in 0..88u64 {
+        let u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        u.push_str("https://k/")
+        vt_push_4(mut u, i)
+        assert lp.intern_and_bind(i.to_u32(), "", u.to_str() ?? "") is .Some(_)
+    }
+    assert lp.buckets.len() == 128u64
+    for j in 0..10u64 {
+        let u: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+        u.push_str("https://c/")
+        vt_push_4(mut u, j)
+        assert lp.intern_and_bind(87u32, "", u.to_str() ?? "") is .Some(_)
+    }
+    assert lp.buckets.len() >= 256u64 && lp.live_links == 88u64
+
+    let dst: Terminal = vt_plain_term(1u64, 4u64)
+    dst.feed_str("\x1b]8;;https://old\x07A\x1b]8;;\x07")
+    let src: Terminal = vt_plain_term(1u64, 4u64)
+    src.feed_str("B")
+    copy_row_between(mut dst.primary.pages, 0u64, src.primary.pages, 0u64, 4u64, 0u64, false)
+    let dl: RowLoc = dst.primary.pages.locate(0u64)
+    assert dst.primary.pages.pages[dl.page_id.to_u64()].links.live_links == 0u64
+    assert dst.primary.pages.pages[dl.page_id.to_u64()].links.total_bytes == 0u64
+}
+
+test "CellContent, RowKey, Palette, KittyStack, Modes, KeyMods, Selection.ordered, and ScrollTarget" {
+    assert Cell.empty().content() == CellContent.Empty
+    assert Cell.codepoint_styled(0x41u32, .Narrow, 0u16, false).content() == CellContent.Scalar(0x41u32)
+    assert Cell.grapheme_styled(9u32, .Wide, 0u16, false).content() == CellContent.Grapheme(9u32)
+    assert Cell.bg_palette(12u8).content() == CellContent.BgPalette(12u8)
+    assert Cell.bg_rgb(1u8, 2u8, 3u8).content() == CellContent.BgRgb { r: 1u8, g: 2u8, b: 3u8 }
+    let sem: Cell = Cell.empty().with_semantic(.Prompt)
+    assert sem.semantic() == SemanticKind.Prompt
+
+    let st: Style = Style.default().with_underline(.Curly)
+    assert !st.is_default() && st.underline() == Underline.Curly
+    assert !st.has_attr(ATTR_UNDERLINE) && !st.has_attr(ATTR_UNDERCURL)
+    assert st.with_underline(.None).is_default()
+
+    let pal: Palette = Palette.default_dark()
+    assert pal.get(.Foreground) == DEFAULT_FG_DARK
+    assert pal.get(.Background) == DEFAULT_BG_DARK
+    assert pal.get(.Cursor) == DEFAULT_CURSOR_DARK
+    assert pal.get(.Palette(0u8)) == DEFAULT_ANSI_COLORS[0u64]
+    assert pal.get(.Palette(16u8)) == Rgb.new(0u8, 0u8, 0u8)
+    assert pal.get(.Palette(196u8)) == Rgb.new(255u8, 0u8, 0u8)
+    assert pal.get(.Palette(231u8)) == Rgb.new(255u8, 255u8, 255u8)
+    assert pal.get(.Palette(232u8)) == Rgb.new(8u8, 8u8, 8u8)
+    assert pal.get(.Palette(255u8)) == Rgb.new(238u8, 238u8, 238u8)
+    let custom: Rgb = Rgb.new(10u8, 20u8, 30u8)
+    pal.set(.Palette(5u8), custom)
+    pal.set(.Foreground, custom)
+    assert pal.get(.Palette(5u8)) == custom && pal.get(.Foreground) == custom
+    pal.reset(.Palette(5u8))
+    assert pal.get(.Palette(5u8)) == DEFAULT_ANSI_COLORS[5u64] && pal.get(.Foreground) == custom
+    pal.reset_all()
+    assert pal.get(.Foreground) == DEFAULT_FG_DARK
+
+    let ks: KittyStack = KittyStack.new()
+    assert ks.current().is_empty()
+    ks.set(KittyFlags.from_bits(KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES), .Replace)
+    assert ks.current().disambiguate() && ks.current().event_types() && !ks.current().report_all()
+    ks.set(KittyFlags.from_bits(KITTY_REPORT_ALL), .Set)
+    assert ks.current().report_all()
+    ks.set(KittyFlags.from_bits(KITTY_EVENT_TYPES), .Clear)
+    assert !ks.current().event_types() && ks.current().disambiguate()
+    ks.reset()
+    assert ks.current().is_empty()
+    for i in 1u8..10u8 {
+        ks.push(KittyFlags.from_bits(i))
+    }
+    assert ks.current().bits() == 9u8
+    ks.pop(7u64)
+    assert ks.current().bits() == 2u8
+    ks.pop(5u64)
+    assert ks.current().is_empty()
+
+    let m: Modes = Modes.default()
+    assert m.width_method() == ui.tokens.WidthMethod.Unicode
+    let m2: Modes = Modes { grapheme_cluster: false, ..m }
+    assert m2.width_method() == ui.tokens.WidthMethod.Wcwidth
+
+    let km: KeyMods = KeyMods.from_ui_bits(ui.tokens.MOD_SHIFT | ui.tokens.MOD_CTRL)
+    assert km.shift && km.ctrl && !km.alt && !km.super_key
+    assert km.to_ui_bits() == (ui.tokens.MOD_SHIFT | ui.tokens.MOD_CTRL)
+    assert km.to_kitty_bits() == 5u8
+    let km_locks: KeyMods = KeyMods { caps_lock: true, num_lock: true, ..km }
+    assert km_locks.to_kitty_bits() == (5u8 | 64u8 | 128u8)
+
+    let p_a: AbsPoint = AbsPoint.new(3u64, 10u64)
+    let p_b: AbsPoint = AbsPoint.new(1u64, 20u64)
+    let (s0, e0) = Selection { anchor: p_a, focus: p_b, kind: .Char }.ordered()
+    assert s0 == p_b && e0 == p_a
+    let (s1, e1) = Selection { anchor: AbsPoint.new(2u64, 4u64), focus: AbsPoint.new(2u64, 4u64), kind: .Word }.ordered()
+    assert s1 == e1
+
+    let term: Terminal = Terminal.new(2u64, 8u64)
+    term.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4")
+    let rk: RowKey = term.row_key(0u64)
+    assert rk == RowKey.new(term.row_id(0u64), term.row_gen(0u64))
+    term.scroll(.Top)
+    assert term.viewport_offset() == term.scrollback_len()
+    term.scroll(.PageDown)
+    assert term.viewport_offset() == term.scrollback_len() - 2u64
+    term.scroll(.PageUp)
+    assert term.viewport_offset() == term.scrollback_len()
+    term.scroll(.Bottom)
+    assert term.viewport_offset() == 0u64
+    term.set_color_scheme(.Light)
+    assert term.modes().color_scheme == ColorScheme.Light
+    let px: PixelSize = PixelSize.new(640u32, 480u32)
+    term.resize_with_pixels(GridSize.new(2u64, 8u64), .Some(px))
+    assert term.pixel_size() == .Some(px) && term.size() == GridSize.new(2u64, 8u64)
+}
+
+test "round 7 regressions: drain_events clears output, instance_id unique across RIS, width-1 wide drop" {
+    let t: Terminal = vt_plain_term(2u64, 8u64)
+    t.feed_str("\x07\x1b]2;Hi\x07")
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.len() == 2u64
+    t.drain_events(mut evs)
+    assert evs.len() == 0u64
+    t.feed_str("\x07")
+    t.drain_events(mut evs)
+    assert evs.len() == 1u64
+    t.drain_events(mut evs)
+    assert evs.len() == 0u64
+
+    let a: Terminal = Terminal.new(2u64, 4u64)
+    let b: Terminal = vt_plain_term(2u64, 4u64)
+    let ida: u64 = a.instance_id()
+    let idb: u64 = b.instance_id()
+    assert ida != 0u64 && idb != 0u64 && ida != idb
+    a.reset()
+    assert a.instance_id() == ida
+    a.feed_str("\x1bc")
+    assert a.instance_id() == ida
+
+    let w1: Terminal = vt_plain_term(2u64, 1u64)
+    w1.feed_str("\x1b]8;;https://u\x07中\x1b]8;;\x07A")
+    assert w1.row_text(0u64) == "" && w1.row_wrapped(0u64)
+    assert w1.row_text(1u64) == "A" && !w1.row_wrapped(1u64)
+    assert w1.cursor().row == 1u64 && w1.cursor().col == 0u64 && w1.cursor().pending_wrap
+    assert w1.hyperlink_at(0u64, 0u64) is .None
+    let wloc: RowLoc = w1.primary.pages.locate(0u64)
+    assert w1.primary.pages.pages[wloc.page_id.to_u64()].links.live_links == 0u64
+
+    let w_ov: Terminal = vt_plain_term(2u64, 1u64)
+    w_ov.feed_str("\x1b]8;;https://u\x07X\x1b[1;1H中\x1b]8;;\x07")
+    assert w_ov.row_text(0u64) == "" && w_ov.cursor().pending_wrap
+    let oloc: RowLoc = w_ov.primary.pages.locate(0u64)
+    assert w_ov.primary.pages.pages[oloc.page_id.to_u64()].links.live_links == 0u64
+}
+
+test "Cell codepoint_styled replaces non-scalar values with U+FFFD" {
+    assert Cell.codepoint_styled(0u32, .Narrow, 0u16, false).content() == CellContent.Empty
+    assert Cell.codepoint_styled(0x41u32, .Narrow, 1u16, false).codepoint() == 0x41u32
+    assert Cell.codepoint_styled(0xD7FFu32, .Narrow, 2u16, false).codepoint() == 0xD7FFu32
+    assert Cell.codepoint_styled(0xE000u32, .Narrow, 3u16, false).codepoint() == 0xE000u32
+    assert Cell.codepoint_styled(0x10FFFFu32, .Narrow, 4u16, true).codepoint() == 0x10FFFFu32
+
+    let s_lo: Cell = Cell.codepoint_styled(0xD800u32, .Narrow, 5u16, false)
+    assert s_lo.codepoint() == 0xFFFDu32 && s_lo.style_id() == 5u16 && s_lo.width() == CellWidth.Narrow && !s_lo.has_hyperlink()
+    let s_hi: Cell = Cell.codepoint_styled(0xDFFFu32, .Wide, 6u16, true)
+    assert s_hi.codepoint() == 0xFFFDu32 && s_hi.style_id() == 6u16 && s_hi.width() == CellWidth.Wide && s_hi.has_hyperlink()
+    let over: Cell = Cell.codepoint_styled(0x110000u32, .Narrow, 7u16, false)
+    assert over.codepoint() == 0xFFFDu32 && over.style_id() == 7u16
+    let alias_zero: Cell = Cell.codepoint_styled(0x200000u32, .Narrow, 8u16, false)
+    assert !alias_zero.is_empty() && alias_zero.content() == CellContent.Scalar(0xFFFDu32) && alias_zero.style_id() == 8u16
+    let alias_a: Cell = Cell.codepoint_styled(0x200041u32, .Wide, 9u16, true)
+    assert alias_a.content() == CellContent.Scalar(0xFFFDu32) && alias_a.width() == CellWidth.Wide && alias_a.style_id() == 9u16 && alias_a.has_hyperlink()
+    let max_u32: Cell = Cell.codepoint_styled(0xFFFF_FFFFu32, .Narrow, 10u16, false)
+    assert max_u32.codepoint() == 0xFFFDu32 && max_u32.style_id() == 10u16
+}
+
+
+test "wave 1 fast paths: chunk parity across UTF-8, OSC, CSI, pending-wrap, and scroll" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    // ASCII across 16/32/64-byte boundaries + CRLF + SGR reset & truecolor
+    b.push_str("0123456789abcdef\r\n0123456789abcdef0123456789abcdef\x1b[38;2;12;34;56mrgb\x1b[0m \x1b[1;0m\x1b[m")
+    b.push_str("\x1b[38;5;200;48;2;1;2;3;4:3mcol\x1b[38;9;1mraw\x1b[0m\r\n")
+    // OSC 133 semantic + SGR 0m reset + OSC 0/1/2 (BEL/ST/repeat/invalid UTF-8) + embedded ESC CSI
+    b.push_str("\x1b]133;A\x07\x1b[31m$\x1b[0m \x1b]133;D;0\x07")
+    b.push_str("\x1b]0;same\x07\x1b]0;same\x07\x1b]1;ic\x1b\\\x1b]2;tt\x07\x1b]2;tt\x1b\\")
+    b.push_str("\x1b]2;")
+    vt_push_bytes(mut b, [0xFFu8, 0xFEu8])
+    b.push_str("\x07\x1b]2;esc-to-csi\x1b[32mG\x1b[0m")
+    // OSC 8 hyperlinks: empty close when none, long >32B linked ASCII, ST close, wide char in link, overwrite
+    b.push_str("\x1b]8;;\x07\x1b]8;id=k1;https://example.test/a\x07abcdefghijklmnopqrstuvwxyz0123456789\x1b]8;;\x07")
+    b.push_str("\x1b]8;;https://example.test/b\x1b\\hi中ok\x1b]8;;\x1b\\")
+    b.push_str("\x1b]2;mid-del")
+    vt_push_bytes(mut b, [0x7Fu8, 0x00u8])
+    b.push_str("end\x07\x1b]2;drop")
+    vt_push_bytes(mut b, [0x18u8])
+    b.push_str("X\x1b]2;drop2")
+    vt_push_bytes(mut b, [0x1Au8])
+    // CSI 0u restoring DEC Special Graphics charset after save
+    b.push_str("\x1b(0q\x1b[s\x1b(Bq\x1b[0uqq\x1b(B\r\n")
+    // UTF-8 Latin/CJK/Hiragana/Katakana/Hangul/emoji + combining at pending-wrap edge + multi-mark + VS16
+    b.push_str("café日本語かなカナ한글😀・ー\r\n")
+    b.push_str("\x1b[3;1H012345678901e\u{0301}\u{0302}Z\x1b[4;1H#\u{FE0F}A\u{1B44}क\r\n")
+    vt_push_bytes(mut b, [0xC0u8, 0xAFu8, 0xE0u8, 0x80u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8, 0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    // DECAWM off, wide overwrite, insert mode, origin mode, scroll region IL/DL (partial & full), EL/ED 0/1/2, CUU/CUD/CUF/CUB/CHA
+    b.push_str("\x1b[?7lABCDEFGHIJKLMNOPQR\x1b[?7h\x1b[2;1H中Q\x1b[2;2H!\x1b[2;1H中\x1b[2;1H@\r\n")
+    b.push_str("a")
+    vt_push_bytes(mut b, [0x00u8, 0x7Fu8])
+    b.push_str("b\x1b[4hINS\x1b[4l\x1b[2;5r\x1b[?6h\x1b[1;1Hr1\x1b[4;1Hr4\x1b[1L\x1b[2L\x1b[1M\x1b[4M\x1b[?6l\x1b[r")
+    b.push_str("\x1b[2;5H\x1b[K\x1b[2;5H\x1b[0K\x1b[2;5H\x1b[1K\x1b[2;5H\x1b[2K\x1b[3;2H\x1b[2A\x1b[1B\x1b[3C\x1b[1D\x1b[4Gok\x1b[1J\x1b[0J\x1b[2J\x1b[HFIN")
+    b.push_str("\x1b[?1049h\x1b[HALT中\x1b[2;1Hrow2\x1b[1L\x1b[1M\x1b[?1049l")
+    let view: [u8] = b.view_of()
+    let total: u64 = view.len()
+    let widths: [u64; 3] = [13u64, 16u64, 40u64]
+    let chunks: [u64; 4] = [1u64, 7u64, 64u64, 0u64]
+    let wi: u64 = 0u64
+    let checked: u64 = 0u64
+    while wi < 3u64 {
+        let w: u64 = widths[wi]
+        let slow: Terminal = Terminal.new(8u64, w)
+        slow.clear_dirty()
+        vt_feed_slow_bytes(mut slow, view)
+        let slow_plain: str = slow.format_plain(200u64)
+        let slow_vt: str = slow.format_vt(200u64)
+        let slow_hits: Vec<SearchMatch> = slow.find_all("café")
+        let slow_snap: Snapshot = slow.snapshot()
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let cs: u64 = chunks[ci]
+            let got: Terminal = Terminal.new(8u64, w)
+            got.clear_dirty()
+            if cs == 0u64 {
+                got.feed(view)
+            } else {
+                let off: u64 = 0u64
+                while off < total {
+                    let end: u64 = if off + cs < total { off + cs } else { total }
+                    got.feed(view[off..end])
+                    off = end
+                }
+            }
+            assert got.format_plain(200u64) == slow_plain
+            assert got.format_vt(200u64) == slow_vt
+            assert got.find_all("café") == slow_hits
+            let gsnap: Snapshot = got.snapshot()
+            assert gsnap.dirty == slow_snap.dirty && gsnap.rows == slow_snap.rows && gsnap.cursor == slow_snap.cursor
+            let ref_t: Terminal = Terminal.new(8u64, w)
+            ref_t.clear_dirty()
+            vt_feed_slow_bytes(mut ref_t, view)
+            assert_terms_equal(mut ref_t, mut got)
+            checked += 1u64
+            ci += 1u64
+        }
+        wi += 1u64
+    }
+    assert checked == 12u64
+}
+
+test "wave 1 r2 regressions: WIDE_TAIL ZWJ, linked overwrite caps, deferred width promotion, BCE copy, lazy UTF-8 style" {
+    // 1. WIDE_TAIL ZWJ grapheme join for U+00A9 / U+00AE (full-chunk vs byte-by-byte)
+    let j1_f: Terminal = Terminal.new(4u64, 10u64)
+    let j1_s: Terminal = Terminal.new(4u64, 10u64)
+    let j1: str = "😀\u{200D}©X"
+    j1_f.feed(j1[0u64..j1.len()])
+    vt_feed_slow_bytes(mut j1_s, j1[0u64..j1.len()])
+    assert j1_f.cell(0u64, 2u64).codepoint() == 0x58u32 && j1_f.cursor().col == 3u64
+    assert_terms_equal(mut j1_s, mut j1_f)
+
+    let j_cases: [str; 3] = ["😀\u{200D}©", "😀\u{200D}®", "©\u{FE0F}\u{200D}©"]
+    for jc in j_cases {
+        let tf: Terminal = Terminal.new(4u64, 10u64)
+        let ts: Terminal = Terminal.new(4u64, 10u64)
+        tf.feed(jc[0u64..jc.len()])
+        vt_feed_slow_bytes(mut ts, jc[0u64..jc.len()])
+        assert tf.cursor().col == 2u64 && tf.cell(0u64, 0u64).width() == CellWidth.Wide
+        assert_terms_equal(mut ts, mut tf)
+    }
+
+    // 2a. Linked ASCII overwrite at LinkPool entry cap (MAX_PAGE_LINKS = 4096)
+    let cap_pre: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    cap_pre.push_str("\x1b[1;2H")
+    for i in 0..4095u64 {
+        cap_pre.push_str("\x1b]8;;u")
+        vt_push_4(mut cap_pre, i)
+        cap_pre.push_str("\x07a")
+    }
+    cap_pre.push_str("\x1b[2;1H\x1b]8;;u4095\x07a\x1b[1;1H\x1b]8;;https://new\x07")
+    let cp_view: [u8] = cap_pre.view_of()
+    let cf: Terminal = vt_plain_term(2u64, 4096u64)
+    let cs: Terminal = vt_plain_term(2u64, 4096u64)
+    cf.feed(cp_view)
+    cs.feed(cp_view)
+    let cloc_f: RowLoc = cf.primary.pages.locate(0u64)
+    let cloc_s: RowLoc = cs.primary.pages.locate(0u64)
+    assert cf.primary.pages.pages[cloc_f.page_id.to_u64()].links.live_links == MAX_PAGE_LINKS
+    assert cs.primary.pages.pages[cloc_s.page_id.to_u64()].links.live_links == MAX_PAGE_LINKS
+    let xy: str = "XY"
+    cf.feed(xy[0u64..xy.len()])
+    vt_feed_slow_bytes(mut cs, xy[0u64..xy.len()])
+    assert !cf.cell(0u64, 0u64).has_hyperlink() && cf.cell(0u64, 1u64).has_hyperlink()
+    assert cf.primary.pages.pages[cloc_f.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+    assert cs.primary.pages.pages[cloc_s.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+    let cf_id1: u16 = cf.primary.pages.pages[cloc_f.page_id.to_u64()].links.get_id_for_cell(1u32)
+    let cs_id1: u16 = cs.primary.pages.pages[cloc_s.page_id.to_u64()].links.get_id_for_cell(1u32)
+    assert cf_id1 != 0u16 && cf_id1 == cs_id1
+    assert_terms_equal(mut cs, mut cf)
+
+    // 2b. Linked ASCII overwrite at LinkPool byte cap (MAX_PAGE_LINK_BYTES = 1_048_576)
+    let bpre: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_060_000u64)
+    bpre.push_str("\x1b[1;2H")
+    for i in 0..65u64 {
+        bpre.push_str("\x1b]8;;")
+        for _ in 0..15996u64 { bpre.push_byte('z') }
+        vt_push_4(mut bpre, i)
+        bpre.push_str("\x07a")
+    }
+    bpre.push_str("\x1b]8;;")
+    for _ in 0..8572u64 { bpre.push_byte('z') }
+    bpre.push_str("0065\x07a\x1b[1;1H\x1b]8;;https://new\x07")
+    let bp_view: [u8] = bpre.view_of()
+    let bf: Terminal = vt_plain_term(1u64, 70u64)
+    let bs: Terminal = vt_plain_term(1u64, 70u64)
+    bf.feed(bp_view)
+    bs.feed(bp_view)
+    let bloc_f: RowLoc = bf.primary.pages.locate(0u64)
+    let bloc_s: RowLoc = bs.primary.pages.locate(0u64)
+    assert bf.primary.pages.pages[bloc_f.page_id.to_u64()].links.total_bytes == MAX_PAGE_LINK_BYTES
+    bf.feed(xy[0u64..xy.len()])
+    vt_feed_slow_bytes(mut bs, xy[0u64..xy.len()])
+    assert !bf.cell(0u64, 0u64).has_hyperlink() && bf.cell(0u64, 1u64).has_hyperlink()
+    assert bf.primary.pages.pages[bloc_f.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+    assert bs.primary.pages.pages[bloc_s.page_id.to_u64()].links.get_id_for_cell(0u32) == 0u16
+    let bf_id1: u16 = bf.primary.pages.pages[bloc_f.page_id.to_u64()].links.get_id_for_cell(1u32)
+    let bs_id1: u16 = bs.primary.pages.pages[bloc_s.page_id.to_u64()].links.get_id_for_cell(1u32)
+    assert bf_id1 != 0u16 && bf_id1 == bs_id1
+    assert_terms_equal(mut bs, mut bf)
+
+    // 3. Deferred width promotion on WIDE_NARROW pooled graphemes
+    let p1: str = "\x1b[?2027l\u{2764}\u{FE0F}\x1b[?2027h\u{0301}X"
+    let p1f: Terminal = Terminal.new(2u64, 8u64)
+    let p1s: Terminal = Terminal.new(2u64, 8u64)
+    p1f.feed(p1[0u64..p1.len()])
+    vt_feed_slow_bytes(mut p1s, p1[0u64..p1.len()])
+    assert p1f.cell(0u64, 0u64).width() == CellWidth.Wide && p1f.cell(0u64, 1u64).width() == CellWidth.WideTail
+    assert p1f.cell(0u64, 2u64).codepoint() == 0x58u32 && p1f.cursor().row == 0u64 && p1f.cursor().col == 3u64
+    assert_terms_equal(mut p1s, mut p1f)
+
+    let p2: str = "\x1b[?2027l#\u{FE0F}\x1b[?2027h\u{0301}"
+    let p2f: Terminal = Terminal.new(2u64, 4u64)
+    let p2s: Terminal = Terminal.new(2u64, 4u64)
+    p2f.feed(p2[0u64..p2.len()])
+    vt_feed_slow_bytes(mut p2s, p2[0u64..p2.len()])
+    assert p2f.cell(0u64, 0u64).width() == CellWidth.Wide && p2f.cell(0u64, 1u64).width() == CellWidth.WideTail
+    assert p2f.cursor().row == 0u64 && p2f.cursor().col == 2u64
+    assert_terms_equal(mut p2s, mut p2f)
+
+    let p3: str = "\x1b[?7l012#\u{FE0F}\x1b[?7h\u{0301}"
+    let p3f: Terminal = Terminal.new(2u64, 4u64)
+    let p3s: Terminal = Terminal.new(2u64, 4u64)
+    p3f.feed(p3[0u64..p3.len()])
+    vt_feed_slow_bytes(mut p3s, p3[0u64..p3.len()])
+    assert p3f.cell(0u64, 3u64).width() == CellWidth.WideHead
+    assert p3f.cell(1u64, 0u64).width() == CellWidth.Wide && p3f.cell(1u64, 1u64).width() == CellWidth.WideTail
+    assert p3f.cursor().row == 1u64 && p3f.cursor().col == 2u64 && !p3f.cursor().pending_wrap
+    assert_terms_equal(mut p3s, mut p3f)
+
+    // 4. copy_row_between with copy_cols < dst.cols and nonzero BCE fill_raw (both plain and styled src)
+    let bce_src: Terminal = vt_plain_term(1u64, 2u64)
+    let bce_dst: Terminal = vt_plain_term(1u64, 6u64)
+    let fill_pal: u64 = Cell.bg_palette(1u8).raw()
+    copy_row_between(mut bce_dst.primary.pages, 0u64, bce_src.primary.pages, 0u64, 2u64, fill_pal, false)
+    let bm: RowMeta = bce_dst.primary.row_meta(0u64)
+    assert bm.used_cols == 6u16 && (bm.flags & ROW_STYLED) != 0u16
+    let bsnap: Snapshot = bce_dst.snapshot()
+    assert bsnap.rows[0u64].bg_spans.len() == 1u64
+    assert bsnap.rows[0u64].bg_spans[0u64].start_col == 2u64 && bsnap.rows[0u64].bg_spans[0u64].end_col == 6u64
+    bce_dst.feed_str("\x1b[2K")
+    let bm2: RowMeta = bce_dst.primary.row_meta(0u64)
+    assert bm2.used_cols == 0u16 && (bm2.flags & ROW_STYLED) == 0u16
+    assert bce_dst.cell(0u64, 5u64) == Cell.empty()
+    let bsnap2: Snapshot = bce_dst.snapshot()
+    assert bsnap2.rows[0u64].bg_spans.len() == 0u64
+
+    let st_src: Terminal = vt_plain_term(1u64, 2u64)
+    st_src.feed_str("\x1b[31mA")
+    let st_dst: Terminal = vt_plain_term(1u64, 6u64)
+    let fill_rgb: u64 = Cell.bg_rgb(10u8, 20u8, 30u8).raw()
+    copy_row_between(mut st_dst.primary.pages, 0u64, st_src.primary.pages, 0u64, 2u64, fill_rgb, false)
+    let sm: RowMeta = st_dst.primary.row_meta(0u64)
+    assert sm.used_cols == 6u16 && (sm.flags & ROW_STYLED) != 0u16
+    let ssnap: Snapshot = st_dst.snapshot()
+    assert ssnap.rows[0u64].bg_spans.len() == 1u64
+    assert ssnap.rows[0u64].bg_spans[0u64].start_col == 2u64 && ssnap.rows[0u64].bg_spans[0u64].end_col == 6u64
+    st_dst.feed_str("\x1b[2K")
+    assert st_dst.primary.row_meta(0u64).used_cols == 0u16 && st_dst.cell(0u64, 5u64) == Cell.empty()
+
+    let hl_dst: Terminal = vt_plain_term(1u64, 4u64)
+    copy_row_between(mut hl_dst.primary.pages, 0u64, bce_src.primary.pages, 0u64, 2u64, CELL_HYPERLINK_BIT, false)
+    let hm: RowMeta = hl_dst.primary.row_meta(0u64)
+    assert hm.used_cols == 4u16 && (hm.flags & ROW_HAS_HYPERLINK) != 0u16
+
+    // 5. Ignored combining mark at col 0 must not eagerly intern style ID in try_fast_utf8
+    let sf: Terminal = Terminal.new(1u64, 8u64)
+    let ss: Terminal = Terminal.new(1u64, 8u64)
+    let seq: str = "\x1b[31m\u{0301}\x1b[32mX\r\n"
+    sf.feed(seq[0u64..seq.len()])
+    vt_feed_slow_bytes(mut ss, seq[0u64..seq.len()])
+    assert sf.scrollback_len() == 1u64 && sf.scrollback_cell(0u64, 0u64).style_id() == 1u16
+    assert_terms_equal(mut ss, mut sf)
+}
+
+test "default_scrollback_lines returns 2000 on wasm32 and 10000 elsewhere" {
+    assert default_scrollback_lines_for_os(0u8) == 10000u64
+    assert default_scrollback_lines_for_os(1u8) == 10000u64
+    assert default_scrollback_lines_for_os(2u8) == 10000u64
+    assert default_scrollback_lines_for_os(3u8) == 2000u64
+    assert default_scrollback_lines() == default_scrollback_lines_for_os(std.os.target_os())
+    let cfg: Config = Config.new(24u64, 80u64)
+    assert cfg.scrollback == .Lines(default_scrollback_lines())
+}
+
+test "row_budget_bytes counts full 16-byte RowMeta in default_scrollback_bytes and small-budget caps" {
+    assert row_budget_bytes(4u64) == std.mem.size_of<RowMeta>() + std.mem.size_of<Cell>() * 4u64
+    assert row_budget_bytes(4u64) == 48u64
+    assert row_budget_bytes(80u64) == 656u64
+    assert row_budget_bytes(0xFFFF_FFFF_FFFF_FFFFu64) == std.mem.size_of<RowMeta>() + std.mem.size_of<Cell>() * MAX_COLS
+
+    let rb80: u64 = row_budget_bytes(80u64)
+    let grid: u64 = rb80 * (100u64 + 24u64)
+    assert default_scrollback_bytes(24u64, 80u64, 100u64) == grid + (grid / 24u64) + 2u64 * PAGE_CELL_BYTES
+
+    // 80 bytes equals 2 * (8 + 8 * 4) under the old under-count, but only 1 full 48-byte row now.
+    let one: Terminal = Terminal.with_config(Config { size: GridSize { rows: 2u64, cols: 4u64 }, scrollback: .Bytes(80u64), color_scheme: .Dark })
+    one.feed_str("L1\r\nL2\r\nL3\r\nL4\r\nL5")
+    assert one.scrollback_len() == 1u64
+
+    // Exactly 2 full 48-byte rows (96 B) keeps 2 scrollback lines; 95 B keeps 1.
+    let just_under: Terminal = Terminal.with_config(Config { size: GridSize { rows: 2u64, cols: 4u64 }, scrollback: .Bytes(2u64 * row_budget_bytes(4u64) - 1u64), color_scheme: .Dark })
+    just_under.feed_str("L1\r\nL2\r\nL3\r\nL4\r\nL5")
+    assert just_under.scrollback_len() == 1u64
+
+    let two: Terminal = Terminal.with_config(Config { size: GridSize { rows: 2u64, cols: 4u64 }, scrollback: .Bytes(2u64 * row_budget_bytes(4u64)), color_scheme: .Dark })
+    two.feed_str("L1\r\nL2\r\nL3\r\nL4\r\nL5")
+    assert two.scrollback_len() == 2u64
+}
+
+test "shared SGR extended-color decoder matches between fast and slow paths" {
+    let seq: str = "\x1b[38;5;196;48;2;10;20;300;58;5;99mA\x1b[38;5;mB\x1b[38;2;1;2mC\x1b[38;9;1mD\x1b[38:2::40:50:60;48:5:42mE\x1b[0m\x1b[38:5;1mF"
+    let fast: Terminal = Terminal.new(2u64, 16u64)
+    let slow: Terminal = Terminal.new(2u64, 16u64)
+    fast.feed_str(seq)
+    vt_feed_slow_bytes(mut slow, seq[0u64..seq.len()])
+    assert_terms_equal(mut slow, mut fast)
+    let sa: Style = fast.style_at(0u64, 0u64)
+    assert sa.fg == ui.tokens.PackedColor.indexed(196u8)
+    assert sa.bg == ui.tokens.PackedColor.rgb(10u8, 20u8, 255u8)
+    assert sa.underline_color == ui.tokens.PackedColor.indexed(99u8)
+    let se: Style = fast.style_at(0u64, 4u64)
+    assert se.fg == ui.tokens.PackedColor.rgb(40u8, 50u8, 60u8)
+    assert se.bg == ui.tokens.PackedColor.indexed(42u8)
+    let sf: Style = fast.style_at(0u64, 5u64)
+    assert sf.fg.is_default() && (sf.attrs & ATTR_BOLD) != 0u32
+}
+
+priv fn vt_assert_sgr_trunc_case(seq_tail: str, want_attr: u16, want_ul: Underline) {
+    let base: str = "\x1b[38;5;196;48;2;10;20;30;58;5;99mA"
+    let full_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + seq_tail.len() + 1u64)
+    full_b.push_str(base)
+    full_b.push_str(seq_tail)
+    full_b.push_byte('B')
+    let raw: [u8] = full_b.view_of()
+
+    let want_fg: ui.tokens.PackedColor = ui.tokens.PackedColor.indexed(196u8)
+    let want_bg: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(10u8, 20u8, 30u8)
+    let want_ulc: ui.tokens.PackedColor = ui.tokens.PackedColor.indexed(99u8)
+
+    let ref_t: Terminal = Terminal.new(1u64, 4u64)
+    ref_t.feed(raw)
+    let sb: Style = ref_t.style_at(0u64, 1u64)
+    assert sb.fg == want_fg && sb.bg == want_bg && sb.underline_color == want_ulc
+    assert sb.attrs == want_attr && sb.underline() == want_ul
+
+    // Check every single 1-byte split point `0..=raw.len()`.
+    let split: u64 = 0u64
+    while split <= raw.len() {
+        let t: Terminal = Terminal.new(1u64, 4u64)
+        t.feed(raw[0u64..split])
+        t.feed(raw[split..raw.len()])
+        assert_terms_equal(mut ref_t, mut t)
+        split += 1u64
+    }
+}
+
+test "truncated SGR colon-indexed sequences preserve active colors across every split point" {
+    vt_assert_sgr_trunc_case("\x1b[38:5;1m", ATTR_BOLD, .None)
+    vt_assert_sgr_trunc_case("\x1b[48:5;1m", ATTR_BOLD, .None)
+    vt_assert_sgr_trunc_case("\x1b[58:5;1m", ATTR_BOLD, .None)
+    vt_assert_sgr_trunc_case("\x1b[48:5;3m", ATTR_ITALIC, .None)
+    vt_assert_sgr_trunc_case("\x1b[58:5;4m", 0u16, .Single)
+}
+
+test "omitted-field struct defaults match constructors" {
+    assert Style {} == Style.default()
+    assert KeyMods {} == KeyMods.none()
+    assert Config {} == Config.new(24u64, 80u64)
+    assert Config { scrollback: .Disabled } == Config {
+        size: GridSize.new(24u64, 80u64),
+        scrollback: .Disabled,
+        color_scheme: .Dark,
+    }
+    let t: Terminal = Terminal.with_config(Config {})
+    assert t.rows() == 24u64 && t.cols() == 80u64
+    assert KeyEvent { key: .Enter } == KeyEvent {
+        key: .Enter,
+        mods: KeyMods.none(),
+        action: .Press,
+        text: "",
+        shifted_key: .None,
+        base_layout_key: .None,
+    }
+    assert KeyEncodeConfig {} == KeyEncodeConfig {
+        modes: Modes.default(),
+        kitty: KittyFlags.empty(),
+        option_as_alt: .None,
+    }
+    assert MouseEvent { button: .Left, col: 3u64, row: 7u64 } == MouseEvent {
+        button: .Left,
+        action: .Press,
+        mods: KeyMods.none(),
+        col: 3u64,
+        row: 7u64,
+        px_x: 0u32,
+        px_y: 0u32,
+    }
+}
+
+priv fn style_for_channel(channel: u64, v: u8) -> Style {
+    let c: ui.tokens.PackedColor = match channel % 3 {
+        0 => ui.tokens.PackedColor.rgb(v, 0, 0),
+        1 => ui.tokens.PackedColor.rgb(0, v, 0),
+        _ => ui.tokens.PackedColor.rgb(0, 0, v),
+    }
+    match channel / 3 {
+        0 => Style { bg: c },
+        1 => Style { fg: c },
+        _ => Style { underline_color: c },
+    }
+}
+
+priv fn count_distinct_slots(styles: [Style], mask: u64) -> u64 {
+    let seen: Vec<bool> = Vec.filled<bool>(mask + 1, false)
+    let distinct: u64 = 0
+    for s in styles {
+        let slot: u64 = hash_style(s) & mask
+        if !seen[slot] {
+            seen[slot] = true
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+test "hash_style spreads every style field across low bucket bits" {
+    for channel in 0..9 {
+        let table: StyleTable = StyleTable.new()
+        let styles: Vec<Style> = Vec.with_capacity<Style>(256)
+        for i in 0..256 {
+            let s: Style = style_for_channel(channel, i.to_u8())
+            let id: u16 = table.try_intern(s) ?? 0
+            assert id != 0
+            assert table.get(id) == s
+            assert table.try_intern(s) == .Some(id)
+            styles.push(s)
+        }
+        assert count_distinct_slots(styles.view_of(), 511) >= 160
+        let mask: u64 = table.buckets.len() - 1
+        let max_probe: u64 = 0
+        for s in styles.view_of() {
+            let pos: u64 = hash_style(s) & mask
+            let probes: u64 = 1
+            while table.entries[table.buckets[pos].to_u64()] != s {
+                pos = (pos + 1) & mask
+                probes += 1
+            }
+            if probes > max_probe { max_probe = probes }
+        }
+        assert max_probe <= 24
+    }
+    assert count_distinct_slots([
+        Style { bg: ui.tokens.PackedColor.from_raw(COLOR_TAG_DEFAULT << 24) },
+        Style { bg: ui.tokens.PackedColor.from_raw(COLOR_TAG_ANSI << 24) },
+        Style { bg: ui.tokens.PackedColor.from_raw(COLOR_TAG_PALETTE << 24) },
+        Style { bg: ui.tokens.PackedColor.from_raw(COLOR_TAG_RGB << 24) },
+    ], 511) >= 3
+    assert count_distinct_slots([
+        Style { underline: .None }, Style { underline: .Single }, Style { underline: .Double },
+        Style { underline: .Curly }, Style { underline: .Dotted }, Style { underline: .Dashed },
+    ], 511) >= 5
+    let bits: [u16; 8] = [
+        ATTR_BOLD, ATTR_DIM, ATTR_ITALIC, ATTR_BLINK,
+        ATTR_REVERSE, ATTR_HIDDEN, ATTR_STRIKE, ATTR_OVERLINE,
+    ]
+    let attr_styles: Vec<Style> = Vec.with_capacity<Style>(256)
+    for m in 0..256 {
+        let attrs: u16 = 0
+        for b in 0..8 { if (m & (1 << b)) != 0 { attrs = attrs | bits[b] } }
+        attr_styles.push(Style { attrs })
+    }
+    assert count_distinct_slots(attr_styles.view_of(), 511) >= 160
+    let bold: u64 = hash_style(Style { attrs: ATTR_BOLD }) & 2047
+    let bold_over: u64 = hash_style(Style { attrs: ATTR_BOLD | ATTR_OVERLINE }) & 2047
+    assert bold != bold_over
+}
+
+test "HT and CHT preserve pending_wrap across fast and slow paths" {
+    let cases: [(u64, str, str, str, bool); 8] = [
+        (4, "abcd\te", "abcd", "e", true),
+        (6, "\x1b[?69h\x1b[1;4s\x1b[1;1Habcd\te", "abcd", "e", false),
+        (4, "\x1b[4habcd\te", "abcd", "e", true),
+        (4, "abcd\x1b[Ie", "abcd", "e", true),
+        (4, "abcd\x1b[2Ie", "abcd", "e", true),
+        (1, "a\tb", "a", "b", true),
+        (4, "\x1b[?7labcd\te", "abce", "", false),
+        (4, "ab中\te", "ab中", "e", true),
+    ]
+    for c in cases {
+        let t: Terminal = vt_plain_term(2, c.0)
+        t.feed_str(c.1)
+        assert t.row_text(0) == c.2
+        assert t.row_text(1) == c.3
+        assert t.row_wrapped(0) == c.4
+    }
+
+    let clamp: Terminal = vt_plain_term(2, 4)
+    clamp.feed_str("a\t")
+    assert clamp.cursor().col == 3
+    assert !clamp.cursor().pending_wrap
+
+    let clears: [str; 5] = ["\x08", "\r", "\n", "\x1b[C", "\x1b[D"]
+    for seq in clears {
+        let t: Terminal = vt_plain_term(2, 4)
+        t.feed_str("abcd\t")
+        assert t.cursor().pending_wrap
+        t.feed_str(seq)
+        assert !t.cursor().pending_wrap
+    }
+}
+
+test "Color.from_packed roundtrips valid tags and maps unknown tags to Default" {
+    assert Color.from_packed(Color.Default.to_packed()) == Color.Default
+    assert Color.from_packed(Color.Indexed(3u8).to_packed()) == Color.Indexed(3u8)
+    assert Color.from_packed(Color.Indexed(200u8).to_packed()) == Color.Indexed(200u8)
+    assert Color.from_packed(Color.Rgb { r: 1u8, g: 2u8, b: 3u8 }.to_packed()) == Color.Rgb { r: 1u8, g: 2u8, b: 3u8 }
+    let unk = ui.tokens.PackedColor.from_raw((4u32 << 24u32) | 7u32)
+    assert Color.from_packed(unk) == Color.Default
+    assert Color.from_packed(ui.tokens.PackedColor.from_raw(0xff00_0001u32)) == Color.Default
+    assert Style { bg: unk }.erase_cell_raw() == 0u64
+    assert Style { bg: ui.tokens.PackedColor.palette(7u8) }.erase_cell_raw() == Cell.bg_palette(7u8).raw()
+    assert Style { bg: ui.tokens.PackedColor.rgb(1u8, 2u8, 3u8) }.erase_cell_raw() == Cell.bg_rgb(1u8, 2u8, 3u8).raw()
+}
+
+test "RI preserves pending_wrap only when scrolling at the top margin" {
+    // (cols, setup, row, col, pw, row0, row1, row2) after RI, then after printing X.
+    let cases: [(u64, str, u64, u64, bool, str, str, str); 9] = [
+        (4, "abcd", 0, 3, true, "", "Xbcd", ""),
+        (4, "\x1b[2;1Habcd", 0, 3, false, "   X", "abcd", ""),
+        (4, "\x1b[2;3r\x1b[2;1Habcd", 1, 3, true, "", "", "Xbcd"),
+        (4, "\x1b[2;3r\x1b[1;1Habcd", 0, 3, false, "abcX", "", ""),
+        (4, "\x1b[1;2r\x1b[3;1Habcd", 1, 3, false, "", "   X", "abcd"),
+        (4, "\x1b[?7labcd", 0, 3, true, "   X", "abcd", ""),
+        (6, "\x1b[?69h\x1b[2;4s\x1b[1;1Hzabc", 0, 3, true, "z", " Xbc", ""),
+        (6, "\x1b[?69h\x1b[2;3r\x1b[1;4s\x1b[2;1Hab\x1b[2;6Hz", 1, 5, false, "", "ab   X", ""),
+        (6, "\x1b[?69h\x1b[1;2s\x1b[1;1Hab\x1b7\x1b[3;5s\x1b[1;3Hcd\x1b8", 0, 1, false, "aXcd", "", ""),
+    ]
+    for c in cases {
+        let t: Terminal = vt_plain_term(3, c.0)
+        t.feed_str(c.1)
+        assert t.cursor().pending_wrap
+        t.feed_str("\x1bM")
+        assert t.cursor().row == c.2
+        assert t.cursor().col == c.3
+        assert t.cursor().pending_wrap == c.4
+        t.feed_str("X")
+        assert t.row_text(0) == c.5
+        assert t.row_text(1) == c.6
+        assert t.row_text(2) == c.7
+    }
+
+    let plain: Terminal = vt_plain_term(1, 1)
+    plain.feed_str("a\x1bM")
+    assert plain.cursor().pending_wrap
+
+    // A wide glyph after RI at the top margin wraps without a WideHead spacer, keeping 9 cells on reflow.
+    let w: Terminal = Terminal.new(3, 9)
+    w.feed_str("\x1b[?2027hx y\t\x1b[1D\x1b[2b\x1bM漢A")
+    assert w.cell(0, 8).width() is .Narrow
+    assert w.row_wrapped(0)
+    assert w.row_text(1) == "漢A    yy"
+    w.resize(4, 5)
+    assert w.cell(1, 3).width() is .Narrow
+    assert w.row_text(2) == "漢A"
+    assert w.row_text(3) == "  yy"
+    assert w.cursor().row == 2
+    assert w.cursor().col == 3
+}

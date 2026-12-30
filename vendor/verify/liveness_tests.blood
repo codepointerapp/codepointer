@@ -1,0 +1,960 @@
+namespace verify.tests
+
+/// The first state `m` starts from, through the machine's own `init`.
+pub fn first_state<M: verify.Model<S, A>, S: std.Clone, A>(m: M) -> S {
+    let starts: Vec<S> = []
+    verify.Model.init(m, mut starts)
+    starts[0].clone()
+}
+
+/// Whether a walk saw every reachable state: only then can a liveness verdict be a proof.
+pub fn walked<A>(v: verify.Proof<A>) -> bool {
+    match (v) {
+        verify.Proof.Proved { .. } => true,
+        _ => false,
+    }
+}
+
+/// Replays `(stem, cycle)` from `start` through public `verify.Model.step` (and checks deadlock
+/// via `verify.Model.actions` when `cycle` is empty), verifying that the returned witness closes
+/// on the concrete machine.
+priv fn replays_concrete_lasso<M: verify.Model<S, A>, S: std.Clone + std.Eq, A: std.Clone>(m: M, start: S, stem: Vec<A>, cycle: Vec<A>) -> bool {
+    let cur: S = start.clone()
+    for i: u64 in 0..stem.len() {
+        let Option.Some(next) = verify.Model.step(m, cur.clone(), stem[i].clone()) else { return false }
+        cur = next
+    }
+    if cycle.len() == 0u64 {
+        let offered: Vec<A> = []
+        verify.Model.actions(m, cur.clone(), mut offered)
+        for i: u64 in 0..offered.len() {
+            if verify.Model.step(m, cur.clone(), offered[i].clone()) is Option.Some(_) { return false }
+        }
+        return true
+    }
+    let entry: S = cur.clone()
+    for i: u64 in 0..cycle.len() {
+        let Option.Some(next) = verify.Model.step(m, cur.clone(), cycle[i].clone()) else { return false }
+        cur = next
+    }
+    cur == entry
+}
+
+/// A durable container a worker opens and closes: `held` counts the containers the service still
+/// holds and `live` says whether the release path works, so a worker that rots its handle holds a
+/// container nothing can close. `[]<>(held == 0)` is the leak law a Durable-Object-style service
+/// must keep.
+@derive(Eq, Ord, Hash, Copy)
+pub struct LeakState {
+    pub held: u8,
+    pub live: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LeakAct { Open, Rot, Close, Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LeakPred { NoLeak }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LeakLaw { Close, Open }
+
+/// The service as modelled. `fixed` is the one-line repair: closing a container does not need the
+/// release path that a rotted handle already lost.
+@derive(Copy)
+pub struct LeakModel { pub fixed: bool }
+
+impl verify.Named<LeakAct> for LeakModel {
+    fn action_name(_m: Self, a: LeakAct) -> str {
+        match (a) {
+            LeakAct.Open => "open",
+            LeakAct.Rot => "rot",
+            LeakAct.Close => "close",
+            LeakAct.Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<LeakState, LeakAct> for LeakModel {
+    fn init(_m: Self, mut out: Vec<LeakState>) {
+        out.push(LeakState { held: 0u8, live: true })
+    }
+    fn actions(m: Self, s: LeakState, mut out: Vec<LeakAct>) {
+        if s.held == 0u8 { out.push(LeakAct.Open) }
+        if s.live && s.held == 1u8 { out.push(LeakAct.Rot) }
+        if s.held == 1u8 && (s.live || m.fixed) { out.push(LeakAct.Close) }
+        out.push(LeakAct.Idle)
+    }
+    fn step(m: Self, s: LeakState, a: LeakAct) -> Option<LeakState> {
+        match (a) {
+            LeakAct.Open => Option.Some { value: LeakState { held: 1u8, live: s.live } },
+            LeakAct.Rot => Option.Some { value: LeakState { held: s.held, live: false } },
+            LeakAct.Close => Option.Some { value: LeakState { held: 0u8, live: true } },
+            LeakAct.Idle => Option.Some { value: LeakState { held: s.held, live: s.live } },
+        }
+    }
+    fn check(_m: Self, s: LeakState, mut broken: Vec<verify.FailureId>) {
+        if s.held > 1u8 {
+            broken.push(verify.FailureId.invariant("held", verify.FailureKind.Custom("counted-twice")))
+        }
+    }
+}
+
+impl verify.Temporal<LeakState, LeakAct, LeakPred, LeakLaw> for LeakModel {
+    fn law(_m: Self, a: LeakAct) -> Option<LeakLaw> {
+        match (a) {
+            LeakAct.Close => Option.Some(LeakLaw.Close),
+            LeakAct.Open => Option.Some(LeakLaw.Open),
+            LeakAct.Rot => Option<LeakLaw>.None,
+            LeakAct.Idle => Option<LeakLaw>.None,
+        }
+    }
+    fn law_bit(_m: Self, law: LeakLaw) -> u8 {
+        match (law) {
+            LeakLaw.Close => 0u8,
+            LeakLaw.Open => 1u8,
+        }
+    }
+    fn holds(_m: Self, p: LeakPred, s: LeakState) -> bool {
+        match (p) {
+            LeakPred.NoLeak => s.held == 0u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<LeakPred>>, mut fair: Vec<verify.Fairness<LeakLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: LeakPred.NoLeak })
+        fair.push(verify.Fairness.Weak { law: LeakLaw.Close })
+        fair.push(verify.Fairness.Weak { law: LeakLaw.Open })
+    }
+}
+
+test "a container nothing closes leaks, and the lasso shows the open, the rot and the idle" {
+    let model: LeakModel = LeakModel { fixed: false }
+    let spec = verify.spec<LeakModel, LeakState, LeakAct>(model)
+    let found = spec.try_explore(.{ name: "leak" })
+    assert walked<LeakAct>(found.verdict.clone())
+    assert found.space.states_len() == 3u64
+    let live: verify.Proof<LeakAct> = spec.try_liveness(found.space.clone(), .{ name: "leak" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, detail, .. } = live
+    assert id.op == "[]<>" && id.kind == verify.FailureKind.Liveness
+    assert detail == "leak []<> breaks: a 1-step cycle entered 2 steps in runs forever"
+    assert stem.len() == 2u64
+    assert stem[0] is LeakAct.Open
+    assert stem[1] is LeakAct.Rot
+    assert cycle.len() == 1u64
+    assert cycle[0] is LeakAct.Idle
+    assert stem.len() + cycle.len() == 3u64
+}
+
+test "the service that closes a stale handle keeps []<>(held == 0) and every fair component" {
+    let model: LeakModel = LeakModel { fixed: true }
+    let spec = verify.spec<LeakModel, LeakState, LeakAct>(model)
+    let found = spec.try_explore(.{ name: "leak" })
+    assert walked<LeakAct>(found.verdict.clone())
+    let live: verify.Proof<LeakAct> = spec.try_liveness(found.space.clone(), .{ name: "leak" })
+    assert live is .Proved { stats: .Graph { states: 3u64, sccs: 2u64, fair: 0u64, .. } }
+}
+
+test "a walk that stopped at a cap proves nothing about liveness" {
+    let model: LeakModel = LeakModel { fixed: false }
+    let spec = verify.spec<LeakModel, LeakState, LeakAct>(model)
+    let found = spec.try_explore(.{ name: "leak", max_states: .Some(1u64) })
+    assert !walked<LeakAct>(found.verdict.clone())
+    let live: verify.Proof<LeakAct> = spec.try_liveness(found.space.clone(), .{ name: "leak" })
+    let assert .Unknown { detail, .. } = live
+    assert detail == "leak: the walk stopped before every state was seen, so nothing is proved"
+}
+
+/// A gate whose serving window keeps cycling: serving is legal only while the window is open. A run
+/// that cycles the window forever and never serves starves whoever waits, and `Serve` is enabled in
+/// some states of that cycle and not all, so `WF` cannot rule the cycle out and `SF` must.
+@derive(Eq, Ord, Hash, Copy)
+pub struct GateState {
+    pub at: u8,
+    pub served: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GateAct { Idle, Serve }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GatePred { Served, Open }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GateLaw { Serve }
+
+@derive(Copy)
+pub struct GateModel {}
+
+impl verify.Named<GateAct> for GateModel {
+    fn action_name(_m: Self, a: GateAct) -> str {
+        match (a) {
+            GateAct.Idle => "idle",
+            GateAct.Serve => "serve",
+        }
+    }
+}
+
+impl verify.Model<GateState, GateAct> for GateModel {
+    fn init(_m: Self, mut out: Vec<GateState>) {
+        out.push(GateState { at: 0u8, served: false })
+    }
+    fn actions(_m: Self, s: GateState, mut out: Vec<GateAct>) {
+        out.push(GateAct.Idle)
+        if s.at == 0u8 { out.push(GateAct.Serve) }
+    }
+    fn step(_m: Self, s: GateState, a: GateAct) -> Option<GateState> {
+        let next_at: u8 = if s.at == 0u8 { 1u8 } else { 0u8 }
+        match (a) {
+            GateAct.Idle => Option.Some { value: GateState { at: next_at, served: s.served } },
+            GateAct.Serve => Option.Some { value: GateState { at: 1u8, served: true } },
+        }
+    }
+    fn check(_m: Self, s: GateState, mut broken: Vec<verify.FailureId>) {
+        if s.at > 1u8 {
+            broken.push(verify.FailureId.invariant("at", verify.FailureKind.Custom("out-of-range")))
+        }
+    }
+}
+
+impl verify.Temporal<GateState, GateAct, GatePred, GateLaw> for GateModel {
+    fn law(_m: Self, a: GateAct) -> Option<GateLaw> {
+        if a is GateAct.Serve { Option.Some(GateLaw.Serve) } else { Option<GateLaw>.None }
+    }
+    fn holds(_m: Self, p: GatePred, s: GateState) -> bool {
+        match (p) {
+            GatePred.Served => s.served,
+            GatePred.Open => s.at == 0u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<GatePred>>, mut fair: Vec<verify.Fairness<GateLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: GatePred.Served })
+        fair.push(verify.Fairness.Strong { law: GateLaw.Serve })
+    }
+}
+
+test "a window that never serves starves the waiter under WF and passes under SF" {
+    let model: GateModel = GateModel {}
+    let spec = verify.spec<GateModel, GateState, GateAct>(model)
+    let found = spec.try_explore(.{ name: "gate" })
+    assert walked<GateAct>(found.verdict.clone())
+    let space = found.space.clone()
+    let props: Vec<verify.Property<GatePred>> = [verify.Property.AlwaysEventually { pred: GatePred.Served }]
+    let weak: Vec<verify.Fairness<GateLaw>> = [verify.Fairness.Weak { law: GateLaw.Serve }]
+    let wf: verify.Proof<GateAct> = spec.try_liveness_of(space.clone(), props, weak, .{ name: "gate" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = wf
+    assert id.op == "[]<>"
+    assert stem.len() == 0u64
+    assert cycle.len() == 2u64
+    assert cycle[0] is GateAct.Idle
+    assert cycle[1] is GateAct.Idle
+    let strong: Vec<verify.Fairness<GateLaw>> = [verify.Fairness.Strong { law: GateLaw.Serve }]
+    let sf: verify.Proof<GateAct> = spec.try_liveness_of(space.clone(), props, strong, .{ name: "gate" })
+    assert sf is .Proved { stats: .Graph { states: 4u64, sccs: 2u64, fair: 0u64, .. } }
+}
+
+test "a trigger that is never answered is a leads-to lasso from the trigger state" {
+    let model: GateModel = GateModel {}
+    let spec = verify.spec<GateModel, GateState, GateAct>(model)
+    let found = spec.try_explore(.{ name: "gate" })
+    assert walked<GateAct>(found.verdict.clone())
+    let props: Vec<verify.Property<GatePred>> = [verify.Property.LeadsTo { trigger: GatePred.Open, response: GatePred.Served }]
+    let weak: Vec<verify.Fairness<GateLaw>> = [verify.Fairness.Weak { law: GateLaw.Serve }]
+    let out: verify.Proof<GateAct> = spec.try_liveness_of(found.space.clone(), props, weak, .{ name: "gate" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = out
+    assert id.op == "~>"
+    assert stem.len() == 0u64
+    assert cycle.len() == 2u64
+    assert cycle[0] is GateAct.Idle
+    assert cycle[1] is GateAct.Idle
+}
+
+/// A toggle with a stutter edge: `Spin` holds the state, `Finish` sets the flag and `Reset` clears
+/// it. Without fairness the spin at `done == false` looks like a run forever; with `WF(finish)` the
+/// cycle is unfair, because `finish` is enabled in every state of it and never taken.
+@derive(Eq, Ord, Hash, Copy)
+pub struct SpinState { pub done: bool }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SpinAct { Spin, Finish, Reset }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SpinPred { Done }
+
+/// `Wide` names a law past bit 63, which a check refuses.
+@derive(Eq, Ord, Hash, Copy)
+pub enum SpinLaw { Finish, Wide }
+
+@derive(Copy)
+pub struct SpinModel {}
+
+impl verify.Named<SpinAct> for SpinModel {
+    fn action_name(_m: Self, a: SpinAct) -> str {
+        match (a) {
+            SpinAct.Spin => "spin",
+            SpinAct.Finish => "finish",
+            SpinAct.Reset => "reset",
+        }
+    }
+}
+
+impl verify.Model<SpinState, SpinAct> for SpinModel {
+    fn init(_m: Self, mut out: Vec<SpinState>) {
+        out.push(SpinState { done: false })
+    }
+    fn actions(_m: Self, s: SpinState, mut out: Vec<SpinAct>) {
+        out.push(SpinAct.Spin)
+        if s.done {
+            out.push(SpinAct.Reset)
+        } else {
+            out.push(SpinAct.Finish)
+        }
+    }
+    fn step(_m: Self, s: SpinState, a: SpinAct) -> Option<SpinState> {
+        match (a) {
+            SpinAct.Spin => Option.Some { value: SpinState { done: s.done } },
+            SpinAct.Finish => Option.Some { value: SpinState { done: true } },
+            SpinAct.Reset => Option.Some { value: SpinState { done: false } },
+        }
+    }
+}
+
+/// Every spin state its own class: the folded walk below folds nothing, yet is still a folded walk.
+impl verify.Symmetric<SpinState> for SpinModel {
+    fn canonical(_m: Self, s: SpinState) -> SpinState { s }
+}
+
+impl verify.Temporal<SpinState, SpinAct, SpinPred, SpinLaw> for SpinModel {
+    fn holds(_m: Self, _p: SpinPred, s: SpinState) -> bool { s.done }
+    fn law(_m: Self, a: SpinAct) -> Option<SpinLaw> {
+        if a is SpinAct.Finish { Option.Some(SpinLaw.Finish) } else { Option<SpinLaw>.None }
+    }
+    fn law_bit(_m: Self, law: SpinLaw) -> u8 {
+        match (law) {
+            SpinLaw.Finish => 0u8,
+            SpinLaw.Wide => 64u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<SpinPred>>, mut fair: Vec<verify.Fairness<SpinLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: SpinPred.Done })
+        fair.push(verify.Fairness.Weak { law: SpinLaw.Finish })
+    }
+}
+
+test "no fairness leaves the spin cycle free and WF(finish) rules it out" {
+    let model: SpinModel = SpinModel {}
+    let spec = verify.spec<SpinModel, SpinState, SpinAct>(model)
+    let found = spec.try_explore(.{ name: "spin" })
+    assert walked<SpinAct>(found.verdict.clone())
+    let space = found.space.clone()
+    let props: Vec<verify.Property<SpinPred>> = [verify.Property.AlwaysEventually { pred: SpinPred.Done }]
+    let none: Vec<verify.Fairness<SpinLaw>> = []
+    let free: verify.Proof<SpinAct> = spec.try_liveness_of(space.clone(), props, none, .{ name: "spin" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = free
+    assert id.op == "[]<>"
+    assert stem.len() == 0u64
+    assert cycle.len() == 1u64
+    assert cycle[0] is SpinAct.Spin
+    let weak: Vec<verify.Fairness<SpinLaw>> = [verify.Fairness.Weak { law: SpinLaw.Finish }]
+    let fair: verify.Proof<SpinAct> = spec.try_liveness_of(space.clone(), props, weak, .{ name: "spin" })
+    assert fair is .Proved { stats: .Graph { states: 2u64, sccs: 1u64, fair: 0u64, .. } }
+}
+
+/// Two interchangeable workers, each free (`0`) or holding one container (`1`). A worker that holds
+/// a container nothing frees leaks it, and `canonical` sorts the pair, so a state and its mirror are
+/// one class: a liveness failure found on the folded graph must still lift to a concrete run.
+@derive(Eq, Ord, Hash, Copy)
+pub struct PairState {
+    pub a: u8,
+    pub b: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PairAct { HoldA, HoldB, DropA, DropB, Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PairPred { Empty }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PairLaw { Never }
+
+@derive(Copy)
+pub struct PairModel {}
+
+impl verify.Named<PairAct> for PairModel {
+    fn action_name(_m: Self, a: PairAct) -> str {
+        match (a) {
+            PairAct.HoldA => "hold a",
+            PairAct.HoldB => "hold b",
+            PairAct.DropA => "drop a",
+            PairAct.DropB => "drop b",
+            PairAct.Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<PairState, PairAct> for PairModel {
+    fn init(_m: Self, mut out: Vec<PairState>) {
+        out.push(PairState { a: 0u8, b: 0u8 })
+    }
+    fn actions(_m: Self, s: PairState, mut out: Vec<PairAct>) {
+        if s.a == 0u8 { out.push(PairAct.HoldA) }
+        if s.b == 0u8 { out.push(PairAct.HoldB) }
+        if s.a == 1u8 { out.push(PairAct.DropA) }
+        if s.b == 1u8 { out.push(PairAct.DropB) }
+        out.push(PairAct.Idle)
+    }
+    fn step(_m: Self, s: PairState, a: PairAct) -> Option<PairState> {
+        match (a) {
+            PairAct.HoldA => Option.Some { value: PairState { a: 1u8, b: s.b } },
+            PairAct.HoldB => Option.Some { value: PairState { a: s.a, b: 1u8 } },
+            PairAct.DropA => Option.Some { value: PairState { a: 0u8, b: s.b } },
+            PairAct.DropB => Option.Some { value: PairState { a: s.a, b: 0u8 } },
+            PairAct.Idle => Option.Some { value: PairState { a: s.a, b: s.b } },
+        }
+    }
+    fn check(_m: Self, s: PairState, mut broken: Vec<verify.FailureId>) {
+        if s.a > 1u8 || s.b > 1u8 {
+            broken.push(verify.FailureId.invariant("held", verify.FailureKind.Custom("out-of-range")))
+        }
+    }
+}
+
+impl verify.Symmetric<PairState> for PairModel {
+    fn canonical(_m: Self, s: PairState) -> PairState {
+        if s.a > s.b {
+            PairState { a: s.b, b: s.a }
+        } else {
+            PairState { a: s.a, b: s.b }
+        }
+    }
+}
+
+impl verify.Temporal<PairState, PairAct, PairPred, PairLaw> for PairModel {
+    fn holds(_m: Self, _p: PairPred, s: PairState) -> bool { s.a == 0u8 && s.b == 0u8 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PairPred>>, mut fair: Vec<verify.Fairness<PairLaw>>) {
+        fair.clear()
+        props.push(verify.Property.AlwaysEventually { pred: PairPred.Empty })
+    }
+}
+
+test "a folded walk's leak still comes back as a lasso that replays on the concrete machine" {
+    let model: PairModel = PairModel {}
+    let spec = verify.spec<PairModel, PairState, PairAct>(model).fold()
+    let found = spec.try_explore(.{ name: "pair" })
+    let assert .Proved { stats: .Graph { states: distinct, folded, .. } } = found.verdict
+    assert distinct < 4u64
+    assert folded > 0u64
+    let live: verify.Proof<PairAct> = spec.try_liveness(found.space.clone(), .{ name: "pair" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = live
+    assert id.op == "[]<>"
+    assert stem.len() >= 1u64
+    assert cycle.len() >= 1u64
+    assert replays_concrete_lasso(model, PairState { a: 0u8, b: 0u8 }, stem.clone(), cycle.clone())
+}
+
+/// A node of a graph drawn by hand.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Node { pub at: u8 }
+
+/// One hop along an arc: the node it lands on and its action, `go` (0), `a` (1) or `b` (2).
+@derive(Eq, Ord, Hash, Copy)
+pub struct Hop { pub to: u8, pub tag: u8 }
+
+/// One arc `from -tag-> to` of a drawn graph.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Arc { pub from: u8, pub to: u8, pub tag: u8 }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum GraphPred { P, Q }
+
+/// The law of each arc tag: `go`, `a` and `b`.
+@derive(Eq, Ord, Hash, Copy)
+pub enum GraphLaw { Go, A, B }
+
+/// A graph drawn by hand, started at node 0: its arcs, and the nodes `P` and `Q` hold at as bit
+/// masks. Each soundness case is a graph of a few nodes, so the test reads as the picture.
+pub struct GraphModel { pub arcs: Vec<Arc>, pub p: u64, pub q: u64 }
+
+impl verify.Named<Hop> for GraphModel {
+    fn action_name(_m: Self, a: Hop) -> str {
+        if a.tag == 1u8 { "a" } else if a.tag == 2u8 { "b" } else { "go" }
+    }
+}
+
+impl verify.Model<Node, Hop> for GraphModel {
+    fn init(_m: Self, mut out: Vec<Node>) {
+        out.push(Node { at: 0u8 })
+    }
+    fn actions(m: Self, s: Node, mut out: Vec<Hop>) {
+        for i in 0..m.arcs.len() {
+            let e: Arc = m.arcs[i]
+            if e.from == s.at { out.push(Hop { to: e.to, tag: e.tag }) }
+        }
+    }
+    fn step(m: Self, s: Node, a: Hop) -> Option<Node> {
+        let ok: bool = false
+        for i in 0..m.arcs.len() {
+            let e: Arc = m.arcs[i]
+            if e.from == s.at && e.to == a.to && e.tag == a.tag { ok = true }
+        }
+        if ok { Option.Some { value: Node { at: a.to } } } else { Option.None }
+    }
+}
+
+/// Every node its own class: a folded walk over it folds nothing, yet proves nothing either.
+impl verify.Symmetric<Node> for GraphModel {
+    fn canonical(_m: Self, s: Node) -> Node { s }
+}
+
+impl verify.Temporal<Node, Hop, GraphPred, GraphLaw> for GraphModel {
+    fn law(_m: Self, a: Hop) -> Option<GraphLaw> {
+        Option.Some { value: if a.tag == 1u8 { GraphLaw.A } else if a.tag == 2u8 { GraphLaw.B } else { GraphLaw.Go } }
+    }
+    fn law_bit(_m: Self, law: GraphLaw) -> u8 {
+        match (law) {
+            GraphLaw.Go => 0u8,
+            GraphLaw.A => 1u8,
+            GraphLaw.B => 2u8,
+        }
+    }
+    fn holds(m: Self, p: GraphPred, s: Node) -> bool {
+        let mask: u64 = match (p) {
+            GraphPred.P => m.p,
+            GraphPred.Q => m.q,
+        };
+        ((mask >> s.at.to_u64()) & 1u64) != 0u64
+    }
+}
+
+/// The arc `from -tag-> to`.
+pub fn arc(from: u8, to: u8, tag: u8) -> Arc { Arc { from: from, to: to, tag: tag } }
+
+/// `prop` under `fair` over every state `m` reaches.
+pub fn decide(m: GraphModel, prop: verify.Property<GraphPred>, mut fair: Vec<verify.Fairness<GraphLaw>>) -> verify.Proof<Hop> {
+    let spec = verify.spec<GraphModel, Node, Hop>(m.clone())
+    let found = spec.try_explore(.{ name: "g" })
+    let props: Vec<verify.Property<GraphPred>> = [prop]
+    spec.try_liveness_of(found.space.clone(), props, fair, .{ name: "g" })
+}
+
+test "a state left once is no cycle: <>[]P and []<>P hold where the only loop is settled" {
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let settles: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 1u8, 0u8)], p: 2u64, q: 0u64 }
+    assert walked<Hop>(decide(settles, verify.Property.EventuallyAlways { pred: GraphPred.P }, mut none))
+    let reaches: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 2u8, 0u8), arc(2u8, 2u8, 0u8)], p: 4u64, q: 0u64 }
+    assert walked<Hop>(decide(reaches, verify.Property.AlwaysEventually { pred: GraphPred.P }, mut none))
+}
+
+test "<>P is not []<>P: a run that passes P once keeps <>P after it leaves for good" {
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let once: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 2u8, 0u8), arc(2u8, 2u8, 0u8)], p: 2u64, q: 0u64 }
+    assert walked<Hop>(decide(once, verify.Property.Eventually { pred: GraphPred.P }, mut none))
+    assert !walked<Hop>(decide(once, verify.Property.AlwaysEventually { pred: GraphPred.P }, mut none))
+    let never: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(0u8, 2u8, 1u8), arc(1u8, 1u8, 0u8), arc(2u8, 2u8, 0u8)], p: 2u64, q: 0u64 }
+    let out: verify.Proof<Hop> = decide(never, verify.Property.Eventually { pred: GraphPred.P }, mut none)
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = out
+    assert id.op == "<>"
+    assert stem.len() == 1u64
+    assert stem[0].to == 2u8
+    assert cycle.len() == 1u64
+    assert cycle[0].to == 2u8
+}
+
+test "P ~> Q never walks into a Q state: an answered trigger keeps leads-to" {
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let answered: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 1u8, 0u8)], p: 1u64, q: 2u64 }
+    assert walked<Hop>(decide(answered, verify.Property.LeadsTo { trigger: GraphPred.P, response: GraphPred.Q }, mut none))
+}
+
+test "strong fairness refines a component: the fair inner loop is caught past the unfair outer one" {
+    let strong: Vec<verify.Fairness<GraphLaw>> = [verify.Fairness.Strong { law: GraphLaw.A }]
+    let outer: verify.Proof<Hop> = decide(
+        GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 0u8, 0u8), arc(0u8, 3u8, 1u8), arc(3u8, 3u8, 0u8)], p: 8u64, q: 0u64 },
+        verify.Property.AlwaysEventually { pred: GraphPred.P }, mut strong)
+    assert outer is .Proved { stats: .Graph { states: 3u64, sccs: 2u64, .. } }
+    let inner: GraphModel = GraphModel {
+        arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 0u8, 0u8), arc(1u8, 2u8, 0u8), arc(2u8, 1u8, 0u8), arc(0u8, 3u8, 1u8), arc(3u8, 3u8, 0u8)],
+        p: 8u64,
+        q: 0u64,
+    }
+    let out: verify.Proof<Hop> = decide(inner, verify.Property.AlwaysEventually { pred: GraphPred.P }, mut strong)
+    let assert .Violated { witness: .Lasso { stem, cycle, .. }, detail, .. } = out
+    assert detail == "g []<> breaks: a 2-step cycle entered 1 steps in runs forever"
+    assert stem.len() == 1u64
+    assert cycle.len() == 2u64
+    assert cycle[0].to == 2u8
+    assert cycle[1].to == 1u8
+    assert replays_concrete_lasso(inner, Node { at: 0u8 }, stem.clone(), cycle.clone())
+}
+
+test "a weakly fair witness takes the action its cycle keeps enabled instead of spinning past it" {
+    let weak: Vec<verify.Fairness<GraphLaw>> = [verify.Fairness.Weak { law: GraphLaw.B }]
+    let m: GraphModel = GraphModel { arcs: [arc(0u8, 0u8, 0u8), arc(0u8, 1u8, 2u8), arc(1u8, 0u8, 0u8)], p: 0u64, q: 0u64 }
+    let out: verify.Proof<Hop> = decide(m, verify.Property.AlwaysEventually { pred: GraphPred.P }, mut weak)
+    let assert .Violated { witness: .Lasso { stem, cycle, .. }, .. } = out
+    assert stem.len() == 0u64
+    assert cycle.len() == 2u64
+    assert cycle[0].tag == 2u8
+    assert cycle[1].to == 0u8
+}
+
+test "a deadlock stutters forever with an empty cycle" {
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let m: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8)], p: 0u64, q: 0u64 }
+    let out: verify.Proof<Hop> = decide(m, verify.Property.AlwaysEventually { pred: GraphPred.P }, mut none)
+    let assert .Violated { witness: .Lasso { stem, cycle, .. }, detail, .. } = out
+    assert detail == "g []<> breaks: a run deadlocks 1 steps in and stutters forever"
+    assert stem.len() == 1u64
+    assert cycle.len() == 0u64
+    assert replays_concrete_lasso(m, Node { at: 0u8 }, stem.clone(), cycle.clone())
+}
+
+test "a folded walk under fairness proves nothing, and a law past bit 63 is refused" {
+    let model: SpinModel = SpinModel {}
+    let spec = verify.spec<SpinModel, SpinState, SpinAct>(model)
+    let fspec = spec.fold()
+    let found = fspec.try_explore(.{ name: "spin" })
+    assert walked<SpinAct>(found.verdict.clone())
+    let props: Vec<verify.Property<SpinPred>> = [verify.Property.AlwaysEventually { pred: SpinPred.Done }]
+    let weak: Vec<verify.Fairness<SpinLaw>> = [verify.Fairness.Weak { law: SpinLaw.Finish }]
+    let folded: verify.Proof<SpinAct> = fspec.try_liveness_of(found.space.clone(), props, weak, .{ name: "spin" })
+    let assert .Unknown { detail: folded_detail, .. } = folded
+    assert folded_detail == "spin: a folded walk under fairness proves nothing: no fair cycle lifted to the machine, and the quotient cannot rule one out"
+    let exact = spec.try_explore(.{ name: "spin" })
+    let many: Vec<verify.Fairness<SpinLaw>> = [verify.Fairness.Weak { law: SpinLaw.Finish }, verify.Fairness.Strong { law: SpinLaw.Wide }]
+    let crowded: verify.Proof<SpinAct> = spec.try_liveness_of(exact.space.clone(), props, many, .{ name: "spin" })
+    let assert .Unknown { detail: crowded_detail, .. } = crowded
+    assert crowded_detail == "spin: fairness law bit 64 is past bit 63, the last a check can hold"
+}
+
+/// Two interchangeable workers, one of them ready (`1`), and a phase `go` flips between `0` and
+/// `1`; `2` is the start, left by `early` into phase 0 or `late` into phase 1. `step x` serves a
+/// ready worker and empties the pair, so under `WF(step a)` and `WF(step b)` a ready worker is
+/// always served: `[]<>(both idle)` holds. Folded, the class of "one ready, phase 0" is the state
+/// where `b` is ready and the class of "one ready, phase 1" the one where `a` is, so the quotient's
+/// `go` cycle sees each law disabled somewhere and looks fair, while its concrete replay closes on
+/// `b` ready the whole way round and never serves it.
+@derive(Eq, Ord, Hash, Copy)
+pub struct PhaseState {
+    pub a: u8,
+    pub b: u8,
+    pub ph: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PhaseAct { EarlyA, EarlyB, LateA, LateB, Go, StepA, StepB }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PhasePred { Idle }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum PhaseLaw { StepA, StepB }
+
+@derive(Copy)
+pub struct PhaseModel {}
+
+impl verify.Named<PhaseAct> for PhaseModel {
+    fn action_name(_m: Self, a: PhaseAct) -> str {
+        match (a) {
+            PhaseAct.EarlyA => "early a",
+            PhaseAct.EarlyB => "early b",
+            PhaseAct.LateA => "late a",
+            PhaseAct.LateB => "late b",
+            PhaseAct.Go => "go",
+            PhaseAct.StepA => "step a",
+            PhaseAct.StepB => "step b",
+        }
+    }
+}
+
+/// Whether `a` is legal in `s`: the guard `actions` offers and `step` keeps.
+pub fn phase_legal(s: PhaseState, a: PhaseAct) -> bool {
+    match (a) {
+        PhaseAct.EarlyA => s.ph == 2u8,
+        PhaseAct.EarlyB => s.ph == 2u8,
+        PhaseAct.LateA => s.ph == 2u8,
+        PhaseAct.LateB => s.ph == 2u8,
+        PhaseAct.Go => s.ph < 2u8,
+        PhaseAct.StepA => s.a == 1u8,
+        PhaseAct.StepB => s.b == 1u8,
+    }
+}
+
+impl verify.Model<PhaseState, PhaseAct> for PhaseModel {
+    fn init(_m: Self, mut out: Vec<PhaseState>) {
+        out.push(PhaseState { a: 0u8, b: 0u8, ph: 2u8 })
+    }
+    fn actions(_m: Self, s: PhaseState, mut out: Vec<PhaseAct>) {
+        let order: Vec<PhaseAct> = [PhaseAct.EarlyB, PhaseAct.EarlyA, PhaseAct.LateA, PhaseAct.LateB, PhaseAct.Go, PhaseAct.StepA, PhaseAct.StepB]
+        for i in 0..order.len() {
+            if phase_legal(s, order[i]) { out.push(order[i]) }
+        }
+    }
+    fn step(_m: Self, s: PhaseState, a: PhaseAct) -> Option<PhaseState> {
+        if !phase_legal(s, a) { return Option.None }
+        let next: PhaseState = match (a) {
+            PhaseAct.EarlyA => PhaseState { a: 1u8, b: 0u8, ph: 0u8 },
+            PhaseAct.EarlyB => PhaseState { a: 0u8, b: 1u8, ph: 0u8 },
+            PhaseAct.LateA => PhaseState { a: 1u8, b: 0u8, ph: 1u8 },
+            PhaseAct.LateB => PhaseState { a: 0u8, b: 1u8, ph: 1u8 },
+            PhaseAct.Go => PhaseState { a: s.a, b: s.b, ph: 1u8 - s.ph },
+            PhaseAct.StepA => PhaseState { a: 0u8, b: 0u8, ph: s.ph },
+            PhaseAct.StepB => PhaseState { a: 0u8, b: 0u8, ph: s.ph },
+        }
+        Option.Some(next)
+    }
+}
+
+impl verify.Symmetric<PhaseState> for PhaseModel {
+    fn canonical(_m: Self, s: PhaseState) -> PhaseState {
+        if s.a > s.b { PhaseState { a: s.b, b: s.a, ph: s.ph } } else { s }
+    }
+}
+
+impl verify.Temporal<PhaseState, PhaseAct, PhasePred, PhaseLaw> for PhaseModel {
+    fn holds(_m: Self, _p: PhasePred, s: PhaseState) -> bool { s.a == 0u8 && s.b == 0u8 }
+    fn law(_m: Self, a: PhaseAct) -> Option<PhaseLaw> {
+        if a is PhaseAct.StepA {
+            Option.Some(PhaseLaw.StepA)
+        } else if a is PhaseAct.StepB {
+            Option.Some(PhaseLaw.StepB)
+        } else {
+            Option<PhaseLaw>.None
+        }
+    }
+    fn law_bit(_m: Self, law: PhaseLaw) -> u8 {
+        match (law) {
+            PhaseLaw.StepA => 0u8,
+            PhaseLaw.StepB => 1u8,
+        }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<PhasePred>>, mut fair: Vec<verify.Fairness<PhaseLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: PhasePred.Idle })
+        fair.push(verify.Fairness.Weak { law: PhaseLaw.StepA })
+        fair.push(verify.Fairness.Weak { law: PhaseLaw.StepB })
+    }
+}
+
+test "a folded walk never proves a property, even one every class keeps" {
+    let m: GraphModel = GraphModel { arcs: [arc(0u8, 1u8, 0u8), arc(1u8, 1u8, 0u8)], p: 2u64, q: 0u64 }
+    let fspec = verify.spec<GraphModel, Node, Hop>(m).fold()
+    let found = fspec.try_explore(.{ name: "g" })
+    let props: Vec<verify.Property<GraphPred>> = [verify.Property.EventuallyAlways { pred: GraphPred.P }]
+    let none: Vec<verify.Fairness<GraphLaw>> = []
+    let live: verify.Proof<Hop> = fspec.try_liveness_of(found.space.clone(), props, none, .{ name: "g" })
+    let assert .Unknown { detail, .. } = live
+    assert detail == "g: a folded walk proves nothing: each class stands for states it never expanded, so no property is proved"
+}
+
+test "a folded cycle that closes but starves a worker its replay keeps ready is unknown, not violated" {
+    let model: PhaseModel = PhaseModel {}
+    let spec = verify.spec<PhaseModel, PhaseState, PhaseAct>(model)
+    let exact = spec.try_explore(.{ name: "phase" })
+    assert walked<PhaseAct>(exact.verdict.clone())
+    let proof: verify.Proof<PhaseAct> = spec.try_liveness(exact.space.clone(), .{ name: "phase" })
+    assert proof is verify.Proof.Proved { .. }
+    let fspec = spec.fold()
+    let folded = fspec.try_explore(.{ name: "phase" })
+    assert walked<PhaseAct>(folded.verdict.clone())
+    let live: verify.Proof<PhaseAct> = fspec.try_liveness(folded.space.clone(), .{ name: "phase" })
+    let assert .Unknown { detail, .. } = live
+    assert detail == "phase []<> breaks only after folding symmetric states: the quotient cycle's concrete run is unfair or keeps the property"
+}
+
+// --- S2 adversarial duplicate/out-of-range law_bit tests ---
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DupLaw { First, Second, OutOfRange }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum DupPred { Done }
+
+@derive(Copy)
+pub enum DupCase { SameFairBit, WeakAndStrongSameBit, ActionCollidesWithFair, ActionOutOfRange }
+
+@derive(Copy)
+pub struct DupModel { pub mode: DupCase }
+
+impl verify.Model<u8, u8> for DupModel {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: Self, s: u8, mut out: Vec<u8>) {
+        if s == 0u8 { out.push(0u8); out.push(1u8) } else { out.push(0u8) }
+    }
+    fn step(_m: Self, s: u8, a: u8) -> Option<u8> {
+        if s == 0u8 && a == 0u8 { .Some(0u8) }
+        else if s == 0u8 && a == 1u8 { .Some(1u8) }
+        else if s == 1u8 && a == 0u8 { .Some(1u8) }
+        else { .None }
+    }
+}
+
+impl verify.Temporal<u8, u8, DupPred, DupLaw> for DupModel {
+    fn holds(_m: Self, _p: DupPred, s: u8) -> bool { s == 1u8 }
+    fn law(m: Self, a: u8) -> Option<DupLaw> {
+        match m.mode {
+            DupCase.ActionOutOfRange => if a == 0u8 { .Some(DupLaw.OutOfRange) } else { .None },
+            _ => if a == 0u8 { .Some(DupLaw.First) } else { .Some(DupLaw.Second) },
+        }
+    }
+    fn law_bit(_m: Self, law: DupLaw) -> u8 {
+        match law {
+            DupLaw.First => 0u8,
+            DupLaw.Second => 0u8,
+            DupLaw.OutOfRange => 64u8,
+        }
+    }
+    fn properties(m: Self, mut props: Vec<verify.Property<DupPred>>, mut fair: Vec<verify.Fairness<DupLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: DupPred.Done })
+        match m.mode {
+            DupCase.SameFairBit => {
+                fair.push(verify.Fairness.Weak { law: DupLaw.First })
+                fair.push(verify.Fairness.Weak { law: DupLaw.Second })
+            },
+            DupCase.WeakAndStrongSameBit => {
+                fair.push(verify.Fairness.Weak { law: DupLaw.First })
+                fair.push(verify.Fairness.Strong { law: DupLaw.Second })
+            },
+            DupCase.ActionCollidesWithFair => {
+                fair.push(verify.Fairness.Weak { law: DupLaw.Second })
+            },
+            DupCase.ActionOutOfRange => (),
+        }
+    }
+}
+
+test "Spec.try_liveness rejects colliding or out-of-range fairness law_bit values" {
+    let colliding: [(DupCase, str); 3] = [
+        (.SameFairBit, "dup1"),
+        (.WeakAndStrongSameBit, "dup2"),
+        (.ActionCollidesWithFair, "dup3"),
+    ]
+    for (mode, name) in colliding {
+        let s = verify.spec<DupModel, u8, u8>(DupModel { mode })
+        let g = s.explore(.{ name: name.clone() })
+        let assert .Violated { id, .. } = s.try_liveness(g, .{ name: name.clone() })
+        assert id.op == "fairness" && id.kind == verify.FailureKind.DuplicateLawBit
+    }
+
+    let s4 = verify.spec<DupModel, u8, u8>(DupModel { mode: DupCase.ActionOutOfRange })
+    let g4 = s4.explore(.{ name: "oor" })
+    let assert .Unknown { detail, .. } = s4.try_liveness(g4, .{ name: "oor" })
+    assert detail.contains("past bit 63")
+}
+
+/// Parameterized model whose `has_hole: false` variant records states {0, 1} while
+/// `has_hole: true` sends `Go` from 1 to state 2 (outside the walked `Space`).
+/// Cross-model and `Exact`-vs-`Folded` mismatches are rejected at compile time via `Space<S, A, C>`.
+@derive(Copy)
+pub struct HoleModel { pub has_hole: bool }
+
+@derive(Copy)
+pub enum HoleAct { Go }
+
+impl verify.Model<u8, HoleAct> for HoleModel {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: Self, _s: u8, mut out: Vec<HoleAct>) { out.push(HoleAct.Go) }
+    fn step(m: Self, s: u8, _a: HoleAct) -> Option<u8> {
+        if s == 0u8 { Option.Some(1u8) } else if m.has_hole { Option.Some(2u8) } else { Option.Some(1u8) }
+    }
+}
+
+@derive(Copy)
+pub enum HolePred { Never }
+
+@derive(Eq, Copy)
+pub enum HoleLaw { Law }
+
+impl verify.Temporal<u8, HoleAct, HolePred, HoleLaw> for HoleModel {
+    fn holds(_m: Self, _p: HolePred, _s: u8) -> bool { true }
+}
+
+test "liveness fails closed when a transition leaves the walked states" {
+    let walked = verify.spec<HoleModel, u8, HoleAct>(HoleModel { has_hole: false }).try_explore(.{ name: "hole" })
+    assert walked.verdict.clone() is verify.Proof.Proved { .. }
+    let props: Vec<verify.Property<HolePred>> = [verify.Property.Eventually { pred: HolePred.Never }]
+    let fair: Vec<verify.Fairness<HoleLaw>> = []
+    let live: verify.Proof<HoleAct> = verify.spec<HoleModel, u8, HoleAct>(HoleModel { has_hole: true }).try_liveness_of(walked.space, props, fair, .{ name: "hole" })
+    let assert .Unknown { reason: .IncompleteSpace, detail } = live
+    assert detail.contains("never recorded")
+}
+
+@derive(Copy, Eq)
+priv enum EdgeCasePred { Done }
+
+@derive(Copy, Eq)
+priv enum EdgeCaseLaw { Tick }
+
+@derive(Copy, Eq)
+priv enum EdgeCaseAct { Step }
+
+@derive(Copy)
+priv struct ShallowEntrySpec { priv deadlock_only: bool }
+
+impl verify.Model<u8, EdgeCaseAct> for ShallowEntrySpec {
+    fn init(_m: Self, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(m: Self, s: u8, mut out: Vec<EdgeCaseAct>) {
+        if m.deadlock_only { return }
+        if s == 0u8 || s == 1u8 || s == 2u8 { out.push(EdgeCaseAct.Step) }
+    }
+    fn step(m: Self, s: u8, _a: EdgeCaseAct) -> Option<u8> {
+        if m.deadlock_only { return .None }
+        if s == 0u8 { .Some(1u8) } else if s == 1u8 { .Some(2u8) } else { .Some(1u8) }
+    }
+}
+
+impl verify.Temporal<u8, EdgeCaseAct, EdgeCasePred, EdgeCaseLaw> for ShallowEntrySpec {
+    fn holds(_m: Self, _p: EdgeCasePred, _s: u8) -> bool { false }
+    fn properties(_m: Self, mut props: Vec<verify.Property<EdgeCasePred>>, mut _fair: Vec<verify.Fairness<EdgeCaseLaw>>) {
+        props.push(verify.Property.EventuallyAlways { pred: EdgeCasePred.Done })
+    }
+}
+
+test "liveness: deadlock sink without edges and shallowest violating SCC entry use Option sentinels cleanly" {
+    let sink_spec = verify.spec<ShallowEntrySpec, u8, EdgeCaseAct>(ShallowEntrySpec { deadlock_only: true })
+    let sink_space = sink_spec.explore(.{ name: "sink" })
+    let sink_live: verify.Proof<EdgeCaseAct> = sink_spec.try_liveness(sink_space, .{ name: "sink" })
+    let assert .Violated { id, witness: .Lasso { stem, cycle, .. }, .. } = sink_live
+    assert id.kind == verify.FailureKind.Liveness && stem.len() == 0u64 && cycle.len() == 0u64
+
+    // 0 -> 1 <-> 2: both 1 (depth 1) and 2 (depth 2) violate Done; pick_entry must pick depth 1 (stem len 1).
+    let scc_spec = verify.spec<ShallowEntrySpec, u8, EdgeCaseAct>(ShallowEntrySpec { deadlock_only: false })
+    let scc_space = scc_spec.explore(.{ name: "scc_depth" })
+    let scc_live: verify.Proof<EdgeCaseAct> = scc_spec.try_liveness(scc_space, .{ name: "scc_depth" })
+    let assert .Violated { id: id2, witness: .Lasso { stem: st2, cycle: cy2, .. }, .. } = scc_live
+    assert id2.kind == verify.FailureKind.Liveness && st2.len() == 1u64 && cy2.len() == 2u64
+}
+
+test "V-3 liveness rejects empty props, defaults empty name to liveness, deduplicates fair SCCs, and proves via Spec.liveness shells" {
+    let leak_ok = verify.spec<LeakModel, LeakState, LeakAct>(LeakModel { fixed: true })
+    let leak_space = leak_ok.explore(.{})
+    leak_ok.liveness(leak_space, .{})
+
+    // Empty properties return Unknown(.EmptyProperties) and default empty name to "liveness".
+    let hole = verify.spec<HoleModel, u8, HoleAct>(HoleModel { has_hole: false })
+    let hole_space = hole.explore(.{})
+    let assert .Unknown { reason: .EmptyProperties, detail: d1 } =
+        hole.try_liveness(hole_space.clone(), .{})
+    assert d1.starts_with("liveness:")
+    let empty_props: Vec<verify.Property<HolePred>> = []
+    let empty_fair: Vec<verify.Fairness<HoleLaw>> = []
+    let assert .Unknown { reason: .EmptyProperties, detail: d2 } =
+        hole.try_liveness_of(hole_space, empty_props, empty_fair, .{ name: "empty_of" })
+    assert d2.starts_with("empty_of:")
+
+    // Two EventuallyAlways properties visiting the same two fair SCCs ({1} and {2}) count 2, not 4.
+    let two_sccs = GraphModel {
+        arcs: [arc(0u8, 1u8, 0u8), arc(0u8, 2u8, 1u8), arc(1u8, 1u8, 0u8), arc(2u8, 2u8, 0u8)],
+        p: 6u64,
+        q: 6u64,
+    }
+    let gspec = verify.spec<GraphModel, Node, Hop>(two_sccs)
+    let gspace = gspec.explore(.{ name: "two_sccs" })
+    let both_ea: Vec<verify.Property<GraphPred>> = [
+        verify.Property.EventuallyAlways { pred: GraphPred.P },
+        verify.Property.EventuallyAlways { pred: GraphPred.Q },
+    ]
+    let no_fair: Vec<verify.Fairness<GraphLaw>> = []
+    let two_live = gspec.try_liveness_of(gspace.clone(), both_ea, no_fair, .{ name: "two_sccs" })
+    assert two_live is .Proved { stats: .Graph { fair: 2u64, .. } }
+    gspec.liveness_of(gspace, both_ea, no_fair, .{})
+}

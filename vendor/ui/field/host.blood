@@ -1,0 +1,174 @@
+/// Optional WindowHost adapter. Hosts with asynchronous selection ownership
+/// can use key(), selected(), cut() and paste() directly instead.
+namespace ui
+
+fn field_decode(bytes: [u8], n: u64) -> str {
+    if n == 0 || n > bytes.len { return "" }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+fn field_clipboard(mut f: TextField, host: u64, action: FieldAction) -> FieldAction needs { ui.WindowHost } {
+    if host == 0 { return action }
+    if action is .Paste {
+        match ui.engine.host_clipboard_read(host) {
+            .Some(text) => f.paste(text)
+            .None => .Handled
+        }
+    } else {
+        let ok = ui.engine.host_clipboard_write(host, f.selected())
+        if ok && action is .Cut { f.cut() } else { .Handled }
+    }
+}
+
+priv const IME_READ_ATTEMPTS: u64 = 3u64
+priv const IME_STACK_BYTES: u64 = 1024u64
+priv const IME_MAX_HINT_BYTES: u64 = 1_048_576u64
+
+priv service ImeReadHost {
+    fn read(host: u64, is_commit: bool, mut out: [u8]) -> u64
+}
+
+priv layer ImeReadHost.Live: ImeReadHost needs { ui.WindowHost } {
+    fn read(host: u64, is_commit: bool, mut out: [u8]) -> u64 {
+        if is_commit {
+            ui.WindowHost.ime_commit(host, mut out)
+        } else {
+            ui.WindowHost.ime_preedit(host, mut out)
+        }
+    }
+}
+
+priv fn read_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ImeReadHost } {
+    if host == 0 { return "" }
+    let is_commit = ev.kind == ui.engine.EV_COMMIT
+    let is_preedit = ev.kind == ui.engine.EV_PREEDIT && ev.mods > 0
+    if !is_commit && !is_preedit { return "" }
+    let hint: u64 = if is_commit {
+        if ev.a > 0 { ev.a.to_u64() } else { 0u64 }
+    } else {
+        ev.mods.to_u64()
+    }
+    let capacity: u64 = if hint < IME_STACK_BYTES { IME_STACK_BYTES }
+        else if hint > IME_MAX_HINT_BYTES { IME_MAX_HINT_BYTES }
+        else { hint }
+    for _ in 0u64..IME_READ_ATTEMPTS {
+        // Matches the INT32_MAX per-payload cap enforced by `pkg/ui/ui_ime.h`.
+        if capacity > std.i32.MAX.to_u64() { return "" }
+        if capacity <= IME_STACK_BYTES {
+            let small: [u8; 1024] = [0u8; 1024]
+            let needed = ImeReadHost.read(host, is_commit, mut small)
+            if needed == 0u64 { return "" }
+            if needed <= IME_STACK_BYTES { return field_decode(small, needed) }
+            capacity = needed
+        } else {
+            // Heap-owned per attempt so >1 MiB buffers are freed on scope exit instead of staying
+            // pinned as `std.mem.Arena` overflow slabs on the long-lived UI thread.
+            let raw: buf<u8> = std.buf.filled<u8>(capacity, 0u8)
+            let out: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, capacity)
+            let needed = ImeReadHost.read(host, is_commit, mut out)
+            if needed == 0u64 { return "" }
+            if needed <= capacity { return field_decode(out, needed) }
+            capacity = needed
+        }
+    }
+    ""
+}
+
+/// Drain every EV_COMMIT, even if focus moved during this poll batch.
+/// EV_PREEDIT is a snapshot; EV_COMMIT payloads are a FIFO.
+pub fn field_ime_text(host: u64, ev: ui.engine.HostEvent) -> str needs { ui.WindowHost } {
+    provide { ImeReadHost.Live } { read_ime_text(host, ev) }
+}
+
+/// Call for the focused field before form shortcuts. Changed means the
+/// committed value changed; Handled includes selection-only and preedit edits.
+pub fn TextField.handle(mut f: TextField, host: u64, ev: ui.engine.HostEvent) -> FieldAction needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_BLUR { f.blur(); return .Handled }
+    if ev.kind == ui.engine.EV_PREEDIT {
+        f.preedit(ui.field_ime_text(host, ev), ev.a.to_u64(), ev.b.to_u64())
+        f.ended_preedit = false
+        return .Handled
+    }
+    if ev.kind == ui.engine.EV_COMMIT {
+        let text = ui.field_ime_text(host, ev)
+        return if (ev.mods & ui.engine.COMMIT_COMPOSED) != 0u32 { f.commit_ime(text, ev.t_ns) } else { f.commit(text, ev.t_ns) }
+    }
+    let action = f.key(ev)
+    if action is .Copy || action is .Cut || action is .Paste {
+        return field_clipboard(mut f, host, action)
+    }
+    action
+}
+
+/// Press, shift-press, motion with capture and release share the line map.
+/// The parent chooses the hit target (including padding) on pointer-down.
+pub fn TextField.pointer_event(mut f: TextField, viewport: ui.Rect, ev: ui.engine.HostEvent) -> bool {
+    let x = ev.a.to_f32() / 16.0
+    if ev.kind == ui.engine.EV_DOWN {
+        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
+        let local = x - viewport.x
+        let at = f.hit(local)
+        let extend = ui.engine.mac_mods(ev.mods).shift
+        // A single click takes the nearest insertion point. A double click
+        // selects the word under the pointer, including a glyph's right half.
+        if !extend && f.pointer.clicks == 1 && f.pointer.repeated(x, ev.t_ns)
+            && at > 0 && f.line.ordered && !f.line.dirty && f.marked_line.len == 0
+            && f.line.offset(at) > local + f.line.scroll {
+            at = f.value.prev_grapheme(at)
+        }
+        f.press(at, x, extend, ev.t_ns)
+        return true
+    }
+    if !f.pointer.down { return false }
+    if ev.kind == ui.engine.EV_UP {
+        if !(ui.engine.button_from_mods(ev.mods) is .Left) { return false }
+        f.release()
+        return true
+    }
+    if ev.kind != ui.engine.EV_MOVE { return false }
+    let at = f.hit(x - viewport.x)
+    f.drag(at)
+    true
+}
+
+/// Tick only when the application is already awake. Invalidate on an edge,
+/// never keep a display link alive just to blink a caret.
+@derive(Copy)
+pub struct FieldBlink {
+    visible: bool = true
+    since: u64 = 0
+    period_ns: u64 = 530_000_000
+}
+
+pub fn FieldBlink.focus(b: FieldBlink, active: bool) -> FieldFocus {
+    if !active { .Inactive } else if b.visible { .Visible } else { .BlinkingOff }
+}
+
+pub fn FieldBlink.wake(mut b: FieldBlink) {
+    b.since = 0
+    b.visible = true
+}
+
+pub fn FieldBlink.tick(mut b: FieldBlink, now_ns: u64) -> bool {
+    if b.since == 0 || now_ns < b.since { b.since = now_ns }
+    let show = b.period_ns == 0 || ((now_ns - b.since) / b.period_ns) % 2 == 0
+    let changed = b.visible != show
+    b.visible = show
+    changed
+}
+
+/// Stage a native editable-text node alongside the normal shell frame.
+/// Expose committed text only: a provisional IME candidate is not a value.
+pub fn TextField.describe(f: TextField, mut sh: ui.Window, id: u64, label: str, r: ui.Rect, focused: bool) {
+    let at = sh.a11y_bytes.len()
+    sh.a11y_bytes.push_str(label)
+    sh.a11y_bytes.push_str(f.value)
+    sh.a11y_nodes.push(ui.engine.A11yNode {
+        id, parent: 0, x: r.x, y: r.y, w: r.w, h: r.h,
+        label_at: at.to_u32(), label_len: label.len.to_u32(), value_at: (at + label.len).to_u32(),
+        value_len: f.value.len.to_u32(), pos_in_set: 0, set_size: 0,
+        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0,
+    })
+    if focused { sh.a11y_focus = id; sh.a11y_focus_changed = true }
+    sh.a11y_dirty = true
+}

@@ -1,0 +1,168 @@
+/// A reach is a nonempty measured curve. A mark carries both a place and
+/// the distance from the source. Starting two reaches at the same mark
+/// forks the route without resetting distance or allocating any node IDs.
+///
+/// A pulse is a change of coordinates between seconds and measured distance.
+/// Ask it for position to pose a traveller, or invert it to score the exact
+/// instant the traveller will pass a mark. Neither operation advances state.
+namespace motion
+
+/// Why a reach or pulse was refused. Nothing is computed for refused input.
+@derive(Eq, Show, Copy)
+pub enum FlowError {
+    /// The start mark, a guide, a distance or a pulse timing was invalid or degenerate.
+    Timeline
+}
+
+/// Radius is in drawing units. Drag multiplies distance: 2 takes twice as
+/// long to traverse as 1. Use 1 everywhere for ordinary arc length.
+@derive(Copy)
+pub struct Knot {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub drag: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct Mark { pub site: Knot, pub distance: f32 }
+pub struct Reach { priv path: Vec<Mark> }
+
+pub fn Knot.start(site: Knot) -> Mark { Mark { site, distance: 0.0 } }
+
+/// Start a narrower branch on exactly the same clock.
+pub fn Mark.fork(m: Mark, radius: f32) -> Mark {
+    Mark { site: Knot { radius, ..m.site }, ..m }
+}
+
+priv fn valid(k: Knot) -> bool {
+    std.f32.is_finite(k.x) && std.f32.is_finite(k.y)
+    && k.radius > 0.0 && std.f32.is_finite(k.radius) && k.drag > 0.0 && std.f32.is_finite(k.drag)
+}
+
+priv fn span_f64(a: Knot, b: Knot) -> f64 {
+    std.f64.hypot(b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+}
+
+priv fn between(a: Knot, b: Knot, t: f64) -> Knot {
+    let om: f64 = 1.0 - t
+    Knot {
+        x: (a.x.to_f64() * om + b.x.to_f64() * t).to_f32()
+        y: (a.y.to_f64() * om + b.y.to_f64() * t).to_f32()
+        radius: (a.radius.to_f64() * om + b.radius.to_f64() * t).to_f32()
+        drag: (a.drag.to_f64() * om + b.drag.to_f64() * t).to_f32()
+    }
+}
+
+/// Cubic through the guides with chord-length tangents. Radius and drag stay between their authored values.
+priv fn curve(a: Knot, b: Knot, c: Knot, d: Knot, u: f32) -> Knot {
+    let p = between(b, c, u.to_f64())
+    let uf = u.to_f64()
+    let vf = 1.0 - uf
+    let h = span_f64(b, c)
+    let k = uf * vf * (vf - uf)
+    let m = uf * vf * vf * h / (span_f64(a, b) + h)
+    let n = uf * uf * vf * h / (span_f64(c, d) + h)
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let cx = c.x.to_f64()
+    let cy = c.y.to_f64()
+    let x = bx + (cx - bx) * uf - k * (cx - bx) + m * (cx - a.x.to_f64()) - n * (d.x.to_f64() - bx)
+    let y = by + (cy - by) * uf - k * (cy - by) + m * (cy - a.y.to_f64()) - n * (d.y.to_f64() - by)
+    Knot { x: x.to_f32(), y: y.to_f32(), ..p }
+}
+
+priv fn Reach.build(start: Mark, guides: [Knot]) -> Reach fails { FlowError } {
+    if guides.len == 0 || !valid(start.site) || !std.f32.is_finite(start.distance) {
+        fail FlowError.Timeline
+    }
+    let path: Vec<Mark> = [start]
+    let a = start.site
+    let b = a
+    let prev = start
+    for i in 0..guides.len {
+        let c = guides[i]
+        if !valid(c) || !(span_f64(b, c) > 0.0) {
+            fail FlowError.Timeline
+        }
+        let d = if i+1 < guides.len { guides[i+1] } else { c }
+        let steps = if guides.len == 1 { 1u64 } else { 8u64 }
+        for j in 1..(steps+1) {
+            let site = if j == steps { c } else { curve(a,b,c,d,j.to_f32()/steps.to_f32()) }
+            let distance = (prev.distance.to_f64() + span_f64(prev.site, site) * 0.5 * (prev.site.drag.to_f64() + site.drag.to_f64())).to_f32()
+            if !(distance > prev.distance) || !std.f32.is_finite(distance) {
+                fail FlowError.Timeline
+            }
+            prev = Mark { site, distance }
+            path.push(prev)
+        }
+        a = b
+        b = c
+    }
+    Reach { path: move path }
+}
+
+pub fn Mark.through(m: Mark, guides: [Knot]) -> Reach fails { FlowError } {
+    Reach.build(m,guides)?
+}
+
+pub fn Reach.first(r: Reach) -> Mark { r.path[0] }
+pub fn Reach.last(r: Reach) -> Mark { r.path[r.path.len()-1] }
+pub fn Reach.count(r: Reach) -> u64 { r.path.len() }
+pub fn Reach.mark(r: Reach, i: u64) -> Mark { r.path[i] }
+
+/// Clamp outside this branch. A camera can lead or trail the traveller
+/// without inventing a position beyond the ends of the curve.
+pub fn Reach.at(r: Reach, distance: f32) -> Mark {
+    if !(distance > r.first().distance) { return r.first() }
+    if distance >= r.last().distance { return r.last() }
+    let lo = 0u64
+    let hi = r.path.len()-1
+    while lo+1 < hi {
+        let mid = lo + (hi-lo)/2
+        if r.path[mid].distance <= distance { lo = mid } else { hi = mid }
+    }
+    let a = r.path[lo]
+    let b = r.path[hi]
+    let t: f64 = (distance.to_f64() - a.distance.to_f64()) / (b.distance.to_f64() - a.distance.to_f64())
+    Mark { site: between(a.site, b.site, t), distance }
+}
+
+pub fn Reach.fraction(r: Reach, t: f32) -> Mark {
+    if !(t > 0.0) { return r.first() }
+    if t >= 1.0 { return r.last() }
+    let first = r.first().distance.to_f64()
+    let last = r.last().distance.to_f64()
+    r.at((first + (last - first) * t.to_f64()).to_f32())
+}
+
+@derive(Copy)
+pub struct Pulse { priv anchor: f32, priv at_s: f64, priv speed: f32 }
+
+/// The pulse crosses this mark at `at_s`. Negative speeds run upstream.
+pub fn Pulse.cross(mark: Mark, at_s: f64, speed: f32) -> Pulse fails { FlowError } {
+    if !std.f64.is_finite(at_s) || !std.f32.is_finite(mark.distance) || !std.f32.is_finite(speed) || speed == 0.0 {
+        fail FlowError.Timeline
+    }
+    Pulse { anchor: mark.distance, at_s, speed }
+}
+
+/// Fit to two crossings. Downstream and upstream arms can arrive at
+/// different times while sharing a departure at their fork.
+pub fn Pulse.between(from: Mark, depart_s: f64, to: Mark, arrive_s: f64) -> Pulse fails { FlowError } {
+    let elapsed = arrive_s-depart_s
+    if !(elapsed>0.0) || !std.f64.is_finite(elapsed) {
+        fail FlowError.Timeline
+    }
+    Pulse.cross(from, depart_s, ((to.distance.to_f64() - from.distance.to_f64()) / elapsed).to_f32())?
+}
+
+pub fn Pulse.speed(p: Pulse) -> f32 { p.speed }
+
+pub fn Pulse.at(p: Pulse, seconds: f64) -> f32 {
+    (p.anchor.to_f64() + (seconds - p.at_s) * p.speed.to_f64()).to_f32()
+}
+
+pub fn Pulse.when(p: Pulse, mark: Mark) -> f64 {
+    p.at_s + (mark.distance.to_f64() - p.anchor.to_f64()) / p.speed.to_f64()
+}

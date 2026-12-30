@@ -1,0 +1,370 @@
+/// The easing vocabulary: every `Ease` curve with its exact value and first derivative, the
+/// one-word presets (`Ease.snap()`, `Ease.whip()`, `Ease.glide()`, `Ease.crisp()`, `Ease.exit()`)
+/// and the eased time windows built on them (`curve_window`, `snap_window`, `whip_window`).
+///
+/// Picking a curve:
+///
+/// - Something arrives (a card, a row, a camera settle): `Ease.snap()`. It leaves at 6.25x the
+///   mean speed and lands with zero velocity, the Apple / Linear feel (`Ease.ExpoOut` is within
+///   1.5% of it). `Ease.glide()` leaves a little more gently; `Ease.crisp()` launches hardest
+///   and takes longest to settle.
+/// - Something travels from one rest to another (a camera move, a morph, a wipe): `Ease.whip()`,
+///   the After Effects 85% / 85% speed graph. It idles, whips through the middle and brakes.
+/// - Something leaves: `Ease.exit()` accelerates away and never slows down.
+/// - Any other After Effects or CSS curve: `Ease.Bezier { x1, y1, x2, y2 }`, the four numbers of
+///   `cubic-bezier(x1, y1, x2, y2)`.
+///
+/// `Smoothstep` (and `smoother` in `time.blood`) spend as long starting as stopping, so a move
+/// eased with them floats. Keep them for opacity, colour and light; never for position, scale
+/// or a camera.
+///
+/// The power family is complete from Pow2 to Pow5 (`Quad`, `Cubic`, `Quart`, `Quint`, each `Out`
+/// and `InOut`): the higher the power, the harder the launch and the longer the settle.
+///
+/// Every curve reports `d value / d u` in closed form, so a spring that takes over mid-ease
+/// (`Timeline.spring` after `Timeline.ease`) inherits the exact velocity.
+namespace motion
+
+/// Analytic easing curves whose value and first derivative are exact in closed form.
+@derive(Eq, Show, Copy)
+pub enum Ease {
+    Linear
+    Smoothstep
+    CubicIn
+    CubicOut
+    CubicInOut
+    ExpoOut
+    /// Pow2: the gentlest launch of the power family (2x the mean speed).
+    QuadOut
+    QuadInOut
+    QuartOut
+    QuartInOut
+    QuintOut
+    QuintInOut
+    ExpoIn
+    ExpoInOut
+    /// A quarter circle: the fastest start of the named curves (a vertical tangent at `u = 0`).
+    CircOut
+    CircInOut
+    /// Overshoots its target by 5.7% and settles back (`BACK_OVERSHOOT`).
+    BackOut
+    /// The CSS / After Effects `cubic-bezier(x1, y1, x2, y2)`: a cubic from (0, 0) to (1, 1) with
+    /// control points (`x1`, `y1`) and (`x2`, `y2`). `x1` and `x2` are clamped to `[0, 1]`; `y1`
+    /// and `y2` may leave it to anticipate or overshoot.
+    Bezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+}
+
+/// The slope `ease_eval` reports where a curve's tangent is vertical (`CircOut` at 0,
+/// `CircInOut` at 0.5, a `Bezier` whose handle has `x = 0`), and the bound on every slope.
+pub const EASE_SLOPE_MAX: f32 = 64.0
+
+/// `BackOut`'s overshoot tension: 1.25 peaks 5.7% past the target (the classic 1.70158 peaks at
+/// 10% and reads as a bounce).
+pub const BACK_OVERSHOOT: f32 = 1.25
+
+/// `10 ln 2`, and `1 / (1 - 2^-10)`, which stretches `2^(-10 u)` to land exactly on 0 and 1.
+priv const EXPO_RATE: f32 = 6.931472
+priv const EXPO_NORM: f32 = 1.0009775
+priv const EXPO_FLOOR: f32 = 0.0009765625
+
+/// Clamps `x` to `[0, 1]`, mapping negatives and `NaN` to `0`.
+@inline
+priv fn clamp01(x: f32) -> f32 { if !(x > 0.0) { 0.0 } else if x >= 1.0 { 1.0 } else { x } }
+
+// ── Presets ────────────────────────────────────────────────────────────────────────────────────
+
+/// The default arrival, `cubic-bezier(0.16, 1, 0.3, 1)`: instant response, velvet landing.
+@inline
+pub fn Ease.snap() -> Ease { Ease.Bezier { x1: 0.16, y1: 1.0, x2: 0.30, y2: 1.0 } }
+
+/// The default rest-to-rest move, `cubic-bezier(0.83, 0, 0.17, 1)`: After Effects' 85% / 85%
+/// speed graph, for camera moves and morphs.
+@inline
+pub fn Ease.whip() -> Ease { Ease.Bezier { x1: 0.83, y1: 0.0, x2: 0.17, y2: 1.0 } }
+
+/// An arrival that leaves more gently than `snap` (`QuintOut`).
+@inline
+pub fn Ease.glide() -> Ease { Ease.QuintOut }
+
+/// An arrival with the hardest launch and the longest settle (`CircOut`).
+@inline
+pub fn Ease.crisp() -> Ease { Ease.CircOut }
+
+/// The default departure, `cubic-bezier(0.7, 0, 0.84, 0)`: accelerates away and never brakes.
+@inline
+pub fn Ease.exit() -> Ease { Ease.Bezier { x1: 0.70, y1: 0.0, x2: 0.84, y2: 0.0 } }
+
+// ── Evaluation ─────────────────────────────────────────────────────────────────────────────────
+
+/// `num / den` for `den >= 0`, bounded by `EASE_SLOPE_MAX` (a vertical tangent reports the bound).
+@inline
+priv fn ease_ratio(num: f64, den: f64) -> f32 {
+    let cap = EASE_SLOPE_MAX.to_f64()
+    if den * cap <= num.abs() {
+        if num < 0.0 { 0.0 - EASE_SLOPE_MAX } else { EASE_SLOPE_MAX }
+    } else {
+        (num / den).to_f32()
+    }
+}
+
+/// One coordinate of the cubic through 0, `p1`, `p2`, 1 at parameter `t`.
+@inline
+priv fn bezier_coord(t: f64, p1: f64, p2: f64) -> f64 {
+    let s = 1.0 - t
+    // Factored Bernstein form keeps `t^3` separate so opposite handles cancel first.
+    3.0 * s * t * (s * p1 + t * p2) + t * t * t
+}
+
+/// `d / dt` of `bezier_coord`.
+@inline
+priv fn bezier_rate(t: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    let a = 1.0 - c - b
+    (3.0 * a * t + 2.0 * b) * t + c
+}
+
+/// Whether `x(0.5) == u` holds without rounding error for `x1, x2` in `[0, 1]`.
+@inline
+priv fn bezier_is_midpoint(u: f64, x1: f64, x2: f64) -> bool {
+    if !(u >= 0.125 && u <= 0.875 && x1 >= 0.0 && x2 >= 0.0) { return false }
+    // `8 * u` lies in `[1, 7]`, so `rhs = 8 * u - 1` is exact and either `0` or `>= 2^-52`.
+    // Because 3 is odd, `rhs / 3` is exact iff `rhs - 2 * q == q` (Sterbenz's lemma).
+    let rhs = 8.0 * u - 1.0
+    let q = rhs / 3.0
+    if rhs - 2.0 * q != q { return false }
+    let (hi, lo) = if x1 >= x2 { (x1, x2) } else { (x2, x1) }
+    // For `0.5 * q <= hi <= q`, `q - hi` is exact by Sterbenz's lemma, so `x1 + x2 == q` exactly.
+    hi >= 0.5 * q && hi <= q && q - hi == lo
+}
+
+/// The parameter `t` at which the curve's `x` is `u`: Newton-Raphson from `t = u`, falling back
+/// to bisection where the curve is too flat for it. `x` rises with `t` because `x1` and `x2`
+/// are in `[0, 1]`.
+priv fn bezier_solve(u: f64, x1: f64, x2: f64) -> f64 {
+    if !(u > 0.0) { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    // Return the exact midpoint before Newton so asymmetric x handles with `x(0.5) == u` do not
+    // stop a few ULPs away across an `f64` rounding plateau.
+    if bezier_is_midpoint(u, x1, x2) { return 0.5 }
+    let t = u
+    for _ in 0..8 {
+        let coord = bezier_coord(t, x1, x2)
+        if coord == u { return t }
+        let rate = bezier_rate(t, x1, x2)
+        if rate.abs() < 1.0e-6 { break }
+        let step = (coord - u) / rate
+        t = t - step
+        if !(t >= 0.0 && t <= 1.0) { break }
+        let gap = if t < 1.0 - t { t } else { 1.0 - t }
+        if step.abs() <= 1.0e-12 * gap { return t }
+    }
+    let lo: u64 = 0
+    let hi: u64 = 1.0f64.to_bits()
+    while hi - lo > 1 {
+        let mid_bits = lo + ((hi - lo) >> 1)
+        let mid = std.f64.from_bits(mid_bits)
+        let coord = bezier_coord(mid, x1, x2)
+        if coord == u { return mid }
+        if coord < u { lo = mid_bits } else { hi = mid_bits }
+    }
+    let lo_t = std.f64.from_bits(lo)
+    let hi_t = std.f64.from_bits(hi)
+    if (bezier_coord(lo_t, x1, x2) - u).abs() <= (bezier_coord(hi_t, x1, x2) - u).abs() {
+        lo_t
+    } else {
+        hi_t
+    }
+}
+
+/// The curve's slope where it leaves an end point along the handle (`dx`, `dy`), or along the
+/// other handle (`dx2`, `dy2`) when the first has zero length, or 1 when both do.
+priv fn bezier_end_slope(dx: f64, dy: f64, dx2: f64, dy2: f64) -> f32 {
+    if dx > 0.0 || dy.abs() > 0.0 {
+        ease_ratio(dy, dx)
+    } else if dx2 > 0.0 || dy2.abs() > 0.0 {
+        ease_ratio(dy2, dx2)
+    } else {
+        1.0
+    }
+}
+
+priv fn bezier_eval(u: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> (f32, f32) {
+    let ax = clamp01(x1).to_f64()
+    let bx = clamp01(x2).to_f64()
+    let ay = y1.to_f64()
+    let by = y2.to_f64()
+    let t = bezier_solve(u.to_f64(), ax, bx)
+    let rate_x = bezier_rate(t, ax, bx)
+    let rate_y = bezier_rate(t, ay, by)
+    let rx = if rate_x > 0.0 { rate_x } else { 0.0 }
+    let slope = if rx == 0.0 && rate_y == 0.0 { 1.0 } else { ease_ratio(rate_y, rx) }
+    (bezier_coord(t, ay, by).to_f32(), slope)
+}
+
+/// `(2^(10 u - 10) - 2^-10) / (1 - 2^-10)` and its slope: exactly 0 at 0 and 1 at 1.
+@inline
+priv fn expo_in(u: f32) -> (f32, f32) {
+    let p: f32 = std.f32.pow(2.0, 10.0 * u - 10.0)
+    ((p - EXPO_FLOOR) * EXPO_NORM, EXPO_RATE * p * EXPO_NORM)
+}
+
+/// `(1 - 2^(-10 u)) / (1 - 2^-10)` and its slope: exactly 0 at 0 and 1 at 1.
+@inline
+priv fn expo_out(u: f32) -> (f32, f32) {
+    let p: f32 = std.f32.pow(2.0, -10.0 * u)
+    ((1.0 - p) * EXPO_NORM, EXPO_RATE * p * EXPO_NORM)
+}
+
+/// `sqrt(1 - w^2)` for `w` in `[0, 1]` given `gap = 1 - w`, and the slope `w / sqrt(1 - w^2)`.
+@inline
+priv fn circ_arc(gap: f32) -> (f32, f32) {
+    let w: f32 = 1.0 - gap
+    let s: f32 = std.f32.sqrt(gap * (1.0 + w))
+    (s, ease_ratio(w.to_f64(), s.to_f64()))
+}
+
+/// The slope of `e` at `u = 0`.
+priv fn ease_slope_start(e: Ease) -> f32 {
+    match e {
+        Ease.Linear => 1.0
+        Ease.Smoothstep | Ease.CubicIn | Ease.CubicInOut | Ease.QuadInOut | Ease.QuartInOut | Ease.QuintInOut | Ease.CircInOut => 0.0
+        Ease.QuadOut => 2.0
+        Ease.CubicOut => 3.0
+        Ease.QuartOut => 4.0
+        Ease.QuintOut => 5.0
+        Ease.ExpoOut => EXPO_RATE * EXPO_NORM
+        Ease.ExpoIn | Ease.ExpoInOut => EXPO_RATE * EXPO_FLOOR * EXPO_NORM
+        Ease.CircOut => EASE_SLOPE_MAX
+        Ease.BackOut => 3.0 + BACK_OVERSHOOT
+        Ease.Bezier { x1, y1, x2, y2 } => bezier_end_slope(clamp01(x1).to_f64(), y1.to_f64(), clamp01(x2).to_f64(), y2.to_f64())
+    }
+}
+
+/// The slope of `e` at `u = 1`.
+priv fn ease_slope_end(e: Ease) -> f32 {
+    match e {
+        Ease.Linear => 1.0
+        Ease.Smoothstep | Ease.CubicOut | Ease.CubicInOut | Ease.QuadOut | Ease.QuadInOut | Ease.QuartOut | Ease.QuartInOut | Ease.QuintOut | Ease.QuintInOut | Ease.CircOut | Ease.CircInOut | Ease.BackOut => 0.0
+        Ease.CubicIn => 3.0
+        Ease.ExpoOut | Ease.ExpoInOut => EXPO_RATE * EXPO_FLOOR * EXPO_NORM
+        Ease.ExpoIn => EXPO_RATE * EXPO_NORM
+        Ease.Bezier { x1, y1, x2, y2 } => bezier_end_slope(1.0 - clamp01(x2).to_f64(), 1.0 - y2.to_f64(), 1.0 - clamp01(x1).to_f64(), 1.0 - y1.to_f64())
+    }
+}
+
+/// Evaluates `e` at normalized `u` in `[0, 1]`, returning `(value, d_value / du)`. Outside the
+/// range it holds the end value with the end slope.
+pub fn ease_eval(e: Ease, u: f32) -> (f32, f32) {
+    if !(u > 0.0) { return (0.0, ease_slope_start(e)) }
+    if u >= 1.0 { return (1.0, ease_slope_end(e)) }
+    let w: f32 = 1.0 - u
+    // Factor `1 - (1 - u)^n` as `u * sum_{k=0}^{n-1} (1 - u)^k` in `f64` so tiny positive `u`
+    // does not cancel to `0.0` and `u` near `1.0` stays monotonic when rounded back to `f32`.
+    let uf = u.to_f64()
+    let wf = 1.0 - uf
+    match e {
+        Ease.Linear => (u, 1.0)
+        Ease.Smoothstep => (u * u * (3.0 - 2.0 * u), 6.0 * u * w)
+        Ease.CubicIn => (u * u * u, 3.0 * u * u)
+        Ease.CubicOut => ((uf * (1.0 + wf * (1.0 + wf))).to_f32(), 3.0 * w * w)
+        Ease.CubicInOut => {
+            if u < 0.5 {
+                (4.0 * u * u * u, 12.0 * u * u)
+            } else {
+                let k: f32 = 2.0 * w
+                (1.0 - 0.5 * k * k * k, 3.0 * k * k)
+            }
+        }
+        Ease.QuadOut => ((uf * (1.0 + wf)).to_f32(), 2.0 * w)
+        Ease.QuadInOut => {
+            if u < 0.5 {
+                (2.0 * u * u, 4.0 * u)
+            } else {
+                let k: f32 = 2.0 * w
+                (1.0 - 0.5 * k * k, 2.0 * k)
+            }
+        }
+        Ease.QuartOut => ((uf * (1.0 + wf) * (1.0 + wf * wf)).to_f32(), 4.0 * w * w * w)
+        Ease.QuartInOut => {
+            if u < 0.5 {
+                (8.0 * u * u * u * u, 32.0 * u * u * u)
+            } else {
+                let k: f32 = 2.0 * w
+                (1.0 - 0.5 * k * k * k * k, 4.0 * k * k * k)
+            }
+        }
+        Ease.QuintOut => {
+            let s = 1.0 + wf * (1.0 + wf * (1.0 + wf * (1.0 + wf)))
+            ((uf * s).to_f32(), 5.0 * w * w * w * w)
+        }
+        Ease.QuintInOut => {
+            if u < 0.5 {
+                (16.0 * u * u * u * u * u, 80.0 * u * u * u * u)
+            } else {
+                let k: f32 = 2.0 * w
+                (1.0 - 0.5 * k * k * k * k * k, 5.0 * k * k * k * k)
+            }
+        }
+        Ease.ExpoOut => expo_out(u)
+        Ease.ExpoIn => expo_in(u)
+        Ease.ExpoInOut => {
+            if u < 0.5 {
+                let a = expo_in(2.0 * u)
+                (0.5 * a.0, a.1)
+            } else {
+                let b = expo_out(2.0 * u - 1.0)
+                (0.5 + 0.5 * b.0, b.1)
+            }
+        }
+        Ease.CircOut => circ_arc(u)
+        Ease.CircInOut => {
+            if u < 0.5 {
+                let a = circ_arc(1.0 - 2.0 * u)
+                (0.5 - 0.5 * a.0, a.1)
+            } else {
+                let b = circ_arc(2.0 * u - 1.0)
+                (0.5 + 0.5 * b.0, b.1)
+            }
+        }
+        Ease.BackOut => {
+            let c: f32 = BACK_OVERSHOOT + 1.0
+            (1.0 - c * w * w * w + BACK_OVERSHOOT * w * w, 3.0 * c * w * w - 2.0 * BACK_OVERSHOOT * w)
+        }
+        Ease.Bezier { x1, y1, x2, y2 } => bezier_eval(u, x1, y1, x2, y2)
+    }
+}
+
+/// The value of `e` at `u` (clamped to `[0, 1]`).
+@inline
+pub fn ease_at(e: Ease, u: f32) -> f32 { ease_eval(e, u).0 }
+
+/// Linear progress of `t_ns` through `[start_ns, start_ns + dur_ns]`, clamped to `[0, 1]`.
+/// Subtracts before comparing because `start_ns + dur_ns` traps when the window ends past `u64::MAX`.
+priv fn ramp(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    if t_ns <= start_ns {
+        0.0
+    } else if dur_ns == 0 || t_ns - start_ns >= dur_ns {
+        1.0
+    } else {
+        ((t_ns - start_ns).to_f64() / dur_ns.to_f64()).to_f32()
+    }
+}
+
+// ── Eased windows ──────────────────────────────────────────────────────────────────────────────
+
+/// Progress of `t_ns` through `[start_ns, start_ns + dur_ns]` on curve `e`: 0 before, 1 after.
+pub fn curve_window(t_ns: u64, start_ns: u64, dur_ns: u64, e: Ease) -> f32 {
+    ease_at(e, ramp(t_ns, start_ns, dur_ns))
+}
+
+/// `curve_window` on `Ease.snap()`: an arrival.
+pub fn snap_window(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    curve_window(t_ns, start_ns, dur_ns, Ease.snap())
+}
+
+/// `curve_window` on `Ease.whip()`: a move from one rest to another.
+pub fn whip_window(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 {
+    curve_window(t_ns, start_ns, dur_ns, Ease.whip())
+}
+

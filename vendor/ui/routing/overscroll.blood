@@ -1,0 +1,636 @@
+/// Opt-in Android-style stretch overscroll physics (`EdgeEffect` `TYPE_STRETCH` and
+/// Compose `AndroidOverscroll`), bounded to `Ephemera.scroll` with zero heap allocations.
+///
+/// Covers direct-touch pull, opposite-direction relax, the release spring, and fling absorption
+/// (`EdgeEffect.onAbsorb` and `EdgeEffectCompat.absorbToRelaxIfNeeded`).
+namespace ui.engine
+
+/// Linear component of `EdgeEffect.dampStretchVector` (`LINEAR_STRETCH_INTENSITY`).
+priv const STRETCH_LINEAR_INTENSITY: f32 = 0.016
+/// Exponential component of `EdgeEffect.dampStretchVector` (`EXP_STRETCH_INTENSITY`).
+priv const STRETCH_EXP_INTENSITY: f32 = 0.016
+/// Fraction of the viewport affected by the exponential curve (`SCROLL_DIST_AFFECTED_BY_EXP_STRETCH`).
+priv const STRETCH_EXP_DIST: f32 = 0.33
+/// Euler's number for `Math.E / SCROLL_DIST_AFFECTED_BY_EXP_STRETCH`.
+priv const STRETCH_E: f32 = 2.7182818
+/// Release spring natural frequency in rad/s (`EdgeEffect.NATURAL_FREQUENCY`).
+priv const STRETCH_NATURAL_FREQ: f32 = 24.657
+/// Release spring damping ratio (`EdgeEffect.DAMPING_RATIO`).
+priv const STRETCH_DAMPING_RATIO: f32 = 0.98
+/// `STRETCH_DAMPING_RATIO * STRETCH_NATURAL_FREQ`.
+priv const STRETCH_DECAY: f32 = 24.16386
+/// `STRETCH_NATURAL_FREQ * sqrt(1 - STRETCH_DAMPING_RATIO^2)`.
+priv const STRETCH_DAMPED_FREQ: f32 = 4.906681
+/// Velocity (px/s) below which a nearly settled spring finishes linearly (`LINEAR_VELOCITY_TAKE_OVER`).
+priv const STRETCH_LINEAR_VEL_TAKEOVER: f32 = 200.0
+/// Displacement (px) below which a nearly settled spring finishes linearly (`LINEAR_DISTANCE_TAKE_OVER`).
+priv const STRETCH_LINEAR_DIST_TAKEOVER: f32 = 8.0
+/// Equilibrium displacement threshold in px (`EdgeEffect.VALUE_THRESHOLD`).
+priv const STRETCH_VALUE_THRESHOLD: f32 = 0.001
+/// Equilibrium velocity threshold in px/s (`EdgeEffect.VELOCITY_THRESHOLD`).
+priv const STRETCH_VELOCITY_THRESHOLD: f32 = 0.01
+/// Minimum elapsed time before advancing the release spring (1 ms, `EdgeEffect.updateSpring`).
+priv const STRETCH_MIN_DT_NS: u64 = 1_000_000u64
+/// Minimum leftover scroll delta in physical pixels to start/extend a pull (`AndroidOverscroll`).
+pub const STRETCH_MIN_PULL_PX: f32 = 0.5
+/// Multiplier when momentum scroll relaxes an opposing stretch (`FlingDestretchFactor`).
+pub const STRETCH_FLING_DESTRETCH: f32 = 4.0
+/// Velocity multiplier applied when a fling hits an edge (`EdgeEffect.ON_ABSORB_VELOCITY_ADJUSTMENT`).
+pub const STRETCH_ABSORB_VEL_ADJUST: f32 = 13.0
+/// Largest `i32`-range magnitude exactly representable in `f32` for `EdgeEffect.onAbsorb(int)`.
+priv const STRETCH_MAX_ABSORB_VEL: f32 = 2_147_483_520.0
+/// `EdgeEffectCompat.flingDistance` constants (matches Android `SplineOverScroller`).
+priv const FLING_INFLECTION: f64 = 0.35
+priv const FLING_SCROLL_FRICTION: f64 = 0.015
+/// `9.80665 * 39.37 * 160.0 * 0.84` (physical coefficient per unit display density).
+priv const FLING_PHYS_COEFF_PER_DENSITY: f64 = 51890.2017312
+/// `decel / (decel - 1)` where `decel = ln(0.78) / ln(0.9)`.
+priv const FLING_DECEL_RATIO: f64 = 1.736267606656372
+/// Finite cap for `stretch_fling_distance_px` when `exp` overflows `f32`.
+priv const FLING_MAX_DIST_PX: f32 = 1.0e30
+
+/// Lifecycle phase of one edge's stretch.
+@derive(Copy, Eq, Show)
+pub enum StretchPhase {
+    /// At rest with zero stretch; asks for no frames.
+    Idle
+    /// Held by an active direct-touch drag; asks for no frames while stationary.
+    Pull
+    /// Springing back to zero after release; asks for frames until settled.
+    Recede
+}
+
+/// One edge's normalized stretch state (`distance` in `0..=1`, `velocity` in px/s).
+@derive(Copy, Eq, Show)
+pub struct EdgeStretch {
+    pub phase: StretchPhase = .Idle
+    pub distance: f32 = 0.0
+    pub velocity: f32 = 0.0
+    pub height_px: f32 = 0.0
+    pub last_ns: u64 = 0u64
+}
+
+@inline
+priv fn is_pos_finite(v: f32) -> bool {
+    v > 0.0 && std.f32.is_finite(v)
+}
+
+@inline
+priv fn has_recede_motion(s: EdgeStretch) -> bool {
+    std.f32.is_finite(s.velocity)
+        && (is_pos_finite(s.distance) || (s.distance == 0.0 && s.velocity > 0.0))
+}
+
+@inline
+priv fn active_distance(s: EdgeStretch) -> f32 {
+    if s.is_active() && s.distance > 0.0 { std.num.min<f32>(1.0, s.distance) } else { 0.0 }
+}
+
+/// True while this edge is visibly stretched or newly absorbed with finite outward velocity.
+pub fn EdgeStretch.is_active(s: EdgeStretch) -> bool {
+    match s.phase {
+        .Idle => false
+        .Pull => is_pos_finite(s.distance)
+        .Recede => has_recede_motion(s)
+    }
+}
+
+/// True while this edge needs animation frames to finish receding.
+pub fn EdgeStretch.is_busy(s: EdgeStretch) -> bool {
+    s.phase is .Recede && has_recede_motion(s)
+}
+
+/// Advances a receding edge spring to `t_ns` using `EdgeEffect.updateSpring`.
+/// Non-receding edges and steps shorter than 1 ms are returned unchanged.
+pub fn EdgeStretch.step(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
+    if !(s.phase is .Recede) { return s }
+    if !is_pos_finite(s.height_px) || !has_recede_motion(s) {
+        return EdgeStretch {}
+    }
+    if t_ns <= s.last_ns || t_ns - s.last_ns < STRETCH_MIN_DT_NS {
+        return s
+    }
+    let dt: f32 = (t_ns - s.last_ns).to_f32() / 1_000_000_000.0
+    if !std.f32.is_finite(dt) || dt > 10.0 {
+        return EdgeStretch {}
+    }
+    let h = s.height_px
+    let d0 = active_distance(s)
+    let disp0 = d0 * h
+    if s.velocity.abs() <= STRETCH_LINEAR_VEL_TAKEOVER
+        && disp0 < STRETCH_LINEAR_DIST_TAKEOVER
+        && s.velocity < 0.0
+    {
+        let v = -STRETCH_LINEAR_VEL_TAKEOVER
+        let target = d0 + (v * dt) / h
+        if !is_pos_finite(target) {
+            return EdgeStretch {}
+        }
+        return EdgeStretch { phase: .Recede, distance: target, velocity: v, height_px: h, last_ns: t_ns }
+    }
+    let cos_c = disp0
+    let sin_c = (STRETCH_DECAY * disp0 + s.velocity) / STRETCH_DAMPED_FREQ
+    let env = (-(STRETCH_DECAY * dt)).exp()
+    let angle = STRETCH_DAMPED_FREQ * dt
+    let c = angle.cos()
+    let sn = angle.sin()
+    let disp = env * (cos_c * c + sin_c * sn)
+    let vel = disp * (-STRETCH_NATURAL_FREQ) * STRETCH_DAMPING_RATIO
+        + env * (-STRETCH_DAMPED_FREQ * cos_c * sn + STRETCH_DAMPED_FREQ * sin_c * c)
+    if !std.f32.is_finite(disp) || !std.f32.is_finite(vel) {
+        return EdgeStretch {}
+    }
+    // No overshoot past zero onto the opposite edge (`EdgeEffect.isAtEquilibrium`).
+    if disp < 0.0 || (vel.abs() < STRETCH_VELOCITY_THRESHOLD && disp < STRETCH_VALUE_THRESHOLD) {
+        return EdgeStretch {}
+    }
+    let nd = disp / h
+    let nv = vel
+    if !std.f32.is_finite(nd) || nd > 1.0 {
+        nd = 1.0
+        nv = 0.0
+    } else if !(nd > 0.0) {
+        if !(nv > 0.0) { return EdgeStretch {} }
+        nd = 0.0
+    }
+    EdgeStretch { phase: .Recede, distance: nd, velocity: nv, height_px: h, last_ns: t_ns }
+}
+
+/// Applies a normalized pull or relax delta (`EdgeEffect.onPullDistance`).
+/// Passing `0.0` while receding catches the edge in `.Pull` at its current distance.
+/// Returns the updated edge and the consumed normalized delta (negative when relaxing).
+pub fn EdgeStretch.pull_distance(s: EdgeStretch, delta_dist: f32, height_px: f32, t_ns: u64) -> (EdgeStretch, f32) {
+    let cur = s.step(t_ns)
+    if !std.f32.is_finite(delta_dist) || !is_pos_finite(height_px) {
+        return (cur, 0.0)
+    }
+    let base_d = active_distance(cur)
+    let final_d = std.num.max<f32>(0.0, base_d + delta_dist)
+    if delta_dist < 0.0 && final_d * height_px < STRETCH_VALUE_THRESHOLD {
+        final_d = 0.0
+    }
+    let delta = final_d - base_d
+    if delta == 0.0 && base_d == 0.0 {
+        // Catching a zero-distance launch (or clearing a malformed edge) resets to idle.
+        if cur.phase is .Recede || !(cur.distance == 0.0) { return (EdgeStretch {}, 0.0) }
+        return (cur, 0.0)
+    }
+    let clamped = std.num.min<f32>(1.0, final_d)
+    if !(clamped > 0.0) {
+        return (EdgeStretch {}, delta)
+    }
+    (EdgeStretch { phase: .Pull, distance: clamped, velocity: 0.0, height_px, last_ns: t_ns }, delta)
+}
+
+/// Starts receding a pulled edge from rest velocity (`EdgeEffect.onRelease`).
+pub fn EdgeStretch.release(s: EdgeStretch, t_ns: u64) -> EdgeStretch {
+    if !(s.phase is .Pull) { return s }
+    let dist = active_distance(s)
+    if !(dist > 0.0) || !is_pos_finite(s.height_px) { return EdgeStretch {} }
+    EdgeStretch {
+        phase: .Recede, distance: dist, velocity: 0.0, height_px: s.height_px, last_ns: t_ns,
+    }
+}
+
+/// Absorbs an impact velocity in physical px/s (`EdgeEffect.onAbsorb` for `TYPE_STRETCH`).
+/// Positive velocity pushes this edge outward; negative velocity relaxes an already-stretched
+/// edge back toward zero. Rounds to integer px/s and scales by `STRETCH_ABSORB_VEL_ADJUST`.
+pub fn EdgeStretch.absorb(s: EdgeStretch, velocity_px_s: f32, height_px: f32, t_ns: u64) -> EdgeStretch {
+    let cur = s.step(t_ns)
+    if !std.f32.is_finite(velocity_px_s) || !is_pos_finite(height_px) {
+        return cur
+    }
+    let clamped = std.num.min<f32>(STRETCH_MAX_ABSORB_VEL, std.num.max<f32>(-STRETCH_MAX_ABSORB_VEL, velocity_px_s))
+    let rounded = std.f32.round(clamped)
+    let vel = rounded * STRETCH_ABSORB_VEL_ADJUST
+    let dist = active_distance(cur)
+    if !(dist > 0.0) && !(vel > 0.0) {
+        return EdgeStretch {}
+    }
+    EdgeStretch { phase: .Recede, distance: dist, velocity: vel, height_px, last_ns: t_ns }
+}
+
+/// Estimated physical-pixel travel of an Android spline fling (`EdgeEffectCompat.flingDistance`).
+pub fn stretch_fling_distance_px(density: f32, velocity_px_s: f32) -> f32 {
+    if !is_pos_finite(density) || !std.f32.is_finite(velocity_px_s) {
+        return 0.0
+    }
+    let speed = velocity_px_s.abs().to_f64()
+    if !(speed > 0.0) { return 0.0 }
+    let coeff = FLING_PHYS_COEFF_PER_DENSITY * density.to_f64()
+    let denom = FLING_SCROLL_FRICTION * coeff
+    if !(denom > 0.0) || !std.f64.is_finite(denom) { return 0.0 }
+    let l = std.f64.ln(FLING_INFLECTION * speed / denom)
+    let dist = denom * std.f64.exp(FLING_DECEL_RATIO * l)
+    if !std.f64.is_finite(dist) || dist > FLING_MAX_DIST_PX.to_f64() {
+        return FLING_MAX_DIST_PX
+    }
+    dist.to_f32()
+}
+
+/// Maps a signed normalized pull distance in `[-1, 1]` to a damped stretch intensity in
+/// roughly `[-0.032, 0.032]` (`EdgeEffect.dampStretchVector`).
+pub fn damp_stretch(normalized: f32) -> f32 {
+    if !std.f32.is_finite(normalized) || normalized == 0.0 { return 0.0 }
+    let clamped = std.num.min<f32>(1.0, std.num.max<f32>(-1.0, normalized))
+    let sign: f32 = if clamped > 0.0 { 1.0 } else { -1.0 }
+    let over = clamped.abs()
+    let lin = STRETCH_LINEAR_INTENSITY * over
+    let scalar = STRETCH_E / STRETCH_EXP_DIST
+    let exp_part = STRETCH_EXP_INTENSITY * (1.0 - (-(over * scalar)).exp())
+    sign * (lin + exp_part)
+}
+
+/// Top and bottom edge stretches belonging to one scrollable container.
+@derive(Copy, Eq, Show)
+pub struct StretchPair {
+    pub top: EdgeStretch = EdgeStretch {}
+    pub bottom: EdgeStretch = EdgeStretch {}
+}
+
+/// True while either edge is visibly stretched.
+pub fn StretchPair.is_active(p: StretchPair) -> bool {
+    p.top.is_active() || p.bottom.is_active()
+}
+
+/// True while either edge is actively receding.
+pub fn StretchPair.is_busy(p: StretchPair) -> bool {
+    p.top.is_busy() || p.bottom.is_busy()
+}
+
+/// Signed damped stretch intensity at `t_ns`: positive pins the top edge, negative pins the bottom.
+pub fn StretchPair.intensity_at(p: StretchPair, t_ns: u64) -> f32 {
+    let top = active_distance(p.top.step(t_ns))
+    let bot = active_distance(p.bottom.step(t_ns))
+    let net = top - bot
+    if net == 0.0 { 0.0 } else { damp_stretch(net) }
+}
+
+/// Stores `stretch` for `id` on one axis inside `e.scroll` without allocating; drops the slot when
+/// `y` and both stretch axes are at rest at zero. Returns true when the stored stretch changed.
+priv fn stretch_set_axis(mut e: ui.engine.Ephemera, id: ui.Id, stretch: StretchPair, horizontal: bool, t_ns: u64) -> bool {
+    if id.is_none() { return false }
+    let n = e.scroll.len()
+    let i = scroll_slot(e, id)
+    let was = if i < n {
+        if horizontal { e.scroll[i].stretch_x } else { e.scroll[i].stretch }
+    } else {
+        StretchPair {}
+    }
+    if stretch == was { return false }
+    if i < n {
+        let y = e.scroll[i].y
+        let other = if horizontal { e.scroll[i].stretch } else { e.scroll[i].stretch_x }
+        if !stretch.is_active() && !other.is_active() && !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
+            if i + 1u64 < n { e.scroll[i] = e.scroll[n - 1u64] }
+            e.scroll.truncate(n - 1u64)
+            e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+            return true
+        }
+        e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+        if horizontal {
+            e.scroll[i].stretch_x = stretch
+        } else {
+            e.scroll[i].stretch = stretch
+        }
+        e.scroll[i].touched = e.scroll_clock
+        return true
+    }
+    if !stretch.is_active() { return false }
+    e.scroll_clock = e.scroll_clock.wrapping_add(1u64)
+    let entry = if horizontal {
+        ui.engine.ScrollAt { id, y: ui.engine.Sprung.rest(0.0), touched: e.scroll_clock, stretch_x: stretch }
+    } else {
+        ui.engine.ScrollAt { id, y: ui.engine.Sprung.rest(0.0), touched: e.scroll_clock, stretch }
+    }
+    if n < e.scroll_cap {
+        e.scroll.push(entry)
+        true
+    } else if n > 0u64 {
+        let victim = scroll_victim(e.scroll, t_ns)
+        e.scroll[victim] = entry
+        true
+    } else {
+        false
+    }
+}
+
+priv fn stretch_pair_axis(e: ui.engine.Ephemera, id: ui.Id, horizontal: bool) -> StretchPair {
+    if id.is_none() { return StretchPair {} }
+    let i = scroll_slot(e, id)
+    if i >= e.scroll.len() { return StretchPair {} }
+    if horizontal { e.scroll[i].stretch_x } else { e.scroll[i].stretch }
+}
+
+priv fn stretch_catch_axis(mut e: ui.engine.Ephemera, id: ui.Id, span: f32, horizontal: bool, t_ns: u64) -> bool {
+    if !is_pos_finite(span) { return false }
+    let p = stretch_pair_axis(e, id, horizontal)
+    if !p.is_active() { return false }
+    let span_px = span * e.pixel_scale
+    if !is_pos_finite(span_px) { return false }
+    let (top, _) = if p.top.is_active() { p.top.pull_distance(0.0, span_px, t_ns) } else { (p.top, 0.0f32) }
+    let (bottom, _) = if p.bottom.is_active() { p.bottom.pull_distance(0.0, span_px, t_ns) } else { (p.bottom, 0.0f32) }
+    stretch_set_axis(mut e, id, StretchPair { top, bottom }, horizontal, t_ns)
+}
+
+priv fn stretch_relax_axis(
+    mut e: ui.engine.Ephemera,
+    id: ui.Id,
+    delta: f32,
+    span: f32,
+    is_fling: bool,
+    horizontal: bool,
+    t_ns: u64,
+    hold: bool,
+) -> (f32, bool) {
+    if !std.f32.is_finite(delta) || delta == 0.0 || !is_pos_finite(span) {
+        return (0.0, false)
+    }
+    let p = stretch_pair_axis(e, id, horizontal)
+    if !p.is_active() { return (0.0, false) }
+    let span_px = span * e.pixel_scale
+    if !is_pos_finite(span_px) { return (0.0, false) }
+    let mult = if is_fling { STRETCH_FLING_DESTRETCH } else { 1.0 }
+    let is_top = delta > 0.0
+    let edge = if is_top { p.top } else { p.bottom }
+    if !edge.is_active() { return (0.0, false) }
+    let mag = if is_top { delta } else { -delta }
+    let raw_d = (mag / span) * mult
+    let step_d = if raw_d > 1.0 { 1.0 } else { raw_d }
+    let (next_edge, used_d) = edge.pull_distance(-step_d, span_px, t_ns)
+    if next_edge.is_active() && (is_fling || (!hold && edge.phase is .Recede)) {
+        next_edge = next_edge.release(t_ns)
+    }
+    let consumed = if next_edge.is_active() {
+        delta
+    } else {
+        let used = std.num.min<f32>(mag, std.num.max<f32>(0.0, (-used_d * span) / mult))
+        if used == 0.0 { 0.0 } else if is_top { used } else { -used }
+    }
+    let next_pair = if is_top { StretchPair { top: next_edge, bottom: p.bottom } } else { StretchPair { top: p.top, bottom: next_edge } }
+    (consumed, stretch_set_axis(mut e, id, next_pair, horizontal, t_ns))
+}
+
+priv fn stretch_pull_axis(mut e: ui.engine.Ephemera, id: ui.Id, delta: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
+    if !std.f32.is_finite(delta) || delta == 0.0 || !is_pos_finite(span) {
+        return false
+    }
+    let span_px = span * e.pixel_scale
+    if !is_pos_finite(span_px) { return false }
+    let raw_d = (if delta < 0.0 { -delta } else { delta }) / span
+    let step_d = if raw_d > 1.0 { 1.0 } else { raw_d }
+    let p = stretch_pair_axis(e, id, horizontal)
+    if delta < 0.0 {
+        let (top, _) = p.top.pull_distance(step_d, span_px, t_ns)
+        stretch_set_axis(mut e, id, StretchPair { top, bottom: p.bottom }, horizontal, t_ns)
+    } else {
+        let (bottom, _) = p.bottom.pull_distance(step_d, span_px, t_ns)
+        stretch_set_axis(mut e, id, StretchPair { top: p.top, bottom }, horizontal, t_ns)
+    }
+}
+
+priv fn stretch_absorb_axis(mut e: ui.engine.Ephemera, id: ui.Id, v_px_s: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
+    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !is_pos_finite(span) {
+        return false
+    }
+    let span_px = span * e.pixel_scale
+    if !is_pos_finite(span_px) { return false }
+    let p = stretch_pair_axis(e, id, horizontal)
+    if v_px_s < 0.0 {
+        let top = p.top.absorb(-v_px_s, span_px, t_ns)
+        stretch_set_axis(mut e, id, StretchPair { top, bottom: p.bottom }, horizontal, t_ns)
+    } else {
+        let bottom = p.bottom.absorb(v_px_s, span_px, t_ns)
+        stretch_set_axis(mut e, id, StretchPair { top: p.top, bottom }, horizontal, t_ns)
+    }
+}
+
+priv fn stretch_absorb_to_relax_axis(mut e: ui.engine.Ephemera, id: ui.Id, v_px_s: f32, span: f32, horizontal: bool, t_ns: u64) -> bool {
+    if !std.f32.is_finite(v_px_s) || std.f32.round(v_px_s) == 0.0 || !is_pos_finite(span) {
+        return false
+    }
+    let span_px = span * e.pixel_scale
+    if !is_pos_finite(span_px) { return false }
+    let p = stretch_pair_axis(e, id, horizontal)
+    let is_top = v_px_s > 0.0
+    let edge = if is_top { p.top } else { p.bottom }
+    if !edge.is_active() { return false }
+    let cur = edge.step(t_ns)
+    let d = active_distance(cur)
+    if !(d > 0.0 && stretch_fling_distance_px(e.pixel_scale, v_px_s) <= d * span_px) { return false }
+    let next_edge = cur.absorb(if is_top { -v_px_s } else { v_px_s }, span_px, t_ns)
+    let next_pair = if is_top { StretchPair { top: next_edge, bottom: p.bottom } } else { StretchPair { top: p.top, bottom: next_edge } }
+    let _ = stretch_set_axis(mut e, id, next_pair, horizontal, t_ns)
+    true
+}
+
+priv fn stretch_release_axis(mut e: ui.engine.Ephemera, id: ui.Id, horizontal: bool, t_ns: u64) -> bool {
+    let p = stretch_pair_axis(e, id, horizontal)
+    if !p.is_active() { return false }
+    stretch_set_axis(mut e, id, StretchPair { top: p.top.release(t_ns), bottom: p.bottom.release(t_ns) }, horizontal, t_ns)
+}
+
+/// Signed damped stretch intensity for `id` at `t_ns` (`> 0` top edge, `< 0` bottom edge, `0` none).
+pub fn Ephemera.stretch_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> f32 {
+    stretch_pair_axis(e, id, false).intensity_at(t_ns)
+}
+
+/// True when `id` currently has an active vertical stretch on either edge.
+pub fn Ephemera.stretch_active(e: ui.engine.Ephemera, id: ui.Id) -> bool {
+    stretch_pair_axis(e, id, false).is_active()
+}
+
+priv fn stretch_span(e: ui.engine.Ephemera, id: ui.Id, height: f32) -> f32 {
+    if !is_pos_finite(height) { return height }
+    let (top, bottom) = e.stretch_outset_at(id)
+    if top > 0.0 || bottom > 0.0 {
+        let sum = height + top + bottom
+        if is_pos_finite(sum) { return sum }
+    }
+    height
+}
+
+/// Catches any receding vertical stretch on `id` into `.Pull` at its current distance when a new drag begins.
+pub fn Ephemera.stretch_catch(mut e: ui.engine.Ephemera, id: ui.Id, height: f32, t_ns: u64) -> bool {
+    let span = stretch_span(e, id, height)
+    stretch_catch_axis(mut e, id, span, false, t_ns)
+}
+
+/// Relaxes an existing stretch on `id` opposing viewport delta `dy` (`+dy` down, `-dy` up).
+/// Returns `(consumed_dy, changed)`. Uses `STRETCH_FLING_DESTRETCH` when `is_fling` is true.
+/// When `is_fling` is true, or when `hold` is false on an already-receding edge, any remaining
+/// stretch stays in `.Recede` instead of stopping in `.Pull`.
+pub fn Ephemera.stretch_relax(
+    mut e: ui.engine.Ephemera,
+    id: ui.Id,
+    dy: f32,
+    height: f32,
+    is_fling: bool,
+    t_ns: u64,
+    hold: bool = true,
+) -> (f32, bool) {
+    let span = stretch_span(e, id, height)
+    stretch_relax_axis(mut e, id, dy, span, is_fling, false, t_ns, hold)
+}
+
+/// Pulls `id`'s top edge (`dy < 0`) or bottom edge (`dy > 0`) by leftover viewport delta `dy`.
+/// Returns true when the stored stretch changed.
+pub fn Ephemera.stretch_pull(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, height: f32, t_ns: u64) -> bool {
+    let span = stretch_span(e, id, height)
+    stretch_pull_axis(mut e, id, dy, span, false, t_ns)
+}
+
+/// Absorbs a leftover viewport fling velocity in physical px/s (`< 0` into the top edge,
+/// `> 0` into the bottom edge) on `id`. Returns true when the stored stretch changed.
+pub fn Ephemera.stretch_absorb(mut e: ui.engine.Ephemera, id: ui.Id, vy_px_s: f32, height: f32, t_ns: u64) -> bool {
+    let span = stretch_span(e, id, height)
+    stretch_absorb_axis(mut e, id, vy_px_s, span, false, t_ns)
+}
+
+/// Consumes a release viewport velocity in physical px/s to relax an opposing active stretch on
+/// `id` when the fling's spline distance fits within the current stretch (`EdgeEffectCompat.absorbToRelaxIfNeeded`).
+/// Returns true when the entire velocity was consumed.
+pub fn Ephemera.stretch_absorb_to_relax(mut e: ui.engine.Ephemera, id: ui.Id, vy_px_s: f32, height: f32, t_ns: u64) -> bool {
+    let span = stretch_span(e, id, height)
+    stretch_absorb_to_relax_axis(mut e, id, vy_px_s, span, false, t_ns)
+}
+
+/// Releases any pulled vertical edge on `id` into its recede spring.
+pub fn Ephemera.stretch_release(mut e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> bool {
+    stretch_release_axis(mut e, id, false, t_ns)
+}
+
+/// Immediately clears any vertical stretch on `id` (for example when content shrinks to fit).
+pub fn Ephemera.stretch_finish(mut e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> bool {
+    stretch_set_axis(mut e, id, StretchPair {}, false, t_ns)
+}
+
+/// Signed damped horizontal stretch intensity for `id` at `t_ns` (`> 0` left edge, `< 0` right edge, `0` none).
+pub fn Ephemera.stretch_x_at(e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> f32 {
+    stretch_pair_axis(e, id, true).intensity_at(t_ns)
+}
+
+/// True when `id` currently has an active horizontal stretch on either edge.
+pub fn Ephemera.stretch_x_active(e: ui.engine.Ephemera, id: ui.Id) -> bool {
+    stretch_pair_axis(e, id, true).is_active()
+}
+
+/// Catches any receding horizontal stretch on `id` into `.Pull` at its current distance when a new drag begins.
+pub fn Ephemera.stretch_x_catch(mut e: ui.engine.Ephemera, id: ui.Id, width: f32, t_ns: u64) -> bool {
+    stretch_catch_axis(mut e, id, width, true, t_ns)
+}
+
+/// Relaxes an existing horizontal stretch on `id` opposing viewport delta `dx` (`+dx` right, `-dx` left).
+/// Returns `(consumed_dx, changed)`.
+pub fn Ephemera.stretch_x_relax(
+    mut e: ui.engine.Ephemera,
+    id: ui.Id,
+    dx: f32,
+    width: f32,
+    is_fling: bool,
+    t_ns: u64,
+    hold: bool = true,
+) -> (f32, bool) {
+    stretch_relax_axis(mut e, id, dx, width, is_fling, true, t_ns, hold)
+}
+
+/// Pulls `id`'s left edge (`dx < 0`) or right edge (`dx > 0`) by leftover viewport delta `dx`.
+/// Returns true when the stored stretch changed.
+pub fn Ephemera.stretch_x_pull(mut e: ui.engine.Ephemera, id: ui.Id, dx: f32, width: f32, t_ns: u64) -> bool {
+    stretch_pull_axis(mut e, id, dx, width, true, t_ns)
+}
+
+/// Absorbs a leftover horizontal viewport fling velocity in physical px/s (`< 0` into the left edge,
+/// `> 0` into the right edge) on `id`. Returns true when the stored stretch changed.
+pub fn Ephemera.stretch_x_absorb(mut e: ui.engine.Ephemera, id: ui.Id, vx_px_s: f32, width: f32, t_ns: u64) -> bool {
+    stretch_absorb_axis(mut e, id, vx_px_s, width, true, t_ns)
+}
+
+/// Consumes a horizontal release viewport velocity in physical px/s to relax an opposing active
+/// stretch on `id` when the fling's spline distance fits within the current stretch.
+pub fn Ephemera.stretch_x_absorb_to_relax(mut e: ui.engine.Ephemera, id: ui.Id, vx_px_s: f32, width: f32, t_ns: u64) -> bool {
+    stretch_absorb_to_relax_axis(mut e, id, vx_px_s, width, true, t_ns)
+}
+
+/// Releases any pulled horizontal edge on `id` into its recede spring.
+pub fn Ephemera.stretch_x_release(mut e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> bool {
+    stretch_release_axis(mut e, id, true, t_ns)
+}
+
+/// Immediately clears any horizontal stretch on `id` (for example when content shrinks to fit).
+pub fn Ephemera.stretch_x_finish(mut e: ui.engine.Ephemera, id: ui.Id, t_ns: u64) -> bool {
+    stretch_set_axis(mut e, id, StretchPair {}, true, t_ns)
+}
+
+/// Releases every currently pulled edge across all scroll containers (both axes).
+pub fn Ephemera.stretch_release_all(mut e: ui.engine.Ephemera, t_ns: u64) -> bool {
+    let changed = false
+    for i in 0..e.scroll.len() {
+        let p = e.scroll[i].stretch
+        let next = StretchPair { top: p.top.release(t_ns), bottom: p.bottom.release(t_ns) }
+        if next != p {
+            e.scroll[i].stretch = next
+            changed = true
+        }
+        let px = e.scroll[i].stretch_x
+        let next_x = StretchPair { top: px.top.release(t_ns), bottom: px.bottom.release(t_ns) }
+        if next_x != px {
+            e.scroll[i].stretch_x = next_x
+            changed = true
+        }
+    }
+    if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
+    changed
+}
+
+/// Immediately clears every active stretch on both axes (used when switching away from `MotionPref.Full`).
+pub fn Ephemera.stretch_finish_all(mut e: ui.engine.Ephemera, t_ns: u64) -> bool {
+    let changed = false
+    let i: u64 = 0u64
+    while i < e.scroll.len() {
+        let has_y = e.scroll[i].stretch.is_active() || e.scroll[i].stretch.is_busy()
+        let has_x = e.scroll[i].stretch_x.is_active() || e.scroll[i].stretch_x.is_busy()
+        if has_y || has_x {
+            e.scroll[i].stretch = StretchPair {}
+            e.scroll[i].stretch_x = StretchPair {}
+            changed = true
+            let y = e.scroll[i].y
+            if !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
+                let last = e.scroll.len() - 1u64
+                if i < last { e.scroll[i] = e.scroll[last] }
+                e.scroll.truncate(last)
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
+    changed
+}
+
+/// Advances every receding edge spring on both axes to `t_ns` and drops slots that return to rest at zero.
+pub fn Ephemera.advance_stretches(mut e: ui.engine.Ephemera, t_ns: u64) -> bool {
+    let changed = false
+    let i: u64 = 0u64
+    while i < e.scroll.len() {
+        let p = e.scroll[i].stretch
+        let px = e.scroll[i].stretch_x
+        let next = if p.is_busy() { StretchPair { top: p.top.step(t_ns), bottom: p.bottom.step(t_ns) } } else { p }
+        let next_x = if px.is_busy() { StretchPair { top: px.top.step(t_ns), bottom: px.bottom.step(t_ns) } } else { px }
+        if next != p || next_x != px {
+            e.scroll[i].stretch = next
+            e.scroll[i].stretch_x = next_x
+            changed = true
+            let y = e.scroll[i].y
+            if !next.is_active() && !next_x.is_active() && !y.busy(t_ns) && e.scroll[i].wheel is .None && y.seg.target == 0.0 {
+                let last = e.scroll.len() - 1u64
+                if i < last { e.scroll[i] = e.scroll[last] }
+                e.scroll.truncate(last)
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    if changed { e.scroll_clock = e.scroll_clock.wrapping_add(1u64) }
+    changed
+}

@@ -1,0 +1,728 @@
+/// Standalone unit tests for plain-text and replayable VT serialization in `format.blood`.
+namespace vt
+
+priv fn fm_test_assert_match(a: Terminal, b: Terminal) {
+    let rows: u64 = a.rows()
+    let cols: u64 = a.cols()
+    assert rows == b.rows() && cols == b.cols()
+    let r: u64 = 0u64
+    while r < rows {
+        assert a.row_text(r) == b.row_text(r)
+        assert a.row_wrapped(r) == b.row_wrapped(r)
+        let c: u64 = 0u64
+        while c < cols {
+            assert a.style_at(r, c) == b.style_at(r, c)
+            assert a.hyperlink_at(r, c) == b.hyperlink_at(r, c)
+            assert a.grapheme_at(r, c) == b.grapheme_at(r, c)
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let ca: Cursor = a.cursor()
+    let cb: Cursor = b.cursor()
+    assert ca.row == cb.row && ca.col == cb.col
+    assert ca.shape == cb.shape && ca.blink == cb.blink && ca.visible == cb.visible
+}
+
+priv fn fm_test_roundtrip(orig: Terminal, max_sb: u64) -> Terminal {
+    let rows: u64 = orig.rows()
+    let cols: u64 = orig.cols()
+    let encoded: str = orig.format_vt(max_sb)
+    let replayed: Terminal = Terminal.new(rows, cols)
+    replayed.feed_str(encoded)
+    fm_test_assert_match(orig, replayed)
+    replayed
+}
+
+test "format_terminal_plain trims rows and separates hard lines" {
+    let t: Terminal = Terminal.new(2u64, 12u64)
+    t.feed_str("  hi   \r\n  yo  ")
+    assert t.row_text(0u64) == "  hi" && t.row_text(1u64) == "  yo"
+    assert t.format_plain(0u64) == "  hi\n  yo"
+}
+
+test "format_terminal_plain joins wrapped rows and handles wide and grapheme cells" {
+    let w: Terminal = Terminal.new(2u64, 4u64)
+    w.feed_str("中a中")
+    assert w.row_wrapped(0u64)
+    assert w.format_plain(0u64) == "中a中"
+    let s: Terminal = Terminal.new(2u64, 8u64)
+    s.feed_str("abc\r\ndef")
+    assert s.format_plain(0u64) == "abc\ndef"
+    let g: Terminal = Terminal.new(1u64, 8u64)
+    g.feed([0x65u8, 0xCCu8, 0x81u8])
+    let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+    eb.push_str("e")
+    let _ = eb.push_scalar(0x301u32)
+    let expected: str = eb.to_str() ?? ""
+    assert g.format_plain(0u64) == expected
+    assert g.row_text(0u64) == expected
+}
+
+test "format_terminal_plain respects max_scrollback_rows and alternate screen" {
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 2u64, cols: 8u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5")
+    assert t.scrollback_len() == 4u64
+    assert t.format_plain(0u64) == "L4\nL5"
+    assert t.format_plain(2u64) == "L2\nL3\nL4\nL5"
+    assert t.format_plain(10u64) == "L0\nL1\nL2\nL3\nL4\nL5"
+    let a: Terminal = Terminal.new(2u64, 8u64)
+    a.feed_str("PRIMARY\x1b[?1049h\x1b[1;1HALT")
+    assert a.is_alt_screen()
+    assert a.format_plain(0u64) == "ALT\n"
+}
+
+test "format_terminal_vt round trips attributes, colors, and underline styles" {
+    let t: Terminal = Terminal.new(4u64, 48u64)
+    t.feed_str("\x1b[1;3;4;7;9;53;31;44mA")
+    t.feed_str("\x1b[0;2;3;4:2;38;5;196;48;2;10;20;30;58;2;1;2;3mB")
+    t.feed_str("\x1b[0;4:3;95;106mC")
+    t.feed_str("\x1b[0;4:4;38;2;1;2;3;58;5;42mD")
+    t.feed_str("\x1b[0;4:5;5;8;29;30;47mE")
+    t.feed_str("\x1b[0;91;103mF")
+    t.feed_str("\x1b[0;38;5;42;48;5;21mG")
+    t.feed_str("\x1b[0;7;27;9;29;53;55mH")
+    t.feed_str("\x1b[2;3H")
+    let r: Terminal = fm_test_roundtrip(t, 0u64)
+    assert r.row_text(0u64) == "ABCDEFGH"
+    assert r.style_at(0u64, 0u64).underline() == Underline.Single
+    assert r.style_at(0u64, 1u64).underline() == Underline.Double
+    assert r.style_at(0u64, 2u64).underline() == Underline.Curly
+    assert r.style_at(0u64, 3u64).underline() == Underline.Dotted
+    assert r.style_at(0u64, 4u64).underline() == Underline.Dashed
+    assert r.style_at(0u64, 2u64).fg() == Color.Indexed(13u8)
+    assert r.style_at(0u64, 6u64).fg() == Color.Indexed(42u8)
+    assert r.style_at(0u64, 6u64).bg() == Color.Indexed(21u8)
+    assert r.style_at(0u64, 7u64).is_default()
+    assert r.cursor().row == 1u64 && r.cursor().col == 2u64
+}
+
+test "format_terminal_vt round trips OSC 8 links" {
+    let t: Terminal = Terminal.new(2u64, 30u64)
+    t.feed_str("\x1b]8;id=one;https://a.example\x07ab\x1b]8;;\x07c\x1b]8;id=two;https://b.example\x1b\\de\x1b]8;;\x1b\\")
+    t.feed_str("\x1b]8;;https://bare.example\x07fg\x1b]8;;\x07")
+    let r: Terminal = fm_test_roundtrip(t, 0u64)
+    assert r.row_text(0u64) == "abcdefg"
+    if r.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "one" && hl.uri == "https://a.example"
+    } else {
+        assert false
+    }
+    assert r.hyperlink_at(0u64, 2u64) is .None
+    if r.hyperlink_at(0u64, 3u64) is .Some(hl) {
+        assert hl.id == "two" && hl.uri == "https://b.example"
+    } else {
+        assert false
+    }
+    if r.hyperlink_at(0u64, 5u64) is .Some(hl) {
+        assert hl.id == "" && hl.uri == "https://bare.example"
+    } else {
+        assert false
+    }
+}
+
+test "format_terminal_vt round trips wide and grapheme cells" {
+    let t: Terminal = Terminal.new(3u64, 10u64)
+    t.feed_str("中a中\r\n")
+    t.feed([0x65u8, 0xCCu8, 0x81u8])
+    t.feed_str(" 😀")
+    let rt: Terminal = fm_test_roundtrip(t, 0u64)
+    assert rt.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert rt.cell(0u64, 1u64).width() == CellWidth.WideTail
+    assert rt.cell(1u64, 0u64).tag() == ContentTag.Grapheme
+    assert rt.grapheme_at(1u64, 0u64) == t.grapheme_at(1u64, 0u64)
+    assert rt.cell(1u64, 2u64).width() == CellWidth.Wide
+    let w: Terminal = Terminal.new(2u64, 4u64)
+    w.feed_str("中a中")
+    assert w.row_wrapped(0u64)
+    let rw: Terminal = fm_test_roundtrip(w, 0u64)
+    assert rw.row_text(0u64) == "中a" && rw.row_text(1u64) == "中"
+    assert rw.row_wrapped(0u64)
+    assert rw.cell(0u64, 3u64).width() == CellWidth.WideHead
+}
+
+test "format_terminal_vt round trips BCE fills" {
+    let t: Terminal = Terminal.new(3u64, 8u64)
+    t.feed_str("\x1b[41m\x1b[2J")
+    t.feed_str("\x1b[1;1H\x1b[0mhi\x1b[41m\x1b[K")
+    t.feed_str("\x1b[2;1H\x1b[48;2;10;20;30m\x1b[K")
+    assert t.cell(0u64, 4u64).tag() == ContentTag.BgPalette
+    assert t.cell(1u64, 3u64).tag() == ContentTag.BgRgb
+    let r: Terminal = fm_test_roundtrip(t, 0u64)
+    assert r.row_text(0u64) == "hi"
+    assert r.cell(0u64, 4u64).tag() == ContentTag.BgPalette
+    assert r.style_at(0u64, 4u64).bg() == Color.Indexed(1u8)
+    assert r.cell(1u64, 3u64).tag() == ContentTag.BgRgb
+    assert r.style_at(1u64, 3u64).bg() == Color.Rgb { r: 10u8, g: 20u8, b: 30u8 }
+    assert r.cell(2u64, 0u64).tag() == ContentTag.BgPalette
+    assert r.cell(2u64, 7u64).tag() == ContentTag.BgPalette
+}
+
+test "format_terminal_vt respects max_scrollback_rows" {
+    let t: Terminal = Terminal.with_config(Config { size: GridSize { rows: 2u64, cols: 8u64 }, scrollback: .Bytes(1_000_000u64), color_scheme: .Dark })
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL\x1b[31m5")
+    let enc2: str = t.format_vt(2u64)
+    let r2: Terminal = Terminal.new(2u64, 8u64)
+    r2.feed_str(enc2)
+    assert r2.scrollback_len() == 2u64
+    assert r2.scrollback_row_text(0u64) == "L2"
+    assert r2.scrollback_row_text(1u64) == "L3"
+    assert r2.row_text(0u64) == "L4" && r2.row_text(1u64) == "L5"
+    assert r2.style_at(1u64, 0u64).is_default()
+    assert r2.style_at(1u64, 1u64).fg() == Color.Indexed(1u8)
+    fm_test_assert_match(t, r2)
+    let enc0: str = t.format_vt(0u64)
+    let r0: Terminal = Terminal.new(2u64, 8u64)
+    r0.feed_str(enc0)
+    assert r0.scrollback_len() == 0u64
+    assert r0.row_text(0u64) == "L4" && r0.row_text(1u64) == "L5"
+}
+
+test "format_terminal_vt round trips cursor position, shape, and visibility" {
+    let t: Terminal = Terminal.new(3u64, 10u64)
+    t.feed_str("\x1b[2;4H\x1b[5 q\x1b[?25l")
+    let r: Terminal = fm_test_roundtrip(t, 0u64)
+    assert r.cursor().row == 1u64 && r.cursor().col == 3u64
+    assert r.cursor().shape == CursorShape.Bar && r.cursor().blink
+    assert !r.cursor().visible
+    let u: Terminal = Terminal.new(2u64, 8u64)
+    u.feed_str("\x1b[4 q\x1b[1;5H")
+    let ru: Terminal = fm_test_roundtrip(u, 0u64)
+    assert ru.cursor().shape == CursorShape.Underline && !ru.cursor().blink
+    assert ru.cursor().visible && ru.cursor().row == 0u64 && ru.cursor().col == 4u64
+}
+
+test "format_terminal_vt resets SGR between rows and formats the alternate screen" {
+    let t: Terminal = Terminal.new(2u64, 6u64)
+    t.feed_str("\x1b[41m\x1b[2J\x1b[1;1H\x1b[31mab\r\ncd")
+    let r: Terminal = fm_test_roundtrip(t, 0u64)
+    assert r.row_text(0u64) == "ab" && r.row_text(1u64) == "cd"
+    assert r.style_at(0u64, 0u64).fg() == Color.Indexed(1u8)
+    assert r.style_at(1u64, 0u64).bg() == Color.Indexed(1u8)
+    let a: Terminal = Terminal.new(2u64, 8u64)
+    a.feed_str("PRIMARY\x1b[?1049h\x1b[1;1HALT\x1b[2;1H\x1b[44mIO")
+    assert a.is_alt_screen()
+    let ra: Terminal = fm_test_roundtrip(a, 0u64)
+    assert ra.row_text(0u64) == "ALT" && ra.row_text(1u64) == "IO"
+    assert ra.style_at(1u64, 1u64).bg() == Color.Indexed(4u8)
+    assert ra.cursor().row == 1u64 && ra.cursor().col == 2u64
+}
+test "format plain keeps trailing spaces inside soft-wrapped lines and strips OSC 8 controls" {
+    let t: Terminal = Terminal.new(2u64, 4u64)
+    t.feed_str("ab  cd")
+    assert t.row_wrapped(0u64)
+    assert t.format_plain(0u64) == "ab  cd"
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    fm_emit_osc8_open(mut out, "a\x01\x7fb\u{0085}c", "https://x.test/\x1b\u{009C}ok")
+    assert (out.to_str() ?? "") == "\x1b]8;id=abc;https://x.test/ok\x1b\\"
+}
+
+test "format_terminal_vt prevents scrollback autowrap BCE leak and keeps blank wrap flag" {
+    let t: Terminal = Terminal.with_config(Config {
+        size: GridSize { rows: 1u64, cols: 4u64 },
+        scrollback: .Lines(10u64),
+        color_scheme: .Dark,
+    })
+    t.feed_str("abcdX\r\x1b[41mX\x1b[0m")
+    assert t.scrollback_len() == 1u64
+    let r: Terminal = fm_test_roundtrip(t, 1u64)
+    assert r.scrollback_row_text(0u64) == "abcd"
+    assert r.style_at(0u64, 0u64).bg() == Color.Indexed(1u8)
+    assert r.style_at(0u64, 1u64).bg() == Color.Default
+    assert r.style_at(0u64, 2u64).bg() == Color.Default
+    assert r.style_at(0u64, 3u64).bg() == Color.Default
+
+    let w: Terminal = Terminal.new(2u64, 4u64)
+    w.feed_str("abcdX\x1b[2K")
+    assert w.row_wrapped(0u64) && w.row_text(1u64) == ""
+    let rw: Terminal = fm_test_roundtrip(w, 0u64)
+    assert rw.row_wrapped(0u64) && rw.row_text(1u64) == ""
+
+    let wb: Terminal = Terminal.new(2u64, 4u64)
+    wb.feed_str("abcdX\x1b[41m\x1b[2K")
+    assert wb.row_wrapped(0u64)
+    let rwb: Terminal = fm_test_roundtrip(wb, 0u64)
+    assert rwb.row_wrapped(0u64)
+    assert rwb.style_at(1u64, 0u64).bg() == Color.Indexed(1u8)
+    assert rwb.style_at(1u64, 3u64).bg() == Color.Indexed(1u8)
+}
+
+test "format_terminal_vt round trips DEC 2027 narrow, wide, and mixed graphemes" {
+    let narrow: Terminal = Terminal.new(2u64, 8u64)
+    narrow.feed_str("\x1b[?2027l\u{2764}\u{FE0F}X")
+    assert narrow.cell(0u64, 0u64).width() == CellWidth.Narrow
+    let rn: Terminal = fm_test_roundtrip(narrow, 0u64)
+    assert rn.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert !rn.modes.grapheme_cluster
+
+    let wide: Terminal = Terminal.new(2u64, 8u64)
+    wide.feed_str("\x1b[?2027h\u{2764}\u{FE0F}X")
+    assert wide.cell(0u64, 0u64).width() == CellWidth.Wide
+    let rw: Terminal = fm_test_roundtrip(wide, 0u64)
+    assert rw.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert rw.modes.grapheme_cluster
+
+    let mixed: Terminal = Terminal.new(2u64, 8u64)
+    mixed.feed_str("\x1b[?2027h\u{2764}\u{FE0F}X\r\n\x1b[?2027l\u{2764}\u{FE0F}X")
+    let rm: Terminal = fm_test_roundtrip(mixed, 0u64)
+    assert rm.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert rm.cell(1u64, 0u64).width() == CellWidth.Narrow
+    assert !rm.modes.grapheme_cluster
+
+    let split = Terminal.new(2, 8)
+    split.feed_str("\x1b[?7l\x1b[1;8H\u{0915}\u{094D}\u{0930}\u{200B}\u{FE0F}\u{3164}\x1b[1;1H\x1b[7P\x1b[1;2HX")
+    let rs = fm_test_roundtrip(split, 0)
+    assert rs.cell(0, 0).width() == .Narrow
+    assert rs.cell(0, 1).codepoint() == 0x58
+}
+
+test "format_terminal_vt preserves pending_wrap, saved DECSC cursor, style, and DECAWM" {
+    let pw: Terminal = Terminal.new(2u64, 4u64)
+    pw.feed_str("abcd")
+    assert pw.cursor().pending_wrap
+    let rpw: Terminal = fm_test_roundtrip(pw, 0u64)
+    assert rpw.cursor().pending_wrap
+    rpw.feed_str("Z")
+    assert rpw.row_text(0u64) == "abcd" && rpw.row_text(1u64) == "Z" && rpw.row_wrapped(0u64)
+
+    let pww: Terminal = Terminal.new(2u64, 4u64)
+    pww.feed_str("ab中")
+    assert pww.cursor().pending_wrap
+    let rpww: Terminal = fm_test_roundtrip(pww, 0u64)
+    assert rpww.cursor().pending_wrap
+
+    let sv: Terminal = Terminal.new(3u64, 8u64)
+    sv.feed_str("\x1b[2;3H\x1b[1;32m\x1b7\x1b[0m\x1b[3;5H\x1b[31m\x1b[?7l")
+    let rsv: Terminal = fm_test_roundtrip(sv, 0u64)
+    assert !rsv.modes.autowrap
+    assert rsv.primary.style.fg() == Color.Indexed(1u8)
+    rsv.feed_str("\x1b8")
+    assert rsv.cursor().row == 1u64 && rsv.cursor().col == 2u64
+    assert rsv.primary.style.has_attr(ATTR_BOLD) && rsv.primary.style.fg() == Color.Indexed(2u8)
+}
+
+test "format_terminal_vt preserves narrow conjuncts, WideHead promoted graphemes, and margin pending_wrap" {
+    // Narrow Indic conjunct must stay in 1 cell (not split under ?2027l).
+    let conj: Terminal = Terminal.new(2u64, 8u64)
+    conj.feed_str("\x1b[?2027h\u{0915}\u{094D}\u{0930}X")
+    assert conj.cell(0u64, 0u64).tag() == ContentTag.Grapheme && conj.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert conj.cell(0u64, 1u64).codepoint() == 0x58u32
+    let rconj: Terminal = fm_test_roundtrip(conj, 0u64)
+    assert rconj.cell(0u64, 0u64).tag() == ContentTag.Grapheme && rconj.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert rconj.grapheme_at(0u64, 0u64) == "\u{0915}\u{094D}\u{0930}"
+    assert rconj.cell(0u64, 1u64).codepoint() == 0x58u32
+
+    // Narrow VS16 heart at right edge stays narrow (?2027l), and narrow flag under ?7l stays narrow.
+    let e_heart: Terminal = Terminal.new(2u64, 4u64)
+    e_heart.feed_str("\x1b[?2027l\x1b[1;4H\u{2764}\u{FE0F}")
+    let re_heart: Terminal = fm_test_roundtrip(e_heart, 0u64)
+    assert !re_heart.row_wrapped(0u64) && re_heart.cell(0u64, 3u64).width() == CellWidth.Narrow
+
+    let e_flag: Terminal = Terminal.new(2u64, 4u64)
+    e_flag.feed_str("\x1b[?7l\x1b[1;4H\u{1F1FA}\u{1F1F8}")
+    let re_flag: Terminal = fm_test_roundtrip(e_flag, 0u64)
+    assert !re_flag.row_wrapped(0u64) && re_flag.cell(0u64, 3u64).width() == CellWidth.Narrow
+    assert re_flag.grapheme_at(0u64, 3u64) == "\u{1F1FA}\u{1F1F8}"
+
+    // WideHead spacer followed by narrow-first promoted wide grapheme (heart + VS16).
+    let wh: Terminal = Terminal.new(2u64, 8u64)
+    wh.feed_str("abc\u{2764}\u{FE0F}X")
+    wh.resize(2u64, 4u64)
+    assert wh.row_text(0u64) == "abc" && wh.row_wrapped(0u64) && wh.cell(0u64, 3u64).width() == CellWidth.WideHead
+    let rwh: Terminal = fm_test_roundtrip(wh, 0u64)
+    assert rwh.row_text(0u64) == "abc" && rwh.row_wrapped(0u64)
+    assert rwh.cell(0u64, 3u64).width() == CellWidth.WideHead
+    assert rwh.row_text(1u64) == "\u{2764}\u{FE0F}X"
+    assert rwh.cell(1u64, 0u64).width() == CellWidth.Wide
+    assert rwh.cell(1u64, 2u64).codepoint() == 0x58u32
+
+    // Same across scrollback with colored background on the promoted grapheme (no BCE leak on replay).
+    let wh_sb: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(1u64, 8u64),
+        scrollback: .Lines(10u64),
+        color_scheme: .Dark,
+    })
+    wh_sb.feed_str("abc\x1b[41m\u{2764}\u{FE0F}\x1b[0m")
+    wh_sb.resize(1u64, 4u64)
+    assert wh_sb.scrollback_len() == 1u64
+    let rwh_sb: Terminal = fm_test_roundtrip(wh_sb, 1u64)
+    assert rwh_sb.scrollback_row_text(0u64) == "abc"
+    assert rwh_sb.cell(0u64, 0u64).width() == CellWidth.Wide
+    assert rwh_sb.style_at(0u64, 0u64).bg() == Color.Indexed(1u8)
+    assert rwh_sb.style_at(0u64, 2u64).bg() == Color.Default
+    assert rwh_sb.style_at(0u64, 3u64).bg() == Color.Default
+
+    // Saved pending_wrap pointing at a WideHead spacer keeps both WideHead and saved pending_wrap.
+    let swh: Terminal = Terminal.new(2u64, 4u64)
+    swh.feed_str("abcd\x1b7\rabc中")
+    assert swh.cell(0u64, 3u64).width() == CellWidth.WideHead && swh.row_wrapped(0u64)
+    let rswh: Terminal = fm_test_roundtrip(swh, 0u64)
+    assert rswh.row_text(0u64) == "abc" && rswh.row_wrapped(0u64)
+    assert rswh.cell(0u64, 3u64).width() == CellWidth.WideHead
+    assert rswh.row_text(1u64) == "中"
+    rswh.feed_str("\x1b8")
+    assert rswh.cursor().row == 0u64 && rswh.cursor().col == 3u64 && rswh.cursor().pending_wrap
+
+    // DECLRMM/DECSLRM restore + pending_wrap at scroll_right for both live and saved cursor.
+    let lr: Terminal = Terminal.new(2u64, 8u64)
+    lr.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;2HABC\x1b7")
+    assert lr.cursor().row == 0u64 && lr.cursor().col == 3u64 && lr.cursor().pending_wrap
+    let rlr: Terminal = fm_test_roundtrip(lr, 0u64)
+    assert rlr.modes().left_right_margin && rlr.primary.scroll_left == 1u64 && rlr.primary.scroll_right == 3u64
+    assert rlr.cursor().row == 0u64 && rlr.cursor().col == 3u64 && rlr.cursor().pending_wrap
+    rlr.feed_str("X")
+    assert rlr.cell(1u64, 1u64).codepoint() == 0x58u32
+    let rlr2: Terminal = fm_test_roundtrip(lr, 0u64)
+    rlr2.feed_str("\x1b8X")
+    assert rlr2.cell(1u64, 1u64).codepoint() == 0x58u32
+
+    // DECSTBM + DECLRMM/DECSLRM + DECOM saved cursor round trip.
+    let om: Terminal = Terminal.new(4u64, 10u64)
+    om.feed_str("\x1b[2;3r\x1b[?69h\x1b[3;6s\x1b[?6h\x1b[1;4HA\x1b7")
+    let rom: Terminal = fm_test_roundtrip(om, 0u64)
+    assert rom.primary.scroll_top == 1u64 && rom.primary.scroll_bottom == 2u64
+    assert rom.primary.scroll_left == 2u64 && rom.primary.scroll_right == 5u64
+    assert rom.modes().origin && rom.cursor().row == 1u64 && rom.cursor().col == 5u64 && rom.cursor().pending_wrap
+    rom.feed_str("\x1b[?6l\x1b[4;1H\x1b8Y")
+    assert rom.cell(2u64, 2u64).codepoint() == 0x59u32
+
+    // Saved pending_wrap at scroll_right when a WidePrimary straddles scroll_right (no wrap/scroll).
+    let wp: Terminal = Terminal.new(2u64, 8u64)
+    wp.feed_str("TOP\x1b[?69h\x1b[2;4s\x1b[2;4HA\x1b7\x1b[?69l\x1b[2;4H中\x1b[?69h\x1b[2;4s")
+    assert wp.cell(1u64, 3u64).width() == CellWidth.Wide && wp.cell(1u64, 4u64).width() == CellWidth.WideTail
+    let rwp: Terminal = fm_test_roundtrip(wp, 0u64)
+    assert rwp.row_text(0u64) == "TOP"
+    assert rwp.cell(1u64, 3u64).width() == CellWidth.Wide && rwp.cell(1u64, 3u64).codepoint() == 0x4E2Du32
+    assert rwp.cell(1u64, 4u64).width() == CellWidth.WideTail
+    assert rwp.modes().left_right_margin && rwp.primary.scroll_left == 1u64 && rwp.primary.scroll_right == 3u64
+    rwp.feed_str("\x1b8")
+    assert rwp.cursor().row == 1u64 && rwp.cursor().col == 3u64 && rwp.cursor().pending_wrap
+
+    // pending_wrap outliving DECLRMM (?69l) stays pending for both live and saved cursors.
+    let ol: Terminal = Terminal.new(2u64, 8u64)
+    ol.feed_str("\x1b[?69h\x1b[2;4s\x1b[1;2HABC\x1b7\x1b[?69l")
+    assert !ol.modes().left_right_margin && ol.cursor().col == 3u64 && ol.cursor().pending_wrap
+    let rol: Terminal = fm_test_roundtrip(ol, 0u64)
+    assert !rol.modes().left_right_margin && rol.cursor().col == 3u64 && rol.cursor().pending_wrap
+    rol.feed_str("X")
+    assert rol.cell(1u64, 0u64).codepoint() == 0x58u32
+    let rol2: Terminal = fm_test_roundtrip(ol, 0u64)
+    rol2.feed_str("\x1b[2;2H\x1b8")
+    assert rol2.cursor().row == 0u64 && rol2.cursor().col == 3u64 && rol2.cursor().pending_wrap
+    rol2.feed_str("X")
+    assert rol2.cell(1u64, 0u64).codepoint() == 0x58u32
+
+    // Interior narrow multi-scalar grapheme whose Unicode width is 2 (flag) stays narrow on replay.
+    let nf: Terminal = Terminal.new(2u64, 8u64)
+    nf.feed_str("\x1b[?69h\x1b[2;4s\x1b[?7l\x1b[1;4H\u{1F1FA}\u{1F1F8}\x1b[1;5HX")
+    assert nf.cell(0u64, 3u64).width() == CellWidth.Narrow && nf.cell(0u64, 4u64).codepoint() == 0x58u32
+    let rnf: Terminal = fm_test_roundtrip(nf, 0u64)
+    assert rnf.cell(0u64, 3u64).width() == CellWidth.Narrow
+    assert rnf.grapheme_at(0u64, 3u64) == "\u{1F1FA}\u{1F1F8}"
+    assert rnf.cell(0u64, 4u64).codepoint() == 0x58u32
+    assert !rnf.modes().autowrap
+
+    // Live cursor pending_wrap on a WideHead spacer survives round trip via DECRC.
+    let lwh: Terminal = Terminal.new(2u64, 4u64)
+    lwh.feed_str("abcd\x1b7\rabc中\x1b8")
+    assert lwh.cursor().row == 0u64 && lwh.cursor().col == 3u64 && lwh.cursor().pending_wrap
+    assert lwh.cell(0u64, 3u64).width() == CellWidth.WideHead
+    let rlwh: Terminal = fm_test_roundtrip(lwh, 0u64)
+    assert rlwh.cursor().row == 0u64 && rlwh.cursor().col == 3u64 && rlwh.cursor().pending_wrap
+    assert rlwh.cell(0u64, 3u64).width() == CellWidth.WideHead && rlwh.row_wrapped(0u64)
+    rlwh.feed_str("X")
+    assert rlwh.cell(0u64, 3u64).codepoint() == 0u32
+    assert rlwh.cell(1u64, 0u64).codepoint() == 0x58u32
+}
+
+test "format_terminal_vt preserves preceding WideHead when rearming a narrow-leading wide grapheme" {
+    // 3x2: 'a' + heart+VS16 leaves WideHead at (0,1) and pending_wrap at (1,1).
+    let t: Terminal = Terminal.new(3u64, 2u64)
+    t.feed_str("a\u{2764}\u{FE0F}")
+    assert t.cell(0u64, 1u64).width() == CellWidth.WideHead
+    let rt: Terminal = fm_test_roundtrip(t, 0u64)
+    assert rt.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rt.row_wrapped(0u64)
+    assert rt.cell(1u64, 0u64).width_bits() == WIDE_PRIMARY && rt.cell(1u64, 1u64).width_bits() == WIDE_TAIL
+    assert rt.grapheme_at(1u64, 0u64) == "\u{2764}\u{FE0F}"
+    assert rt.cursor().row == 1u64 && rt.cursor().col == 1u64 && rt.cursor().pending_wrap
+
+    // Protected, styled, linked wide grapheme keeps protection, style, and link.
+    let p: Terminal = Terminal.new(3u64, 2u64)
+    p.feed_str("a\x1b[1\"q\x1b[31m\x1b]8;;https://example.test\x07\u{2764}\u{FE0F}\x1b]8;;\x07\x1b[0m")
+    let rp: Terminal = fm_test_roundtrip(p, 0u64)
+    assert rp.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rp.cell(0u64, 1u64).is_protected()
+    assert rp.cell(1u64, 0u64).width_bits() == WIDE_PRIMARY && rp.cell(1u64, 0u64).is_protected()
+    assert rp.cell(1u64, 1u64).width_bits() == WIDE_TAIL && rp.cell(1u64, 1u64).is_protected()
+    assert rp.style_at(1u64, 0u64).fg() == Color.Indexed(1u8)
+    if rp.hyperlink_at(1u64, 0u64) is .Some(hl) {
+        assert hl.uri == "https://example.test"
+    } else { assert false }
+    assert rp.cursor().row == 1u64 && rp.cursor().col == 1u64 && rp.cursor().pending_wrap
+
+    // Saved cursor pending_wrap under origin + scroll margins keeps both.
+    let sv: Terminal = Terminal.new(3u64, 2u64)
+    sv.feed_str("\x1b[1;2r\x1b[?6ha\u{2764}\u{FE0F}\x1b7")
+    let rsv: Terminal = fm_test_roundtrip(sv, 0u64)
+    assert rsv.modes().origin && rsv.primary.scroll_top == 0u64 && rsv.primary.scroll_bottom == 1u64
+    assert rsv.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rsv.row_wrapped(0u64)
+    rsv.feed_str("\x1b8")
+    assert rsv.cursor().row == 1u64 && rsv.cursor().col == 1u64 && rsv.cursor().pending_wrap
+
+    // Predecessor row is scroll_bottom: probe repair restores cells without scrolling.
+    let sb: Terminal = Terminal.new(4u64, 2u64)
+    sb.feed_str("\x1b[2;1Ha\u{2764}\u{FE0F}\x1b7\x1b[1;2r\x1b8")
+    let rsb: Terminal = fm_test_roundtrip(sb, 0u64)
+    assert rsb.cell(1u64, 1u64).width_bits() == WIDE_HEAD && rsb.row_wrapped(1u64)
+    assert rsb.grapheme_at(2u64, 0u64) == "\u{2764}\u{FE0F}" && rsb.primary.scroll_bottom == 1u64
+    assert rsb.cursor().row == 2u64 && rsb.cursor().col == 1u64 && rsb.cursor().pending_wrap
+
+    // Saved cursor away from the live pending_wrap row keeps both positions.
+    let ds: Terminal = Terminal.new(3u64, 2u64)
+    ds.feed_str("\x1b7a\u{2764}\u{FE0F}")
+    let rds: Terminal = fm_test_roundtrip(ds, 0u64)
+    assert rds.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rds.cursor().pending_wrap
+    rds.feed_str("\x1b8")
+    assert rds.cursor().row == 0u64 && rds.cursor().col == 0u64 && !rds.cursor().pending_wrap
+
+    // Wider terminal exercises .WideLead probe repair with temporary DECLRMM.
+    let lr: Terminal = Terminal.new(3u64, 4u64)
+    lr.feed_str("\x1b[?69h\x1b[1;2s\x1b[2;1Hab\x1b7\x1b[?69l\x1b[1;1Habc\u{2764}\u{FE0F}xy")
+    assert lr.cell(0u64, 3u64).width() == CellWidth.WideHead
+    if lr.primary.saved is .Some(sc) {
+        assert sc.row == 1u64 && sc.col == 1u64 && sc.pending_wrap
+    } else { assert false }
+    let rlr: Terminal = fm_test_roundtrip(lr, 0u64)
+    assert rlr.cell(0u64, 3u64).width_bits() == WIDE_HEAD && rlr.grapheme_at(1u64, 0u64) == "\u{2764}\u{FE0F}"
+    assert rlr.cell(1u64, 2u64).codepoint() == 0x78u32 && rlr.cell(1u64, 3u64).codepoint() == 0x79u32
+    assert !rlr.modes().left_right_margin
+    rlr.feed_str("\x1b8")
+    assert rlr.cursor().row == 1u64 && rlr.cursor().col == 1u64 && rlr.cursor().pending_wrap
+
+    // Naturally wide graphemes keep working; a wide row with no preceding spacer gains none.
+    let nat: Terminal = Terminal.new(3u64, 2u64)
+    nat.feed_str("a\u{4E2D}")
+    let rnat: Terminal = fm_test_roundtrip(nat, 0u64)
+    assert rnat.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rnat.cell(1u64, 0u64).width_bits() == WIDE_PRIMARY
+    let none: Terminal = Terminal.new(3u64, 2u64)
+    none.feed_str("a\r\n\u{2764}\u{FE0F}")
+    let rnone: Terminal = fm_test_roundtrip(none, 0u64)
+    assert rnone.cell(0u64, 1u64).width_bits() != WIDE_HEAD && !rnone.row_wrapped(0u64)
+    assert rnone.cursor().row == 1u64 && rnone.cursor().col == 1u64 && rnone.cursor().pending_wrap
+
+    // Regional-indicator flag promotion also has a matching WIDE_HEAD.
+    let fl: Terminal = Terminal.new(3u64, 2u64)
+    fl.feed_str("a\u{1F1FA}\u{1F1F8}")
+    let rfl: Terminal = fm_test_roundtrip(fl, 0u64)
+    assert rfl.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rfl.cell(1u64, 0u64).width_bits() == WIDE_PRIMARY
+    assert rfl.cursor().row == 1u64 && rfl.cursor().col == 1u64 && rfl.cursor().pending_wrap
+}
+
+test "format_terminal_vt preserves WideHead rearm on double-width and sticky rows" {
+    let st: Terminal = Terminal.new(3u64, 2u64)
+    st.feed_str("\x1b#6\x1b#5a\u{2764}\u{FE0F}")
+    let rst: Terminal = fm_test_roundtrip(st, 0u64)
+    assert rst.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rst.primary.saved is .None
+    assert rst.cursor().row == 1u64 && rst.cursor().col == 1u64 && rst.cursor().pending_wrap
+
+    let dw: Terminal = Terminal.new(3u64, 4u64)
+    dw.feed_str("\x1b7\x1b[2;1H\x1b#6\x1b[1;1Habc\u{2764}\u{FE0F}")
+    let rdw: Terminal = fm_test_roundtrip(dw, 0u64)
+    assert rdw.cell(0u64, 3u64).width_bits() == WIDE_HEAD && rdw.grapheme_at(1u64, 0u64) == "\u{2764}\u{FE0F}"
+    assert rdw.cursor().row == 1u64 && rdw.cursor().col == 1u64 && rdw.cursor().pending_wrap
+    rdw.feed_str("\x1b8")
+    assert rdw.cursor().row == 0u64 && rdw.cursor().col == 0u64 && !rdw.cursor().pending_wrap
+
+    let dd: Terminal = Terminal.new(3u64, 4u64)
+    dd.feed_str("\x1b#6\r\n\x1b#6\x1b[Ha\u{2764}\u{FE0F}")
+    let rdd: Terminal = fm_test_roundtrip(dd, 0u64)
+    assert rdd.cell(0u64, 1u64).width_bits() == WIDE_HEAD && rdd.primary.saved is .None
+    assert rdd.cursor().row == 1u64 && rdd.cursor().col == 1u64 && rdd.cursor().pending_wrap
+}
+
+test "format_terminal_vt skips WideHead rearm when predecessor row is unwrapped" {
+    let dch: Terminal = Terminal.new(3u64, 4u64)
+    dch.feed_str("\x1b[?69h\x1b[1;2s\x1b[2;1Hab\x1b7\x1b[?69l\x1b[1;1Habc\u{2764}\u{FE0F}\x1b[?69h\x1b[1;2s\x1b[1;1H\x1b[1P\x1b[?69l")
+    assert !dch.row_wrapped(0u64)
+    let rdch: Terminal = fm_test_roundtrip(dch, 0u64)
+    assert !rdch.row_wrapped(0u64)
+    rdch.feed_str("\x1b8")
+    assert rdch.cursor().row == 1u64 && rdch.cursor().col == 1u64 && rdch.cursor().pending_wrap
+
+    let dhl: Terminal = Terminal.new(3u64, 4u64)
+    dhl.feed_str("\x1b#6\r\n\x1b#6\x1b[Ha\u{2764}\u{FE0F}\x1b7\x1b[H\x1b#3")
+    assert !dhl.row_wrapped(0u64)
+    let rdhl: Terminal = fm_test_roundtrip(dhl, 0u64)
+    assert !rdhl.row_wrapped(0u64)
+}
+
+test "format_terminal_vt handles WideTail straddling margins, full-width DECLRMM, and col-0 narrow flags" {
+    // Saved WideTail pending_wrap whose WidePrimary straddles scroll_right must not scroll TOP away.
+    let wt_sv: Terminal = Terminal.new(2u64, 4u64)
+    wt_sv.feed_str("TOP\r\nab中\x1b7\x1b[?69h\x1b[1;3s")
+    let rwt_sv: Terminal = fm_test_roundtrip(wt_sv, 0u64)
+    assert rwt_sv.row_text(0u64) == "TOP"
+    assert rwt_sv.row_text(1u64) == "ab中"
+    assert rwt_sv.modes().left_right_margin && rwt_sv.primary.scroll_left == 0u64 && rwt_sv.primary.scroll_right == 2u64
+    rwt_sv.feed_str("\x1b8")
+    assert rwt_sv.cursor().row == 1u64 && rwt_sv.cursor().col == 3u64 && rwt_sv.cursor().pending_wrap
+
+    // Same with live cursor restored onto the straddling WideTail via DECRC (and with saved absent).
+    let wt_both: Terminal = Terminal.new(2u64, 4u64)
+    wt_both.feed_str("TOP\r\nab中\x1b7\x1b[?69h\x1b[1;3s\x1b8")
+    let rwt_both: Terminal = fm_test_roundtrip(wt_both, 0u64)
+    assert rwt_both.row_text(0u64) == "TOP" && rwt_both.row_text(1u64) == "ab中"
+    assert rwt_both.primary.scroll_right == 2u64
+    assert rwt_both.cursor().row == 1u64 && rwt_both.cursor().col == 3u64 && rwt_both.cursor().pending_wrap
+
+    let wt_none: Terminal = Terminal.new(2u64, 4u64)
+    wt_none.feed_str("TOP\r\nab中\x1b[?69h\x1b[1;3s")
+    let rwt_none: Terminal = fm_test_roundtrip(wt_none, 0u64)
+    assert rwt_none.row_text(0u64) == "TOP" && rwt_none.row_text(1u64) == "ab中"
+    assert rwt_none.primary.scroll_right == 2u64
+    assert rwt_none.primary.saved is .None
+
+    let wt_live: Terminal = Terminal.new(2u64, 4u64)
+    wt_live.feed_str("TOP\r\nab中\x1b7\x1b[?69h\x1b[1;3s\x1b8")
+    wt_live.primary.saved = .None
+    let rwt_live: Terminal = fm_test_roundtrip(wt_live, 0u64)
+    assert rwt_live.row_text(0u64) == "TOP" && rwt_live.row_text(1u64) == "ab中"
+    assert rwt_live.primary.scroll_right == 2u64
+    assert rwt_live.cursor().row == 1u64 && rwt_live.cursor().col == 3u64 && rwt_live.cursor().pending_wrap
+
+    // Interior WideTail straddling scroll_right and scroll_left on a wider screen.
+    let wt_ir: Terminal = Terminal.new(2u64, 8u64)
+    wt_ir.feed_str("TOP\r\n\x1b[?69h\x1b[1;4s\x1b[2;1Hab中\x1b7\x1b[1;3s")
+    let rwt_ir: Terminal = fm_test_roundtrip(wt_ir, 0u64)
+    assert rwt_ir.row_text(0u64) == "TOP" && rwt_ir.row_text(1u64) == "ab中"
+    assert rwt_ir.primary.scroll_left == 0u64 && rwt_ir.primary.scroll_right == 2u64
+    rwt_ir.feed_str("\x1b8")
+    assert rwt_ir.cursor().row == 1u64 && rwt_ir.cursor().col == 3u64 && rwt_ir.cursor().pending_wrap
+
+    let wt_il: Terminal = Terminal.new(2u64, 8u64)
+    wt_il.feed_str("TOP\r\n\x1b[?69h\x1b[1;4s\x1b[2;1Hab中\x1b7\x1b[4;6s")
+    let rwt_il: Terminal = fm_test_roundtrip(wt_il, 0u64)
+    assert rwt_il.row_text(0u64) == "TOP" && rwt_il.row_text(1u64) == "ab中"
+    assert rwt_il.primary.scroll_left == 3u64 && rwt_il.primary.scroll_right == 5u64
+    rwt_il.feed_str("\x1b8")
+    assert rwt_il.cursor().row == 1u64 && rwt_il.cursor().col == 3u64 && rwt_il.cursor().pending_wrap
+
+    // Default full-width DECLRMM restoration keeps live pending_wrap without touching DECSC.
+    let fw_sv: Terminal = Terminal.new(2u64, 8u64)
+    fw_sv.feed_str("\x1b7\x1b[?69h\x1b[1;4sABCD\x1b[?69l\x1b[?69h")
+    assert fw_sv.modes().left_right_margin && fw_sv.primary.scroll_left == 0u64 && fw_sv.primary.scroll_right == 7u64
+    assert fw_sv.cursor().col == 3u64 && fw_sv.cursor().pending_wrap
+    let rfw_sv: Terminal = fm_test_roundtrip(fw_sv, 0u64)
+    assert rfw_sv.modes().left_right_margin && rfw_sv.primary.scroll_left == 0u64 && rfw_sv.primary.scroll_right == 7u64
+    assert rfw_sv.cursor().row == 0u64 && rfw_sv.cursor().col == 3u64 && rfw_sv.cursor().pending_wrap
+    assert rfw_sv.primary.saved is .Some(_)
+    rfw_sv.feed_str("\x1b8")
+    assert rfw_sv.cursor().row == 0u64 && rfw_sv.cursor().col == 0u64 && !rfw_sv.cursor().pending_wrap
+
+    let fw_no: Terminal = Terminal.new(2u64, 8u64)
+    fw_no.feed_str("\x1b[?69h\x1b[1;4sABCD\x1b[?69l\x1b[?69h")
+    assert fw_no.primary.saved is .None
+    let rfw_no: Terminal = fm_test_roundtrip(fw_no, 0u64)
+    assert rfw_no.modes().left_right_margin && rfw_no.primary.scroll_left == 0u64 && rfw_no.primary.scroll_right == 7u64
+    assert rfw_no.cursor().row == 0u64 && rfw_no.cursor().col == 3u64 && rfw_no.cursor().pending_wrap
+    assert rfw_no.primary.saved is .None
+    rfw_no.feed_str("\x1b8")
+    assert rfw_no.cursor().row == 0u64 && rfw_no.cursor().col == 0u64 && !rfw_no.cursor().pending_wrap
+
+    // Narrow Unicode-width-2 cluster pinned at col 0 on cols >= 2 (via DCH) stays narrow.
+    let c0: Terminal = Terminal.new(2u64, 8u64)
+    c0.feed_str("\x1b[?7l\x1b[1;8H\u{1F1FA}\u{1F1F8}\x1b[1;1H\x1b[7P\x1b[1;2HX")
+    assert c0.cell(0u64, 0u64).width() == CellWidth.Narrow && c0.cell(0u64, 1u64).codepoint() == 0x58u32
+    let rc0: Terminal = fm_test_roundtrip(c0, 0u64)
+    assert rc0.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert rc0.grapheme_at(0u64, 0u64) == "\u{1F1FA}\u{1F1F8}"
+    assert rc0.cell(0u64, 1u64).codepoint() == 0x58u32
+    assert !rc0.modes().autowrap
+
+    // Col-0 narrow flag with colored bg on a soft-wrapped continuation row and inside scrollback.
+    let c0_sb: Terminal = Terminal.with_config(Config {
+        size: GridSize.new(1u64, 8u64),
+        scrollback: .Lines(10u64),
+        color_scheme: .Dark,
+    })
+    c0_sb.feed_str("\x1b[?7l\x1b[1;8H\u{1F1FA}\u{1F1F8}\x1b[1;1H\x1b[7P\x1b[1;2HX\r\n")
+    c0_sb.feed_str("\x1b[?7habcdefghY\x1b[?7l\x1b[1;8H\x1b[41m\u{1F1FA}\u{1F1F8}\x1b[0m\x1b[1;1H\x1b[7P\x1b[1;2HY")
+    assert c0_sb.scrollback_len() == 2u64
+    let rc0_sb: Terminal = fm_test_roundtrip(c0_sb, 2u64)
+    assert rc0_sb.scrollback_len() == 2u64
+    assert rc0_sb.scrollback_row_text(0u64) == "\u{1F1FA}\u{1F1F8}X"
+    assert rc0_sb.scrollback_cell(0u64, 0u64).width_bits() == WIDE_NARROW
+    assert rc0_sb.scrollback_row_text(1u64) == "abcdefgh"
+    assert rc0_sb.primary.row_meta(1u64).is_wrapped()
+    assert rc0_sb.cell(0u64, 0u64).width() == CellWidth.Narrow
+    assert rc0_sb.grapheme_at(0u64, 0u64) == "\u{1F1FA}\u{1F1F8}"
+    assert rc0_sb.style_at(0u64, 0u64).bg() == Color.Indexed(1u8)
+    assert rc0_sb.cell(0u64, 1u64).codepoint() == 0x59u32
+    assert rc0_sb.style_at(0u64, 1u64).bg() == Color.Default
+    assert rc0_sb.style_at(0u64, 7u64).bg() == Color.Default
+}
+
+test "format_terminal_vt round trips g2, g3, and single_shift for live and saved cursors" {
+    // Live g2/g3 and pending SS2; saved cursor has g2/g3 = DecSpecial and pending SS3.
+    let t = Terminal.new(3, 8)
+    t.feed_str("\x1b*0\x1b+0\x1bO\x1b7\x1b*B\x1bN")
+    let rt = fm_test_roundtrip(t, 0)
+    assert rt.primary.g2 is .Ascii
+    assert rt.primary.g3 is .DecSpecial
+    assert rt.primary.single_shift == .Some(.G2)
+    let .Some(sv) = rt.primary.saved else { assert false; return }
+    assert sv.g2 is .DecSpecial
+    assert sv.g3 is .DecSpecial
+    assert sv.single_shift == .Some(.G3)
+
+    // Saved g2/g3 = DecSpecial with pending_wrap matching live cursor (used_saved_cur path)
+    // resets live g2/g3 back to Ascii when live differs.
+    let tw = Terminal.new(2, 4)
+    tw.feed_str("abcd\x1b*0\x1b+0\x1b7\x1b*B\x1b+B")
+    assert tw.cursor().pending_wrap
+    let rtw = fm_test_roundtrip(tw, 0)
+    assert rtw.cursor().pending_wrap
+    assert rtw.primary.g2 is .Ascii
+    assert rtw.primary.g3 is .Ascii
+    assert rtw.primary.single_shift is .None
+    let .Some(svw) = rtw.primary.saved else { assert false; return }
+    assert svw.g2 is .DecSpecial
+    assert svw.g3 is .DecSpecial
+
+    // Saved single_shift with live .None does not leak a pending shift onto the live screen.
+    let tl = Terminal.new(2, 8)
+    tl.feed_str("\x1b*0\x1bN\x1b7q")
+    assert tl.primary.single_shift is .None
+    let rtl = fm_test_roundtrip(tl, 0)
+    assert rtl.primary.g2 is .DecSpecial
+    assert rtl.primary.single_shift is .None
+}
+
+test "format_terminal_vt preserves WIDE_HEAD style on overwrite, protection, probe, and scroll" {
+    let ta = Terminal.new(3, 4)
+    ta.feed_str("abc\x1b[44m日\x1b[42m\x1b[2;1H本")
+    let ra = fm_test_roundtrip(ta, 0)
+    assert ra.cell(0, 3).width() == .WideHead && ra.style_at(0, 3).bg() == .Indexed(4)
+    assert ra.style_at(1, 0).bg() == .Indexed(2)
+
+    let tb = Terminal.new(3, 5)
+    tb.feed_str("\x1b[44mabcd\x1b[1\"q\u{4E2D}\x1b[0\"q\x1b[2;1H\u{6587}")
+    let rb = fm_test_roundtrip(tb, 0)
+    assert rb.cell(0, 4).is_protected() && rb.style_at(0, 4).bg() == .Indexed(4)
+    assert !rb.cell(1, 0).is_protected() && rb.style_at(1, 0).bg() == .Indexed(4)
+
+    let tc = Terminal.new(3, 4)
+    tc.feed_str("abcd\x1b7\x1b[1;4H\x1b[44m日\x1b[42m\x1b[2;1H本")
+    let rc = fm_test_roundtrip(tc, 0)
+    assert rc.style_at(0, 3).bg() == .Indexed(4) && rc.style_at(1, 0).bg() == .Indexed(2)
+    rc.feed_str("\x1b8")
+    assert rc.cursor().row == 0 && rc.cursor().col == 3 && rc.cursor().pending_wrap
+
+    let td = Terminal.new(2, 4)
+    td.feed_str("L0\r\nabc\x1b[1;31;44m\x1b[1\"q日\x1b[0\"q\x1b[0m\x1b[K\x1b[2;1H\x1b[42m本\x1b[0m")
+    let rd = fm_test_roundtrip(td, 1)
+    assert rd.scrollback_row_text(0) == "L0"
+    assert rd.cell(0, 3).is_protected() && !rd.cell(1, 0).is_protected()
+    assert rd.style_at(0, 3).has_attr(ATTR_BOLD) && rd.style_at(0, 3).bg() == .Indexed(4)
+    assert rd.style_at(1, 2).is_default() && rd.style_at(1, 3).is_default()
+}

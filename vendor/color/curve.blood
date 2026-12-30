@@ -1,0 +1,210 @@
+/// Shape-preserving piecewise cubic Hermite curves in linear light. Compile knots once, then
+/// sample in `O(log n)` without allocations. Tangent extensions keep an identity curve an identity
+/// outside `[0, 1]`. Negative values, nonuniform spacing, flats and changes of direction are legal.
+namespace color
+
+/// One `(x, y)` control point of a `Curve`.
+@derive(Eq, Copy)
+pub struct Knot { pub x: f32, pub y: f32 }
+
+/// Why `Curve.new` rejected its knot slice.
+@derive(Eq, Show, Copy)
+pub enum CurveIssue { TooFewKnots, NonFinite, Unordered }
+
+/// Validation failure returned by `Curve.new`, with a zero-based knot index.
+@derive(Eq, Show, Copy)
+pub struct CurveError { pub kind: CurveIssue, pub index: u64 }
+
+@derive(Copy)
+priv struct Node { priv x: f32, priv y: f32, priv slope: f64 }
+
+/// Compiled monotone piecewise cubic Hermite curve (Fritsch–Butland tangents).
+pub struct Curve { priv nodes: Vec<Node> }
+
+@inline
+priv fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b
+    let v = s - a
+    (s, (a - (s - v)) - (b + v))
+}
+
+// Compensated secant `(by - ay) / (bx - ax)` for distinct finite `f32` inputs widened to `f64`.
+@inline
+priv fn secant_slope(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let (hh, hl) = two_diff(bx, ax)
+    let (yh, yl) = two_diff(by, ay)
+    let q = yh / hh
+    if hl == 0.0 && yl == 0.0 {
+        q
+    } else {
+        q + ((std.f64.fma(-q, hh, yh) + yl) - q * hl) / hh
+    }
+}
+
+// One-sided quadratic derivative at either endpoint. Limit it to the monotonicity cone.
+@inline
+priv fn endpoint(h: f64, next_h: f64, d: f64, next_d: f64) -> f64 {
+    if d == next_d { return if d == 0.0 { 0.0 } else { d } }
+    let m = ((2.0 * h + next_h) * d - h * next_d) / (h + next_h)
+    if m * d <= 0.0 { 0.0 } else if m.abs() > 3.0 * d.abs() { 3.0 * d } else { m }
+}
+
+/// Compile at least two finite knots with strictly increasing `x`. Errors use zero-based indices.
+pub fn Curve.new(points: [Knot]) -> Curve fails { CurveError } {
+    let n = points.len()
+    if n < 2 { fail CurveError { kind: CurveIssue.TooFewKnots, index: n } }
+    let prev_x = points[0].x
+    if !std.f32.is_finite(prev_x) || !std.f32.is_finite(points[0].y) {
+        fail CurveError { kind: CurveIssue.NonFinite, index: 0 }
+    }
+    for i in 1..n {
+        let p = points[i]
+        if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) {
+            fail CurveError { kind: CurveIssue.NonFinite, index: i }
+        }
+        if p.x <= prev_x { fail CurveError { kind: CurveIssue.Unordered, index: i } }
+        prev_x = p.x
+    }
+    let nodes: Vec<Node> = Vec.with_capacity(n)
+    let p0 = points[0]
+    let p1 = points[1]
+    let x0 = p0.x.to_f64()
+    let y0 = p0.y.to_f64()
+    let x1 = p1.x.to_f64()
+    let y1 = p1.y.to_f64()
+    let d0 = secant_slope(x0, y0, x1, y1)
+    if n == 2 {
+        nodes.push(Node { x: p0.x, y: p0.y, slope: d0 })
+        nodes.push(Node { x: p1.x, y: p1.y, slope: d0 })
+        return Curve { nodes: move nodes }
+    }
+    let h0 = x1 - x0
+    let p2 = points[2]
+    let px = p2.x.to_f64()
+    let py = p2.y.to_f64()
+    let h1 = px - x1
+    let d1 = secant_slope(x1, y1, px, py)
+    nodes.push(Node { x: p0.x, y: p0.y, slope: endpoint(h0, h1, d0, d1) })
+    let last = n - 1
+    for i in 1..last {
+        if i > 1 {
+            let next = points[i + 1]
+            let nx = next.x.to_f64()
+            let ny = next.y.to_f64()
+            h0 = h1; d0 = d1
+            h1 = nx - px; d1 = secant_slope(px, py, nx, ny)
+            px = nx; py = ny
+        }
+        let cur = points[i]
+        let slope = if d0 * d1 <= 0.0 {
+            0.0
+        } else if d0 == d1 {
+            d0
+        } else {
+            let a = 2.0 * h1 + h0
+            let b = h1 + 2.0 * h0
+            (a + b) / (a / d0 + b / d1)
+        }
+        nodes.push(Node { x: cur.x, y: cur.y, slope })
+    }
+    let pn = points[last]
+    nodes.push(Node { x: pn.x, y: pn.y, slope: endpoint(h1, h0, d1, d0) })
+    Curve { nodes: move nodes }
+}
+
+// Evaluate the secant of `slope` through `(ax, ay)` and `(bx, by)` with `ax < bx`.
+// Near zero, the 48-bit exact `f32 * f32` determinant avoids cancellation against wide endpoints.
+@inline
+priv fn secant_at(ax: f64, ay: f64, bx: f64, by: f64, slope: f64, x: f64) -> f64 {
+    if x.abs() < 0.5 * ax.abs() && x.abs() < 0.5 * bx.abs() {
+        std.f64.fma(by - ay, x, ay * bx - by * ax) / (bx - ax)
+    } else if (x - ax).abs() <= (x - bx).abs() {
+        ay + slope * (x - ax)
+    } else {
+        by + slope * (x - bx)
+    }
+}
+
+@cold
+priv fn extend(a: Node, b: Node, p: Node, x: f32) -> f32 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let x64 = x.to_f64()
+    let y = if p.slope == secant_slope(ax, ay, bx, by) {
+        secant_at(ax, ay, bx, by, p.slope, x64)
+    } else {
+        let px = p.x.to_f64()
+        let py = p.y.to_f64()
+        if x64.abs() < 0.5 * px.abs() {
+            std.f64.fma(p.slope, x64, std.f64.fma(-p.slope, px, py))
+        } else {
+            std.f64.fma(p.slope, x64 - px, py)
+        }
+    }
+    channel(y)
+}
+
+/// Evaluate `curve` at `value` in `O(log n)` without allocating. Non-finite inputs sample `0.0`.
+@inline(always) @overflow(wrap)
+pub fn Curve.sample(curve: Curve, value: f32) -> f32 {
+    let x = finite_f32(value)
+    let nodes = curve.nodes.view_of()
+    let len = nodes.len
+    if len < 2 { return 0.0 }
+    let last = len - 1
+    if x <= nodes[0].x { return extend(nodes[0], nodes[1], nodes[0], x) }
+    if x >= nodes[last].x { return extend(nodes[last - 1], nodes[last], nodes[last], x) }
+    let base: u64 = 0
+    if len <= 32 {
+        let vx = std.simd.f32x4.splat(x)
+        let i: u64 = 1
+        while i + 4 <= last {
+            let v = std.simd.f32x4.from_array([nodes[i].x, nodes[i + 1].x, nodes[i + 2].x, nodes[i + 3].x])
+            base += (~(v <= vx).bitmask()).trailing_zeros().to_u64()
+            i += 4
+        }
+        while i < last { base += if nodes[i].x <= x { 1u64 } else { 0u64 }; i += 1 }
+    } else {
+        let rem = last
+        while rem > 1 {
+            let half = rem >> 1u64
+            base += if nodes[base + half].x <= x { half } else { 0u64 }
+            rem -= half
+        }
+    }
+    let a = nodes[base]
+    let b = nodes[base + 1]
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let x64 = x.to_f64()
+    let y = if a.slope == b.slope && a.slope == secant_slope(ax, ay, bx, by) {
+        secant_at(ax, ay, bx, by, a.slope, x64)
+    } else {
+        let h = bx - ax
+        let dx_a = x64 - ax
+        let dx_b = bx - x64
+        let (t, u) = if dx_a <= dx_b {
+            let s = dx_a / h
+            (s, 1.0 - s)
+        } else {
+            let s = dx_b / h
+            (1.0 - s, s)
+        }
+        u * u * ((1.0 + 2.0 * t) * ay + dx_a * a.slope)
+            + t * t * ((1.0 + 2.0 * u) * by - dx_b * b.slope)
+    }
+    let yf = y.to_f32()
+    let lo_y = if a.y < b.y { a.y } else { b.y }
+    let hi_y = if a.y < b.y { b.y } else { a.y }
+    if yf < lo_y { lo_y } else if yf > hi_y { hi_y } else { yf }
+}
+
+/// Apply `curve` independently to all three channels of `c`.
+@inline
+pub fn Curve.apply(curve: Curve, c: Rgb) -> Rgb {
+    Rgb.new(curve.sample(c.r), curve.sample(c.g), curve.sample(c.b))
+}

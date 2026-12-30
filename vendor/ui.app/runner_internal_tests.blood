@@ -1,0 +1,3230 @@
+/// Deterministic state-machine tests for `ui.app.Runner` backed by hostless `ui.Window.headless`
+/// shells (`host_handle() == 0`). Exercises slot leasing, command chaining, property diffing,
+/// close/quit policies, event routing across mid-batch removals, FD wake lifecycle, and wait math
+/// without requiring a GPU or display server.
+namespace ui.app
+
+@derive(Copy, Eq, Show)
+priv enum TWin { Main, Aux, Third }
+
+@derive(Copy, Eq, Show)
+priv enum TMsg {
+    A, B, Sub1, Sub2, Chain, QuitNow, Defer5,
+    CloseA, QuitReq, QuitStep,
+    Fd { fd: i32 },
+    Info { info: ui.WindowInfo },
+    TickA, TickB, TickC, TickZ, AtPast,
+}
+
+priv struct TState {
+    log: Vec<i64> = []
+}
+
+@derive(Copy)
+priv struct ShellDirtyState {
+    drop_main: bool = false
+    panel_w: f32 = 100.0
+    n: i64 = 0i64
+}
+
+priv fn push_log(mut s: TState, v: i64) { s.log.push(v) }
+
+priv fn test_on(mut s: TState, move msg: TMsg, mut cmds: ui.Cmds<TMsg>) {
+    match msg {
+        .A => push_log(mut s, 1i64)
+        .B => push_log(mut s, 2i64)
+        .Sub1 => push_log(mut s, 11i64)
+        .Sub2 => push_log(mut s, 12i64)
+        .Chain => {
+            push_log(mut s, 10i64)
+            cmds.send(.Sub1)
+            cmds.send(.Sub2)
+            cmds.send(.B)
+        }
+        .QuitNow => {
+            push_log(mut s, 99i64)
+            cmds.quit()
+        }
+        .Defer5 => {
+            cmds.after(std.time.millis(5i64), .A)
+        }
+        _ => ()
+    }
+}
+
+priv fn update_quit_req(mut s: TState, move msg: TMsg, mut cmds: ui.Cmds<TMsg>) {
+    match msg {
+        .QuitReq => {
+            push_log(mut s, 5i64)
+            cmds.send(.QuitStep)
+            cmds.quit()
+        }
+        _ => ()
+    }
+}
+
+priv fn pump_is_change(p: ui.app.TurnPump<TMsg>) -> bool {
+    match p {
+        .ShellChange { slot, info } => { let _ = slot; let _ = info; true }
+        _ => false
+    }
+}
+
+priv fn pump_is_draw_or_done(p: ui.app.TurnPump<TMsg>) -> bool {
+    match p {
+        .Draw { slot } => { let _ = slot; true }
+        .Done => true
+        _ => false
+    }
+}
+
+priv fn pending_msg_count(r: ui.app.Runner<TWin, TMsg>, want: TMsg) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < r.pending_shell.len() {
+        if r.pending_shell.get(i) is .Some(.Msg { msg: m, .. }) {
+            if m == want { count += 1u64 }
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn add_headless(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    id: TWin,
+    title: str,
+    spec: ui.app.WindowSpec,
+    pending_reveal: bool,
+) -> u64 {
+    let seq = r.next_win_seq
+    r.next_win_seq += 1u64
+    let sz = kind_initial_size(spec.kind)
+    let want_vis = kind_visible(spec.kind)
+    let lw = ui.app.WindowSlot<TWin, TMsg> {
+        id
+        seq
+        sh: ui.Window.headless(spec.theme)
+        session: ui.Session.open_in<TMsg>(seq, 32u64, sz.w, sz.h)
+        spec
+        pending_reveal
+        host_vis: if want_vis && !pending_reveal { .Visible } else { .Hidden }
+        opened_this_turn: true
+    }
+    let i: u64 = 0u64
+    while i < title.len() {
+        lw.title_bytes.push(title.byte(i))
+        i += 1u64
+    }
+    r.live.push(move lw)
+    r.had_any_window = true
+    seq
+}
+
+priv fn add_window_slot(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    id: TWin,
+    title: str,
+    spec: ui.app.WindowSpec,
+    move sh: ui.Window,
+) -> u64 {
+    let seq = r.next_win_seq
+    r.next_win_seq += 1u64
+    let sz = kind_initial_size(spec.kind)
+    let want_vis = kind_visible(spec.kind)
+    let lw = ui.app.WindowSlot<TWin, TMsg> {
+        id
+        seq
+        sh: move sh
+        session: ui.Session.open_in<TMsg>(seq, 32u64, sz.w, sz.h)
+        spec
+        pending_reveal: false
+        host_vis: if want_vis { .Visible } else { .Hidden }
+        opened_this_turn: true
+    }
+    let i: u64 = 0u64
+    while i < title.len() {
+        lw.title_bytes.push(title.byte(i))
+        i += 1u64
+    }
+    r.live.push(move lw)
+    r.had_any_window = true
+    seq
+}
+
+priv fn push_ev(mut r: ui.app.Runner<TWin, TMsg>, seq: u64, kind: u32, a: i32, t_ns: u64) {
+    let idx = r.ev_n
+    r.ev_buf.set(idx, ui.engine.HostEvent { kind, mods: 0u32, a, b: 0i32, t_ns })
+    r.ev_win.push(seq)
+    r.ev_n = idx + 1u64
+}
+
+priv fn push_ev_ab(mut r: ui.app.Runner<TWin, TMsg>, seq: u64, kind: u32, a: i32, b: i32, t_ns: u64) {
+    let idx = r.ev_n
+    r.ev_buf.set(idx, ui.engine.HostEvent { kind, mods: 0u32, a, b, t_ns })
+    r.ev_win.push(seq)
+    r.ev_n = idx + 1u64
+}
+
+priv fn pump_noop_update(mut _s: TState, move _msg: TMsg, mut _cmds: ui.Cmds<TMsg>) {}
+
+priv fn pump_draw(_w: TWin, _s: i64, mut _v: ui.View<TMsg>) {}
+
+priv fn finish_pump_draws(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    p0: ui.app.TurnPump<TMsg>,
+) -> ui.app.TurnPump<TMsg> needs { ui.WindowHost } {
+    let p = p0
+    loop {
+        match p {
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    pump_draw(wid, 0i64, mut lw.session.scene.draft)
+                }
+                p = r.after_draw()
+            }
+            .Done | .On { .. } | .ShellChange { .. } => return p
+        }
+    }
+}
+
+priv fn complete_shell_pump(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    p0: ui.app.TurnPump<TMsg>,
+) -> ui.app.TurnPump<TMsg> needs { ui.WindowHost } {
+    let p = p0
+    match p {
+        .On { slot, msg } => {
+            let st = TState {}
+            let sink = r.begin_on_any(slot)
+            pump_noop_update(mut st, move msg, mut sink)
+            let np = r.end_on_any(slot, move sink)
+            finish_pump_draws(mut r, np)
+        }
+        other => finish_pump_draws(mut r, other)
+    }
+}
+
+priv fn complete_one_on(
+    mut r: ui.app.Runner<TWin, TMsg>,
+    slot: Option<u64>,
+) -> ui.app.TurnPump<TMsg> needs { ui.WindowHost } {
+    let st = TState {}
+    let sink = r.begin_on_any(slot)
+    pump_noop_update(mut st, TMsg.A, mut sink)
+    let np = r.end_on_any(slot, move sink)
+    finish_pump_draws(mut r, np)
+}
+
+priv fn title_is(bytes: Vec<u8>, want: str) -> bool {
+    if bytes.len() != want.len() { return false }
+    let i: u64 = 0u64
+    while i < want.len() {
+        if bytes[i] != want.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "take_slot, restore_slot, and with_window preserve order across 3 windows" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        let _ = add_headless(mut r, .Aux, "A", spec, false)
+        let _ = add_headless(mut r, .Third, "T", spec, false)
+
+        let cap0 = r.live.cap()
+        assert r.take_slot(99u64) is .None
+
+        for ix in 0u64..3u64 {
+            let leased = r.take_slot(ix)
+            assert r.open_count() == 2u64
+            let .Some(lw) = move leased else { assert false; return }
+            r.restore_slot(ix, move lw)
+            assert r.open_count() == 3u64
+            assert r.live.cap() == cap0
+            assert r.live[0u64].id == .Main
+            assert r.live[1u64].id == .Aux
+            assert r.live[2u64].id == .Third
+        }
+
+        let touched = false
+        assert r.with_window(.Aux, |mut sh| {
+            touched = !sh.is_open()
+        })
+        assert touched
+        assert r.live[0u64].id == .Main && r.live[1u64].id == .Aux && r.live[2u64].id == .Third
+    }
+}
+
+test "Runner.send drains FIFO, schedules Cmds.after, and propagates Cmds.quit" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        r.live[0u64].session.dirty = false
+        r.live[0u64].session.scene.pending = .Idle
+        r.live[0u64].session.scene.now_ns = 1_000_000u64
+
+        let st = TState {}
+        assert !r.send(mut st, .Aux, .A, test_on)
+        assert r.send(mut st, .Main, .Chain, test_on)
+        assert st.log.len() == 4u64
+        assert st.log[0u64] == 10i64 && st.log[1u64] == 11i64 && st.log[2u64] == 12i64 && st.log[3u64] == 2i64
+        assert r.live[0u64].session.dirty
+        assert !r.should_exit()
+
+        assert r.send(mut st, .Main, .Defer5, test_on)
+        r.live[0u64].session.dirty = false
+        r.live[0u64].session.scene.pending = .Idle
+        assert compute_wait_ms(r) == 5u64
+        r.wake_now()
+        assert compute_wait_ms(r) == 0u64
+
+        assert r.send(mut st, .Main, .QuitNow, test_on)
+        assert r.should_exit()
+        assert st.log.len() == 5u64 && st.log[4u64] == 99i64
+    }
+}
+
+priv fn draw_focus_fields(mask: u8, mut v: ui.View<TMsg>) {
+    v.col("root", ui.Box { gap: 4.0 }, |mut v| {
+        v.field("a", "A", "", ui.FieldSpec {}, |move _s| TMsg.A)
+        if (mask & 1u8) != 0u8 { v.field("b", "B", "", ui.FieldSpec {}, |move _s| TMsg.B) }
+        if (mask & 2u8) != 0u8 { v.field("c", "C", "", ui.FieldSpec {}, |move _s| TMsg.Sub1) }
+    })
+}
+
+test "Runner.send defers Cmds.focus on an unmounted field to the next draw only" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(240.0, 160.0), false)
+        let sh = ui.Window.headless(.Dark)
+        let text = ui.OutlineText {}
+        let rt = ui.key("root")
+        let (ka, kb, kc) = (rt.child("a"), rt.child("b"), rt.child("c"))
+        let mask: u8 = 0u8
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .A, |mut _m, move _msg, mut c| { c.focus(ka) })
+        assert r.live[0u64].session.scene.focused() == ka
+
+        // Revealing and focusing "b" clears prior focus at once, survives a later failing send,
+        // and focuses "b" on the next draw and across later turns.
+        assert r.send(mut mask, .Main, .B, |mut m, move _msg, mut c| { m = 1u8; c.focus(kb) })
+        assert r.live[0u64].session.scene.focused().is_none()
+        assert r.live[0u64].session.scene.needs_routes_step()
+        let fail_st = TState {}
+        let caught = false
+        try { let _ = run_failing_send(mut r, mut fail_st)? } catch { Boom {} => { caught = true } }
+        assert caught
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kb
+        assert r.live[0u64].session.scene.pending is ui.engine.FrameKind.Idle
+        r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kb
+
+        // Missing on the next draw clears focus once and does not steal focus when shown later.
+        assert r.send(mut mask, .Main, .Sub1, |mut _m, move _msg, mut c| { c.focus(kc) })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+        mask = 3u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+
+        // Chained Runner.send: later focus (other deferred, none, or visible) wins.
+        mask = 0u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 3u8; c.focus(kb); c.send(.Sub1) } else { c.focus(kc) }
+        })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == kc
+        mask = 0u8; r.live[0u64].session.invalidate()
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 1u8; c.focus(kb); c.send(.A) } else { c.focus(ui.Id.none()) }
+        })
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+        assert r.send(mut mask, .Main, .Chain, |mut m, move msg, mut c| {
+            if msg is .Chain { m = 3u8; c.focus(kc); c.send(.A) } else { c.focus(ka) }
+        })
+        assert r.live[0u64].session.scene.focused() == ka
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused() == ka
+
+        // Normal dispatch_with already drew, so a missing key clears immediately without deferring.
+        mask = 0u8
+        ui.dispatch_with(mut r.live[0u64].session.scene, mut mask, .Sub1, draw_focus_fields,
+            |mut _m, move _msg, move c| { c.focus(kc); move c })
+        assert r.live[0u64].session.scene.focused().is_none()
+        mask = 2u8
+        r.live[0u64].session.scene.staged = false
+        let _ = r.live[0u64].session.scene.step_with(mask, mut sh, text, draw_focus_fields)
+        assert r.live[0u64].session.scene.focused().is_none()
+    }
+}
+
+test "an empty external image lets the first frame reveal the window and the runner wait" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let sh = ui.Window.open(160.0, 120.0, "unbound", .Dark, .Headless {})
+        if !sh.is_open() { sh.close(); return }
+        let _ = add_window_slot(mut r, .Main, "M", ui.app.WindowSpec.standard(160.0, 120.0), move sh)
+        r.live[0].pending_reveal = true
+        r.live[0].host_vis = .Hidden
+        assert r.begin_step() is .Draw { slot: 0 }
+        let image = ui.ImageId.external(ui.ExternalSlot { raw: 2 })
+        r.live[0].session.scene.draft.image("image", ui.Size { w: 60.0, h: 40.0 }, image)
+        assert r.after_step_draw() is .Done
+        assert r.live[0].sh.core.fb.images.len() == 1
+        assert !r.live[0].sh.has_pending_submit()
+        assert !r.live[0].pending_reveal && r.live[0].host_vis is .Visible
+        assert compute_wait_ms(r) > 0
+    }
+}
+
+test "diff_window_props updates title, theme, sidebar, and deferred reveal tracking" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec0 = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(200.0, 120.0)
+                toolbar: .Unified { sidebar_w: 180.0 }
+                visible: true
+            }
+            theme: ui.tokens.Theme.Dark
+        }
+        let _ = add_headless(mut r, .Main, "Old", spec0, true)
+        r.live[0u64].session.dirty = false
+        r.live[0u64].session.scene.pending = .Idle
+        assert r.live[0u64].pending_reveal && (r.live[0u64].host_vis is .Hidden)
+
+        // Identical spec and title keep session clean and do not mutate reveal.
+        let old_b = std.bytes.of_str("Old")
+        diff_window_props(mut r.live[0u64], old_b.view_of(), spec0, true, false)
+        assert !r.live[0u64].session.dirty
+
+        // Updating title, theme, and sidebar_w invalidates and updates fields.
+        let spec1 = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(200.0, 120.0)
+                toolbar: .Unified { sidebar_w: 240.0 }
+                visible: true
+            }
+            theme: ui.tokens.Theme.Light
+        }
+        let new_b = std.bytes.of_str("New Title")
+        diff_window_props(mut r.live[0u64], new_b.view_of(), spec1, true, false)
+        assert title_is(r.live[0u64].title_bytes, "New Title")
+        assert ui.app.theme_eq(r.live[0u64].sh.core.theme, ui.tokens.Theme.Light)
+        assert r.live[0u64].sh.core.sidebar_w == 240.0
+        assert r.live[0u64].session.dirty
+
+        // Presenting clears pending_reveal and marks host_visible.
+        present_slot(mut r.live[0u64], .Idle)
+        assert !r.live[0u64].pending_reveal && (r.live[0u64].host_vis is .Visible)
+
+        // Hiding before reveal cancels pending_reveal without flipping host_visible.
+        let _ = add_headless(mut r, .Aux, "Aux", spec0, true)
+        let hidden = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(200.0, 120.0), visible: false }
+        }
+        let aux_b = std.bytes.of_str("Aux")
+        diff_window_props(mut r.live[1u64], aux_b.view_of(), hidden, true, false)
+        assert !r.live[1u64].pending_reveal && (r.live[1u64].host_vis is .Hidden)
+    }
+}
+
+test "advance_route enforces ClosePolicy, QuitPolicy, seq routing, FD wakes, and monotonic ticks" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let close_spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let hide_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.Size.new(100.0, 80.0), close: .Hide }
+        }
+        let ask_spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), close: .Ask }
+        }
+        let seq_m = add_headless(mut r, .Main, "M", close_spec, false)
+        let seq_a = add_headless(mut r, .Aux, "A", hide_spec, false)
+        let seq_t = add_headless(mut r, .Third, "T", ask_spec, false)
+        r.live[1u64].session.scene.now_ns = 5_000_000u64
+
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.reconcile_wakes()
+        assert r.degraded_fd
+        assert compute_wait_ms(r) == 0u64 // dirty sessions override
+        r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle
+        r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle
+        r.live[2u64].session.dirty = false; r.live[2u64].session.scene.pending = .Idle
+        assert compute_wait_ms(r) == ui.app.DEGRADED_FD_WAIT_MS
+
+        // Queue: close Main, FD wake 42 twice (dedup), stale tick on Aux, hide Aux, ask Third.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_QUIT, 0i32, 6_000_000u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 6_000_001u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 6_000_002u64)
+        push_ev(mut r, seq_a, ui.engine.EV_TICK, 0i32, 1_000_000u64)
+        push_ev(mut r, seq_a, ui.engine.EV_QUIT, 0i32, 6_000_003u64)
+        push_ev(mut r, seq_t, ui.engine.EV_QUIT, 0i32, 6_000_004u64)
+
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .Fd { fd: 42i32 } }
+        assert !r.is_open(.Main)
+        assert r.is_open(.Aux)
+        assert r.is_open(.Third) && (r.live[1u64].host_vis is .Visible) // Third stays visible under Ask
+        assert r.live[0u64].host_vis is .Hidden // Aux hidden
+        assert r.live[0u64].session.now_ns() == 5_000_000u64 // backward tick dropped
+        assert !fd_fired(r, 42i32) && r.fired_fds.len() == 0u64
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 42i32) && r.fired_fds.len() == 1u64
+        assert !r.should_exit()
+
+        // Removing the FD clears degraded_fd back to idle_wait_ms.
+        r.sh.clear()
+        r.reconcile_wakes()
+        assert !r.degraded_fd
+        // Two windows still open (Aux and Third): multi-window cap is ACTIVE_WAIT_MS.
+        r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle; r.live[0u64].session.scene.staged = false
+        r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle; r.live[1u64].session.scene.staged = false
+        assert compute_wait_ms(r) == ui.app.ACTIVE_WAIT_MS
+        assert close_live_slot(mut r, 1u64)
+        // One idle window left: full single-window idle sleep applies.
+        assert compute_wait_ms(r) == ui.app.DEFAULT_IDLE_WAIT_MS
+    }
+}
+
+test "QuitPolicy.Ask and LastWindowClosed handle closing the final window" {
+    provide { ui.WindowHost } {
+        let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_ask.close()
+        r_ask.set_quit_policy(.Ask)
+        let seq1 = add_headless(mut r_ask, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        push_ev(mut r_ask, seq1, ui.engine.EV_QUIT, 0i32, 100u64)
+        assert advance_route(mut r_ask) is .Done
+        assert r_ask.open_count() == 0u64 && r_ask.quit_requested() && !r_ask.should_exit()
+        assert !r_ask.check_quit_after_step()
+
+        let r_exp = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_exp.close()
+        r_exp.set_quit_policy(.Explicit)
+        let seq2 = add_headless(mut r_exp, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        push_ev(mut r_exp, seq2, ui.engine.EV_QUIT, 0i32, 100u64)
+        assert advance_route(mut r_exp) is .Done
+        assert r_exp.open_count() == 0u64 && !r_exp.quit_requested() && !r_exp.should_exit()
+
+        let r_last = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_last.close()
+        assert !r_last.check_quit_after_step() // false before any window opened
+        let seq3 = add_headless(mut r_last, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        push_ev(mut r_last, seq3, ui.engine.EV_QUIT, 0i32, 100u64)
+        assert advance_route(mut r_last) is .Done
+        assert r_last.open_count() == 0u64 && r_last.should_exit()
+    }
+}
+
+test "detach_fds_for_seq detaches only closed window watches and ensure_ev_buf scales" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.fds.push(LiveFd { fd: 10i32, host_seq: 1u64, watch: .None, fired_last: true })
+        r.fds.push(LiveFd { fd: 11i32, host_seq: 2u64, watch: .None, fired_last: false })
+        r.fds.push(LiveFd { fd: 12i32, host_seq: 1u64, watch: .None, fired_last: false })
+
+        // Zero seq is a safe no-op.
+        detach_fds_for_seq(mut r, 0u64)
+        detach_fds_for_seq(mut r, 1u64)
+        assert r.fds.len() == 3u64
+        let kept_seq2 = false
+        let detached_fired = false
+        let detached_plain = false
+        for i in 0u64..r.fds.len() {
+            if r.fds[i].fd == 11i32 && r.fds[i].host_seq == 2u64 { kept_seq2 = true }
+            if r.fds[i].fd == 10i32 && r.fds[i].host_seq == 0u64 && r.fds[i].fired_last { detached_fired = true }
+            if r.fds[i].fd == 12i32 && r.fds[i].host_seq == 0u64 && !r.fds[i].fired_last { detached_plain = true }
+        }
+        assert kept_seq2 && detached_fired && detached_plain
+
+        assert r.ev_buf.len() == PER_WINDOW_EVENT_CAP
+        ensure_ev_buf(mut r, 3u64)
+        assert r.ev_buf.len() == 3u64 * (PER_WINDOW_EVENT_CAP + 1u64)
+        ensure_ev_buf(mut r, 1u64)
+        assert r.ev_buf.len() == 3u64 * (PER_WINDOW_EVENT_CAP + 1u64)
+
+        // Phase guards fail closed on out-of-phase internal calls.
+        assert r.after_step_draw() is .Done
+        assert r.after_route_draw() is .Done
+
+        // Idempotent close.
+        r.close()
+        r.close()
+        assert r.should_exit() && r.open_count() == 0u64
+    }
+}
+@derive(Copy)
+priv struct Boom {}
+
+priv fn fail_if(yes: bool) fails { Boom } {
+    if yes { fail Boom {} }
+}
+
+priv fn run_failing_with_window(mut r: ui.app.Runner<TWin, TMsg>) -> bool fails { Boom } {
+    r.with_window(.Main, |mut _sh| { fail_if(true)? })
+}
+
+priv fn run_failing_send(mut r: ui.app.Runner<TWin, TMsg>, mut st: TState) -> bool needs { ui.WindowHost } fails { Boom } {
+    r.send(mut st, .Main, .Chain, |mut s, move msg, mut cmds| {
+        match msg {
+            .Chain => { cmds.send(.Sub1); cmds.send(.Sub2) }
+            .Sub1 => fail_if(true)?
+            _ => push_log(mut s, 77i64)
+        }
+    })
+}
+
+priv fn run_failing_next(mut r: ui.app.Runner<TWin, TMsg>, mut st: TState) -> bool needs { ui.WindowHost } fails { Boom } {
+    let seen = 0i64
+    let ok = r.next(
+        mut st,
+        |_s, mut sh| {
+            seen += 1i64
+            sh.window(.Main, "M", 100.0, 80.0)
+            sh.window(.Aux, "A", 100.0, 80.0)
+        },
+        |w, _s, mut _v| { if w == .Main { fail_if(true)? } },
+        |mut _s, move _m, mut _cmds| {},
+    )
+    ok && seen > 0i64
+}
+
+test "R1 regressions: unwind restoration, reactive resize, wait clock, reveal, degraded wake, nested DFS" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        let _ = add_headless(mut r, .Aux, "A", spec, false)
+
+        // 1. Failing with_window restores slot in original order.
+        let caught_w = false
+        try { let _ = run_failing_with_window(mut r)? } catch { Boom {} => { caught_w = true } }
+        assert caught_w && r.open_count() == 2u64
+        assert r.live[0u64].id == .Main && r.live[1u64].id == .Aux
+
+        // 2. Failing Runner.send truncates stranded cmd_pending back to floor AND invalidates sibling.
+        r.live[1u64].session.dirty = false
+        r.live[1u64].session.scene.pending = .Idle
+        let st = TState {}
+        let caught_s = false
+        try { let _ = run_failing_send(mut r, mut st)? } catch { Boom {} => { caught_s = true } }
+        assert caught_s && r.live[0u64].session.cmd_floor() == 0u64
+        assert st.log.len() == 0u64 && r.live[1u64].session.dirty
+
+        // 3. Failing Runner.next draw on slot 0 restores slot 0 and aborts turn without corrupting Aux.
+        let caught_n = false
+        try { let _ = run_failing_next(mut r, mut st)? } catch { Boom {} => { caught_n = true } }
+        assert caught_n && r.open_count() == 2u64
+        assert r.live[0u64].id == .Main && r.live[1u64].id == .Aux
+        assert r.phase is .Idle
+
+        // 4. Nested Cmds.send DFS order + sibling invalidation.
+        r.live[1u64].session.dirty = false
+        r.live[1u64].session.scene.pending = .Idle
+        let st2 = TState {}
+        assert r.send(mut st2, .Main, .A, |mut s, move msg, mut cmds| {
+            match msg {
+                .A => { push_log(mut s, 1i64); cmds.send(.Chain); cmds.send(.B) }
+                .Chain => { push_log(mut s, 10i64); cmds.send(.Sub1); cmds.send(.Sub2) }
+                .Sub1 => push_log(mut s, 11i64)
+                .Sub2 => push_log(mut s, 12i64)
+                .B => push_log(mut s, 2i64)
+                _ => ()
+            }
+        })
+        assert st2.log.len() == 5u64
+        assert st2.log[0u64] == 1i64 && st2.log[1u64] == 10i64 && st2.log[2u64] == 11i64
+            && st2.log[3u64] == 12i64 && st2.log[4u64] == 2i64
+        assert r.live[1u64].session.dirty
+
+        // 5. Monotonic last_now_ns survives closing newest window; per-window timer does not spin.
+        r.live[0u64].session.scene.now_ns = 9_000_000u64
+        r.live[0u64].session.dirty = false
+        r.live[0u64].session.scene.pending = .Idle
+        r.live[1u64].session.scene.now_ns = 0u64
+        r.live[1u64].session.dirty = false
+        r.live[1u64].session.scene.pending = .Idle
+        assert r.send(mut st2, .Aux, .Defer5, test_on)
+        r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle
+        r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle
+        assert compute_wait_ms(r) == 5u64 // not 0 from Main's 9 ms clock!
+        assert close_live_slot(mut r, 0u64)
+        assert r.now_ns() == 9_000_000u64
+
+        // 6. Reactive FloatingPanel resize clamps to [ceil(min), 16384] and updates Scene viewport.
+        let p0 = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(120.0, 40.0)
+                min: .Some(ui.Size.new(150.2, 30.0))
+                visible: false
+            }
+        }
+        let _ = add_headless(mut r, .Third, "P", p0, false)
+        r.live[1u64].session.dirty = false
+        r.live[1u64].session.scene.pending = .Idle
+        let p1 = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(20000.0, 50.0)
+                min: .Some(ui.Size.new(150.2, 30.0))
+                visible: true
+            }
+        }
+        let pb = std.bytes.of_str("P")
+        // Non-macOS hidden -> visible sets host_visible immediately AND invalidates.
+        diff_window_props(mut r.live[1u64], pb.view_of(), p1, false, false)
+        assert r.live[1u64].session.scene.slab.v.vw == 16384.0
+        assert r.live[1u64].session.scene.slab.v.vh == 50.0
+        assert (r.live[1u64].host_vis is .Visible) && r.live[1u64].session.dirty
+        assert clamp_open_dim(100.0, 150.2) == 151u64
+
+        // 7. Degraded FD wakes surface through the shell fd message on poll_and_begin_route.
+        r.sh.fd(77i32, TMsg.Fd { fd: 77i32 })
+        r.reconcile_wakes()
+        assert r.degraded_fd
+        let pfd = r.poll_and_begin_route()
+        assert pfd is .On { slot: .Some(0u64), msg: .Fd { fd: 77i32 } }
+        assert !fd_fired(r, 77i32)
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 77i32)
+
+        // 7b. macOS hidden -> visible defers reveal until present instead of flipping host_visible early.
+        r.live[1u64].host_vis = .Hidden
+        r.live[1u64].pending_reveal = false
+        r.live[1u64].session.dirty = false
+        r.live[1u64].session.scene.pending = .Idle
+        diff_window_props(mut r.live[1u64], pb.view_of(), p1, true, false)
+        assert r.live[1u64].pending_reveal && !(r.live[1u64].host_vis is .Visible) && r.live[1u64].session.dirty
+
+        // 7c. Multi-window wait caps custom huge idle_wait_ms to ACTIVE_WAIT_MS.
+        r.sh.clear()
+        r.reconcile_wakes()
+        r.live[0u64].session.dirty = false; r.live[0u64].session.scene.pending = .Idle; r.live[0u64].session.scene.staged = false
+        r.live[0u64].session.scene.later.clear()
+        r.live[1u64].session.dirty = false; r.live[1u64].session.scene.pending = .Idle; r.live[1u64].session.scene.staged = false
+        r.set_idle_wait_ms(5_000u64)
+        assert compute_wait_ms(r) == ui.app.ACTIVE_WAIT_MS
+
+        // 7d. FloatingPanel min.h expanding past unchanged size.h updates viewport against prev snapshot.
+        let pm0 = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(200.0, 100.0)
+                min: .Some(ui.Size.new(100.0, 80.0))
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[1u64], pb.view_of(), pm0, false, false)
+        assert r.live[1u64].session.scene.slab.v.vw == 200.0 && r.live[1u64].session.scene.slab.v.vh == 100.0
+        r.live[1u64].session.dirty = false
+        let pm1 = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(200.0, 100.0)
+                min: .Some(ui.Size.new(100.0, 150.0))
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[1u64], pb.view_of(), pm1, false, false)
+        assert r.live[1u64].session.scene.slab.v.vw == 200.0 && r.live[1u64].session.scene.slab.v.vh == 150.0 && r.live[1u64].session.dirty
+
+        // 7e. HostVisibility.Unknown reconciles both visible:false (Cmd+Q) and visible:true (windowWillClose).
+        r.live[1u64].host_vis = .Unknown
+        r.live[1u64].pending_reveal = false
+        let p_hide = ui.app.WindowSpec { kind: .FloatingPanel { size: ui.Size.new(200.0, 150.0), visible: false } }
+        diff_window_props(mut r.live[1u64], pb.view_of(), p_hide, true, false)
+        assert r.live[1u64].host_vis is .Hidden
+        r.live[1u64].host_vis = .Unknown
+        r.live[1u64].session.dirty = false
+        diff_window_props(mut r.live[1u64], pb.view_of(), pm1, true, false)
+        assert r.live[1u64].pending_reveal && r.live[1u64].session.dirty
+
+        // 7f. Standard untouched fractional width is not rounded up when min changes below it.
+        r.live[0u64].session.scene.slab.v.vw = 200.5
+        r.live[0u64].session.scene.slab.v.vh = 100.5
+        r.live[0u64].session.dirty = false
+        let ab = std.bytes.of_str("A")
+        let s_min = ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), min: .Some(ui.Size.new(50.0, 50.0)) } }
+        diff_window_props(mut r.live[0u64], ab.view_of(), s_min, true, false)
+        assert r.live[0u64].session.scene.slab.v.vw == 200.5 && r.live[0u64].session.scene.slab.v.vh == 100.5
+
+        // 8. slice_mut range covers [start .. start + PER_WINDOW_EVENT_CAP] without truncation.
+        ensure_ev_buf(mut r, 2u64)
+        let s1 = std.buf.slice_mut<ui.engine.HostEvent>(mut r.ev_buf, PER_WINDOW_EVENT_CAP, 2u64 * PER_WINDOW_EVENT_CAP)
+        assert s1.len == PER_WINDOW_EVENT_CAP
+    }
+}
+
+test "sync_clock, display-link timer decoupling, and synthetic due-timer EV_TICK" {
+    provide { ui.WindowHost } {
+        // 1. Session.sync_clock ignores 0, rebases unanchored timers, advances, never rewinds.
+        let s = ui.Session.open_in<TMsg>(1u64, 32u64, 100.0, 80.0)
+        s.scene.later.push(ui.engine.Later<TMsg> { due_ns: 5_000_000u64, msg: .A })
+        s.sync_clock(0u64)
+        assert s.now_ns() == 0u64 && s.scene.next_deadline_ns() == .Some(5_000_000u64)
+        s.sync_clock(10_000_000u64)
+        assert s.now_ns() == 10_000_000u64 && s.scene.shown_ns == 10_000_000u64
+        assert s.scene.next_deadline_ns() == .Some(15_000_000u64)
+        s.sync_clock(20_000_000u64)
+        assert s.now_ns() == 20_000_000u64
+        s.sync_clock(12_000_000u64)
+        assert s.now_ns() == 20_000_000u64 && s.scene.next_deadline_ns() == .Some(15_000_000u64)
+
+        // 2. Display link ignores future-only timers and wakes for active paint/motion.
+        s.dirty = false
+        s.scene.pending = ui.engine.FrameKind.Idle
+        assert s.scene.wants_frame() && !slot_wants_display_link(s)
+        s.scene.pending = ui.engine.FrameKind.Paint
+        assert slot_wants_display_link(s)
+
+        // 3. Event buffer reserves one trailing slot per window for synthetic due-timer EV_TICK.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let seq = add_headless(mut r, .Main, "M", spec, false)
+        ensure_ev_buf(mut r, 2u64)
+        assert r.ev_buf.len() >= 2u64 * (PER_WINDOW_EVENT_CAP + 1u64)
+
+        // 4. queue_due_timer_ticks respects deadline, covers duplicate ticks, and flushes stale ones.
+        r.live[0u64].session.scene.now_ns = 10_000_000u64
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 25_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        queue_due_timer_ticks(mut r, 12_000_000u64, 0u64, true)
+        assert r.ev_n == 0u64
+        queue_due_timer_ticks(mut r, 25_000_000u64, 0u64, true)
+        assert r.ev_n == 1u64
+        assert r.ev_win[0u64] == seq
+        assert r.ev_buf.get(0u64).kind == ui.engine.EV_TICK && r.ev_buf.get(0u64).t_ns == 25_000_000u64
+
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_TICK, 0i32, 25_000_000u64)
+        queue_due_timer_ticks(mut r, 26_000_000u64, 1u64, true)
+        assert r.ev_n == 1u64
+
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_TICK, 0i32, 20_000_000u64)
+        queue_due_timer_ticks(mut r, 26_000_000u64, 1u64, true)
+        assert r.ev_n == 2u64
+        assert r.ev_win[1u64] == seq
+        assert r.ev_buf.get(1u64).kind == ui.engine.EV_TICK && r.ev_buf.get(1u64).t_ns == 26_000_000u64
+
+        // 5. Wait constants split active polling from single-window idle sleep.
+        assert ui.app.DEFAULT_IDLE_WAIT_MS == 60_000u64 && ui.app.ACTIVE_WAIT_MS == 16u64
+
+        // 6. Older pending ticks are detected strictly below the bound.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_TICK, 0i32, 20_000_000u64)
+        assert has_older_pending_tick(r, seq, 25_000_000u64)
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_TICK, 0i32, 25_000_000u64)
+        assert !has_older_pending_tick(r, seq, 25_000_000u64)
+    }
+}
+
+test "clock regressions: pending_focus paint promotion, staged draft, sibling isolation, straddled timers, saturation, delivery" {
+    provide { ui.WindowHost } {
+        // 1. A parked pending_focus whose scene clock crossed shown_ns promotes Paint in step_begin.
+        let s = ui.Session.open_in<TMsg>(1u64, 32u64, 100.0, 80.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = s.scene.step_with(0u64, mut sh, ui.OutlineText {}, |_s: u64, mut v: ui.View<TMsg>| {
+            v.button("ok", "Ok", TMsg.A)
+        })
+        let .Some(pick) = s.scene.control(ui.key("ok")) else { assert false; return }
+        let pf = pick.target
+        s.scene.now_ns = 10_000_000u64
+        s.scene.shown_ns = 10_000_000u64
+        s.scene.pending = ui.engine.FrameKind.Idle
+        s.scene.staged = false
+        s.dirty = false
+        s.scene.pending_focus = .Some(pf)
+        s.sync_clock(20_000_000u64)
+        assert s.scene.needs_routes_step()
+        ui.prepare_headless_measure(mut s.scene)
+        let ctx = ui.step_begin(mut s.scene, mut sh)
+        assert ctx.kind is ui.engine.FrameKind.Paint
+        let _ = ui.step_finish(mut s.scene, mut sh, ui.OutlineText {}, ctx)
+        assert s.scene.shown_ns == 20_000_000u64 && !s.has_work()
+
+        // 2. sync_session_clocks skips staged drafts, then syncs once unstaged.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        r.live[0u64].session.scene.now_ns = 10_000_000u64
+        r.live[0u64].session.scene.staged = true
+        r.host_clock_ns = 20_000_000u64
+        sync_session_clocks(mut r, r.host_clock_ns, true)
+        assert r.live[0u64].session.now_ns() == 10_000_000u64
+        r.live[0u64].session.scene.staged = false
+        sync_session_clocks(mut r, r.host_clock_ns, true)
+        assert r.live[0u64].session.now_ns() == 20_000_000u64
+
+        // 3. A sibling's future EV_TICK advances Runner.now_ns but never host_clock_ns or siblings.
+        let seq_a = r.live[0u64].seq
+        let _ = add_headless(mut r, .Aux, "A", spec, false)
+        r.host_clock_ns = 100_000_000u64
+        r.last_now_ns = 100_000_000u64
+        r.live[0u64].session.scene.now_ns = 100_000_000u64
+        r.live[1u64].session.scene.now_ns = 100_000_000u64
+        r.live[1u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 105_000_000u64, msg: .B })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_a, ui.engine.EV_TICK, 0i32, 116_000_000u64)
+        let _ = advance_route(mut r)
+        assert r.now_ns() == 116_000_000u64
+        assert r.host_clock_ns == 100_000_000u64
+        assert slot_effective_now_ns(r.live[1u64].session.now_ns(), r.host_clock_ns, true) == 100_000_000u64
+        assert r.live[1u64].session.accepts_tick(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: 102_000_000u64 })
+
+        // 4. Two due timers straddled by a polled EV_TICK avoid duplicate synthetic ticks.
+        r.live[0u64].session.scene.later.clear()
+        r.live[1u64].session.scene.later.clear()
+        r.live[0u64].session.scene.now_ns = 10_000_000u64
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 20_000_000u64, msg: .A })
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 25_000_000u64, msg: .B })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_a, ui.engine.EV_TICK, 0i32, 22_000_000u64)
+        queue_due_timer_ticks(mut r, 26_000_000u64, 1u64, true)
+        assert r.ev_n == 2u64 && r.ev_buf.get(1u64).t_ns == 26_000_000u64
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_a, ui.engine.EV_TICK, 0i32, 25_000_000u64)
+        queue_due_timer_ticks(mut r, 26_000_000u64, 1u64, true)
+        assert r.ev_n == 1u64
+
+        // 4b. A backward polled EV_TICK (max_due <= t_ns < s_now) does not suppress the synthetic EV_TICK.
+        r.live[0u64].session.scene.later.clear()
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 20_000_000u64, msg: .A })
+        r.live[0u64].session.scene.now_ns = 25_000_000u64
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_a, ui.engine.EV_TICK, 0i32, 22_000_000u64)
+        queue_due_timer_ticks(mut r, 26_000_000u64, 1u64, true)
+        assert r.ev_n == 2u64 && r.ev_buf.get(1u64).t_ns == 26_000_000u64
+        r.live[0u64].session.scene.now_ns = 10_000_000u64
+        r.live[0u64].session.scene.later.clear()
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 20_000_000u64, msg: .A })
+
+        // 5. Saturated event buffer and include_hostless gating for synthetic timer ticks.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        ensure_ev_buf(mut r, 1u64)
+        let fill_i: u64 = 0u64
+        while fill_i < PER_WINDOW_EVENT_CAP {
+            push_ev(mut r, seq_a, ui.engine.EV_MOVE, 0i32, 0u64)
+            fill_i += 1u64
+        }
+        queue_due_timer_ticks(mut r, 26_000_000u64, PER_WINDOW_EVENT_CAP, false)
+        assert r.ev_n == PER_WINDOW_EVENT_CAP
+        queue_due_timer_ticks(mut r, 26_000_000u64, PER_WINDOW_EVENT_CAP, true)
+        assert r.ev_n == PER_WINDOW_EVENT_CAP + 1u64 && r.ev_buf.get(PER_WINDOW_EVENT_CAP).kind == ui.engine.EV_TICK
+
+        // 6. Synthetic due-timer EV_TICK flows through advance_route and delivers the message.
+        r.live[0u64].session.scene.later.clear()
+        r.live[1u64].session.scene.later.clear()
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 25_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        queue_due_timer_ticks(mut r, 25_000_000u64, 0u64, true)
+        assert r.ev_n == 1u64
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .A }
+        r.abort_turn()
+    }
+}
+
+test "abort_turn preserves unread FD wakes, EV_COMMIT, and EV_QUIT without replay or cross-registration bleed" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let ask_spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), close: .Ask }
+        }
+        let seq_m = add_headless(mut r, .Main, "M", ask_spec, false)
+        let seq_a = add_headless(mut r, .Aux, "A", ask_spec, false)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.fd(99i32, TMsg.Fd { fd: 99i32 })
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert r.fds.len() == 2u64
+        assert !r.fds[0u64].fired_last && !r.fds[1u64].fired_last
+
+        // 1. Unread tail across a .RouteEvent abort: FD wake + EV_COMMIT + EV_QUIT + wake_now_flag.
+        r.live[0u64].session.scene.now_ns = 5_000_000u64
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 10_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 10_000_000u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 10_000_002u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 10_000_002u64)
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 0i32, 10_000_001u64)
+        push_ev(mut r, seq_a, ui.engine.EV_QUIT, 0i32, 10_000_002u64)
+        push_ev(mut r, seq_m, ui.engine.EV_QUIT, 0i32, 10_000_003u64)
+        r.wake_now_flag = true
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .A }
+        assert r.phase is .RouteEvent
+        assert !r.route.before_dispatch()
+        r.abort_turn()
+        assert r.phase is .Idle
+        assert !r.fds[0u64].fired_last && !r.fds[1u64].fired_last
+        assert r.carried_wakes.len() == 1u64
+        assert r.ev_i == 0u64 && r.ev_n == 3u64 && r.ev_win.len() == 3u64
+        assert r.ev_buf.get(0u64).kind == ui.engine.EV_COMMIT && r.ev_win[0u64] == seq_m
+        assert r.ev_buf.get(1u64).kind == ui.engine.EV_QUIT && r.ev_win[1u64] == seq_a
+        assert r.ev_buf.get(2u64).kind == ui.engine.EV_QUIT && r.ev_win[2u64] == seq_m
+
+        // A second abort while .Idle preserves the already-carried tail without duplicating wakes.
+        r.abort_turn()
+        assert r.ev_n == 3u64 && r.carried_wakes.len() == 1u64
+
+        // Close .Aux so its buffered EV_QUIT is skipped.
+        assert close_live_slot(mut r, 1u64)
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert !r.fds[0u64].fired_last
+        let p2 = r.poll_and_begin_route()
+        assert p2 is .On { slot: .Some(0u64), msg: .Fd { fd: 42i32 } }
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        assert !fd_fired(r, 42i32) && !fd_fired(r, 99i32)
+        assert r.is_open(.Main) && !r.is_open(.Aux)
+        assert r.wake_now_flag
+        assert r.ev_i == r.ev_n
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 42i32) && !fd_fired(r, 99i32)
+        assert r.fds[0u64].fired_last && !r.fds[1u64].fired_last
+        assert r.carried_wakes.len() == 0u64
+
+        // Next normal poll clears wake/close flags and does not replay the drained wake.
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert !r.fds[0u64].fired_last
+        let p3 = r.poll_and_begin_route()
+        assert p3 is .Done
+        assert !fd_fired(r, 42i32)
+        assert r.is_open(.Main)
+        assert !r.wake_now_flag
+
+        // 1b. A second abort mid-drain preserves carried FD wakes until routing reaches .Done.
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 15_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 15_000_000u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 15_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 16_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_QUIT, 0i32, 16_000_001u64)
+        let pt = advance_route(mut r)
+        assert pt is .On { slot: .Some(0u64), msg: .A }
+        r.abort_turn()
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last && r.ev_n == 2u64
+
+        // Push a second due timer so draining the preserved tail yields .On on Turn 2.
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 16_000_000u64, msg: .B })
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert !r.fds[0u64].fired_last
+        let pd = r.poll_and_begin_route()
+        assert pd is .On { slot: .Some(0u64), msg: .B }
+        assert !fd_fired(r, 42i32) && !r.fds[0u64].fired_last && r.carried_wakes.len() == 1u64
+
+        // Simulate a second abort via `?` while draining the preserved tail.
+        r.abort_turn()
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        assert r.ev_n == 1u64 && r.ev_buf.get(0u64).kind == ui.engine.EV_QUIT
+
+        // Turn 3 drains the preserved EV_QUIT and commits the carried wake on .Done.
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        let pd2 = r.poll_and_begin_route()
+        assert pd2 is .On { slot: .Some(0u64), msg: .Fd { fd: 42i32 } }
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        assert !fd_fired(r, 42i32) && r.is_open(.Main)
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 42i32) && r.fds[0u64].fired_last
+        assert r.is_open(.Main) && r.carried_wakes.len() == 0u64
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert !r.fds[0u64].fired_last
+
+        // 2. Wake-only tail and cross-registration FD reuse isolation.
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 20_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 20_000_000u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 20_000_001u64)
+        let p20 = advance_route(mut r)
+        assert p20 is .On { slot: .Some(0u64), msg: .A }
+        r.abort_turn()
+        assert r.ev_n == 0u64 && r.carried_wakes.len() == 1u64
+
+        // Dropping the fd from the shell prunes its carried wake and does not bleed on re-add.
+        r.sh.clear()
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        r.wake_now_flag = true
+        let p4 = r.poll_and_begin_route()
+        assert p4 is .Done
+        assert !fd_fired(r, 42i32) && !r.wake_now_flag && r.carried_wakes.len() == 0u64
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        r.wake_now_flag = true
+        let p4_add = r.poll_and_begin_route()
+        assert p4_add is .Done
+        assert !fd_fired(r, 42i32) && !r.wake_now_flag
+
+        // Changing fd 42 to 43 invalidates its carried wake; fd 43 is not woken.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 20_000_002u64)
+        r.abort_turn()
+        assert r.ev_n == 0u64 && r.carried_wakes.len() == 1u64
+        r.sh.clear()
+        r.sh.fd(43i32, TMsg.Fd { fd: 43i32 })
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        r.wake_now_flag = true
+        let p4b = r.poll_and_begin_route()
+        assert p4b is .Done && !fd_fired(r, 42i32) && !fd_fired(r, 43i32) && !r.wake_now_flag && r.carried_wakes.len() == 0u64
+
+        // 3. Wake-only carry for id3 (fd=43) returns early without polling or clearing wake_now_flag.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 43i32, 20_000_003u64)
+        r.abort_turn()
+        assert r.ev_n == 0u64 && r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        r.reconcile_wakes()
+        r.degraded_fd = false
+        assert !r.fds[0u64].fired_last
+        r.wake_now_flag = true
+        let p4c = r.poll_and_begin_route()
+        assert p4c is .On { slot: .Some(0u64), msg: .Fd { fd: 43i32 } }
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        assert !fd_fired(r, 43i32) && r.wake_now_flag
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 43i32) && r.fds[0u64].fired_last && r.wake_now_flag
+        assert r.carried_wakes.len() == 0u64
+
+        // carry_fd_wake skips a registration whose host_seq belongs to another window.
+        r.fds[0u64].host_seq = seq_m + 99u64
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 43i32, 20_000_004u64)
+        r.abort_turn()
+        assert r.carried_wakes.len() == 0u64
+        r.fds[0u64].host_seq = seq_m
+        assert r.fds[0u64].fired_last
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 43i32, 20_000_005u64)
+        r.abort_turn()
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+
+        // Even if `fired_last` is true, reconcile_wakes never rearms a carried registration.
+        r.fds[0u64].fired_last = true
+        r.reconcile_wakes()
+        assert r.fds[0u64].fired_last
+        r.fds[0u64].fired_last = false
+        r.fds[0u64].host_seq = 0u64
+        r.carried_wakes.clear()
+
+        // 3b. Detached carried watch defers watch_fd re-attachment and degraded reporting until
+        // after delivery, and prune_carried_wakes compacts mixed [stale, live] entries.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        r2.set_quit_policy(.Explicit)
+        let seq_m2 = add_headless(mut r2, .Main, "M", ask_spec, false)
+        let seq_a2 = add_headless(mut r2, .Aux, "A", ask_spec, false)
+        ensure_ev_buf(mut r2, 2u64)
+        r2.sh.fd(43i32, TMsg.Fd { fd: 43i32 })
+        r2.reconcile_wakes()
+        r2.fds[0u64].host_seq = seq_m2
+        r2.degraded_fd = false
+        r2.live[1u64].session.scene.now_ns = 20_000_000u64
+        r2.live[1u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 25_000_000u64, msg: .A })
+        r2.live[1u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 26_000_000u64, msg: .B })
+        r2.ev_i = 0u64
+        r2.ev_n = 0u64
+        r2.ev_win.clear()
+        push_ev(mut r2, seq_a2, ui.engine.EV_TICK, 0i32, 25_000_000u64)
+        push_ev(mut r2, seq_m2, ui.app.FD_WAKE_EVENT_KIND, 43i32, 25_000_000u64)
+        push_ev(mut r2, seq_a2, ui.engine.EV_TICK, 0i32, 26_000_000u64)
+        let p3b = advance_route(mut r2)
+        assert p3b is .On { slot: .Some(1u64), msg: .A }
+        r2.abort_turn()
+        assert r2.carried_wakes.len() == 1u64 && r2.ev_n == 1u64
+
+        // Closing the primary window detaches id3b (watch .None) while .Aux survives at slot 0.
+        assert close_live_slot(mut r2, 0u64)
+        assert r2.live[0u64].id == .Aux
+        r2.reconcile_wakes()
+        assert !r2.degraded_fd
+
+        // An unrelated degraded wake is still reported; the carried detached wake is not.
+        r2.sh.fd(45i32, TMsg.Fd { fd: 45i32 })
+        r2.reconcile_wakes()
+        assert r2.degraded_fd
+        let p_mid = r2.poll_and_begin_route()
+        assert p_mid is .On { slot: .Some(0u64), msg: .B }
+        assert !fd_fired(r2, 45i32) && !fd_fired(r2, 43i32)
+        assert r2.carried_wakes.len() == 1u64
+        let p_fd45 = complete_shell_pump(mut r2, p_mid)
+        assert p_fd45 is .On { slot: .Some(0u64), msg: .Fd { fd: 45i32 } }
+        assert !fd_fired(r2, 45i32) && !fd_fired(r2, 43i32)
+        let p_fd43 = complete_shell_pump(mut r2, p_fd45)
+        assert p_fd43 is .On { slot: .Some(0u64), msg: .Fd { fd: 43i32 } }
+        assert fd_fired(r2, 45i32) && !fd_fired(r2, 43i32)
+        assert r2.carried_wakes.len() == 1u64
+
+        // Abort and re-drain with a stale carried entry ahead of the live carried wake.
+        r2.abort_turn()
+        r2.sh.clear()
+        r2.sh.fd(43i32, TMsg.Fd { fd: 43i32 })
+        r2.carried_wakes.clear()
+        r2.carried_wakes.push(CarriedWake { fd: 44i32 })
+        r2.carried_wakes.push(CarriedWake { fd: 43i32 })
+        assert r2.carried_wakes.len() == 2u64
+        r2.reconcile_wakes()
+        assert !r2.degraded_fd
+        let p_fin = r2.poll_and_begin_route()
+        assert p_fin is .On { slot: .Some(0u64), msg: .Fd { fd: 43i32 } }
+        assert r2.carried_wakes.len() == 1u64 && !r2.fds[0u64].fired_last
+        assert !fd_fired(r2, 43i32) && !fd_fired(r2, 44i32)
+        assert complete_one_on(mut r2, .Some(0u64)) is .Done
+        assert fd_fired(r2, 43i32) && !fd_fired(r2, 44i32) && r2.carried_wakes.len() == 0u64 && r2.fds[0u64].fired_last
+
+        // After delivery, the detached registration is re-attached (degraded on hostless) and rearms.
+        r2.reconcile_wakes()
+        assert r2.degraded_fd && !r2.fds[0u64].fired_last
+
+        // 4. In-flight EV_COMMIT before dispatch (.TickInput) is rewound, preserving FIFO order.
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 30_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 1i32, 30_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 2i32, 30_000_001u64)
+        let p5 = advance_route(mut r)
+        assert p5 is .On { slot: .Some(0u64), msg: .A }
+        assert r.route.before_dispatch()
+        r.abort_turn()
+        assert r.ev_i == 0u64 && r.ev_n == 2u64
+        assert r.ev_buf.get(0u64).kind == ui.engine.EV_COMMIT && r.ev_buf.get(0u64).a == 1i32
+        assert r.ev_buf.get(1u64).kind == ui.engine.EV_COMMIT && r.ev_buf.get(1u64).a == 2i32
+        let p6 = r.poll_and_begin_route()
+        assert p6 is .Done && r.ev_i == r.ev_n
+
+        // 4b. In-flight EV_COMMIT before dispatch (.StepDraw) is also rewound.
+        r.live[0u64].session.scene.auto_confirm = true
+        r.live[0u64].session.scene.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+        r.live[0u64].session.scene.live_routes_hash = r.live[0u64].session.scene.routing.routes_hash + 1u64
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 10i32, 30_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 20i32, 30_000_001u64)
+        let ps = advance_route(mut r)
+        assert ps is .Draw { slot: 0u64 }
+        assert r.route.before_dispatch()
+        r.abort_turn()
+        assert r.ev_i == 0u64 && r.ev_n == 2u64
+        assert r.ev_buf.get(0u64).a == 10i32 && r.ev_buf.get(1u64).a == 20i32
+        r.live[0u64].session.scene.auto_confirm = false
+        r.live[0u64].session.scene.live_routes_hash = r.live[0u64].session.scene.routing.routes_hash
+        r.live[0u64].session.scene.pending = ui.engine.FrameKind.Idle
+
+        // 4c. EV_COMMIT that already reached .DispatchInput is not rewound by abort_turn.
+        // Headless windows return "" from ime_commit (so field_commit returns .None); enter
+        // RouteStage.DispatchInput via a due-timer EV_TICK, mark the in-flight slot EV_COMMIT
+        // (a=30), and confirm abort_turn leaves only the trailing EV_COMMIT (a=40) queued.
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 30_000_010u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 30_000_010u64)
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 40i32, 30_000_011u64)
+        let pd3 = advance_route(mut r)
+        assert pd3 is .On { slot: .Some(0u64), msg: .A }
+        assert !r.route.before_dispatch()
+        r.ev_buf.set(0u64, ui.engine.HostEvent { kind: ui.engine.EV_COMMIT, mods: 0u32, a: 30i32, b: 0i32, t_ns: 30_000_010u64 })
+        r.abort_turn()
+        assert r.ev_i == 0u64 && r.ev_n == 1u64
+        assert r.ev_buf.get(0u64).kind == ui.engine.EV_COMMIT && r.ev_buf.get(0u64).a == 40i32
+
+        // 5. Runner.close() clears preserved tails and carried FD wakes.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.engine.EV_COMMIT, 50i32, 30_000_020u64)
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 43i32, 30_000_021u64)
+        r.abort_turn()
+        assert r.ev_n == 1u64 && r.carried_wakes.len() == 1u64
+        r.close()
+        assert r.ev_i == 0u64 && r.ev_n == 0u64 && r.ev_win.len() == 0u64 && r.carried_wakes.len() == 0u64
+    }
+}
+
+test "abort_turn preserves FD wakes routed before the aborting event without premature rearm" {
+    provide { ui.WindowHost } {
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+
+        // (a) FD wake routed ahead of a due-timer .On with a trailing ordinary event.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let seq_m = add_headless(mut r, .Main, "M", spec, false)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.reconcile_wakes()
+        assert r.fds.len() == 1u64 && r.fds[0u64].host_seq == 0u64 && r.fds[0u64].watch is .None
+        r.fds[0u64].host_seq = seq_m
+        r.degraded_fd = false
+        r.live[0u64].session.scene.now_ns = 5_000_000u64
+        r.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 10_000_000u64, msg: .A })
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq_m, ui.app.FD_WAKE_EVENT_KIND, 42i32, 9_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_TICK, 0i32, 10_000_000u64)
+        push_ev(mut r, seq_m, ui.engine.EV_MOVE, 16i32, 10_000_001u64)
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .A }
+        assert !fd_fired(r, 42i32) && !r.fds[0u64].fired_last && r.carried_wakes.len() == 1u64
+        r.abort_turn()
+        assert !r.fds[0u64].fired_last && r.carried_wakes.len() == 1u64
+        assert r.ev_i == 0u64 && r.ev_n == 1u64
+        assert r.ev_buf.get(0u64).kind == ui.engine.EV_MOVE && r.ev_win[0u64] == seq_m
+        // Reconcile keeps the detached watch unattached and stays non-degraded while carried.
+        r.reconcile_wakes()
+        assert r.fds[0u64].watch is .None && !r.degraded_fd
+        assert !r.fds[0u64].fired_last && r.carried_wakes.len() == 1u64 && !fd_fired(r, 42i32)
+        // Draining the trailing event commits the carried wake on the final shell fd message.
+        let p2 = r.poll_and_begin_route()
+        assert p2 is .On { slot: .Some(0u64), msg: .Fd { fd: 42i32 } }
+        assert r.ev_i == r.ev_n && !fd_fired(r, 42i32)
+        assert r.carried_wakes.len() == 1u64 && !r.fds[0u64].fired_last
+        assert complete_one_on(mut r, .Some(0u64)) is .Done
+        assert fd_fired(r, 42i32)
+        assert r.carried_wakes.len() == 0u64 && r.fds[0u64].fired_last
+        // Rearm/re-attach waits for the turn after delivery; hostless watch reports degraded.
+        r.reconcile_wakes()
+        assert !r.fds[0u64].fired_last && r.degraded_fd
+
+        // (b) Same without a trailing event: wake-only carry commits on .Done without polling.
+        let r_b = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_b.close()
+        r_b.set_quit_policy(.Explicit)
+        let seq_b = add_headless(mut r_b, .Main, "M", spec, false)
+        r_b.sh.fd(43i32, TMsg.Fd { fd: 43i32 })
+        r_b.reconcile_wakes()
+        r_b.fds[0u64].host_seq = seq_b
+        r_b.degraded_fd = false
+        r_b.live[0u64].session.scene.now_ns = 5_000_000u64
+        r_b.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 12_000_000u64, msg: .B })
+        r_b.ev_i = 0u64
+        r_b.ev_n = 0u64
+        r_b.ev_win.clear()
+        push_ev(mut r_b, seq_b, ui.app.FD_WAKE_EVENT_KIND, 43i32, 11_000_000u64)
+        push_ev(mut r_b, seq_b, ui.engine.EV_TICK, 0i32, 12_000_000u64)
+        let pb = advance_route(mut r_b)
+        assert pb is .On { slot: .Some(0u64), msg: .B }
+        assert !fd_fired(r_b, 43i32) && !r_b.fds[0u64].fired_last && r_b.carried_wakes.len() == 1u64
+        r_b.abort_turn()
+        assert r_b.ev_i == 0u64 && r_b.ev_n == 0u64
+        assert r_b.carried_wakes.len() == 1u64 && !r_b.fds[0u64].fired_last
+        r_b.reconcile_wakes()
+        assert !r_b.fds[0u64].fired_last && r_b.carried_wakes.len() == 1u64
+        r_b.wake_now_flag = true
+        let pbd = r_b.poll_and_begin_route()
+        assert pbd is .On { slot: .Some(0u64), msg: .Fd { fd: 43i32 } }
+        assert r_b.wake_now_flag && r_b.carried_wakes.len() == 1u64 && !r_b.fds[0u64].fired_last
+        assert !fd_fired(r_b, 43i32)
+        assert complete_one_on(mut r_b, .Some(0u64)) is .Done
+        assert r_b.wake_now_flag
+        assert fd_fired(r_b, 43i32) && r_b.carried_wakes.len() == 0u64 && r_b.fds[0u64].fired_last
+        r_b.reconcile_wakes()
+        assert !r_b.fds[0u64].fired_last
+
+        // (c) FD wake routed before EV_QUIT under LastWindowClosed still commits on .Done.
+        let r_c = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_c.close()
+        assert r_c.quit_policy is .LastWindowClosed
+        let seq_c = add_headless(mut r_c, .Main, "M", spec, false)
+        r_c.sh.fd(44i32, TMsg.Fd { fd: 44i32 })
+        r_c.reconcile_wakes()
+        r_c.fds[0u64].host_seq = seq_c
+        r_c.degraded_fd = false
+        r_c.ev_i = 0u64
+        r_c.ev_n = 0u64
+        r_c.ev_win.clear()
+        push_ev(mut r_c, seq_c, ui.app.FD_WAKE_EVENT_KIND, 44i32, 1_000_000u64)
+        push_ev(mut r_c, seq_c, ui.engine.EV_QUIT, 0i32, 2_000_000u64)
+        let pc = advance_route(mut r_c)
+        assert pc is .Done
+        assert r_c.quit_flag
+        assert fd_fired(r_c, 44i32) && r_c.carried_wakes.len() == 0u64
+        assert r_c.fds[0u64].fired_last
+
+        // (d) Mismatched host_seq ignores a routed FD wake; matching host_seq carries it.
+        let r_d = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_d.close()
+        r_d.set_quit_policy(.Explicit)
+        let seq_d = add_headless(mut r_d, .Main, "M", spec, false)
+        r_d.sh.fd(45i32, TMsg.Fd { fd: 45i32 })
+        r_d.reconcile_wakes()
+        r_d.fds[0u64].host_seq = seq_d + 77u64
+        r_d.degraded_fd = false
+        r_d.live[0u64].session.scene.now_ns = 5_000_000u64
+        r_d.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 9_000_000u64, msg: .A })
+        r_d.ev_i = 0u64
+        r_d.ev_n = 0u64
+        r_d.ev_win.clear()
+        push_ev(mut r_d, seq_d, ui.app.FD_WAKE_EVENT_KIND, 45i32, 8_000_000u64)
+        push_ev(mut r_d, seq_d, ui.engine.EV_TICK, 0i32, 9_000_000u64)
+        let pdm = advance_route(mut r_d)
+        assert pdm is .On { slot: .Some(0u64), msg: .A }
+        assert !fd_fired(r_d, 45i32) && !r_d.fds[0u64].fired_last && r_d.carried_wakes.len() == 0u64
+        r_d.abort_turn()
+        assert !fd_fired(r_d, 45i32) && !r_d.fds[0u64].fired_last && r_d.carried_wakes.len() == 0u64
+        r_d.fds[0u64].host_seq = seq_d
+        r_d.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 14_000_000u64, msg: .A })
+        r_d.ev_i = 0u64
+        r_d.ev_n = 0u64
+        r_d.ev_win.clear()
+        push_ev(mut r_d, seq_d, ui.app.FD_WAKE_EVENT_KIND, 45i32, 13_000_000u64)
+        push_ev(mut r_d, seq_d, ui.engine.EV_TICK, 0i32, 14_000_000u64)
+        let pdm2 = advance_route(mut r_d)
+        assert pdm2 is .On { slot: .Some(0u64), msg: .A }
+        assert !fd_fired(r_d, 45i32) && r_d.carried_wakes.len() == 1u64 && !r_d.fds[0u64].fired_last
+        r_d.abort_turn()
+        assert r_d.carried_wakes.len() == 1u64 && !r_d.fds[0u64].fired_last
+
+        // (e) FD wake carried ahead of a due-timer .On whose handler quits commits on .Done.
+        let r_e = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_e.close()
+        r_e.set_quit_policy(.Explicit)
+        let seq_e = add_headless(mut r_e, .Main, "M", spec, false)
+        r_e.sh.fd(46i32, TMsg.Fd { fd: 46i32 })
+        r_e.reconcile_wakes()
+        r_e.fds[0u64].host_seq = seq_e
+        r_e.degraded_fd = false
+        r_e.live[0u64].session.scene.now_ns = 5_000_000u64
+        r_e.live[0u64].session.scene.later.push(ui.engine.Later<TMsg> { due_ns: 8_000_000u64, msg: .A })
+        r_e.ev_i = 0u64
+        r_e.ev_n = 0u64
+        r_e.ev_win.clear()
+        push_ev(mut r_e, seq_e, ui.app.FD_WAKE_EVENT_KIND, 46i32, 7_000_000u64)
+        push_ev(mut r_e, seq_e, ui.engine.EV_TICK, 0i32, 8_000_000u64)
+        let pe = advance_route(mut r_e)
+        assert pe is .On { slot: .Some(0u64), msg: .A }
+        assert !fd_fired(r_e, 46i32) && !r_e.fds[0u64].fired_last && r_e.carried_wakes.len() == 1u64
+        let sink = r_e.begin_on(0u64)
+        sink.quit()
+        assert r_e.end_on_pump(0u64, move sink) is .Draw { slot: 0u64 }
+        let pe_done = r_e.after_route_draw()
+        assert pe_done is .Done
+        assert r_e.quit_flag
+        assert fd_fired(r_e, 46i32) && r_e.carried_wakes.len() == 0u64
+        assert r_e.fds[0u64].fired_last
+
+        // (f) Mid-batch EV_QUIT closes window A, detaches its FD wake, and a routed wake on
+        // window A's dead seq still commits on .Done while sibling window B stays open.
+        let r_f = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_f.close()
+        r_f.set_quit_policy(.LastWindowClosed)
+        let seq_fa = add_headless(mut r_f, .Main, "M", spec, false)
+        let _ = add_headless(mut r_f, .Aux, "A", spec, false)
+        r_f.sh.fd(47i32, TMsg.Fd { fd: 47i32 })
+        r_f.reconcile_wakes()
+        r_f.fds[0u64].host_seq = seq_fa
+        r_f.degraded_fd = false
+        r_f.ev_i = 0u64
+        r_f.ev_n = 0u64
+        r_f.ev_win.clear()
+        push_ev(mut r_f, seq_fa, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        push_ev(mut r_f, seq_fa, ui.app.FD_WAKE_EVENT_KIND, 47i32, 2_000_000u64)
+        let pf = advance_route(mut r_f)
+        assert pf is .On { slot: .Some(0u64), msg: .Fd { fd: 47i32 } }
+        assert !r_f.quit_flag && r_f.fds[0u64].host_seq == 0u64
+        assert r_f.carried_wakes.len() == 1u64 && !r_f.fds[0u64].fired_last && !fd_fired(r_f, 47i32)
+        assert complete_one_on(mut r_f, .Some(0u64)) is .Done
+        assert !r_f.quit_flag
+        assert fd_fired(r_f, 47i32) && r_f.carried_wakes.len() == 0u64
+        assert r_f.fds[0u64].fired_last
+    }
+}
+
+@derive(Copy)
+priv struct TThemeApp {}
+
+priv fn theme_app_draw(s: TThemeApp, mut v: ui.View<TMsg>) {
+    let _ = s
+    v.col("root", ui.Box {}, |mut v| {
+        v.col("child", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 12.0 } }, |mut _v| {})
+    })
+}
+
+test "Runner diff_window_props set_theme and multi-window poll_and_begin_route" {
+    provide { ui.WindowHost } {
+        let app = TThemeApp {}
+
+        // 1. Window.set_theme on a headless shell updates core.theme and returns false.
+        let hs = ui.Window.headless(ui.tokens.Theme.Dark)
+        assert ui.app.theme_eq(hs.core.theme, ui.tokens.Theme.Dark)
+        assert !hs.set_theme(ui.tokens.Theme.Light)
+        assert ui.app.theme_eq(hs.core.theme, ui.tokens.Theme.Light)
+        assert !hs.set_theme(ui.tokens.Theme.Dark)
+        assert ui.app.theme_eq(hs.core.theme, ui.tokens.Theme.Dark)
+        hs.close()
+
+        // 2. diff_window_props forwards theme flips through Window.set_theme on a headless
+        // window, marking the session dirty only when the theme actually changes.
+        let r_theme = ui.app.Runner.open_headless<TWin, TMsg>()
+        let spec_dark = ui.app.WindowSpec.standard(200.0, 120.0)
+        let _ = add_headless(mut r_theme, .Main, "Theme", spec_dark, false)
+        r_theme.live[0u64].session.dirty = false
+        r_theme.live[0u64].session.scene.pending = .Idle
+        let tb = std.bytes.of_str("Theme")
+        diff_window_props(mut r_theme.live[0u64], tb.view_of(), spec_dark, false, false)
+        assert ui.app.theme_eq(r_theme.live[0u64].sh.core.theme, ui.tokens.Theme.Dark)
+        assert !r_theme.live[0u64].session.dirty
+        let spec_light = ui.app.WindowSpec { kind: spec_dark.kind, theme: ui.tokens.Theme.Light }
+        diff_window_props(mut r_theme.live[0u64], tb.view_of(), spec_light, false, false)
+        assert ui.app.theme_eq(r_theme.live[0u64].sh.core.theme, ui.tokens.Theme.Light)
+        assert r_theme.live[0u64].session.dirty
+        r_theme.live[0u64].session.dirty = false
+        r_theme.live[0u64].session.scene.pending = .Idle
+        diff_window_props(mut r_theme.live[0u64], tb.view_of(), spec_dark, false, false)
+        assert ui.app.theme_eq(r_theme.live[0u64].sh.core.theme, ui.tokens.Theme.Dark)
+        assert r_theme.live[0u64].session.dirty
+        r_theme.close()
+        r_theme.close()
+
+        // 3. Multi-window poll_and_begin_route with 3 headless windows routes through the
+        // wn > 1 branch, leaves every scene intact, and allocates no live-resize hot box.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        r.set_quit_policy(.Explicit)
+        let spec = ui.app.WindowSpec.standard(200.0, 120.0)
+        let _ = add_headless(mut r, .Main, "W0", spec, false)
+        let _ = add_headless(mut r, .Aux, "W1", spec, false)
+        let _ = add_headless(mut r, .Third, "W2", spec, false)
+        let _ = r.live[0u64].session.scene.step_with(app, mut r.live[0u64].sh, ui.OutlineText {}, theme_app_draw)
+        let _ = r.live[1u64].session.scene.step_with(app, mut r.live[1u64].sh, ui.OutlineText {}, theme_app_draw)
+        let _ = r.live[2u64].session.scene.step_with(app, mut r.live[2u64].sh, ui.OutlineText {}, theme_app_draw)
+        r.live[1u64].session.scene.slab.v.reads_viewport = true
+        assert r.live_pool.box_id() == 0u64
+        assert r.live[0u64].session.scene.slab.v.decl.len() > 0u64
+        assert r.live[1u64].session.scene.slab.v.decl.len() > 0u64
+        assert r.live[2u64].session.scene.slab.v.decl.len() > 0u64
+
+        assert r.poll_and_begin_route() is .Done
+        assert r.live.len() == 3u64
+        assert r.live_handles.len() == 3u64
+        assert r.live_parked.len() == 0u64
+        assert r.live_pool.box_id() == 0u64
+        assert r.live[0u64].session.scene.slab.v.decl.len() > 0u64
+        assert r.live[1u64].session.scene.slab.v.decl.len() > 0u64
+        assert r.live[2u64].session.scene.slab.v.decl.len() > 0u64
+        assert r.live[1u64].session.scene.slab.v.reads_viewport
+        r.close()
+        assert r.live_pool.box_id() == 0u64
+        assert r.live_handles.len() == 0u64
+        assert r.live_parked.len() == 0u64
+        assert r.live.len() == 0u64
+        r.close()
+        assert r.live.len() == 0u64 && r.live_pool.box_id() == 0u64
+
+        // 4. Real non-zero-handle headless windows parked by poll_and_begin_route reuse the
+        // LiveRelayoutPool hot box across the poll and close() resets box_id to 0.
+        if !ui.host_capabilities().is_empty() {
+            let rr = ui.app.Runner.open_headless<TWin, TMsg>()
+            rr.set_quit_policy(.Explicit)
+            rr.set_idle_wait_ms(0u64)
+            let hmode = ui.SurfaceMode.Headless {}
+            let sh_r0 = ui.Window.open(200.0, 120.0, "r0", ui.tokens.Theme.Dark, hmode)
+            let sh_r1 = ui.Window.open(200.0, 120.0, "r1", ui.tokens.Theme.Dark, hmode)
+            assert sh_r0.is_open() && sh_r1.is_open()
+            assert sh_r0.live_box == 0u64 && sh_r1.live_box == 0u64
+            let h_r0 = sh_r0.host_handle()
+            let h_r1 = sh_r1.host_handle()
+            assert h_r0 != 0u64 && h_r1 != 0u64 && h_r0 != h_r1
+            let spec_r = ui.app.WindowSpec.standard(200.0, 120.0)
+            let seq_r0 = rr.next_win_seq
+            rr.next_win_seq += 1u64
+            let seq_r1 = rr.next_win_seq
+            rr.next_win_seq += 1u64
+            rr.live.push(ui.app.WindowSlot<TWin, TMsg> {
+                id: .Main
+                seq: seq_r0
+                sh: move sh_r0
+                session: ui.Session.open_in<TMsg>(seq_r0, 32u64, 200.0, 120.0)
+                spec: spec_r
+                pending_reveal: false
+                host_vis: .Visible
+                opened_this_turn: true
+            })
+            rr.live.push(ui.app.WindowSlot<TWin, TMsg> {
+                id: .Aux
+                seq: seq_r1
+                sh: move sh_r1
+                session: ui.Session.open_in<TMsg>(seq_r1, 32u64, 200.0, 120.0)
+                spec: spec_r
+                pending_reveal: false
+                host_vis: .Visible
+                opened_this_turn: true
+            })
+            let _ = rr.live[0u64].session.scene.step_with(app, mut rr.live[0u64].sh, ui.OutlineText {}, theme_app_draw)
+            let _ = rr.live[1u64].session.scene.step_with(app, mut rr.live[1u64].sh, ui.OutlineText {}, theme_app_draw)
+            rr.live[0u64].session.scene.slab.v.reads_viewport = true
+            assert rr.live_pool.box_id() == 0u64
+            assert rr.poll_and_begin_route() is .Done
+            let pid: u64 = rr.live_pool.box_id()
+            assert pid != 0u64
+            assert rr.live.len() == 2u64
+            assert rr.live_parked.len() == 0u64
+            assert rr.live[0u64].sh.host_handle() == h_r0 && rr.live[1u64].sh.host_handle() == h_r1
+            assert rr.live[0u64].session.scene.slab.v.decl.len() > 0u64
+            assert rr.live[1u64].session.scene.slab.v.decl.len() > 0u64
+            assert rr.live[0u64].session.scene.slab.v.reads_viewport
+            // A second poll reuses the same hot box across polls while the capability gate holds.
+            rr.ev_i = rr.ev_n
+            rr.phase = .Idle
+            assert rr.poll_and_begin_route() is .Done
+            assert rr.live_pool.box_id() == pid
+            assert rr.live.len() == 2u64
+            assert rr.live[0u64].sh.host_handle() == h_r0 && rr.live[1u64].sh.host_handle() == h_r1
+            assert rr.live[0u64].session.scene.slab.v.decl.len() > 0u64
+            assert rr.live[1u64].session.scene.slab.v.decl.len() > 0u64
+            assert rr.live[0u64].session.scene.slab.v.reads_viewport
+            rr.close()
+            assert rr.live_pool.box_id() == 0u64
+            assert rr.live.len() == 0u64
+        }
+    }
+}
+
+test "Shell on_close, on_quit, and windowless Cmds dispatch" {
+    provide { ui.WindowHost } {
+        // 1. on_close keeps the window open and delivers its message on that slot.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_close(.CloseA)
+        r.reconcile_windows()
+        let seq = r.live[0u64].seq
+        push_ev(mut r, seq, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r.is_open(.Main)
+        r.abort_turn()
+
+        // 1b. Two EV_QUITs in one batch coalesce to one .Close; a fresh batch re-fires later.
+        let r_close = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_close.close()
+        let _ = add_headless(mut r_close, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r_close.sh.clear()
+        r_close.sh.window(.Main, "M", 100.0, 80.0)
+        r_close.sh.on_close(.CloseA)
+        r_close.reconcile_windows()
+        let close_seq = r_close.live[0u64].seq
+        push_ev(mut r_close, close_seq, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        push_ev(mut r_close, close_seq, ui.engine.EV_QUIT, 0i32, 1_000_001u64)
+        let pc = advance_route(mut r_close)
+        assert pc is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r_close.pending_shell.len() == 0u64
+        assert r_close.shell_commit is .Close
+        assert close_queued_or_inflight(r_close, close_seq)
+        assert complete_shell_pump(mut r_close, pc) is .Done
+        assert r_close.is_open(.Main)
+        assert r_close.pending_shell.len() == 0u64
+        assert r_close.shell_commit is .None
+        assert !close_queued_or_inflight(r_close, close_seq)
+        // A fresh EV_QUIT after the in-flight close completes fires .CloseA once again.
+        r_close.ev_i = 0u64
+        r_close.ev_n = 0u64
+        r_close.ev_win.clear()
+        push_ev(mut r_close, close_seq, ui.engine.EV_QUIT, 0i32, 2_000_000u64)
+        let pc2 = advance_route(mut r_close)
+        assert pc2 is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r_close.shell_commit is .Close
+        assert close_queued_or_inflight(r_close, close_seq)
+        assert complete_shell_pump(mut r_close, pc2) is .Done
+        assert r_close.is_open(.Main) && !close_queued_or_inflight(r_close, close_seq)
+
+        // 2. Without on_close EV_QUIT closes; on_quit fires once windowless on slot .None.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        let _ = add_headless(mut r2, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r2.sh.clear()
+        r2.sh.window(.Main, "M", 100.0, 80.0)
+        r2.sh.on_quit(.QuitReq)
+        r2.reconcile_windows()
+        let seq2 = r2.live[0u64].seq
+        push_ev(mut r2, seq2, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let pq = advance_route(mut r2)
+        assert pq is .On { slot: .None, msg: .QuitReq }
+        assert r2.open_count() == 0u64 && !r2.should_exit()
+        assert !r2.quit_fired && r2.quit_queued
+        assert complete_shell_pump(mut r2, pq) is .Done
+        assert r2.quit_fired && !r2.quit_queued && !r2.should_exit()
+        // Ignoring .QuitReq does not re-fire while zero windows remain.
+        let qp = r2.maybe_queue_quit()
+        assert qp is .Done && r2.pending_shell.len() == 0u64 && !r2.should_exit()
+        // Opening a new window resets quit_fired.
+        r2.sh.clear()
+        r2.sh.window(.Main, "M2", 100.0, 80.0)
+        r2.sh.on_quit(.QuitReq)
+        let _ = add_headless(mut r2, .Main, "M2", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r2.reconcile_windows()
+        assert r2.is_open(.Main) && !r2.quit_fired
+        let seq3 = r2.live[0u64].seq
+        r2.ev_i = 0u64
+        r2.ev_n = 0u64
+        r2.ev_win.clear()
+        push_ev(mut r2, seq3, ui.engine.EV_QUIT, 0i32, 2_000_000u64)
+        let pq2 = advance_route(mut r2)
+        assert pq2 is .On { slot: .None, msg: .QuitReq }
+        assert r2.open_count() == 0u64 && !r2.should_exit()
+        assert complete_shell_pump(mut r2, pq2) is .Done
+        assert r2.quit_fired && !r2.should_exit()
+        // Windowless Cmds.send delivers .On on slot .None.
+        let sink_send = r2.begin_windowless_on()
+        sink_send.send(.QuitStep)
+        let p_send = r2.end_windowless_on(move sink_send)
+        assert p_send is .On { slot: .None, msg: .QuitStep }
+        assert complete_shell_pump(mut r2, p_send) is .Done && !r2.should_exit()
+        // update sends .QuitStep then quits: first .On .QuitStep, then completing quits.
+        let st = TState {}
+        let sink = r2.begin_windowless_on()
+        update_quit_req(mut st, .QuitReq, mut sink)
+        let pqd = r2.end_windowless_on(move sink)
+        assert pqd is .On { slot: .None, msg: .QuitStep }
+        assert !r2.should_exit()
+        assert complete_shell_pump(mut r2, pqd) is .Done && r2.should_exit()
+        assert st.log.len() == 1u64 && st.log[0u64] == 5i64
+    }
+}
+
+test "Shell on_change fires on open, resize, focus, blur, and suppresses unchanged" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "A", ui.app.WindowSpec.standard(320.0, 200.0), false)
+        r.sh.clear()
+        r.sh.window(.Main, "A", 320.0, 200.0)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        r.reconcile_windows()
+        assert r.open_count() == 1u64
+
+        // Open fires .ShellChange once; probing maps info through on_change to .On, and
+        // last_info commits only after update + draw complete.
+        let p = r.begin_pre_shell()
+        let .ShellChange { slot, info } = p else { assert false; return }
+        assert slot == 0u64 && info.w == 320.0 && info.h == 200.0 && !info.focused
+        assert r.phase is .ShellProbe
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.window(.Main, "A", 320.0, 200.0)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let pp = r.finish_shell_change(0u64, info)
+        let .On { slot: pslot, msg: pmsg } = pp else { assert false; return }
+        assert pslot == .Some(0u64)
+        let .Info { info: pi } = pmsg else { assert false; return }
+        assert pi.w == 320.0 && pi.h == 200.0 && !pi.focused
+        assert r.live[0u64].last_info is .None
+        assert complete_shell_pump(mut r, pp) is .Done
+        assert r.live[0u64].last_info == .Some(info)
+
+        // Unchanged size/focus never re-fires .ShellChange.
+        let p2 = r.begin_pre_shell()
+        assert !pump_is_change(p2) && pump_is_draw_or_done(p2)
+        r.abort_turn()
+
+        let seq = r.live[0u64].seq
+        // EV_FOCUS -> focused == true, fires once, then unchanged suppresses.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_FOCUS, 0i32, 1_000_000u64)
+        let pf = advance_route(mut r)
+        let .ShellChange { slot: sf, info: fi } = pf else { assert false; return }
+        assert sf == 0u64 && fi.focused && fi.w == 320.0 && fi.h == 200.0
+        let .Some(wf) = r.window(.Main) else { assert false; return }
+        assert wf.focused && wf.w == 320.0 && wf.h == 200.0
+        r.sh.begin_change_probe(.Main, fi)
+        r.sh.window(.Main, "A", 320.0, 200.0)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let pf_on = r.finish_shell_change(0u64, fi)
+        let .On { slot: sf_slot, msg: sf_msg } = pf_on else { assert false; return }
+        assert sf_slot == .Some(0u64)
+        let .Info { info: fi2 } = sf_msg else { assert false; return }
+        assert fi2 == fi && r.live[0u64].last_info == .Some(info)
+        assert complete_shell_pump(mut r, pf_on) is .Done
+        assert r.live[0u64].last_info == .Some(fi)
+        let uaf = r.begin_pre_shell()
+        assert !pump_is_change(uaf) && pump_is_draw_or_done(uaf)
+        r.abort_turn()
+
+        // EV_BLUR -> focused == false, fires once.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_BLUR, 0i32, 1_000_001u64)
+        let pb = advance_route(mut r)
+        let .ShellChange { slot: sb, info: bi } = pb else { assert false; return }
+        assert sb == 0u64 && !bi.focused && bi.w == 320.0 && bi.h == 200.0
+        let .Some(wb) = r.window(.Main) else { assert false; return }
+        assert !wb.focused
+        r.sh.begin_change_probe(.Main, bi)
+        r.sh.window(.Main, "A", 320.0, 200.0)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let pb_on = r.finish_shell_change(0u64, bi)
+        let .On { slot: sb_slot, msg: sb_msg } = pb_on else { assert false; return }
+        assert sb_slot == .Some(0u64)
+        let .Info { info: bi2 } = sb_msg else { assert false; return }
+        assert bi2 == bi && r.live[0u64].last_info == .Some(fi)
+        assert complete_shell_pump(mut r, pb_on) is .Done
+        assert r.live[0u64].last_info == .Some(bi)
+        let uab = r.begin_pre_shell()
+        assert !pump_is_change(uab) && pump_is_draw_or_done(uab)
+        r.abort_turn()
+
+        // EV_RESIZE (16.16 fixed) -> w == 500.0, h == 400.0, fires once.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev_ab(mut r, seq, ui.engine.EV_RESIZE, 500i32 * 16i32, 400i32 * 16i32, 1_000_002u64)
+        let pr = advance_route(mut r)
+        let .ShellChange { slot: sr, info: ri } = pr else { assert false; return }
+        assert sr == 0u64 && ri.w == 500.0 && ri.h == 400.0 && !ri.focused
+        let .Some(wr) = r.window(.Main) else { assert false; return }
+        assert wr.w == 500.0 && wr.h == 400.0
+        r.sh.begin_change_probe(.Main, ri)
+        r.sh.window(.Main, "A", 320.0, 200.0)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let pr_on = r.finish_shell_change(0u64, ri)
+        let .On { slot: sr_slot, msg: sr_msg } = pr_on else { assert false; return }
+        assert sr_slot == .Some(0u64)
+        let .Info { info: ri2 } = sr_msg else { assert false; return }
+        assert ri2 == ri && r.live[0u64].last_info == .Some(bi)
+        assert complete_shell_pump(mut r, pr_on) is .Done
+        assert r.live[0u64].last_info == .Some(ri)
+        let uar = r.begin_pre_shell()
+        assert !pump_is_change(uar) && pump_is_draw_or_done(uar)
+        r.abort_turn()
+
+        // abort_turn mid-.ShellProbe clears probe without marking last_info; next turn re-fires.
+        r.ev_i = 0u64
+        r.ev_n = 0u64
+        r.ev_win.clear()
+        push_ev(mut r, seq, ui.engine.EV_FOCUS, 0i32, 1_000_003u64)
+        let pa = advance_route(mut r)
+        let .ShellChange { slot: sa, info: ai } = pa else { assert false; return }
+        assert sa == 0u64 && ai.focused && ai.w == 500.0 && ai.h == 400.0
+        assert r.phase is .ShellProbe
+        r.sh.begin_change_probe(.Main, ai)
+        r.abort_turn()
+        assert r.phase is .Idle && (r.sh.probe is .None)
+        let p_again = r.begin_pre_shell()
+        let .ShellChange { slot: s2, info: ai2 } = p_again else { assert false; return }
+        assert s2 == 0u64 && ai2 == ai
+        // No on_change reply leaves last_info unchanged.
+        let p_fin = r.finish_shell_change(0u64, ai2)
+        assert !pump_is_change(p_fin) && pump_is_draw_or_done(p_fin)
+        assert r.live[0u64].last_info == .Some(ri) && r.live[0u64].last_info != .Some(ai2)
+        r.abort_turn()
+    }
+}
+
+test "Shell every keeps rhythm across sibling changes and at fires once per deadline including past" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.last_now_ns = 1_000_000u64
+        r.sh.clear()
+        r.sh.every("a", std.time.millis(10), .TickA)
+        r.sh.every("b", std.time.millis(5), .TickB)
+        reconcile_shell_timers(mut r)
+        assert r.everies.len() == 2u64
+        assert r.everies[0u64].next_due_ns == 11_000_000u64
+        assert r.everies[1u64].next_due_ns == 6_000_000u64
+
+        // Dropping "b" and adding "c" leaves "a" on its original 1ms + k*10ms rhythm.
+        r.last_now_ns = 4_000_000u64
+        r.sh.clear()
+        r.sh.every("a", std.time.millis(10), .TickA)
+        r.sh.every("c", std.time.millis(5), .TickC)
+        reconcile_shell_timers(mut r)
+        assert r.everies.len() == 2u64
+        assert r.everies[0u64].interval_ns == 10_000_000u64
+        assert r.everies[0u64].next_due_ns == 11_000_000u64
+        assert r.everies[1u64].next_due_ns == 9_000_000u64
+
+        // Jumping past several missed intervals fires "a" once and advances its phase to 41ms.
+        r.last_now_ns = 35_000_000u64
+        clear_pending_shell(mut r)
+        fire_due_shell_timers(mut r, 35_000_000u64)
+        assert r.everies[0u64].next_due_ns == 11_000_000u64
+        assert pending_msg_count(r, .TickA) == 1u64
+        assert pending_msg_count(r, .TickC) == 1u64
+        let pt1_raw = advance_shell(mut r)
+        let pt1 = complete_shell_pump(mut r, pt1_raw)
+        assert pt1 is .On { slot: .None, msg: .TickC }
+        assert r.everies[0u64].next_due_ns == 41_000_000u64
+        let pt2 = complete_shell_pump(mut r, pt1)
+        assert pt2 is .Done
+        assert r.everies[1u64].next_due_ns == 39_000_000u64
+        assert pending_msg_count(r, .TickA) == 0u64 && pending_msg_count(r, .TickC) == 0u64
+
+        // Zero-duration every clamps to 1ns and fires without dividing by zero.
+        clear_pending_shell(mut r)
+        r.sh.clear()
+        r.sh.every("zero", std.time.millis(0), .TickZ)
+        reconcile_shell_timers(mut r)
+        assert r.everies.len() == 1u64 && r.everies[0u64].interval_ns == 1u64
+        assert r.everies[0u64].next_due_ns == 35_000_001u64
+        fire_due_shell_timers(mut r, 35_000_005u64)
+        assert pending_msg_count(r, .TickZ) == 1u64
+        assert r.everies[0u64].next_due_ns == 35_000_001u64
+        let ptz_raw = advance_shell(mut r)
+        let ptz = complete_shell_pump(mut r, ptz_raw)
+        assert ptz is .Done
+        assert r.everies[0u64].next_due_ns == 35_000_006u64
+        assert pending_msg_count(r, .TickZ) == 0u64
+
+        // at("past", 0) at now = 35ms fires once and does not replay on later turns.
+        clear_pending_shell(mut r)
+        r.sh.clear()
+        r.sh.at("past", 0u64, .AtPast)
+        reconcile_shell_timers(mut r)
+        assert r.everies.len() == 0u64 && r.ats.len() == 1u64
+        assert r.ats[0u64].deadline_ns == 0u64 && !r.ats[0u64].fired
+        fire_due_shell_timers(mut r, 35_000_000u64)
+        assert pending_msg_count(r, .AtPast) == 1u64 && !r.ats[0u64].fired
+        let pta_raw = advance_shell(mut r)
+        let pta = complete_shell_pump(mut r, pta_raw)
+        assert pta is .Done && r.ats[0u64].fired && pending_msg_count(r, .AtPast) == 0u64
+        clear_pending_shell(mut r)
+        fire_due_shell_timers(mut r, 35_000_000u64)
+        assert pending_msg_count(r, .AtPast) == 0u64
+
+        // Changing the deadline to 36ms re-arms and fires once at >= 36ms.
+        r.sh.clear()
+        r.sh.at("past", 36_000_000u64, .AtPast)
+        reconcile_shell_timers(mut r)
+        assert r.ats.len() == 1u64 && r.ats[0u64].deadline_ns == 36_000_000u64 && !r.ats[0u64].fired
+        fire_due_shell_timers(mut r, 35_000_000u64)
+        assert pending_msg_count(r, .AtPast) == 0u64
+        fire_due_shell_timers(mut r, 36_000_000u64)
+        assert pending_msg_count(r, .AtPast) == 1u64
+        let ptc_raw = advance_shell(mut r)
+        let ptc = complete_shell_pump(mut r, ptc_raw)
+        assert ptc is .Done && r.ats[0u64].fired && pending_msg_count(r, .AtPast) == 0u64
+        clear_pending_shell(mut r)
+
+        // Dropping and re-adding "past" resets fired and fires once again.
+        r.sh.clear()
+        reconcile_shell_timers(mut r)
+        assert r.ats.len() == 0u64
+        r.sh.at("past", 36_000_000u64, .AtPast)
+        reconcile_shell_timers(mut r)
+        assert r.ats.len() == 1u64 && !r.ats[0u64].fired
+        fire_due_shell_timers(mut r, 36_000_000u64)
+        assert pending_msg_count(r, .AtPast) == 1u64
+        let ptd_raw = advance_shell(mut r)
+        let ptd = complete_shell_pump(mut r, ptd_raw)
+        assert ptd is .Done && r.ats[0u64].fired && pending_msg_count(r, .AtPast) == 0u64
+    }
+}
+
+test "Shell R2: QuitPolicy.Explicit, Ask+Ask, closed_by_user, per-event focus transitions, and abort_turn preservation" {
+    provide { ui.WindowHost } {
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let ask_spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), close: .Ask }
+        }
+
+        // 1. QuitPolicy.Explicit ignores on_quit when EV_QUIT closes the last window.
+        let r_exp = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_exp.close()
+        r_exp.set_quit_policy(.Explicit)
+        let seq_exp = add_headless(mut r_exp, .Main, "M", spec, false)
+        r_exp.sh.clear()
+        r_exp.sh.on_quit(.QuitReq)
+        r_exp.ev_i = 0u64
+        r_exp.ev_n = 0u64
+        r_exp.ev_win.clear()
+        push_ev(mut r_exp, seq_exp, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_exp) is .Done
+        assert r_exp.open_count() == 0u64 && !r_exp.should_exit()
+        assert !r_exp.quit_fired && !r_exp.quit_requested()
+        assert pending_msg_count(r_exp, .QuitReq) == 0u64
+
+        // 2. ClosePolicy.Ask + QuitPolicy.Ask queues on_quit without setting quit_req.
+        let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_ask.close()
+        r_ask.set_quit_policy(.Ask)
+        let seq_ask = add_headless(mut r_ask, .Main, "M", ask_spec, false)
+        r_ask.sh.clear()
+        r_ask.sh.on_quit(.QuitReq)
+        r_ask.ev_i = 0u64
+        r_ask.ev_n = 0u64
+        r_ask.ev_win.clear()
+        push_ev(mut r_ask, seq_ask, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p_ask = advance_route(mut r_ask)
+        assert p_ask is .On { slot: .Some(0u64), msg: .QuitReq }
+        assert !r_ask.quit_requested() && r_ask.quit_queued && !r_ask.quit_fired
+        assert !r_ask.should_exit() && r_ask.open_count() == 1u64
+        assert complete_shell_pump(mut r_ask, p_ask) is .Done
+        assert r_ask.quit_fired && !r_ask.should_exit() && !r_ask.quit_requested()
+
+        // 3. closed_by_user stays while .Aux remains declared and clears when omitted.
+        let r_close = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_close.close()
+        r_close.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r_close, .Main, "M", spec, false)
+        let _ = add_headless(mut r_close, .Aux, "A", spec, false)
+        r_close.sh.clear()
+        r_close.sh.window(.Main, "M", 100.0, 80.0)
+        r_close.sh.window(.Aux, "A", 100.0, 80.0)
+        r_close.reconcile_windows()
+        let seq_aux = r_close.live[1u64].seq
+        r_close.ev_i = 0u64
+        r_close.ev_n = 0u64
+        r_close.ev_win.clear()
+        push_ev(mut r_close, seq_aux, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_close) is .Done
+        assert r_close.is_open(.Main) && !r_close.is_open(.Aux)
+        assert r_close.closed_by_user.len() == 1u64 && r_close.closed_by_user[0u64] == .Aux
+        r_close.reconcile_windows()
+        assert !r_close.is_open(.Aux) && !r_close.has_open_error(.Aux) && r_close.closed_by_user.len() == 1u64
+        r_close.sh.clear()
+        r_close.sh.window(.Main, "M", 100.0, 80.0)
+        r_close.reconcile_windows()
+        assert r_close.closed_by_user.len() == 0u64
+        r_close.sh.clear()
+        r_close.sh.window(.Main, "M", 100.0, 80.0)
+        r_close.sh.window(.Aux, "A", 100.0, 80.0)
+        r_close.reconcile_windows()
+        assert (r_close.is_open(.Aux) || r_close.has_open_error(.Aux)) && r_close.closed_by_user.len() == 0u64
+
+        // 4. EV_FOCUS + EV_BLUR in one ev_buf batch produce two distinct transitions.
+        let r_focus = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_focus.close()
+        let seq_focus = add_headless(mut r_focus, .Main, "A", spec, false)
+        r_focus.sh.clear()
+        r_focus.sh.window(.Main, "A", 100.0, 80.0)
+        r_focus.sh.on_change { w => TMsg.Info { info: w } }
+        r_focus.reconcile_windows()
+        r_focus.ev_i = 0u64
+        r_focus.ev_n = 0u64
+        r_focus.ev_win.clear()
+        push_ev(mut r_focus, seq_focus, ui.engine.EV_FOCUS, 0i32, 1_000_000u64)
+        push_ev(mut r_focus, seq_focus, ui.engine.EV_BLUR, 0i32, 1_000_001u64)
+        let p_f1 = advance_route(mut r_focus)
+        let .ShellChange { slot: fs1, info: fi1 } = p_f1 else { assert false; return }
+        assert fs1 == 0u64 && fi1.focused
+        r_focus.sh.begin_change_probe(.Main, fi1)
+        r_focus.sh.window(.Main, "A", 100.0, 80.0)
+        r_focus.sh.on_change { w => TMsg.Info { info: w } }
+        let p_f1_on = r_focus.finish_shell_change(0u64, fi1)
+        let .On { slot: fslot1, msg: fmsg1 } = p_f1_on else { assert false; return }
+        assert fslot1 == .Some(0u64)
+        let .Info { info: fi1_out } = fmsg1 else { assert false; return }
+        assert fi1_out == fi1
+        let p_f2 = complete_shell_pump(mut r_focus, p_f1_on)
+        let .ShellChange { slot: fs2, info: fi2 } = p_f2 else { assert false; return }
+        assert fs2 == 0u64 && !fi2.focused && r_focus.live[0u64].last_info == .Some(fi1)
+        r_focus.abort_turn()
+
+        // 5a. abort_turn preserves two carried FD wakes without committing either.
+        let r_afd = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_afd.close()
+        r_afd.set_quit_policy(.Explicit)
+        let seq_afd = add_headless(mut r_afd, .Main, "M", spec, false)
+        r_afd.sh.clear()
+        r_afd.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r_afd.sh.fd(43i32, TMsg.Fd { fd: 43i32 })
+        r_afd.reconcile_wakes()
+        assert r_afd.fds.len() == 2u64
+        r_afd.fds[0u64].host_seq = seq_afd
+        r_afd.fds[1u64].host_seq = seq_afd
+        r_afd.degraded_fd = false
+        r_afd.ev_i = 0u64
+        r_afd.ev_n = 0u64
+        r_afd.ev_win.clear()
+        push_ev(mut r_afd, seq_afd, ui.app.FD_WAKE_EVENT_KIND, 42i32, 1_000_000u64)
+        push_ev(mut r_afd, seq_afd, ui.app.FD_WAKE_EVENT_KIND, 43i32, 1_000_001u64)
+        r_afd.abort_turn()
+        assert r_afd.carried_wakes.len() == 2u64
+        let p_afd = r_afd.poll_and_begin_route()
+        assert p_afd is .On { slot: .Some(0u64), msg: .Fd { fd: 42i32 } }
+        r_afd.abort_turn()
+        assert r_afd.carried_wakes.len() == 2u64
+        let has42 = false
+        let has43 = false
+        let ci = 0u64
+        while ci < r_afd.carried_wakes.len() {
+            if r_afd.carried_wakes[ci].fd == 42i32 { has42 = true }
+            if r_afd.carried_wakes[ci].fd == 43i32 { has43 = true }
+            ci += 1u64
+        }
+        assert has42 && has43
+        assert !r_afd.fds[0u64].fired_last && !r_afd.fds[1u64].fired_last
+        assert !fd_fired(r_afd, 42i32) && !fd_fired(r_afd, 43i32)
+
+        // 5b. abort_turn preserves two due at timers without marking either fired.
+        let r_at = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_at.close()
+        r_at.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r_at, .Main, "M", spec, false)
+        r_at.last_now_ns = 10_000_000u64
+        r_at.sh.clear()
+        r_at.sh.at("a1", 5_000_000u64, .AtPast)
+        r_at.sh.at("a2", 4_000_000u64, .AtPast)
+        reconcile_shell_timers(mut r_at)
+        assert r_at.ats.len() == 2u64 && !r_at.ats[0u64].fired && !r_at.ats[1u64].fired
+        fire_due_shell_timers(mut r_at, 10_000_000u64)
+        let p_at = advance_shell(mut r_at)
+        assert p_at is .On { slot: .Some(0u64), msg: .AtPast }
+        r_at.abort_turn()
+        assert !r_at.ats[0u64].fired && !r_at.ats[1u64].fired
+
+        // 5c. abort_turn clears queued on_quit without firing it.
+        let r_q = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_q.close()
+        let seq_q = add_headless(mut r_q, .Main, "M", spec, false)
+        r_q.sh.clear()
+        r_q.sh.on_quit(.QuitReq)
+        r_q.ev_i = 0u64
+        r_q.ev_n = 0u64
+        r_q.ev_win.clear()
+        push_ev(mut r_q, seq_q, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p_q = advance_route(mut r_q)
+        assert p_q is .On { slot: .None, msg: .QuitReq }
+        assert r_q.quit_queued && !r_q.quit_fired && !r_q.should_exit()
+        r_q.abort_turn()
+        assert !r_q.quit_fired && !r_q.quit_queued
+
+        // 5d. abort_turn preserves an on_close seq and the next poll re-delivers it.
+        let r_oc = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_oc.close()
+        r_oc.set_quit_policy(.Explicit)
+        let seq_oc = add_headless(mut r_oc, .Main, "M", spec, false)
+        r_oc.sh.clear()
+        r_oc.sh.window(.Main, "M", 100.0, 80.0)
+        r_oc.sh.on_close(.CloseA)
+        r_oc.ev_i = 0u64
+        r_oc.ev_n = 0u64
+        r_oc.ev_win.clear()
+        push_ev(mut r_oc, seq_oc, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p_oc = advance_route(mut r_oc)
+        assert p_oc is .On { slot: .Some(0u64), msg: .CloseA }
+        r_oc.abort_turn()
+        assert r_oc.carried_closes.len() == 1u64 && r_oc.carried_closes[0u64] == seq_oc
+        let p_oc2 = r_oc.poll_and_begin_route()
+        assert p_oc2 is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r_oc.carried_closes.len() == 0u64
+
+        // 5e. abort_turn in .Shell clears a staged draft and marks the session dirty.
+        let r_st = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_st.close()
+        r_st.set_quit_policy(.Explicit)
+        let seq_st = add_headless(mut r_st, .Main, "M", spec, false)
+        r_st.sh.clear()
+        r_st.sh.window(.Main, "M", 100.0, 80.0)
+        r_st.sh.on_close(.CloseA)
+        r_st.ev_i = 0u64
+        r_st.ev_n = 0u64
+        r_st.ev_win.clear()
+        push_ev(mut r_st, seq_st, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p_st = advance_route(mut r_st)
+        assert p_st is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r_st.phase is .Shell && r_st.shell_on_window
+        r_st.live[0u64].session.dirty = false
+        r_st.live[0u64].session.scene.staged = true
+        r_st.abort_turn()
+        assert !r_st.live[0u64].session.scene.staged && r_st.live[0u64].session.dirty
+    }
+}
+
+test "Shell R2: Runner.next end-to-end shell_dirty re-reconcile and quit without extra shell call" {
+    provide { ui.WindowHost } {
+        // 1. Quit via on_change runs exactly one shell pass plus one probe pass.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        let st = TState {}
+        let shell_calls = 0i64
+        let alive = r.next(
+            mut st,
+            |_s, mut sh| {
+                shell_calls += 1i64
+                sh.window(.Main, "M", 100.0, 80.0)
+                sh.on_change { _ => TMsg.QuitReq }
+            },
+            |_w, _s, mut _v| {},
+            |mut _s, move msg, mut cmds| {
+                match msg {
+                    .QuitReq => cmds.quit()
+                    _ => ()
+                }
+            },
+        )
+        assert !alive
+        assert shell_calls == 2i64
+
+        // 2. shell_dirty re-reconciles and drops .Main during the same turn without quitting.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        r2.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r2, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        assert r2.is_open(.Main)
+        let st2 = ShellDirtyState {}
+        let shell_calls2 = 0i64
+        let alive2 = r2.next(
+            mut st2,
+            |s, mut sh| {
+                shell_calls2 += 1i64
+                if !s.drop_main {
+                    sh.window(.Main, "M", 100.0, 80.0)
+                    sh.on_change { _ => TMsg.QuitReq }
+                }
+            },
+            |_w, _s, mut _v| {},
+            |mut s, move msg, mut _cmds| {
+                match msg {
+                    .QuitReq => { s.drop_main = true }
+                    _ => ()
+                }
+            },
+        )
+        assert alive2
+        assert !r2.is_open(.Main)
+        assert shell_calls2 == 3i64
+    }
+}
+
+test "Shell R3: Ask+Ask carried_quit, Hide suppression, carried_changes, windowless after, degraded FD, retry cap, and scale" {
+    provide { ui.WindowHost } {
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let ask_spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), close: .Ask }
+        }
+
+        // Ask+Ask abort_turn carries .Quit; the next poll re-delivers .QuitReq without polling.
+        let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_ask.close()
+        r_ask.set_quit_policy(.Ask)
+        let seq_ask = add_headless(mut r_ask, .Main, "M", ask_spec, false)
+        r_ask.sh.clear()
+        r_ask.sh.on_quit(.QuitReq)
+        r_ask.ev_i = 0u64
+        r_ask.ev_n = 0u64
+        r_ask.ev_win.clear()
+        push_ev(mut r_ask, seq_ask, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p_ask = advance_route(mut r_ask)
+        assert p_ask is .On { slot: .Some(0u64), msg: .QuitReq }
+        r_ask.abort_turn()
+        assert r_ask.carried_quit_seq == seq_ask && !r_ask.quit_fired && !r_ask.quit_queued
+        let p_ask2 = r_ask.poll_and_begin_route()
+        assert p_ask2 is .On { slot: .Some(0u64), msg: .QuitReq }
+        assert complete_shell_pump(mut r_ask, p_ask2) is .Done
+        assert r_ask.quit_fired && r_ask.carried_quit_seq == 0u64
+
+        // Replacing the sole Ask window with a different seq clears carried_quit_seq.
+        let r_qr = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_qr.close()
+        r_qr.set_quit_policy(.Ask)
+        let seq_qr = add_headless(mut r_qr, .Main, "M", ask_spec, false)
+        r_qr.sh.clear()
+        r_qr.sh.on_quit(.QuitReq)
+        r_qr.ev_i = 0u64
+        r_qr.ev_n = 0u64
+        r_qr.ev_win.clear()
+        push_ev(mut r_qr, seq_qr, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_qr) is .On { slot: .Some(0u64), msg: .QuitReq }
+        r_qr.abort_turn()
+        assert r_qr.carried_quit_seq == seq_qr
+        r_qr.sh.clear()
+        r_qr.sh.window_with(.Aux, "A", ask_spec)
+        r_qr.sh.on_quit(.QuitReq)
+        let seq_aux = add_headless(mut r_qr, .Aux, "A", ask_spec, false)
+        r_qr.reconcile_windows()
+        assert r_qr.live.len() == 1u64 && r_qr.live[0u64].id == .Aux && r_qr.live[0u64].seq == seq_aux && seq_aux != seq_qr
+        let p_qr = r_qr.poll_and_begin_route()
+        assert p_qr is .Done && r_qr.carried_quit_seq == 0u64
+
+        // Attaching on_close to the same Ask window clears carried_quit_seq.
+        let r_qc = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_qc.close()
+        r_qc.set_quit_policy(.Ask)
+        let seq_qc = add_headless(mut r_qc, .Main, "M", ask_spec, false)
+        r_qc.sh.clear()
+        r_qc.sh.on_quit(.QuitReq)
+        r_qc.ev_i = 0u64
+        r_qc.ev_n = 0u64
+        r_qc.ev_win.clear()
+        push_ev(mut r_qc, seq_qc, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_qc) is .On { slot: .Some(0u64), msg: .QuitReq }
+        r_qc.abort_turn()
+        assert r_qc.carried_quit_seq == seq_qc
+        r_qc.sh.clear()
+        r_qc.sh.window_with(.Main, "M", ask_spec)
+        r_qc.sh.on_close(.CloseA)
+        r_qc.sh.on_quit(.QuitReq)
+        r_qc.reconcile_windows()
+        let p_qc = r_qc.poll_and_begin_route()
+        assert p_qc is .Done && r_qc.carried_quit_seq == 0u64
+
+        // Committing .Quit clears carried_quit_seq so reopening .Main cannot double-fire .QuitReq.
+        let r_qq = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_qq.close()
+        r_qq.set_quit_policy(.Ask)
+        let seq_qq = add_headless(mut r_qq, .Main, "M", ask_spec, false)
+        r_qq.sh.clear()
+        r_qq.sh.on_quit(.QuitReq)
+        r_qq.ev_i = 0u64
+        r_qq.ev_n = 0u64
+        r_qq.ev_win.clear()
+        push_ev(mut r_qq, seq_qq, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_qq) is .On { slot: .Some(0u64), msg: .QuitReq }
+        r_qq.abort_turn()
+        assert r_qq.carried_quit_seq == seq_qq
+        r_qq.sh.clear()
+        r_qq.sh.on_quit(.QuitReq)
+        r_qq.reconcile_windows()
+        assert r_qq.live.len() == 0u64
+        let p_qq = r_qq.maybe_queue_quit()
+        assert p_qq is .On { slot: .None, msg: .QuitReq }
+        assert complete_shell_pump(mut r_qq, p_qq) is .Done
+        assert r_qq.quit_fired && r_qq.carried_quit_seq == 0u64
+        r_qq.sh.clear()
+        let _ = add_headless(mut r_qq, .Main, "M", ask_spec, false)
+        r_qq.sh.window_with(.Main, "M", ask_spec)
+        r_qq.sh.on_quit(.QuitReq)
+        r_qq.reconcile_windows()
+        let p_qq2 = r_qq.poll_and_begin_route()
+        assert p_qq2 is .Done && r_qq.carried_quit_seq == 0u64
+
+        // ClosePolicy.Hide suppresses visible: true until the shell emits visible: false.
+        let hide_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.Size.new(100.0, 80.0), close: .Hide }
+        }
+        let hide_off = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(100.0, 80.0)
+                close: .Hide
+                visible: false
+            }
+        }
+        let r_h = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_h.close()
+        let seq_h = add_headless(mut r_h, .Main, "H", hide_spec, false)
+        r_h.ev_i = 0u64
+        r_h.ev_n = 0u64
+        r_h.ev_win.clear()
+        push_ev(mut r_h, seq_h, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        assert advance_route(mut r_h) is .Done
+        assert (r_h.live[0u64].host_vis is .Hidden) && r_h.live[0u64].hidden_by_user
+        r_h.sh.clear()
+        r_h.sh.window_with(.Main, "H", hide_spec)
+        r_h.reconcile_windows()
+        assert (r_h.live[0u64].host_vis is .Hidden) && r_h.live[0u64].hidden_by_user && !r_h.live[0u64].pending_reveal
+        r_h.sh.clear()
+        r_h.sh.window_with(.Main, "H", hide_off)
+        r_h.reconcile_windows()
+        assert !r_h.live[0u64].hidden_by_user
+        r_h.sh.clear()
+        r_h.sh.window_with(.Main, "H", hide_spec)
+        r_h.reconcile_windows()
+        assert (r_h.live[0u64].host_vis is .Visible) || r_h.live[0u64].pending_reveal
+
+        // carried_changes preserves ordered focus/blur transitions across abort and coalesces duplicates.
+        let r_cc = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_cc.close()
+        r_cc.set_quit_policy(.Explicit)
+        let seq_cc = add_headless(mut r_cc, .Main, "C", spec, false)
+        r_cc.sh.clear()
+        r_cc.sh.window(.Main, "C", 100.0, 80.0)
+        r_cc.sh.on_change { w => TMsg.Info { info: w } }
+        r_cc.reconcile_windows()
+        let p_cc0 = r_cc.begin_pre_shell()
+        let .ShellChange { slot: cs0, info: ci0 } = p_cc0 else { assert false; return }
+        assert cs0 == 0u64 && !ci0.focused
+        r_cc.sh.begin_change_probe(.Main, ci0)
+        r_cc.sh.window(.Main, "C", 100.0, 80.0)
+        r_cc.sh.on_change { w => TMsg.Info { info: w } }
+        let p_cc0_on = r_cc.finish_shell_change(0u64, ci0)
+        assert complete_shell_pump(mut r_cc, p_cc0_on) is .Done
+        assert r_cc.live[0u64].last_info == .Some(ci0)
+        r_cc.abort_turn()
+        r_cc.ev_i = 0u64
+        r_cc.ev_n = 0u64
+        r_cc.ev_win.clear()
+        push_ev(mut r_cc, seq_cc, ui.engine.EV_FOCUS, 0i32, 2_000_000u64)
+        push_ev(mut r_cc, seq_cc, ui.engine.EV_BLUR, 0i32, 2_000_001u64)
+        let p_c1 = advance_route(mut r_cc)
+        let .ShellChange { slot: cs1, info: ci1 } = p_c1 else { assert false; return }
+        assert cs1 == 0u64 && ci1.focused && (r_cc.phase is .ShellProbe)
+        r_cc.abort_turn()
+        assert r_cc.carried_changes.len() == 2u64
+        assert r_cc.carried_changes[0u64].info.focused && !r_cc.carried_changes[1u64].info.focused
+        let p_c2 = r_cc.begin_pre_shell()
+        let .ShellChange { slot: cs2, info: ci2 } = p_c2 else { assert false; return }
+        assert cs2 == 0u64 && ci2.focused
+        r_cc.sh.begin_change_probe(.Main, ci2)
+        r_cc.sh.window(.Main, "C", 100.0, 80.0)
+        r_cc.sh.on_change { w => TMsg.Info { info: w } }
+        let p_c2_on = r_cc.finish_shell_change(0u64, ci2)
+        let p_c3 = complete_shell_pump(mut r_cc, p_c2_on)
+        let .ShellChange { slot: cs3, info: ci3 } = p_c3 else { assert false; return }
+        assert cs3 == 0u64 && !ci3.focused
+        r_cc.sh.begin_change_probe(.Main, ci3)
+        r_cc.sh.window(.Main, "C", 100.0, 80.0)
+        r_cc.sh.on_change { w => TMsg.Info { info: w } }
+        let p_c3_on = r_cc.finish_shell_change(0u64, ci3)
+        assert complete_shell_pump(mut r_cc, p_c3_on) is .Done
+        assert r_cc.live[0u64].last_info == .Some(ci3)
+        r_cc.abort_turn()
+        r_cc.ev_i = 0u64
+        r_cc.ev_n = 0u64
+        r_cc.ev_win.clear()
+        push_ev(mut r_cc, seq_cc, ui.engine.EV_FOCUS, 0i32, 2_000_002u64)
+        push_ev(mut r_cc, seq_cc, ui.engine.EV_FOCUS, 0i32, 2_000_003u64)
+        let p_cf = advance_route(mut r_cc)
+        let .ShellChange { slot: csf, info: cif } = p_cf else { assert false; return }
+        assert csf == 0u64 && cif.focused
+        r_cc.sh.begin_change_probe(.Main, cif)
+        r_cc.sh.window(.Main, "C", 100.0, 80.0)
+        r_cc.sh.on_change { w => TMsg.Info { info: w } }
+        let p_cf_on = r_cc.finish_shell_change(0u64, cif)
+        assert complete_shell_pump(mut r_cc, p_cf_on) is .Done
+        r_cc.abort_turn()
+
+        // carried_changes drain before an unread EV_RESIZE and keep chronological order.
+        let r_co = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_co.close()
+        r_co.set_quit_policy(.Explicit)
+        let seq_co = add_headless(mut r_co, .Main, "O", spec, false)
+        r_co.sh.clear()
+        r_co.sh.window(.Main, "O", 100.0, 80.0)
+        r_co.sh.on_change { w => TMsg.Info { info: w } }
+        r_co.reconcile_windows()
+        carry_change(mut r_co, seq_co, ui.WindowInfo { w: 100.0, h: 80.0, scale: 2.0, focused: true })
+        carry_change(mut r_co, seq_co, ui.WindowInfo { w: 100.0, h: 80.0, scale: 2.0, focused: false })
+        assert r_co.carried_changes.len() == 2u64
+        r_co.ev_i = 0u64
+        r_co.ev_n = 0u64
+        r_co.ev_win.clear()
+        push_ev_ab(mut r_co, seq_co, ui.engine.EV_RESIZE, 500i32 * 16i32, 400i32 * 16i32, 1_000_000u64)
+        let p_co1 = r_co.poll_and_begin_route()
+        let .ShellChange { slot: co1s, info: co1i } = p_co1 else { assert false; return }
+        assert co1s == 0u64 && co1i.w == 100.0 && co1i.h == 80.0 && co1i.focused
+        r_co.sh.begin_change_probe(.Main, co1i)
+        r_co.sh.window(.Main, "O", 100.0, 80.0)
+        r_co.sh.on_change { w => TMsg.Info { info: w } }
+        let p_co1_on = r_co.finish_shell_change(0u64, co1i)
+        let p_co2 = complete_shell_pump(mut r_co, p_co1_on)
+        let .ShellChange { slot: co2s, info: co2i } = p_co2 else { assert false; return }
+        assert co2s == 0u64 && co2i.w == 100.0 && co2i.h == 80.0 && !co2i.focused
+        r_co.sh.begin_change_probe(.Main, co2i)
+        r_co.sh.window(.Main, "O", 100.0, 80.0)
+        r_co.sh.on_change { w => TMsg.Info { info: w } }
+        let p_co2_on = r_co.finish_shell_change(0u64, co2i)
+        let p_co3 = complete_shell_pump(mut r_co, p_co2_on)
+        let .ShellChange { slot: co3s, info: co3i } = p_co3 else { assert false; return }
+        assert co3s == 0u64 && co3i.w == 500.0 && co3i.h == 400.0 && !co3i.focused
+        r_co.sh.begin_change_probe(.Main, co3i)
+        r_co.sh.window(.Main, "O", 100.0, 80.0)
+        r_co.sh.on_change { w => TMsg.Info { info: w } }
+        let p_co3_on = r_co.finish_shell_change(0u64, co3i)
+        assert complete_shell_pump(mut r_co, p_co3_on) is .Done
+
+        // Windowless Cmds.after survives abort until its message completes; Cmds.quit clears it.
+        let r_wl = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_wl.close()
+        r_wl.set_quit_policy(.Explicit)
+        r_wl.last_now_ns = 1_000_000u64
+        let sink_wl = r_wl.begin_windowless_on()
+        sink_wl.after(std.time.millis(10i64), TMsg.QuitStep)
+        let p_wl0 = r_wl.end_windowless_on(move sink_wl)
+        assert p_wl0 is .Done && r_wl.windowless_later.len() == 1u64
+        assert compute_wait_ms(r_wl) == 10u64
+        r_wl.last_now_ns = 10_000_000u64
+        assert finish_routing(mut r_wl) is .Done
+        assert r_wl.windowless_later.len() == 1u64 && r_wl.pending_shell.len() == 0u64
+        r_wl.last_now_ns = 11_000_000u64
+        queue_due_windowless_later(mut r_wl, 11_000_000u64)
+        let p_wl = finish_routing(mut r_wl)
+        assert p_wl is .On { slot: .None, msg: .QuitStep }
+        r_wl.abort_turn()
+        assert r_wl.windowless_later.len() == 1u64
+        let p_wl2 = finish_routing(mut r_wl)
+        assert p_wl2 is .On { slot: .None, msg: .QuitStep }
+        assert complete_shell_pump(mut r_wl, p_wl2) is .Done
+        assert r_wl.windowless_later.len() == 0u64
+
+        // Abort truncates newly scheduled windowless timers while keeping the due timer uncommitted.
+        let sink_wl_due = r_wl.begin_windowless_on()
+        sink_wl_due.after(std.time.millis(10i64), TMsg.TickA)
+        assert r_wl.end_windowless_on(move sink_wl_due) is .Done && r_wl.windowless_later.len() == 1u64
+        r_wl.last_now_ns = 21_000_000u64
+        queue_due_windowless_later(mut r_wl, 21_000_000u64)
+        let p_wl_due = finish_routing(mut r_wl)
+        assert p_wl_due is .On { slot: .None, msg: .TickA }
+        let sink_wl_new = r_wl.begin_windowless_on()
+        sink_wl_new.after(std.time.millis(5i64), TMsg.TickB)
+        sink_wl_new.send(TMsg.QuitStep)
+        let p_wl_new = r_wl.end_windowless_on(move sink_wl_new)
+        assert p_wl_new is .On { slot: .None, msg: .QuitStep } && r_wl.windowless_later.len() == 2u64
+        r_wl.abort_turn()
+        assert r_wl.windowless_later.len() == 1u64
+        assert finish_routing(mut r_wl) is .On { slot: .None, msg: .TickA }
+        let r_wq = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_wq.close()
+        r_wq.set_quit_policy(.Explicit)
+        r_wq.last_now_ns = 1_000_000u64
+        let sink_wq = r_wq.begin_windowless_on()
+        sink_wq.quit()
+        sink_wq.after(std.time.millis(1i64), TMsg.QuitStep)
+        let p_wq = r_wq.end_windowless_on(move sink_wq)
+        assert p_wq is .Done && r_wq.should_exit() && r_wq.windowless_later.len() == 0u64
+
+        // Degraded FD wake surfaced before the event batch commits without stranding carried_wakes.
+        let r_df = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_df.close()
+        r_df.set_quit_policy(.Explicit)
+        let seq_df = add_headless(mut r_df, .Main, "D", spec, false)
+        r_df.sh.clear()
+        r_df.sh.fd(55i32, TMsg.Fd { fd: 55i32 })
+        r_df.reconcile_wakes()
+        assert r_df.degraded_fd && (r_df.fds[0u64].watch is .None) && r_df.fds[0u64].host_seq == 0u64
+        surface_degraded_wakes(mut r_df)
+        r_df.ev_i = 0u64
+        r_df.ev_n = 0u64
+        r_df.ev_win.clear()
+        push_ev(mut r_df, seq_df, ui.app.FD_WAKE_EVENT_KIND, 55i32, 1_000_000u64)
+        let p_df = advance_route(mut r_df)
+        assert p_df is .On { slot: .Some(0u64), msg: .Fd { fd: 55i32 } }
+        assert !fd_fired(r_df, 55i32)
+        assert complete_shell_pump(mut r_df, p_df) is .Done
+        assert fd_fired(r_df, 55i32) && r_df.carried_wakes.len() == 0u64
+
+        // Runner.next defers begin_step through a shell_dirty retry so a dropped window never draws.
+        let r_nx = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_nx.close()
+        r_nx.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r_nx, .Main, "N", spec, false)
+        let _ = add_headless(mut r_nx, .Aux, "X", spec, false)
+        r_nx.live[1u64].session.scene.staged = false
+        let st_nx = ShellDirtyState {}
+        // Skip the on_change ShellDraw; any later draw would flash a dropped window.
+        let draws: i64 = 0i64
+        let aux_draws: i64 = 0i64
+        let saw_shell_draw = false
+        let shell_calls: i64 = 0i64
+        let alive_nx = r_nx.next(
+            mut st_nx,
+            |s, mut sh| {
+                shell_calls += 1i64
+                if !s.drop_main {
+                    sh.window(.Main, "N", 100.0, 80.0)
+                    sh.on_change { _ => TMsg.QuitReq }
+                    sh.window(.Aux, "X", 100.0, 80.0)
+                }
+            },
+            |w, _s, mut _v| {
+                if saw_shell_draw { draws += 1i64 } else { saw_shell_draw = true }
+                if w == .Aux { aux_draws += 1i64 }
+            },
+            |mut s, move msg, mut _cmds| {
+                match msg {
+                    .QuitReq => { s.drop_main = true }
+                    _ => ()
+                }
+            },
+        )
+        assert alive_nx && !r_nx.is_open(.Main) && !r_nx.is_open(.Aux)
+        assert shell_calls == 3i64 && draws == 0i64 && aux_draws == 0i64
+
+        // Deferred step keeps a staged shell draft with no frame until shell_dirty clears.
+        let r_bs = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_bs.close()
+        r_bs.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r_bs, .Main, "B", spec, false)
+        r_bs.sh.clear()
+        r_bs.sh.window(.Main, "B", 100.0, 80.0)
+        r_bs.sh.on_change { w => TMsg.Info { info: w } }
+        r_bs.reconcile_windows()
+        let p_bs = r_bs.begin_pre_shell()
+        let .ShellChange { slot: bs_slot, info: bs_info } = p_bs else { assert false; return }
+        assert bs_slot == 0u64
+        r_bs.sh.begin_change_probe(.Main, bs_info)
+        r_bs.sh.window(.Main, "B", 100.0, 80.0)
+        r_bs.sh.on_change { w => TMsg.Info { info: w } }
+        let p_bs_on = r_bs.finish_shell_change(0u64, bs_info)
+        assert complete_shell_pump(mut r_bs, p_bs_on) is .Done
+        assert r_bs.shell_then_step && r_bs.live[0u64].session.scene.staged && r_bs.live[0u64].session.scene.frames == 0u64
+
+        // Retry cap stops after 4 shell_dirty retries and still wakes, begins stepping, and keeps wake_now.
+        let grow_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel { size: ui.Size.new(100.0, 80.0), visible: true }
+        }
+        let r_grow = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_grow.close()
+        r_grow.set_quit_policy(.Explicit)
+        let seq_grow = add_headless(mut r_grow, .Main, "G", grow_spec, false)
+        let st_grow = ShellDirtyState {}
+        let grow_shell_calls: i64 = 0i64
+        r_grow.ev_i = 0u64
+        r_grow.ev_n = 0u64
+        r_grow.ev_win.clear()
+        push_ev(mut r_grow, seq_grow, ui.engine.EV_MOVE, 0i32, 0u64)
+        let alive_grow = r_grow.next(
+            mut st_grow,
+            |s, mut sh| {
+                grow_shell_calls += 1i64
+                let gs = ui.app.WindowSpec {
+                    kind: .FloatingPanel { size: ui.Size.new(s.panel_w, 80.0), visible: true }
+                }
+                sh.window_with(.Main, "G", gs)
+                sh.on_change { w => TMsg.Info { info: w } }
+            },
+            |_w, _s, mut _v| {},
+            |mut s, move msg, mut _cmds| {
+                match msg {
+                    .Info { info } => {
+                        s.panel_w = info.w + 10.0
+                        s.n += 1i64
+                    }
+                    _ => ()
+                }
+            },
+        )
+        assert alive_grow && grow_shell_calls == 10i64
+        assert st_grow.n == 5i64 && st_grow.panel_w == 150.0
+        assert r_grow.live[0u64].session.scene.slab.v.vw == 140.0
+        assert r_grow.live[0u64].session.scene.frames == 1u64 && !r_grow.live[0u64].session.dirty
+        assert r_grow.wake_now_flag
+
+        let r_s2 = ui.app.Runner.open_headless<TWin, TMsg>(ui.BackingScale.Retina2x)
+        defer r_s2.close()
+        let _ = add_headless(mut r_s2, .Main, "S", spec, false)
+        assert slot_window_info(r_s2, 0u64).scale == 2.0
+        let r_s1 = ui.app.Runner.open_headless<TWin, TMsg>(ui.BackingScale.Scale1x)
+        defer r_s1.close()
+        let _ = add_headless(mut r_s1, .Main, "S", spec, false)
+        assert slot_window_info(r_s1, 0u64).scale == 1.0
+
+        let r_sh = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_sh.close()
+        r_sh.set_quit_policy(.Explicit)
+        let _ = add_headless(mut r_sh, .Main, "S", spec, false)
+        let sink_sh = r_sh.begin_windowless_on()
+        sink_sh.send(TMsg.A)
+        let p_sh = r_sh.end_windowless_on(move sink_sh)
+        assert p_sh is .On { slot: .None, msg: .A }
+        assert (r_sh.phase is .Shell) && !r_sh.shell_on_window
+        r_sh.live[0u64].session.dirty = false
+        r_sh.abort_turn()
+        assert !r_sh.live[0u64].session.dirty
+    }
+}
+
+test "zero-window Runner.next waits via WindowHost unless headless" {
+    provide { ui.WindowHost } {
+        // 1. Non-headless zero-window Runner with Explicit policy computes a positive wait and
+        // returns .Done from poll_and_begin_route after a bounded wait.
+        let r5 = ui.app.Runner.open<TWin, TMsg>()
+        defer r5.close()
+        r5.set_quit_policy(.Explicit)
+        r5.set_idle_wait_ms(5u64)
+        assert r5.open_count() == 0u64
+        assert compute_wait_ms(r5) > 0u64
+        let p5 = r5.poll_and_begin_route()
+        assert p5 is .Done
+
+        let r0 = ui.app.Runner.open<TWin, TMsg>()
+        defer r0.close()
+        r0.set_quit_policy(.Explicit)
+        r0.set_idle_wait_ms(0u64)
+        assert compute_wait_ms(r0) == 0u64
+        assert r0.poll_and_begin_route() is .Done
+
+        // 2. Headless zero-window Runner returns immediately even with a huge idle wait.
+        let rh = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer rh.close()
+        rh.set_quit_policy(.Explicit)
+        rh.set_idle_wait_ms(2000u64)
+        assert compute_wait_ms(rh) == 2000u64
+        let t0 = ui.WindowHost.now_ns()
+        let ph = rh.poll_and_begin_route()
+        let t1 = ui.WindowHost.now_ns()
+        assert ph is .Done
+        if t0 > 0u64 && t1 >= t0 {
+            assert t1 - t0 < 500_000_000u64
+        }
+    }
+}
+
+test "close_live_slot and Runner.close retain still-open slots on rejected close" {
+    provide { ui.WindowHost } {
+        let spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let seq0 = add_headless(mut r, .Main, "M", spec, false)
+        let _ = add_headless(mut r, .Aux, "A", spec, false)
+        r.live[0u64].session.scene.now_ns = 7_000_000u64
+        r.fds.push(LiveFd { fd: 9i32, host_seq: seq0, watch: .None, fired_last: false })
+        assert close_live_slot(mut r, 0u64)
+        assert r.live.len() == 1u64 && r.live[0u64].id == .Aux
+        assert r.last_now_ns == 7_000_000u64
+        assert r.fds.len() == 1u64 && r.fds[0u64].host_seq == 0u64
+
+        // prune_closed_live_slots removes hostless (closed) slots in place.
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        prune_closed_live_slots(mut r)
+        assert r.live.is_empty()
+
+        // Runner.close drains a hostless window and closes an empty live pool.
+        let _ = add_headless(mut r, .Main, "M", spec, false)
+        r.close()
+        assert r.live.is_empty() && r.live_pool.box_id() == 0u64
+
+        // Real open handles are retained on a rejected close and prune preserves open-slot order.
+        let r2 = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r2.close()
+        let sh0 = ui.Window.open(120.0, 80.0, "ret-0", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+        if sh0.is_open() {
+            let spec2 = ui.app.WindowSpec.standard(120.0, 80.0)
+            let seq_a = add_window_slot(mut r2, .Main, "M", spec2, move sh0)
+            let _ = add_headless(mut r2, .Aux, "A", spec2, false)
+            r2.live[0u64].session.scene.now_ns = 9_000_000u64
+            let prev_now = r2.last_now_ns
+            r2.fds.push(LiveFd { fd: 11i32, host_seq: seq_a, watch: .None, fired_last: false })
+            assert !finish_closed_live_slot(mut r2, 0u64)
+            assert r2.live.len() == 2u64 && r2.live[0u64].id == .Main && r2.live[0u64].sh.is_open()
+            assert r2.fds[0u64].host_seq == seq_a && r2.last_now_ns == prev_now
+
+            let sh1 = ui.Window.open(120.0, 80.0, "ret-1", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            let sh1_opened = sh1.is_open()
+            if sh1_opened {
+                let _ = add_window_slot(mut r2, .Third, "T", spec2, move sh1)
+                let _ = r2.live[0u64].session.scene.step_with(TThemeApp {}, mut r2.live[0u64].sh, ui.OutlineText {}, theme_app_draw)
+                let _ = r2.live[2u64].session.scene.step_with(TThemeApp {}, mut r2.live[2u64].sh, ui.OutlineText {}, theme_app_draw)
+                r2.set_idle_wait_ms(0u64)
+                assert r2.poll_and_begin_route() is .Done
+                assert r2.live_pool.box_id() != 0u64
+                prune_closed_live_slots(mut r2)
+                assert r2.live.len() == 2u64 && r2.live[0u64].id == .Main && r2.live[1u64].id == .Third
+                assert r2.live_pool.box_id() != 0u64
+                // Poll syncs open session clocks to the host clock; isolate the close-time retention check.
+                r2.live[0u64].session.scene.now_ns = 9_000_000u64
+                r2.live[1u64].session.scene.now_ns = 9_000_000u64
+                r2.last_now_ns = 0u64
+                assert close_live_slot(mut r2, 0u64)
+                assert r2.live.len() == 1u64 && r2.live[0u64].id == .Third && r2.live[0u64].sh.is_open()
+                assert r2.live_pool.box_id() != 0u64
+                assert close_live_slot(mut r2, 0u64)
+                assert r2.live.is_empty() && r2.live_pool.box_id() == 0u64
+            } else {
+                sh1.close()
+                assert close_live_slot(mut r2, 0u64)
+                assert !r2.live.is_empty() || !sh1_opened
+            }
+            assert r2.last_now_ns == 9_000_000u64
+            assert r2.fds[0u64].host_seq == 0u64
+            r2.close()
+            assert r2.live.is_empty() && r2.live_pool.box_id() == 0u64
+        } else {
+            sh0.close()
+        }
+    }
+}
+
+test "Shell on_close and on_change survive on_quit, every, at, fd, and frame" {
+    provide { ui.WindowHost } {
+        // Declare pass: app-wide declarations between window and on_close/on_change keep both attached.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        assert r.sh.items.len() == 1u64
+        let .Some(close_idx) = r.sh.items[0u64].close_msg else { assert false; return }
+        assert r.sh.msgs[close_idx] == .CloseA
+        assert r.sh.items[0u64].has_change
+        let .Some(quit_idx) = r.sh.quit_msg else { assert false; return }
+        assert r.sh.msgs[quit_idx] == .QuitReq
+        assert r.sh.everies.len() == 1u64 && r.sh.everies[0u64].interval_ns == 100_000_000u64
+        assert r.sh.ats.len() == 1u64 && r.sh.ats[0u64].deadline_ns == 5_000_000u64
+        assert r.sh.fd_len() == 1u64
+        assert r.sh.wakeup() is .Now
+
+        // Full Runner reconcile + EV_QUIT delivers the preserved on_close and keeps .Main open.
+        r.reconcile_windows()
+        assert r.sh.wakeup() is .Now
+        let seq = r.live[0u64].seq
+        push_ev(mut r, seq, ui.engine.EV_QUIT, 0i32, 1_000_000u64)
+        let p = advance_route(mut r)
+        assert p is .On { slot: .Some(0u64), msg: .CloseA }
+        assert r.is_open(.Main)
+        r.abort_turn()
+
+        // Probe pass: the same interleaved app-wide declarations preserve probe_win for on_change.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let probe = r.sh.finish_probe()
+        let .Some(probe_msg) = probe else { assert false; return }
+        let .Info { info: probe_info } = probe_msg else { assert false; return }
+        assert probe_info == info
+
+        // An unrelated probe for .Aux is not answered by on_change attached to .Main.
+        r.sh.begin_change_probe(.Aux, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.at("a", 5_000_000u64, .QuitReq)
+        r.sh.fd(42i32, TMsg.Fd { fd: 42i32 })
+        r.sh.frame()
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        let unrelated = r.sh.finish_probe()
+        assert unrelated is .None
+    }
+}
+
+test "Shell second window switches on_close and on_change target across app-wide declarations" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        assert r.sh.items.len() == 2u64
+        assert r.sh.items[0u64].id == .Main && r.sh.items[1u64].id == .Aux
+        let .Some(main_close) = r.sh.items[0u64].close_msg else { assert false; return }
+        let .Some(aux_close) = r.sh.items[1u64].close_msg else { assert false; return }
+        assert r.sh.msgs[main_close] == .CloseA
+        assert r.sh.msgs[aux_close] == .B
+        assert r.sh.items[0u64].has_change && r.sh.items[1u64].has_change
+        assert r.sh.everies.len() == 1u64
+
+        // Probe for .Main is answered by the first on_change before .Aux becomes the target.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        let main_probe = r.sh.finish_probe()
+        let .Some(main_msg) = main_probe else { assert false; return }
+        assert main_msg == .CloseA
+
+        // Probe for .Aux is answered by the last on_change after the second window declaration.
+        r.sh.begin_change_probe(.Aux, info)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        r.sh.every("t", std.time.millis(100), .QuitReq)
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        let aux_probe = r.sh.finish_probe()
+        let .Some(aux_msg) = aux_probe else { assert false; return }
+        assert aux_msg == .B
+    }
+}
+
+test "Shell on_close and on_change are ignored before window and across clear" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        r.sh.clear()
+        r.sh.on_quit(.QuitReq)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        let .Some(quit_idx) = r.sh.quit_msg else { assert false; return }
+        assert r.sh.msgs[quit_idx] == .QuitReq
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        assert r.sh.items.len() == 1u64
+        assert r.sh.items[0u64].close_msg is .None
+        assert !r.sh.items[0u64].has_change
+
+        // An active probe is not answered by on_change declared before any window in the turn.
+        let info = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: true }
+        r.sh.begin_change_probe(.Main, info)
+        r.sh.on_change { w => TMsg.Info { info: w } }
+        r.sh.on_quit(.QuitReq)
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        let early = r.sh.finish_probe()
+        assert early is .None
+
+        // clear() drops the previous window target so later on_close/on_change attach to nothing.
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_close(.CloseA)
+        r.sh.on_change { _ => .CloseA }
+        r.sh.clear()
+        r.sh.on_close(.B)
+        r.sh.on_change { _ => .B }
+        r.sh.on_quit(.QuitReq)
+        r.sh.window(.Aux, "A", 100.0, 80.0)
+        assert r.sh.items.len() == 1u64 && r.sh.items[0u64].id == .Aux
+        assert r.sh.items[0u64].close_msg is .None
+        assert !r.sh.items[0u64].has_change
+    }
+}
+
+test "Runner clears applied_origin on rejection, height change, or removal so subsequent turns retry" {
+    let p_a = ui.app.Point.new(120.0, 240.0)
+    let p_b = ui.app.Point.new(930.0, -332.0)
+
+    // Windowless Window.headless slot (host_handle == 0): set_panel_origin always returns false.
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let spec_a = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(300.0, 200.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        let spec_b = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(300.0, 200.0)
+                origin: .Some(p_b)
+                visible: true
+            }
+        }
+        let _ = add_headless(mut r, .Main, "Panel", spec_b, false)
+        let tb = std.bytes.of_str("Panel")
+
+        apply_panel_origin(mut r.live[0u64], p_b)
+        assert r.live[0u64].applied_origin is .None
+
+        // Unchanged origin short-circuits without calling set_panel_origin.
+        r.live[0u64].applied_origin = .Some(p_a)
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin == .Some(p_a)
+
+        // Rejected move to p_b clears applied_origin so requesting p_a again retries instead of skipping.
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_b, true, false)
+        assert r.live[0u64].applied_origin is .None
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_a, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_tall = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(300.0, 260.0)
+                origin: .Some(p_a)
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_tall, true, false)
+        assert r.live[0u64].applied_origin is .None
+
+        r.live[0u64].applied_origin = .Some(p_a)
+        let spec_none = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.Size.new(300.0, 260.0)
+                origin: .None
+                visible: true
+            }
+        }
+        diff_window_props(mut r.live[0u64], tb.view_of(), spec_none, true, false)
+        assert r.live[0u64].applied_origin is .None
+    }
+}
+
+priv fn push_quit_ev(mut r: ui.app.Runner<TWin, TMsg>, seq: u64, mods: u32, t_ns: u64) {
+    let idx = r.ev_n
+    r.ev_buf.set(idx, ui.engine.HostEvent {
+        kind: ui.engine.EV_QUIT,
+        mods,
+        a: 0i32,
+        b: 0i32,
+        t_ns,
+    })
+    r.ev_win.push(seq)
+    r.ev_n = idx + 1u64
+}
+
+priv fn reset_ev_batch(mut r: ui.app.Runner<TWin, TMsg>) {
+    r.ev_i = 0u64
+    r.ev_n = 0u64
+    r.ev_win.clear()
+}
+
+test "Runner routes ui.QUIT_APP once past on_close and ClosePolicy and survives abort_turn" {
+    provide { ui.WindowHost } {
+        let std_spec = ui.app.WindowSpec.standard(100.0, 80.0)
+        let hide_spec = ui.app.WindowSpec {
+            kind: .OverlayHud { size: ui.Size.new(100.0, 80.0), close: .Hide }
+        }
+        let ask_spec = ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.Size.new(100.0, 80.0), close: .Ask }
+        }
+
+        // 1. Multi-window fan-out bypasses on_close and ClosePolicy.Hide and fires on_quit once.
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r.close()
+        let _ = add_headless(mut r, .Main, "M", std_spec, false)
+        let _ = add_headless(mut r, .Aux, "A", hide_spec, false)
+        r.sh.clear()
+        r.sh.window(.Main, "M", 100.0, 80.0)
+        r.sh.on_close(.CloseA)
+        r.sh.window_with(.Aux, "A", hide_spec)
+        r.sh.on_quit(.QuitReq)
+        r.reconcile_windows()
+        let seq_m = r.live[0u64].seq
+        let seq_a = r.live[1u64].seq
+        push_quit_ev(mut r, seq_m, ui.QUIT_APP, 1_000_000u64)
+        push_quit_ev(mut r, seq_a, ui.QUIT_APP | 2u32, 1_000_100u64)
+        let p1 = advance_route(mut r)
+        assert p1 is .On { slot: .Some(_), msg: .QuitReq }
+        assert complete_shell_pump(mut r, p1) is .Done
+        assert r.is_open(.Main)
+        assert r.is_open(.Aux)
+        assert !r.live[1u64].hidden_by_user
+        assert !r.should_exit()
+        assert r.app_quit is .Idle
+
+        // Declining re-arms on_quit after reconcile_windows; mods == 0 still hits on_close/Hide.
+        r.reconcile_windows()
+        reset_ev_batch(mut r)
+        push_quit_ev(mut r, seq_m, ui.QUIT_APP, 2_000_000u64)
+        let p2 = advance_route(mut r)
+        assert p2 is .On { slot: .Some(_), msg: .QuitReq }
+        assert complete_shell_pump(mut r, p2) is .Done
+        reset_ev_batch(mut r)
+        push_quit_ev(mut r, seq_m, 0u32, 3_000_000u64)
+        push_quit_ev(mut r, seq_a, 0u32, 3_000_100u64)
+        let p3 = advance_route(mut r)
+        assert p3 is .On { slot: .Some(0u64), msg: .CloseA }
+        assert complete_shell_pump(mut r, p3) is .Done
+        assert r.live[1u64].hidden_by_user
+
+        // 2. LastWindowClosed without on_quit exits immediately even with Hide and on_close.
+        let r_exit = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_exit.close()
+        let _ = add_headless(mut r_exit, .Main, "M", std_spec, false)
+        let _ = add_headless(mut r_exit, .Aux, "A", hide_spec, false)
+        r_exit.sh.clear()
+        r_exit.sh.window(.Main, "M", 100.0, 80.0)
+        r_exit.sh.on_close(.CloseA)
+        r_exit.sh.window_with(.Aux, "A", hide_spec)
+        r_exit.reconcile_windows()
+        push_quit_ev(mut r_exit, r_exit.live[0u64].seq, ui.QUIT_APP, 1_000_000u64)
+        assert advance_route(mut r_exit) is .Done
+        assert r_exit.should_exit()
+        assert !r_exit.live[1u64].hidden_by_user
+
+        // 3. Explicit delivers on_quit when attached (even if the carrying window just closed),
+        //    and Explicit/Ask without on_quit set quit_requested() without exiting or closing.
+        let r_exp = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_exp.close()
+        r_exp.set_quit_policy(.Explicit)
+        let seq_e = add_headless(mut r_exp, .Main, "M", std_spec, false)
+        r_exp.sh.clear()
+        r_exp.sh.on_quit(.QuitReq)
+        push_quit_ev(mut r_exp, seq_e, 0u32, 1_000_000u64)
+        push_quit_ev(mut r_exp, seq_e, ui.QUIT_APP, 1_000_100u64)
+        let pe = advance_route(mut r_exp)
+        assert pe is .On { slot: .None, msg: .QuitReq }
+        assert complete_shell_pump(mut r_exp, pe) is .Done
+        assert !r_exp.should_exit()
+
+        for pol in [ui.app.QuitPolicy.Explicit, ui.app.QuitPolicy.Ask] {
+            let rp = ui.app.Runner.open_headless<TWin, TMsg>()
+            defer rp.close()
+            rp.set_quit_policy(pol)
+            let s0 = add_headless(mut rp, .Main, "M", std_spec, false)
+            let _ = add_headless(mut rp, .Aux, "A", hide_spec, false)
+            push_quit_ev(mut rp, s0, ui.QUIT_APP, 1_000_000u64)
+            assert advance_route(mut rp) is .Done
+            assert rp.quit_requested()
+            assert !rp.should_exit()
+            assert rp.open_count() == 2u64
+        }
+
+        // 4. abort_turn carries queued app quit across multi-window turns, upgrades a pending
+        //    sole-window Ask close, and honors removing on_quit before the retry turn.
+        let r_ab = ui.app.Runner.open_headless<TWin, TMsg>()
+        defer r_ab.close()
+        r_ab.set_quit_policy(.Ask)
+        let sa = add_headless(mut r_ab, .Main, "M", ask_spec, false)
+        r_ab.sh.clear()
+        r_ab.sh.on_quit(.QuitReq)
+        push_quit_ev(mut r_ab, sa, 0u32, 1_000_000u64)
+        push_quit_ev(mut r_ab, sa, ui.QUIT_APP, 1_000_100u64)
+        let pa1 = advance_route(mut r_ab)
+        assert pa1 is .On { slot: .Some(0u64), msg: .QuitReq }
+        r_ab.abort_turn()
+        assert r_ab.app_quit is .Carried
+        assert !r_ab.quit_queued
+        let _ = add_headless(mut r_ab, .Aux, "A", std_spec, false)
+        r_ab.set_quit_policy(.LastWindowClosed)
+        let pa2 = r_ab.poll_and_begin_route()
+        assert pa2 is .On { slot: .Some(_), msg: .QuitReq }
+        r_ab.abort_turn()
+        assert r_ab.app_quit is .Carried
+        r_ab.sh.clear()
+        assert r_ab.poll_and_begin_route() is .Done
+        assert r_ab.should_exit()
+        assert r_ab.app_quit is .Idle
+    }
+}
+
+test "Runner pending_shell preserves FIFO, split-stack scans, and zero-alloc drain/clear" {
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<TWin, TMsg>()
+        let w1 = ui.WindowInfo { w: 100.0, h: 80.0, scale: 1.0, focused: false }
+        let w2 = ui.WindowInfo { w: 200.0, h: 120.0, scale: 1.0, focused: true }
+
+        // Push 4 items, then pop 1 so the remaining 3 flip into the deque's front stack,
+        // and push more so both internal stacks are populated at once.
+        r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd: 10 }, msg: .Fd { fd: 10 } })
+        r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd: 11 }, msg: .Fd { fd: 11 } })
+        r.pending_shell.push_back(.Msg { seq: 7u64, commit: .Close { seq: 7u64 }, msg: .CloseA })
+        r.pending_shell.push_back(.Change { seq: 1u64, info: w1 })
+        assert advance_shell(mut r) is .On { slot: .None, msg: .Fd { fd: 10 } }
+        r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd: 12 }, msg: .Fd { fd: 12 } })
+        r.pending_shell.push_back(.Msg { seq: 8u64, commit: .Close { seq: 8u64 }, msg: .CloseA })
+        push_pending_change_if_new(mut r, 1u64, w1)
+        assert r.pending_shell.len() == 5u64
+        push_pending_change_if_new(mut r, 1u64, w2)
+        assert r.pending_shell.len() == 6u64
+        push_pending_change_if_new(mut r, 1u64, w2)
+        assert r.pending_shell.len() == 6u64
+        // Reverse scan sees w2 (back stack) before w1 (front stack), so w1 is accepted again.
+        push_pending_change_if_new(mut r, 1u64, w1)
+        assert r.pending_shell.len() == 7u64
+
+        assert fd_queued_or_inflight(r, 11)
+        assert fd_queued_or_inflight(r, 12)
+        assert !fd_queued_or_inflight(r, 13)
+        assert close_queued_or_inflight(r, 7u64)
+        assert close_queued_or_inflight(r, 8u64)
+        assert pending_msg_count(r, .Fd { fd: 11 }) == 1u64
+        assert pending_msg_count(r, .Fd { fd: 12 }) == 1u64
+
+        // abort_turn carries entries across both stacks in FIFO order and empties the queue.
+        r.abort_turn()
+        assert r.pending_shell.len() == 0u64
+        assert r.carried_closes.len() == 2u64
+        assert r.carried_closes[0u64] == 7u64 && r.carried_closes[1u64] == 8u64
+        assert r.carried_changes.len() == 3u64
+        assert r.carried_changes[0u64].info == w1 && r.carried_changes[1u64].info == w2 && r.carried_changes[2u64].info == w1
+
+        // Draining 64 queued items stays strictly FIFO with zero heap allocations.
+        for k in 0u64..64u64 {
+            let fd = k.to_i32()
+            r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd }, msg: .Fd { fd } })
+        }
+        let a_drain = std.perf.heap_allocs()
+        for k in 0u64..64u64 {
+            let want = k.to_i32()
+            let p = advance_shell(mut r)
+            if p is .On { slot: .None, msg: .Fd { fd } } {
+                assert fd == want
+            } else {
+                assert false
+            }
+        }
+        assert advance_shell(mut r) is .Done
+        assert std.perf.heap_allocs() == a_drain
+
+        // clear_pending_shell and Runner.close drop storage without reserving a second stack.
+        for k in 0u64..4u64 {
+            let fd = k.to_i32()
+            r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd }, msg: .Fd { fd } })
+        }
+        let a_clear = std.perf.heap_allocs()
+        clear_pending_shell(mut r)
+        assert std.perf.heap_allocs() == a_clear
+        assert r.pending_shell.len() == 0u64 && r.pending_shell.capacity() == 0u64
+
+        for k in 0u64..4u64 {
+            let fd = k.to_i32()
+            r.pending_shell.push_back(.Msg { seq: 0u64, commit: .Fd { fd }, msg: .Fd { fd } })
+        }
+        let a_close = std.perf.heap_allocs()
+        r.close()
+        assert std.perf.heap_allocs() == a_close
+        assert r.pending_shell.len() == 0u64 && r.pending_shell.capacity() == 0u64
+    }
+}

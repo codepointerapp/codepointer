@@ -1,0 +1,476 @@
+/// Every message ends up here: first the shortcuts, then the part of the window with the keyboard.
+namespace codepointer.update
+
+pub fn update(mut a: codepointer.app.App, move msg: codepointer.app.Msg) needs { std.sys.Fs, std.sys.Env } {
+    match move msg {
+        .Key { key, mods } => {
+            hide_tip(mut a)
+            on_key(mut a, key, mods)
+        }
+        .Text { text } => {
+            hide_tip(mut a)
+            on_text(mut a, text)
+        }
+        .Do { command } => {
+            // An item of a dialog's list of choices leaves the dialog open.
+            a.popup = .None
+            run(mut a, command)
+        }
+        .Edit { id, ev, cell } => {
+            if ev.kind is .Down { button, .. } {
+                a.focus = .Edit { id }
+                if button is .Middle { a.pasting = true }
+            }
+            a.with_editor(id) { mut e => e.input(ev, cell) }
+        }
+        .List { id, ev } => on_list(mut a, id, a.lists[id.at()].input(ev))
+        .Term { ev, cell } => codepointer.term.input(mut a, ev, cell)
+        .Tab { id, button, x, y } => match button {
+            .Left => if a.tab_index(id) is .Some(i) { codepointer.tabs.select(mut a, i) }
+            .Middle => codepointer.tabs.close(mut a, [id])
+            // The tab that was clicked, which need not be the current one.
+            .Right => open_popup(mut a, .Tab { id, x, y })
+        }
+        .Hover { tab, x, y } => {
+            a.hover = tab
+            a.hover_x = x
+            a.hover_y = y
+            a.tip = false
+            a.tip_at = std.perf.now_ns() + 600_000_000
+        }
+        .Tip => a.tip = a.hover != 0
+        .Menu { i } => {
+            if i is .Some(n) { open_popup(mut a, .Menu { i: n }) } else { a.popup = .None }
+        }
+        .Drop { of, x, y, w } => open_popup(mut a, .Choice { of, x, y, w })
+        .Entry { i } => a.entry = i
+        .Drag { edge, x, y } => drag(mut a, edge, x, y)
+        .Size { info } => {
+            let came_back = info.focused && !a.focused
+            a.focused = info.focused
+            // A window that is not on the screen has no size worth keeping.
+            if info.w > 100.0 && info.h > 100.0 {
+                a.w = info.w
+                a.h = info.h
+            }
+            if came_back {
+                codepointer.projects.reload(mut a)
+                if a.project_on && a.project is .Some(i) && !a.projects[i].walking { codepointer.projects.list_files(mut a) }
+                if a.has_tab() && a.tabs[a.current].kind == .Commit { codepointer.gitui.refresh_page(mut a, a.tabs[a.current].key.clone()) }
+            }
+        }
+        .Work => codepointer.projects.work(mut a)
+        .Poll => if a.is_running(.Build) { codepointer.projects.read_issues(mut a, false) }
+        .Tick => codepointer.tabs.tick(mut a)
+        .Close => quit(mut a)
+    }
+    if a.quitting { return }
+    codepointer.tabs.refresh_preview(mut a)
+    if a.has_tab() && a.tabs[a.current].kind == .File {
+        let buf = a.tabs[a.current].ed.buf.clone()
+        a.tabs[a.current].doc.check(buf)
+    }
+    codepointer.layout.arrange(mut a)
+}
+
+/// Text from the clipboard.
+pub fn paste(mut a: codepointer.app.App, text: str) {
+    if a.focus is .Term {
+        codepointer.term.paste(mut a, text)
+        return
+    }
+    if a.focus is .Edit { id } {
+        a.with_editor(id) { mut e => e.insert(text.replace("\r\n", "\n")) }
+        if id is .Input { id: input } { input_changed(mut a, input) }
+    }
+}
+
+fn hide_tip(mut a: codepointer.app.App) {
+    a.tip = false
+    a.hover = 0
+}
+
+fn open_popup(mut a: codepointer.app.App, p: codepointer.app.Popup) {
+    a.popup = p
+    a.entry = .None
+    hide_tip(mut a)
+}
+
+/// Never asks: what is not saved is kept, and comes back (section 6.0).
+fn quit(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    a.dialog = .None
+    if a.before is .Some(s) { a.settings = s.clone() }
+    a.before = .None
+    codepointer.tabs.tick(mut a)
+    // Closing now would lose text. The next time it closes all the same.
+    if !a.not_kept.is_empty() && !a.told {
+        a.told = true
+        a.message("Not closed", "A changed text could not be kept (${a.not_kept}). Save it, or close again to lose it.", true)
+        return
+    }
+    a.quitting = true
+    a.wants.push(.Quit)
+}
+
+// Keys
+
+fn on_key(mut a: codepointer.app.App, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env } {
+    if !(a.popup is .None) { return popup_key(mut a, key, mods) }
+    if a.dialog.is_some() { return dialog_key(mut a, key, mods) }
+    // An input line keeps the keys that edit it, also those of the document's menu.
+    if a.focus is .Edit { id } && !(id is .Text) && edit_key(mut a, id, key, mods) { return }
+    if codepointer.menus.find(a, key, mods) is .Some(command) {
+        run(mut a, command)
+        return
+    }
+    match a.focus {
+        .Term => codepointer.term.key(mut a, key, mods)
+        .List { id } => list_key(mut a, id, key, mods)
+        .Edit { id } => {
+            if id is .Input { id: input } { return input_key(mut a, input, key, mods) }
+            if key is .Escape && a.has_tab() && a.tabs[a.current].form != .Hidden { return codepointer.tabs.set_form(mut a, .Hidden) }
+            if codepointer.editor.wants(key, mods) { a.with_editor(id) { mut e => e.key(key, mods) } }
+        }
+        .None => ()
+    }
+}
+
+/// The usual keys of a text that is not the document: select all, copy, cut, undo and redo.
+fn edit_key(mut a: codepointer.app.App, id: codepointer.app.EditId, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !mods.cmd || mods.opt || mods.ctrl { return false }
+    let .Char { ch } = key else { return false }
+    let low = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    let copied = ""
+    match low {
+        97u32 => if !mods.shift { a.with_editor(id) { mut e => e.select_all() } } else { return false }
+        99u32 => if !mods.shift { a.with_editor(id) { mut e => copied = e.selected() } } else { return false }
+        120u32 => a.with_editor(id) { mut e => copied = e.cut() }
+        118u32 => if !mods.shift { a.pasting = true } else { return false }
+        122u32 => a.with_editor(id) { mut e => if mods.shift { e.redo() } else { e.undo() } }
+        121u32 => a.with_editor(id) { mut e => e.redo() }
+        _ => return false
+    }
+    if !copied.is_empty() { a.wants.push(.Copy { text: copied }) }
+    if low != 97u32 && low != 99u32 && id is .Input { id: input } { input_changed(mut a, input) }
+    true
+}
+
+fn on_text(mut a: codepointer.app.App, text: str) needs { std.sys.Fs, std.sys.Env } {
+    if !(a.popup is .None) { return }
+    match a.focus {
+        .Term => if a.dialog.is_none() { codepointer.term.text(mut a, text) }
+        .List { id } => if text == " " && id == .Changes { list_key(mut a, id, .Space, ui.Mods {}) }
+        .Edit { id } => {
+            let input = id is .Input { .. }
+            // A dialog without an input line takes no text.
+            if a.dialog.is_some() && !input { return }
+            a.with_editor(id) { mut e => e.typed(text) }
+            if id is .Input { id: i } { input_changed(mut a, i) }
+        }
+        .None => ()
+    }
+}
+
+/// The next line of the same form.
+fn next_input(id: codepointer.app.InputId, form: codepointer.app.Form) -> codepointer.app.InputId {
+    match id {
+        .Find => if form == .Replace { .Replace } else { .Find }
+        .Replace => .Find
+        .Show => .Hide
+        .Hide => .Show
+        .Pattern => .Folder
+        .Folder => .Include
+        .Include => .Exclude
+        .Exclude => .Pattern
+        _ => id
+    }
+}
+
+fn input_key(mut a: codepointer.app.App, id: codepointer.app.InputId, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env } {
+    match key {
+        .Tab => {
+            let form = if a.has_tab() { a.tabs[a.current].form } else { codepointer.app.Form.Hidden }
+            a.focus_input(next_input(id, form))
+        }
+        .Escape => match id {
+            .Find | .Replace | .Line => codepointer.tabs.set_form(mut a, .Hidden)
+            _ => a.focus = .Edit { id: .Text }
+        }
+        .Enter => match id {
+            .Find => codepointer.tabs.find_step(mut a, !mods.shift)
+            .Replace => codepointer.tabs.replace(mut a, false)
+            .Line => codepointer.tabs.go_to_line(mut a)
+            .Pattern | .Folder | .Include | .Exclude => codepointer.projects.search(mut a)
+            .Show | .Hide => a.focus = .List { id: .Files }
+            _ => ()
+        }
+        _ => if codepointer.editor.wants(key, mods) {
+            let before = a.inputs[id.at()].buf.rev
+            a.inputs[id.at()].key(key, mods)
+            if a.inputs[id.at()].buf.rev != before { input_changed(mut a, id) }
+        }
+    }
+}
+
+fn input_changed(mut a: codepointer.app.App, id: codepointer.app.InputId) {
+    match id {
+        .Find => codepointer.tabs.find_changed(mut a)
+        .Show => codepointer.projects.filter_changed(mut a, true)
+        .Hide => codepointer.projects.filter_changed(mut a, false)
+        .Quick => codepointer.projects.quick_changed(mut a)
+        _ => ()
+    }
+}
+
+fn dialog_key(mut a: codepointer.app.App, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env } {
+    if key is .Escape { return codepointer.dialogs.cancel(mut a) }
+    if a.focus is .Edit { id } && id is .Input { id: input } {
+        if edit_key(mut a, id, key, mods) { return }
+        // The arrow keys move in the list while the text keeps the focus.
+        let moves = (a.dialog is .Some(.Quick { .. }) || a.dialog is .Some(.Files)) && (key is .Up | .Down | .PageUp | .PageDown)
+        if moves {
+            if a.lists[7].key(key) && a.dialog is .Some(.Files) && a.lists[7].selected is .Some(i) { codepointer.dialogs.picked(mut a, i, false) }
+            return
+        }
+        if !(key is .Enter | .Tab) { return input_key(mut a, input, key, mods) }
+    }
+    if key is .Enter { return codepointer.dialogs.yes(mut a) }
+    if a.focus is .List { id } { let _ = a.lists[id.at()].key(key) }
+}
+
+fn popup_key(mut a: codepointer.app.App, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env } {
+    let entries = codepointer.popups.entries(a)
+    let n = entries.len()
+    match key {
+        .Escape => a.popup = .None
+        .Down => if n > 0 { a.entry = .Some(if a.entry is .Some(i) { (i + 1) % n } else { 0 }) }
+        .Up => if n > 0 { a.entry = .Some(if a.entry is .Some(i) && i > 0 { i - 1 } else { n - 1 }) }
+        .Left | .Right => if a.popup is .Menu { i } {
+            let count = codepointer.menus.build(a).len()
+            open_popup(mut a, .Menu { i: if key is .Right { (i + 1) % count } else { (i + count - 1) % count } })
+        }
+        .Enter => if a.entry is .Some(i) && i < n {
+            a.popup = .None
+            run(mut a, entries[i].command)
+        }
+        _ => if codepointer.menus.find(a, key, mods) is .Some(command) {
+            a.popup = .None
+            if command != .AppMenu { run(mut a, command) }
+        }
+    }
+}
+
+// Lists
+
+fn on_list(mut a: codepointer.app.App, id: codepointer.app.ListId, act: codepointer.lists.Act) needs { std.sys.Fs, std.sys.Env } {
+    let .Click { i, x, clicks } = act else { return }
+    let typing = id == .Pick && a.focus is .Edit { .. }
+    if !typing { a.focus = .List { id } }
+    let twice = clicks == 2
+    match id {
+        .Files => if twice { codepointer.projects.open_row(mut a, i) }
+        .Hits => codepointer.projects.open_hit(mut a, i)
+        .Issues => codepointer.projects.open_issue(mut a, i)
+        .Commits => if twice { codepointer.gitui.open_commit(mut a, .None) } else { codepointer.gitui.select_commit(mut a, i) }
+        .CommitFiles => if twice { codepointer.gitui.open_commit(mut a, .Some(i)) }
+        // The box in front of the name.
+        .Changes => if x < 26.0 { codepointer.gitui.flip_file(mut a, i) } else if twice { codepointer.gitui.open_file(mut a, i) } else { codepointer.gitui.change_selected(mut a) }
+        .Tree => codepointer.tabs.flip(mut a, i)
+        .Pick => {
+            if a.dialog is .Some(.Files) { codepointer.dialogs.picked(mut a, i, twice) }
+            if a.dialog is .Some(.Quick { .. }) { codepointer.dialogs.yes(mut a) }
+        }
+    }
+}
+
+fn list_key(mut a: codepointer.app.App, id: codepointer.app.ListId, key: ui.KeyIn, _mods: ui.Mods) needs { std.sys.Fs, std.sys.Env } {
+    if key is .Escape {
+        a.focus = .Edit { id: .Text }
+        return
+    }
+    let row = a.lists[id.at()].selected
+    if key is .Enter | .Space && row is .Some(i) {
+        match id {
+            .Files => codepointer.projects.open_row(mut a, i)
+            .Hits => codepointer.projects.open_hit(mut a, i)
+            .Issues => codepointer.projects.open_issue(mut a, i)
+            .Commits => codepointer.gitui.open_commit(mut a, .None)
+            .CommitFiles => codepointer.gitui.open_commit(mut a, .Some(i))
+            .Changes => if key is .Space { codepointer.gitui.flip_file(mut a, i) } else { codepointer.gitui.open_file(mut a, i) }
+            .Tree => codepointer.tabs.flip(mut a, i)
+            .Pick => ()
+        }
+        return
+    }
+    if !a.lists[id.at()].key(key) { return }
+    let now = a.lists[id.at()].selected
+    if now == row { return }
+    if id == .Commits && now is .Some(i) { codepointer.gitui.select_commit(mut a, i) }
+    if id == .Changes { codepointer.gitui.change_selected(mut a) }
+}
+
+// The edges of the panels
+
+fn drag(mut a: codepointer.app.App, edge: codepointer.app.Edge, x: f32, y: f32) {
+    let l = codepointer.layout.of(a)
+    let left = if l.left > 0.0 { l.left + codepointer.layout.SPLIT } else { 0.0 }
+    match edge {
+        .Project => a.project_w = std.num.clamp(x, 80.0, a.w - 160.0)
+        .Git => a.git_w = std.num.clamp(a.w - x, 80.0, a.w - 160.0)
+        .Bottom => a.bottom_h = std.num.clamp(a.h - y, 80.0, a.h - 160.0)
+        .Preview => {
+            let page = 1.0 - (x - left) / l.center
+            a.settings.set_int("editor", "preview_split_percent", std.num.clamp((page * 100.0).round(), 10.0, 90.0).to_i64())
+        }
+        .CommitSide => a.commit_side = std.num.clamp((x - left) / l.center, 0.15, 0.85)
+        .CommitTop => a.commit_top = std.num.clamp((y - l.menu - codepointer.layout.TABS) / l.content, 0.25, 0.75)
+        .GitTop => a.git_top = std.num.clamp((y - l.menu - codepointer.layout.HEAD - codepointer.layout.LINE) / (l.body - codepointer.layout.HEAD - codepointer.layout.LINE), 0.15, 0.85)
+    }
+}
+
+// Commands
+
+fn toggle_bottom(mut a: codepointer.app.App, move which: codepointer.app.Bottom, on: bool) {
+    a.bottom = if on { .None } else { .Some(move which) }
+}
+
+fn focus_text(mut a: codepointer.app.App) { a.focus = .Edit { id: .Text } }
+
+/// The text that Undo, Copy and their kind are for.
+fn target(a: codepointer.app.App) -> codepointer.app.EditId { if a.focus is .Edit { id } { id } else { .Text } }
+
+pub fn run(mut a: codepointer.app.App, command: codepointer.app.Command) needs { std.sys.Fs, std.sys.Env } {
+    match command {
+        .Nothing => ()
+        .New => codepointer.tabs.new_untitled(mut a)
+        .Open => codepointer.dialogs.choose_file(mut a, .Open, [])
+        .OpenProject => codepointer.dialogs.choose_file(mut a, .Project, [])
+        .Exit => quit(mut a)
+        .HideMenus => {
+            a.hide_menus = !a.hide_menus
+            a.settings.set_bool(codepointer.settings.GLOBAL, "hide_menus", a.hide_menus)
+        }
+        .AppMenu => open_popup(mut a, if a.hide_menus { .App } else { .Menu { i: 0 } })
+        .Settings => codepointer.dialogs.open_settings(mut a)
+        .OpenConfig => {
+            codepointer.tabs.store_session(mut a)
+            a.settings.save() catch { e => a.say("The settings are not saved: ${codepointer.files.why(e)}") }
+            codepointer.tabs.open(mut a, codepointer.settings.file_path())
+        }
+        .About => a.message("About CodePointer", "CodePointer DEV, the Blood port.\n${codepointer.files.data_dir()}", false)
+        .AboutToolkit => a.message("About Blood", "The window is drawn by the ui package of Blood ${std.os.env("CODEPOINTER_BLOOD") ?? "0.0.28"}.", false)
+        .ToggleProject => {
+            a.project_on = !a.project_on
+            // The files were not read while the panel was hidden.
+            if a.project_on && a.project is .Some(i) && a.projects[i].files.is_empty() { codepointer.projects.list_files(mut a) }
+            if a.project_on { a.focus = .List { id: .Files } } else { focus_text(mut a) }
+        }
+        .ToggleOutput => toggle_bottom(mut a, .Output, a.bottom is .Some(.Output))
+        .HideBottom => {
+            a.bottom = .None
+            focus_text(mut a)
+        }
+        .ShowTerm { id } => {
+            a.bottom = .Some(.Term { id })
+            a.focus = .Term
+        }
+        .ShowSearch => a.bottom = .Some(.Search)
+        .ShowLog => a.bottom = .Some(.Output)
+        .Tab { n } => codepointer.tabs.select(mut a, n)
+        .LastTab => if a.has_tab() { codepointer.tabs.select(mut a, a.tabs.len() - 1) }
+        .NextTab => if a.has_tab() { codepointer.tabs.select(mut a, (a.current + 1) % a.tabs.len()) }
+        .PreviousTab => if a.has_tab() { codepointer.tabs.select(mut a, (a.current + a.tabs.len() - 1) % a.tabs.len()) }
+        .Save => if a.has_tab() { let _ = codepointer.tabs.save(mut a, a.tabs[a.current].id, []) }
+        .SaveAs => if a.has_tab() { codepointer.dialogs.choose_file(mut a, .SaveAs { id: a.tabs[a.current].id }, []) }
+        .Close { id } => codepointer.tabs.close(mut a, [id])
+        .CloseAll => {
+            let ids: Vec<u64> = []
+            for t in a.tabs { ids.push(t.id) }
+            codepointer.tabs.close(mut a, move ids)
+        }
+        .CloseOthers { id } => {
+            let ids: Vec<u64> = []
+            for t in a.tabs { if t.id != id { ids.push(t.id) } }
+            codepointer.tabs.close(mut a, move ids)
+        }
+        .CopyName { id } => if a.tab_index(id) is .Some(i) { a.wants.push(.Copy { text: codepointer.files.name_of(a.tabs[i].doc.path) }) }
+        .CopyPath { id } => if a.tab_index(id) is .Some(i) { a.wants.push(.Copy { text: a.tabs[i].doc.path.clone() }) }
+        .Undo => a.with_editor(target(a)) { mut e => e.undo() }
+        .Redo => a.with_editor(target(a)) { mut e => e.redo() }
+        .Cut => {
+            let text = ""
+            a.with_editor(target(a)) { mut e => text = e.cut() }
+            if !text.is_empty() { a.wants.push(.Copy { text }) }
+        }
+        .Copy => {
+            let text = ""
+            a.with_editor(target(a)) { mut e => text = e.selected() }
+            if !text.is_empty() { a.wants.push(.Copy { text }) }
+        }
+        .Paste => {
+            if !(a.focus is .Edit { .. }) { focus_text(mut a) }
+            a.pasting = true
+        }
+        .SelectAll => a.with_editor(target(a)) { mut e => e.select_all() }
+        .Find { form } => codepointer.tabs.set_form(mut a, form)
+        .FindNext => codepointer.tabs.find_step(mut a, true)
+        .FindPrevious => codepointer.tabs.find_step(mut a, false)
+        .ReplaceOne => codepointer.tabs.replace(mut a, false)
+        .ReplaceAll => codepointer.tabs.replace(mut a, true)
+        .GoToLine => codepointer.tabs.go_to_line(mut a)
+        .HideForm => codepointer.tabs.set_form(mut a, .Hidden)
+        .TogglePreview => codepointer.tabs.toggle_side(mut a, true)
+        .ToggleEditor => codepointer.tabs.toggle_side(mut a, false)
+        .QuickOpen => codepointer.projects.quick_open(mut a)
+        .FindInFiles => codepointer.projects.toggle_search(mut a)
+        .Search => codepointer.projects.search(mut a)
+        .SearchCase => codepointer.projects.search_option(mut a, "case_sensitive")
+        .SearchWords => codepointer.projects.search_option(mut a, "whole_words")
+        .SearchRegex => codepointer.projects.search_option(mut a, "regex")
+        .SearchCollapse => codepointer.projects.search_option(mut a, "collapse")
+        .Project { i } => codepointer.projects.activate(mut a, i)
+        .CloseProject => codepointer.projects.close(mut a)
+        .ToggleTerminal => codepointer.term.toggle(mut a)
+        .CloseTerm { id } => codepointer.term.close(mut a, id)
+        .Build => codepointer.projects.build_or_stop(mut a, .Build)
+        .Run => codepointer.projects.build_or_stop(mut a, .Run)
+        .Task { i } => codepointer.projects.start(mut a, .Build, i)
+        .Program { i } => codepointer.projects.start(mut a, .Run, i)
+        .PickTask { i } => if a.project is .Some(p) { a.projects[p].saved.task = .Some(a.projects[p].project.tasks[i].name.clone()) }
+        .PickProgram { i } => if a.project is .Some(p) { a.projects[p].saved.executable = .Some(a.projects[p].project.executables[i].name.clone()) }
+        .RunScript => codepointer.projects.run_script(mut a)
+        .Issues => toggle_bottom(mut a, .Issues, a.bottom is .Some(.Issues))
+        .EditProject => codepointer.projects.edit_project(mut a)
+        .DeleteBuild => codepointer.projects.delete_build(mut a)
+        .DiffFile | .LogFile | .RevertFile | .LogProject | .Commit | .Amend | .Stash | .StashPop => codepointer.gitui.start(mut a, command)
+        .GitPanel => codepointer.gitui.toggle_panel(mut a)
+        .GitRefresh => {
+            codepointer.gitui.refresh(mut a)
+            if a.has_tab() { codepointer.gitui.refresh_page(mut a, a.tabs[a.current].key.clone()) }
+        }
+        .Branch { i } => codepointer.gitui.switch_branch(mut a, i)
+        .NewBranch => if !a.git.root.is_empty() {
+            a.set_input(.Name, "")
+            a.dialog = .Some(.NewBranch { problem: "" })
+            a.focus_input(.Name)
+        }
+        .DeleteBranch => if !a.git.root.is_empty() { codepointer.gitui.ask_delete_branch(mut a) }
+        .CheckAll => codepointer.gitui.check_all(mut a, true)
+        .CheckNone => codepointer.gitui.check_all(mut a, false)
+        .RevertChecked => codepointer.gitui.revert_checked(mut a)
+        .CommitNow => codepointer.gitui.commit(mut a)
+        .AmendToggle => codepointer.gitui.toggle_amend(mut a)
+        .ForceToggle => codepointer.gitui.toggle_force(mut a)
+        .Push => codepointer.gitui.ask_push(mut a)
+        .Yes => codepointer.dialogs.yes(mut a)
+        .No => codepointer.dialogs.no(mut a)
+        .Cancel => codepointer.dialogs.cancel(mut a)
+        .Force => if a.dialog is .Some(.DeleteBranch { names, force }) { a.dialog = .Some(.DeleteBranch { names: names.clone(), force: !force }) }
+        .Parent => codepointer.dialogs.parent(mut a)
+        .Hidden => codepointer.dialogs.toggle_hidden(mut a)
+        .Section { i } => a.dialog = .Some(.Settings { section: i })
+        .Flip { i } => codepointer.dialogs.flip(mut a, i)
+        .Next { i } => codepointer.dialogs.next(mut a, i)
+        .Defaults => codepointer.dialogs.defaults(mut a)
+    }
+}

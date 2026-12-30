@@ -1,0 +1,209 @@
+namespace verify.tests
+
+// Integration tests for `verify.shrink` and `verify.simulate` shrinking over
+// `std.tape.ShrinkCursor`. Pure cursor tests live in `std/tape/shrink_tests.blood`.
+
+priv fn spanning_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let n: u64 = t.pick(4)
+    let ones: u64 = 0
+    for _i: u64 in 0..n {
+        let start: u64 = t.at
+        let v: u64 = t.pick(2)
+        t.mark(0, start)
+        if v == 1 { ones = ones + 1 }
+    }
+    // A driver that reuses a candidate (or replays onto its pre-filled span list) hands this run
+    // more spans than elements. That is a distinct bug the shrink must never meet.
+    if t.spans.len() > n { return verify.Check.fail("spanning", verify.FailureKind.Custom("doubled"), "spans doubled") }
+    if ones >= 2 { verify.Check.fail("spanning", verify.FailureKind.Custom("two"), "two ones") } else { verify.Check.Pass }
+}
+
+test "shrink_tape_fn rebuilds the replayed tape, so adopted spans never double" {
+    let proof = verify.simulate(
+        "span_doubling",
+        verify.CampaignOptions { seed: 5, trials: 64, shrink_replays: 512 },
+        spanning_body,
+    )
+    if proof is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, secondary, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert std.Eq.eq(rp.draws, [2u64, 1u64, 1u64])
+        assert secondary.len() == 0
+        assert !report.shrink.stopped
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        assert verify.replay_simulate((report.token() ?? ""), mut rt, spanning_body) is Result.Ok(verify.Check.Fail { .. })
+    } else {
+        assert false
+    }
+}
+
+priv fn drifting_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let n: u64 = t.pick(2)
+    let top: u64 = 0
+    for _i: u64 in 0..n {
+        let start: u64 = t.at
+        let v: u64 = t.pick(8)
+        t.mark(0, start)
+        if v > top { top = v }
+    }
+    if t.spans.len() > n { t.reject() }
+    if top >= 5 { verify.Check.fail("drifting", verify.FailureKind.Custom("top"), "top=${top}") } else { verify.Check.Pass }
+}
+
+test "shrink_tape_fn normalizes a drifted retry on a fresh strict tape" {
+    // Deleting the narrow count draw shifts a wide element draw into its slot, which drifts; the
+    // retry must zero that slot on a fresh tape, not resume the previous run's read cursor.
+    let proof = verify.simulate(
+        "drift_retry",
+        verify.CampaignOptions { seed: 2, trials: 64, shrink_replays: 512 },
+        drifting_body,
+    )
+    if proof is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert std.Eq.eq(rp.draws, [1u64, 5u64])
+        assert !report.shrink.stopped
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        assert verify.replay_simulate((report.token() ?? ""), mut rt, drifting_body) is Result.Ok(verify.Check.Fail { .. })
+    } else {
+        assert false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression pins for Round 5 shrink audit fixes (#2, #3, #10)
+// ---------------------------------------------------------------------------
+
+priv fn eof_pair_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let a: u64 = t.pick(10u64)
+    let b: u64 = t.pick(10u64)
+    let c: u64 = t.pick(10u64)
+    if (a == 5u64 && b == 9u64 && c == 7u64) || (a == 5u64 && b == 7u64 && c == 0u64) {
+        verify.Check.fail("eof", verify.FailureKind.Custom("pair"), "${a},${b},${c}")
+    } else {
+        verify.Check.Pass
+    }
+}
+
+priv fn eof_only_body(mut t: std.Tape, mut _rt: verify.ReachTracker) -> verify.Check {
+    let a: u64 = t.pick(10u64)
+    let b: u64 = t.pick(10u64)
+    let c: u64 = t.pick(10u64)
+    if (a == 5u64 && b == 9u64 && c == 7u64) || (a == 5u64 && b == 7u64 && c == 0u64 && (t.bad is .Some)) {
+        verify.Check.fail("eof", verify.FailureKind.Custom("only"), "${a},${b},${c}")
+    } else {
+        verify.Check.Pass
+    }
+}
+
+test "r5 shrink_tape_fn strictly replays EOF zero-extended candidates and charges the budget" {
+    let full = verify.simulate(
+        "r5_eof_pair",
+        verify.CampaignOptions { seed: 195u64, trials: 1u64, shrink_replays: 512u64 },
+        eof_pair_body,
+    )
+    if full is verify.Proof.Violated { detail: full_detail, witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert report.shrink.draws_before == 3u64 && !report.shrink.stopped && full_detail == "5,7,0"
+        assert std.Eq.eq(rp.draws, [5u64, 7u64, 0u64])
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        assert verify.replay_simulate((report.token() ?? ""), mut rt, eof_pair_body) is Result.Ok(verify.Check.Fail { .. })
+    } else {
+        assert false
+    }
+
+    // Budget 3 covers seed [5,9,7] and ddmin [9,7], [5,7], leaving none for the strict retry of [5,7,0].
+    let tight = verify.simulate(
+        "r5_eof_pair",
+        verify.CampaignOptions { seed: 195u64, trials: 1u64, shrink_replays: 3u64 },
+        eof_pair_body,
+    )
+    if tight is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert report.shrink.stopped && report.shrink.replays == 3u64 && std.Eq.eq(rp.draws, [5u64, 9u64, 7u64])
+    } else {
+        assert false
+    }
+
+    // Budget 4 pays for that strict retry and adopts [5,7,0].
+    let enough = verify.simulate(
+        "r5_eof_pair",
+        verify.CampaignOptions { seed: 195u64, trials: 1u64, shrink_replays: 4u64 },
+        eof_pair_body,
+    )
+    if enough is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert report.shrink.stopped && report.shrink.replays == 4u64 && std.Eq.eq(rp.draws, [5u64, 7u64, 0u64])
+    } else {
+        assert false
+    }
+
+    // A failure that only triggers on the EOF drift itself is rejected when strictly replayed.
+    let eof_only = verify.simulate(
+        "r5_eof_only",
+        verify.CampaignOptions { seed: 195u64, trials: 1u64, shrink_replays: 512u64 },
+        eof_only_body,
+    )
+    if eof_only is verify.Proof.Violated { witness: verify.Witness.Tape { witness: report }, .. } {
+        let rp: std.tape.Replay = std.tape.decode_token((report.token() ?? ""))?
+        assert !report.shrink.stopped && std.Eq.eq(rp.draws, [5u64, 9u64, 7u64])
+        let rt: verify.ReachTracker = verify.ReachTracker.new()
+        assert verify.replay_simulate((report.token() ?? ""), mut rt, eof_only_body) is Result.Ok(verify.Check.Fail { .. })
+    } else {
+        assert false
+    }
+}
+
+test "r5 framed shrink skips redundant reframe when budget ends and accepts equal reframe" {
+    let lock: verify.FailureId = verify.FailureId.in_suite("zf", "init", verify.FailureKind.Custom("bad"))
+    let none: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, lock, 0u64, 0u64, [0u64])
+    assert none.stopped && none.replays == 0u64 && std.Eq.eq(none.draws, [0u64])
+
+    let one: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, lock, 0u64, 1u64, [0u64])
+    assert !one.stopped && one.replays == 1u64 && std.Eq.eq(one.draws, [0u64]) && one.frames.len() == 0u64
+
+    let two: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, lock, 0u64, 2u64, [0u64])
+    assert !two.stopped && two.replays == 2u64 && std.Eq.eq(two.draws, [0u64]) && two.frames.len() == 0u64
+
+    let trail_one: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, lock, 0u64, 1u64, [0u64, 0u64])
+    assert !trail_one.stopped && trail_one.replays == 1u64 && std.Eq.eq(trail_one.draws, [0u64])
+
+    let trail_two: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, lock, 0u64, 2u64, [0u64, 0u64])
+    assert !trail_two.stopped && trail_two.replays == 2u64 && std.Eq.eq(trail_two.draws, [0u64])
+
+    // Without an accepted replay, a budget-denied closing reframe still reports stopped.
+    let other: verify.FailureId = verify.FailureId.in_suite("zf", "other", verify.FailureKind.Custom("bad"))
+    let miss: verify.Shrunk = verify.shrink<R4ZeroFailJudge>(R4ZeroFailJudge {}, other, 0u64, 1u64, [0u64])
+    assert miss.stopped && miss.replays == 1u64 && std.Eq.eq(miss.draws, [0u64])
+
+    // Unfinished reducing passes still report stopped (budget 4 stops inside Halve), while budget 5
+    // finishes every reducing pass and skips only the closing reframe.
+    let wlock: verify.FailureId = verify.FailureId.in_suite("writer", "lock", verify.FailureKind.Custom("expect.exact"))
+    let cut: verify.Shrunk = verify.shrink<WriterJudge>(WriterJudge {}, wlock, 12u64, 4u64, [2u64, 0u64, 5u64])
+    assert cut.stopped && cut.replays == 4u64
+    let exact_reduce: verify.Shrunk = verify.shrink<WriterJudge>(WriterJudge {}, wlock, 12u64, 5u64, [2u64, 0u64, 5u64])
+    assert !exact_reduce.stopped && exact_reduce.replays == 5u64
+    assert std.Eq.eq(exact_reduce.draws, [1u64, 0u64]) && exact_reduce.frames.len() == 1u64
+    let with_reframe: verify.Shrunk = verify.shrink<WriterJudge>(WriterJudge {}, wlock, 12u64, 6u64, [2u64, 0u64, 5u64])
+    assert !with_reframe.stopped && with_reframe.replays == 6u64
+    assert std.Eq.eq(with_reframe.draws, [1u64, 0u64]) && with_reframe.frames.len() == 1u64
+}
+
+@derive(Copy)
+priv struct UnsortedSpanJudge {}
+
+impl verify.Judge for UnsortedSpanJudge {
+    fn run(_j: Self, mut tr: verify.Trial) -> verify.Check {
+        let _a = tr.pick(16)
+        let _b = tr.pick(16)
+        // Record a later-ending span (1..5) before a shorter-ending span (1..3) while `at` is 3.
+        tr.record_span(1, 5, "outer")
+        tr.record_span(1, 3, "inner")
+        verify.Check.fail("unsorted", .Custom("boom"), "boom")
+    }
+}
+
+test "verify.shrink keeps draws through the maximum end of unsorted framed spans" {
+    let id = verify.FailureId.in_suite("unsorted_suite", "unsorted", .Custom("boom"))
+    // Budget 1 executes only the opening seed replay, then trims the unread tail on exhaustion.
+    let shrunk = verify.shrink<UnsortedSpanJudge>(UnsortedSpanJudge {}, id, 4, 1, [2, 1, 2, 3, 4, 9])
+    assert std.Eq.eq(shrunk.draws, [2, 1, 2, 3, 4])
+}

@@ -1,0 +1,976 @@
+/// Unit tests for DCS classification, `XTGETTCAP`, `DECRQSS`, and `tmux -CC` parsing.
+namespace vt
+
+priv fn dc_t_bytes(src: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(src)
+    b
+}
+
+priv fn dc_t_eq(got: std.bytes.Bytes, want: [u8]) -> bool {
+    std.bytes.eq(got.view_of(), want)
+}
+
+priv fn dc_t_hdr(param0: u16, param_len: u8, inter0: u8, inter_len: u8, final_b: u8) -> DcsHeader {
+    DcsHeader { param0, param_len, inter0, inter_len, final_b }
+}
+
+priv fn dc_t_snap() -> DcsStateSnapshot {
+    DcsStateSnapshot {
+        style: Style.default(),
+        scroll_top: 0u64,
+        scroll_bottom: 23u64,
+        scroll_left: 0u64,
+        scroll_right: 79u64,
+        left_right_margin: false,
+        cursor_shape: .Block,
+        cursor_blink: false,
+        modify_other_keys: .Off,
+    }
+}
+
+priv fn dc_t_show(ev: TmuxCcEvent) -> str {
+    let out: str = ""
+    std.Show.show(ev, mut out)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dc_t_idle_zero_alloc() -> bool {
+    let k: DcsKind = dcs_classify(dc_t_hdr(1000u16, 1u8, 0u8, 0u8, 'p'))
+    let cap: Option<str> = dcs_xtgettcap_lookup("TN")
+    let miss: Option<str> = dcs_xtgettcap_lookup("NOPE")
+    let xt: std.bytes.Bytes = dcs_handle_xtgettcap(b"")
+    let xt_skip: std.bytes.Bytes = dcs_handle_xtgettcap(b";;;WHO;5;GG")
+    let un: std.bytes.Bytes = tmux_cc_unescape_octal(b"")
+    let ev: TmuxCcEvent = tmux_cc_parse_line(b"%sessions-changed")
+    k == DcsKind.TmuxControl
+        && cap == .Some("xterm-ghostty")
+        && miss == .None
+        && xt.len() == 0u64
+        && xt_skip.len() == 0u64
+        && un.len() == 0u64
+        && ev == TmuxCcEvent.SessionsChanged
+}
+
+test "dcs_classify handles XTGETTCAP, DECRQSS, tmux -CC, and ignores others" {
+    assert DCS_MAX_BYTES == 1_048_576u64
+    assert dcs_classify(dc_t_hdr(1000u16, 1u8, 0u8, 0u8, 'p')) == DcsKind.TmuxControl
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '+', 1u8, 'q')) == DcsKind.Xtgettcap
+    assert dcs_classify(dc_t_hdr(1u16, 1u8, '+', 1u8, 'q')) == DcsKind.Xtgettcap
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '$', 1u8, 'q')) == DcsKind.Decrqss
+    assert dcs_classify(dc_t_hdr(0u16, 1u8, '$', 1u8, 'q')) == DcsKind.Decrqss
+
+    // Ignored headers
+    assert dcs_classify(dc_t_hdr(0u16, 1u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, 0u8, 0u8, 'q')) == DcsKind.Sixel
+    assert dcs_classify(dc_t_hdr(0u16, 2u8, 0u8, 0u8, 'q')) == DcsKind.Sixel
+    assert dcs_classify(dc_t_hdr(9u16, 3u8, 0u8, 0u8, 'q')) == DcsKind.Sixel
+    assert dcs_classify(dc_t_hdr(0u16, 4u8, 0u8, 0u8, 'q')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(999u16, 1u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(1001u16, 1u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(1000u16, 2u8, 0u8, 0u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(1000u16, 1u8, '+', 1u8, 'p')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '+', 1u8, 'r')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '$', 1u8, 'r')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '!', 1u8, 'q')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '+', 2u8, 'q')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, '$', 2u8, 'q')) == DcsKind.Ignore
+    assert dcs_classify(dc_t_hdr(0u16, 0u8, 0u8, 0u8, 'A')) == DcsKind.Ignore
+}
+
+test "dcs_xtgettcap_lookup returns exact ghostty.zig + Source.zig values and rejects unknown names" {
+    // Synthetic entries from Source.xtgettcapMap
+    assert dcs_xtgettcap_lookup("TN") == .Some("xterm-ghostty")
+    assert dcs_xtgettcap_lookup("Co") == .Some("256")
+    assert dcs_xtgettcap_lookup("RGB") == .Some("8")
+
+    // All 15 boolean capabilities
+    assert dcs_xtgettcap_lookup("am") == .Some("")
+    assert dcs_xtgettcap_lookup("bce") == .Some("")
+    assert dcs_xtgettcap_lookup("ccc") == .Some("")
+    assert dcs_xtgettcap_lookup("hs") == .Some("")
+    assert dcs_xtgettcap_lookup("km") == .Some("")
+    assert dcs_xtgettcap_lookup("mc5i") == .Some("")
+    assert dcs_xtgettcap_lookup("mir") == .Some("")
+    assert dcs_xtgettcap_lookup("msgr") == .Some("")
+    assert dcs_xtgettcap_lookup("npc") == .Some("")
+    assert dcs_xtgettcap_lookup("xenl") == .Some("")
+    assert dcs_xtgettcap_lookup("AX") == .Some("")
+    assert dcs_xtgettcap_lookup("Tc") == .Some("")
+    assert dcs_xtgettcap_lookup("Su") == .Some("")
+    assert dcs_xtgettcap_lookup("XT") == .Some("")
+    assert dcs_xtgettcap_lookup("fullkbd") == .Some("")
+
+    // All 5 numeric capabilities
+    assert dcs_xtgettcap_lookup("colors") == .Some("256")
+    assert dcs_xtgettcap_lookup("cols") == .Some("80")
+    assert dcs_xtgettcap_lookup("it") == .Some("8")
+    assert dcs_xtgettcap_lookup("lines") == .Some("24")
+    assert dcs_xtgettcap_lookup("pairs") == .Some("32767")
+
+    // Non-parameterized strings: \E -> ESC, ^X -> control, ^? -> DEL; other escapes stay literal
+    assert dcs_xtgettcap_lookup("BD") == .Some("\x1b[?2004l")
+    assert dcs_xtgettcap_lookup("BE") == .Some("\x1b[?2004h")
+    assert dcs_xtgettcap_lookup("PS") == .Some("\x1b[200~")
+    assert dcs_xtgettcap_lookup("PE") == .Some("\x1b[201~")
+    assert dcs_xtgettcap_lookup("Smol") == .Some("\x1b[53m")
+    assert dcs_xtgettcap_lookup("Rmol") == .Some("\x1b[55m")
+    assert dcs_xtgettcap_lookup("Se") == .Some("\x1b[0 q")
+    assert dcs_xtgettcap_lookup("clear") == .Some("\x1b[H\x1b[2J")
+    assert dcs_xtgettcap_lookup("E3") == .Some("\x1b[3J")
+    assert dcs_xtgettcap_lookup("smul") == .Some("\x1b[4m")
+    assert dcs_xtgettcap_lookup("rmul") == .Some("\x1b[24m")
+    assert dcs_xtgettcap_lookup("cnorm") == .Some("\x1b[?12l\x1b[?25h")
+    assert dcs_xtgettcap_lookup("civis") == .Some("\x1b[?25l")
+    assert dcs_xtgettcap_lookup("smxx") == .Some("\x1b[9m")
+    assert dcs_xtgettcap_lookup("rmxx") == .Some("\x1b[29m")
+    assert dcs_xtgettcap_lookup("sgr0") == .Some("\x1b(B\x1b[m")
+    assert dcs_xtgettcap_lookup("smcup") == .Some("\x1b[?1049h")
+    assert dcs_xtgettcap_lookup("rmcup") == .Some("\x1b[?1049l")
+    assert dcs_xtgettcap_lookup("bel") == .Some("\x07")
+    assert dcs_xtgettcap_lookup("cub1") == .Some("\x08")
+    assert dcs_xtgettcap_lookup("cud1") == .Some("\n")
+    assert dcs_xtgettcap_lookup("ht") == .Some("\t")
+    assert dcs_xtgettcap_lookup("kbs") == .Some("\x7f")
+    assert dcs_xtgettcap_lookup("cr") == .Some("\\r")
+    assert dcs_xtgettcap_lookup("ind") == .Some("\\n")
+    assert dcs_xtgettcap_lookup("dsl") == .Some("\x1b]2;\\007")
+    assert dcs_xtgettcap_lookup("oc") == .Some("\x1b]104\\007")
+    assert dcs_xtgettcap_lookup("flash") == .Some("\x1b[?5h$$<100/>\x1b[?5l")
+    assert dcs_xtgettcap_lookup("rv") == .Some("\x1b\\\\[[0-9]+;[0-9]+;[0-9]+c")
+    assert dcs_xtgettcap_lookup("xr") == .Some("\x1bP>\\\\|[ -~]+a\x1b\\\\")
+    assert dcs_xtgettcap_lookup("rs1") == .Some("\x1b]\x1b\\\\\x1bc")
+    assert dcs_xtgettcap_lookup("acsc") == .Some("++\\,\\,--..00``aaffgghhiijjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~")
+    assert dcs_xtgettcap_lookup("kf1") == .Some("\x1bOP")
+    assert dcs_xtgettcap_lookup("kf63") == .Some("\x1b[1;4R")
+    assert dcs_xtgettcap_lookup("kDC") == .Some("\x1b[3;2~")
+    assert dcs_xtgettcap_lookup("kUP7") == .Some("\x1b[1;7A")
+    assert dcs_xtgettcap_lookup("fe") == .Some("\x1b[?1004h")
+    assert dcs_xtgettcap_lookup("fd") == .Some("\x1b[?1004l")
+    assert dcs_xtgettcap_lookup("kxIN") == .Some("\x1b[I")
+    assert dcs_xtgettcap_lookup("kxOUT") == .Some("\x1b[O")
+    assert dcs_xtgettcap_lookup("sc") == .Some("\x1b7")
+    assert dcs_xtgettcap_lookup("u7") == .Some("\x1b[6n")
+    assert dcs_xtgettcap_lookup("u9") == .Some("\x1b[c")
+
+    // Parameterized strings (containing '%') stay unescaped terminfo source format per Source.zig
+    assert dcs_xtgettcap_lookup("Smulx") == .Some("\\E[4:%p1%dm")
+    assert dcs_xtgettcap_lookup("Setulc") == .Some("\\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m")
+    assert dcs_xtgettcap_lookup("Ss") == .Some("\\E[%p1%d q")
+    assert dcs_xtgettcap_lookup("Ms") == .Some("\\E]52;%p1%s;%p2%s\\007")
+    assert dcs_xtgettcap_lookup("Sync") == .Some("\\E[?2026%?%p1%{1}%-%tl%eh%;")
+    assert dcs_xtgettcap_lookup("cup") == .Some("\\E[%i%p1%d;%p2%dH")
+    assert dcs_xtgettcap_lookup("setaf") == .Some("\\E[%?%p1%{8}%<%t3%p1%d%e%p1%{16}%<%t9%p1%{8}%-%d%e38;5;%p1%d%;m")
+    assert dcs_xtgettcap_lookup("setab") == .Some("\\E[%?%p1%{8}%<%t4%p1%d%e%p1%{16}%<%t10%p1%{8}%-%d%e48;5;%p1%d%;m")
+    assert dcs_xtgettcap_lookup("setrgbf") == .Some("\\E[38:2:%p1%d:%p2%d:%p3%dm")
+    assert dcs_xtgettcap_lookup("setrgbb") == .Some("\\E[48:2:%p1%d:%p2%d:%p3%dm")
+    assert dcs_xtgettcap_lookup("indn") == .Some("\\E[%p1%dS")
+    assert dcs_xtgettcap_lookup("rin") == .Some("\\E[%p1%dT")
+    assert dcs_xtgettcap_lookup("rep") == .Some("%p1%c\\E[%p2%{1}%-%db")
+    assert dcs_xtgettcap_lookup("sgr") == .Some("%?%p9%t\\E(0%e\\E(B%;\\E[0%?%p6%t;1%;%?%p5%t;2%;%?%p2%t;4%;%?%p1%p3%|%t;7%;%?%p4%t;5%;%?%p7%t;8%;m")
+    assert dcs_xtgettcap_lookup("initc") == .Some("\\E]4;%p1%d;rgb\\:%p2%{255}%*%{1000}%/%2.2X/%p3%{255}%*%{1000}%/%2.2X/%p4%{255}%*%{1000}%/%2.2X\\E\\\\")
+
+    // Keys absent from ghostty.zig / Source.zig and wrong-case names return .None
+    assert dcs_xtgettcap_lookup("") == .None
+    assert dcs_xtgettcap_lookup("NOPE") == .None
+    assert dcs_xtgettcap_lookup("tn") == .None
+    assert dcs_xtgettcap_lookup("rgb") == .None
+    assert dcs_xtgettcap_lookup("U8") == .None
+    assert dcs_xtgettcap_lookup("Cs") == .None
+    assert dcs_xtgettcap_lookup("Cr") == .None
+    assert dcs_xtgettcap_lookup("Smxx") == .None
+    assert dcs_xtgettcap_lookup("Rmxx") == .None
+    assert dcs_xtgettcap_lookup("query-os-name") == .None
+    assert dcs_xtgettcap_lookup("toolongname") == .None
+}
+
+test "dcs_handle_xtgettcap encodes known caps, skips unknown, and caps replies" {
+    assert dcs_handle_xtgettcap(b"").len() == 0u64
+
+    // Multi-cap with lowercase hex: TN, RGB, NOPE (unknown NOPE is skipped)
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"544e;524742;4e4f5045"),
+        b"\x1bP1+r544E=787465726D2D67686F73747479\x1b\\\x1bP1+r524742=38\x1b\\",
+    )
+
+    // Boolean caps omit '=' (AX, am, Tc, Su, fullkbd)
+    assert dc_t_eq(dcs_handle_xtgettcap(b"4158"), b"\x1bP1+r4158\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"616d"), b"\x1bP1+r616D\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"5463"), b"\x1bP1+r5463\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"5375"), b"\x1bP1+r5375\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"66756c6c6b6264"), b"\x1bP1+r66756C6C6B6264\x1b\\")
+
+    // Valued caps: Co, BE, smul, cnorm, kf1, kbs, cub1, flash
+    assert dc_t_eq(dcs_handle_xtgettcap(b"436f"), b"\x1bP1+r436F=323536\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"4245"), b"\x1bP1+r4245=1B5B3F3230303468\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"736d756c"), b"\x1bP1+r736D756C=1B5B346D\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"636e6f726d"), b"\x1bP1+r636E6F726D=1B5B3F31326C1B5B3F323568\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"6b6631"), b"\x1bP1+r6B6631=1B4F50\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"6b6273"), b"\x1bP1+r6B6273=7F\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b"63756231"), b"\x1bP1+r63756231=08\x1b\\")
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"666c617368"),
+        b"\x1bP1+r666C617368=1B5B3F3568243C3130302F3E1B5B3F356C\x1b\\",
+    )
+
+    // Parameterized caps stay unescaped terminfo source format (5C45 = "\E", matching Source.zig:216)
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"536d756c78"),
+        b"\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\",
+    )
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"7365746166"),
+        b"\x1bP1+r7365746166=5C455B253F257031257B387D253C25743325703125642565257031257B31367D253C257439257031257B387D252D2564256533383B353B2570312564253B6D\x1b\\",
+    )
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"4d73"),
+        b"\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\",
+    )
+
+    // Unknown, odd-length, non-hex, non-ASCII, and empty tokens are skipped (stream_terminal.zig:3313)
+    assert dcs_handle_xtgettcap(b"WHO;5;GG").len() == 0u64
+    assert dc_t_eq(
+        dcs_handle_xtgettcap(b"who;536D756C78"),
+        b"\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\",
+    )
+    assert dcs_handle_xtgettcap(b"54zz").len() == 0u64
+    assert dcs_handle_xtgettcap(b"ffff").len() == 0u64
+    assert dcs_handle_xtgettcap(b";;;").len() == 0u64
+    assert dc_t_eq(dcs_handle_xtgettcap(b"5463;"), b"\x1bP1+r5463\x1b\\")
+    assert dc_t_eq(dcs_handle_xtgettcap(b";5463"), b"\x1bP1+r5463\x1b\\")
+    assert dcs_handle_xtgettcap(b"71756572792d6f732d6e616d65").len() == 0u64
+
+    // 1 MiB of ';' produces zero bytes; payloads over DCS_MAX_BYTES return empty
+    let semis: std.bytes.Bytes = std.bytes.Bytes.new()
+    semis.reserve(DCS_MAX_BYTES + 5u64)
+    let si: u64 = 0u64
+    while si < DCS_MAX_BYTES {
+        semis.push_byte(';')
+        si += 1u64
+    }
+    assert dcs_handle_xtgettcap(semis.view_of()).len() == 0u64
+    semis.push_bytes(b"4158;")
+    assert dcs_handle_xtgettcap(semis.view_of()).len() == 0u64
+
+    // Repeated large cap (initc = 212 B/reply) stops cleanly before 65,536 B (309 * 212 = 65,508)
+    let many_initc: std.bytes.Bytes = std.bytes.Bytes.new()
+    many_initc.reserve(400u64 * 11u64)
+    let ii: u64 = 0u64
+    while ii < 400u64 {
+        many_initc.push_bytes(b"696E697463;")
+        ii += 1u64
+    }
+    let initc_rep: std.bytes.Bytes = dcs_handle_xtgettcap(many_initc.view_of())
+    let initc_view: [u8] = initc_rep.view_of()
+    assert initc_view.len() == 65_508u64
+    assert initc_view[65_506u64] == 0x1Bu8 && initc_view[65_507u64] == '\\'
+
+    // Repeated small cap (AX = 11 B/reply) stops cleanly at 1024 replies (1024 * 11 = 11,264)
+    let many_ax: std.bytes.Bytes = std.bytes.Bytes.new()
+    many_ax.reserve(1100u64 * 5u64)
+    let ai: u64 = 0u64
+    while ai < 1100u64 {
+        many_ax.push_bytes(b"4158;")
+        ai += 1u64
+    }
+    let ax_rep: std.bytes.Bytes = dcs_handle_xtgettcap(many_ax.view_of())
+    let ax_view: [u8] = ax_rep.view_of()
+    assert ax_view.len() == 11_264u64
+    assert ax_view[11_262u64] == 0x1Bu8 && ax_view[11_263u64] == '\\'
+}
+
+test "dcs_handle_decrqss encodes SGR m matching Terminal.printAttributes" {
+    let st: DcsStateSnapshot = dc_t_snap()
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0m\x1b\\")
+
+    // Exact dcs.zig:537-564 full-attribute fixture (overline 53 right after underline 4:5)
+    let full: Style = Style.default()
+    full.attrs = STYLE_ATTR_MASK
+    full.underline = .Dashed
+    full.fg = ui.tokens.PackedColor.rgb(255u8, 255u8, 255u8)
+    full.bg = ui.tokens.PackedColor.rgb(255u8, 255u8, 255u8)
+    full.underline_color = ui.tokens.PackedColor.rgb(7u8, 8u8, 9u8)
+    st.style = full
+    assert dc_t_eq(
+        dcs_handle_decrqss(b"m", st),
+        b"\x1bP1$r0;1;2;3;4:5;53;5;7;8;9;38:2::255:255:255;48:2::255:255:255m\x1b\\",
+    )
+
+    // Exact stream_terminal.zig:3222 & 3226 fixtures
+    let ov: Style = Style.default()
+    ov.attrs = ATTR_OVERLINE
+    st.style = ov
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;53m\x1b\\")
+
+    let mix: Style = Style.default()
+    mix.attrs = ATTR_BOLD | ATTR_ITALIC
+    mix.underline = .Curly
+    mix.fg = ui.tokens.PackedColor.indexed(100u8)
+    mix.bg = ui.tokens.PackedColor.rgb(1u8, 2u8, 3u8)
+    st.style = mix
+    assert dc_t_eq(
+        dcs_handle_decrqss(b"m", st),
+        b"\x1bP1$r0;1;3;4:3;38:5:100;48:2::1:2:3m\x1b\\",
+    )
+
+    // Remaining underline variants (dcs.zig:511 pins curly = 4:3)
+    st.style = Style.default().with_underline(.Single)
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;4m\x1b\\")
+    st.style = Style.default().with_underline(.Double)
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;4:2m\x1b\\")
+    st.style = Style.default().with_underline(.Dotted)
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;4:4m\x1b\\")
+
+    // Palette tiers: 0..=7 (3x/4x), 8..=15 (9x/10x), 16..=255 (38:5:N/48:5:N); underline color omitted
+    let c0: Style = Style.default()
+    c0.fg = ui.tokens.PackedColor.indexed(1u8)
+    c0.bg = ui.tokens.PackedColor.indexed(2u8)
+    c0.underline_color = ui.tokens.PackedColor.indexed(5u8)
+    st.style = c0
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;31;42m\x1b\\")
+
+    let c1: Style = Style.default()
+    c1.fg = ui.tokens.PackedColor.indexed(8u8)
+    c1.bg = ui.tokens.PackedColor.indexed(15u8)
+    st.style = c1
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;90;107m\x1b\\")
+
+    let c2: Style = Style.default()
+    c2.fg = ui.tokens.PackedColor.indexed(15u8)
+    c2.bg = ui.tokens.PackedColor.indexed(8u8)
+    st.style = c2
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;97;100m\x1b\\")
+
+    let c3: Style = Style.default()
+    c3.fg = ui.tokens.PackedColor.indexed(16u8)
+    c3.bg = ui.tokens.PackedColor.indexed(255u8)
+    c3.underline_color = ui.tokens.PackedColor.indexed(200u8)
+    st.style = c3
+    assert dc_t_eq(dcs_handle_decrqss(b"m", st), b"\x1bP1$r0;38:5:16;48:5:255m\x1b\\")
+}
+
+test "dcs_handle_decrqss encodes margins, cursor shapes, modifyOtherKeys, and rejects unsupported" {
+    let st: DcsStateSnapshot = dc_t_snap()
+
+    // DECSTBM (r)
+    assert dc_t_eq(dcs_handle_decrqss(b"r", st), b"\x1bP1$r1;24r\x1b\\")
+    st.scroll_top = 4u64
+    st.scroll_bottom = 19u64
+    assert dc_t_eq(dcs_handle_decrqss(b"r", st), b"\x1bP1$r5;20r\x1b\\")
+
+    // DECSLRM (s): invalid when left_right_margin is false (matches Ghostty)
+    st.scroll_left = 2u64
+    st.scroll_right = 69u64
+    assert dc_t_eq(dcs_handle_decrqss(b"s", st), b"\x1bP0$r\x1b\\")
+    st.left_right_margin = true
+    assert dc_t_eq(dcs_handle_decrqss(b"s", st), b"\x1bP1$r3;70s\x1b\\")
+
+    // DECSCUSR ( q): all 6 shapes
+    st.cursor_shape = .Block
+    st.cursor_blink = true
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r1 q\x1b\\")
+    st.cursor_blink = false
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r2 q\x1b\\")
+    st.cursor_shape = .Underline
+    st.cursor_blink = true
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r3 q\x1b\\")
+    st.cursor_blink = false
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r4 q\x1b\\")
+    st.cursor_shape = .Bar
+    st.cursor_blink = true
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r5 q\x1b\\")
+    st.cursor_blink = false
+    assert dc_t_eq(dcs_handle_decrqss(b" q", st), b"\x1bP1$r6 q\x1b\\")
+
+    // XTQMODKEYS (>4m): matches Terminal.modifyOtherKeysReport (2 for .All, 1 otherwise)
+    st.modify_other_keys = .Off
+    assert dc_t_eq(dcs_handle_decrqss(b">4m", st), b"\x1bP1$r>4;1m\x1b\\")
+    st.modify_other_keys = .Other
+    assert dc_t_eq(dcs_handle_decrqss(b">4m", st), b"\x1bP1$r>4;1m\x1b\\")
+    st.modify_other_keys = .All
+    assert dc_t_eq(dcs_handle_decrqss(b">4m", st), b"\x1bP1$r>4;2m\x1b\\")
+
+    // Unsupported queries (including "q, "p, *x, and non-4 XTQMODKEYS resources)
+    assert dc_t_eq(dcs_handle_decrqss(b"", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"z", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"\"q", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"\"p", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"*x", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"\"qq", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b" x", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b">0m", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b">1m", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b">5m", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"<4m", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b">4x", st), b"\x1bP0$r\x1b\\")
+    assert dc_t_eq(dcs_handle_decrqss(b"foob", st), b"\x1bP0$r\x1b\\")
+}
+
+test "tmux_cc_unescape_octal decodes valid escapes and leaves invalid verbatim" {
+    assert tmux_cc_unescape_octal(b"").len() == 0u64
+    assert dc_t_eq(tmux_cc_unescape_octal(b"plain text"), b"plain text")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"hello\\015\\012"), b"hello\r\n")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"a\\134b"), b"a\\b")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\000"), b"\x00")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\033[31m"), b"\x1b[31m")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\377"), b"\xff")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\400"), b"\\400")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"a\\"), b"a\\")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\01"), b"\\01")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\99"), b"\\99")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\999"), b"\\999")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\08a"), b"\\08a")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"\\\\015"), b"\\\r")
+    assert dc_t_eq(tmux_cc_unescape_octal(b"a\xff\xc3b"), b"a\xff\xc3b")
+}
+
+test "tmux_cc_parse_line parses notifications, strips CR, and falls back to Line" {
+    assert tmux_cc_parse_line(b"%begin 1578922740 269 1")
+        == TmuxCcEvent.Begin { time: 1578922740u64, number: 269u64, flags: 1u64 }
+    assert tmux_cc_parse_line(b"%end 1578922740 269 1\r")
+        == TmuxCcEvent.End { time: 1578922740u64, number: 269u64, flags: 1u64 }
+    assert tmux_cc_parse_line(b"%error 1578922740 269 0")
+        == TmuxCcEvent.Error { time: 1578922740u64, number: 269u64, flags: 0u64 }
+
+    assert tmux_cc_parse_line(b"%output %42 hello\\015\\012")
+        == TmuxCcEvent.Output { pane_id: 42u64, data: dc_t_bytes(b"hello\r\n") }
+    assert tmux_cc_parse_line(b"%output %42 ")
+        == TmuxCcEvent.Output { pane_id: 42u64, data: std.bytes.Bytes.new() }
+    assert tmux_cc_parse_line(b"%output %42 a\xff\xc3b")
+        == TmuxCcEvent.Output { pane_id: 42u64, data: dc_t_bytes(b"a\xff\xc3b") }
+
+    assert tmux_cc_parse_line(b"%extended-output %7 100 : data")
+        == TmuxCcEvent.ExtendedOutput { pane_id: 7u64, age_ms: 100u64, data: dc_t_bytes(b"data") }
+    assert tmux_cc_parse_line(b"%extended-output %7 100 ext1 ext2 : hi\\012 : tail")
+        == TmuxCcEvent.ExtendedOutput { pane_id: 7u64, age_ms: 100u64, data: dc_t_bytes(b"hi\n : tail") }
+    assert tmux_cc_parse_line(b"%extended-output %7 0 : ")
+        == TmuxCcEvent.ExtendedOutput { pane_id: 7u64, age_ms: 0u64, data: std.bytes.Bytes.new() }
+
+    // %layout-change requires all 4 fields: window_id, layout, visible_layout, raw_flags
+    assert tmux_cc_parse_line(b"%layout-change @2 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} 1234x791,0,0{617x791,0,0,0,617x791,618,0,1} *-")
+        == TmuxCcEvent.LayoutChange {
+            window_id: 2u64,
+            layout: "1234x791,0,0{617x791,0,0,0,617x791,618,0,1}",
+            visible_layout: "1234x791,0,0{617x791,0,0,0,617x791,618,0,1}",
+            raw_flags: "*-",
+        }
+    assert tmux_cc_parse_line(b"%layout-change @3 full-layout zoomed-layout *Z")
+        == TmuxCcEvent.LayoutChange {
+            window_id: 3u64,
+            layout: "full-layout",
+            visible_layout: "zoomed-layout",
+            raw_flags: "*Z",
+        }
+    assert tmux_cc_parse_line(b"%layout-change @1 80x24,0,0,0 80x24,0,0,0 ")
+        == TmuxCcEvent.LayoutChange {
+            window_id: 1u64,
+            layout: "80x24,0,0,0",
+            visible_layout: "80x24,0,0,0",
+            raw_flags: "",
+        }
+    assert tmux_cc_parse_line(b"%layout-change @1 a b c d")
+        == TmuxCcEvent.LayoutChange {
+            window_id: 1u64,
+            layout: "a b",
+            visible_layout: "c",
+            raw_flags: "d",
+        }
+
+    assert tmux_cc_parse_line(b"%window-add @2") == TmuxCcEvent.WindowAdd(2u64)
+    assert tmux_cc_parse_line(b"%window-close @7") == TmuxCcEvent.WindowClose(7u64)
+    assert tmux_cc_parse_line(b"%unlinked-window-add @9") == TmuxCcEvent.UnlinkedWindowAdd(9u64)
+    assert tmux_cc_parse_line(b"%unlinked-window-close @3") == TmuxCcEvent.UnlinkedWindowClose(3u64)
+    assert tmux_cc_parse_line(b"%window-renamed @42 my win")
+        == TmuxCcEvent.WindowRenamed { window_id: 42u64, name: "my win" }
+    assert tmux_cc_parse_line(b"%window-pane-changed @42 %5")
+        == TmuxCcEvent.WindowPaneChanged { window_id: 42u64, pane_id: 5u64 }
+    assert tmux_cc_parse_line(b"%session-changed $0 main")
+        == TmuxCcEvent.SessionChanged { id: 0u64, name: "main" }
+    assert tmux_cc_parse_line(b"%session-renamed work")
+        == TmuxCcEvent.SessionRenamed("work")
+    assert tmux_cc_parse_line(b"%session-window-changed $0 @3")
+        == TmuxCcEvent.SessionWindowChanged { session_id: 0u64, window_id: 3u64 }
+    assert tmux_cc_parse_line(b"%sessions-changed") == TmuxCcEvent.SessionsChanged
+    assert tmux_cc_parse_line(b"%sessions-changed\r") == TmuxCcEvent.SessionsChanged
+    assert tmux_cc_parse_line(b"%client-detached /dev/pts/1")
+        == TmuxCcEvent.ClientDetached("/dev/pts/1")
+    assert tmux_cc_parse_line(b"%client-detached /dev/pts/1 extra")
+        == TmuxCcEvent.ClientDetached("/dev/pts/1 extra")
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 $2 mysession")
+        == TmuxCcEvent.ClientSessionChanged { client: "/dev/pts/1", session_id: 2u64, name: "mysession" }
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 $2 my session")
+        == TmuxCcEvent.ClientSessionChanged { client: "/dev/pts/1", session_id: 2u64, name: "my session" }
+    assert tmux_cc_parse_line(b"%client-session-changed my client $5 work")
+        == TmuxCcEvent.ClientSessionChanged { client: "my client", session_id: 5u64, name: "work" }
+    assert tmux_cc_parse_line(b"%client-session-changed a $1 b $2 c")
+        == TmuxCcEvent.ClientSessionChanged { client: "a $$1 b", session_id: 2u64, name: "c" }
+    assert tmux_cc_parse_line(b"%pause %12") == TmuxCcEvent.Pause(12u64)
+    assert tmux_cc_parse_line(b"%continue %12") == TmuxCcEvent.Continue(12u64)
+    assert tmux_cc_parse_line(b"%exit") == TmuxCcEvent.Exit("")
+    assert tmux_cc_parse_line(b"%exit server exited") == TmuxCcEvent.Exit("server exited")
+
+    // Plain response lines and malformed/unknown notifications fall back to Line
+    assert tmux_cc_parse_line(b"0: bash*") == TmuxCcEvent.Line("0: bash*")
+    assert tmux_cc_parse_line(b"") == TmuxCcEvent.Line("")
+    assert tmux_cc_parse_line(b"\r") == TmuxCcEvent.Line("")
+    assert tmux_cc_parse_line(b"%end not really") == TmuxCcEvent.Line("%end not really")
+    assert tmux_cc_parse_line(b"%end 1 1 1 trailing") == TmuxCcEvent.Line("%end 1 1 1 trailing")
+    assert tmux_cc_parse_line(b"%end foo bar baz") == TmuxCcEvent.Line("%end foo bar baz")
+    assert tmux_cc_parse_line(b"%output") == TmuxCcEvent.Line("%output")
+    assert tmux_cc_parse_line(b"%output %42") == TmuxCcEvent.Line("%output %42")
+    assert tmux_cc_parse_line(b"%output 42 x") == TmuxCcEvent.Line("%output 42 x")
+    assert tmux_cc_parse_line(b"%output %1111111111111111111111 x")
+        == TmuxCcEvent.Line("%output %1111111111111111111111 x")
+    assert tmux_cc_parse_line(b"%extended-output %7 100 :") == TmuxCcEvent.Line("%extended-output %7 100 :")
+    assert tmux_cc_parse_line(b"%extended-output %7 100 data") == TmuxCcEvent.Line("%extended-output %7 100 data")
+    assert tmux_cc_parse_line(b"%layout-change @1 80x24,0,0,0")
+        == TmuxCcEvent.Line("%layout-change @1 80x24,0,0,0")
+    assert tmux_cc_parse_line(b"%layout-change @1 full vis")
+        == TmuxCcEvent.Line("%layout-change @1 full vis")
+    assert tmux_cc_parse_line(b"%layout-change @1 a  b")
+        == TmuxCcEvent.Line("%layout-change @1 a  b")
+    assert tmux_cc_parse_line(b"%layout-change @18446744073709551616 a b c")
+        == TmuxCcEvent.Line("%layout-change @18446744073709551616 a b c")
+    assert tmux_cc_parse_line(b"%window-close @7 extra") == TmuxCcEvent.Line("%window-close @7 extra")
+    assert tmux_cc_parse_line(b"%window-close @1111111111111111111111")
+        == TmuxCcEvent.Line("%window-close @1111111111111111111111")
+    assert tmux_cc_parse_line(b"%window-renamed @1 ") == TmuxCcEvent.Line("%window-renamed @1 ")
+    assert tmux_cc_parse_line(b"%session-changed $0 ") == TmuxCcEvent.Line("%session-changed $$0 ")
+    assert tmux_cc_parse_line(b"%session-renamed ") == TmuxCcEvent.Line("%session-renamed ")
+    assert tmux_cc_parse_line(b"%session-window-changed $1 @1111111111111111111111")
+        == TmuxCcEvent.Line("%session-window-changed $$1 @1111111111111111111111")
+    assert tmux_cc_parse_line(b"%session-window-changed $1111111111111111111111 @1")
+        == TmuxCcEvent.Line("%session-window-changed $$1111111111111111111111 @1")
+    assert tmux_cc_parse_line(b"%session-window-changed $0 3")
+        == TmuxCcEvent.Line("%session-window-changed $$0 3")
+    assert tmux_cc_parse_line(b"%session-window-changed $0 @3 extra")
+        == TmuxCcEvent.Line("%session-window-changed $$0 @3 extra")
+    assert tmux_cc_parse_line(b"%sessions-changed extra") == TmuxCcEvent.Line("%sessions-changed extra")
+    assert tmux_cc_parse_line(b"%client-detached") == TmuxCcEvent.Line("%client-detached")
+    assert tmux_cc_parse_line(b"%client-detached ") == TmuxCcEvent.Line("%client-detached ")
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 $1111111111111111111111 mysession")
+        == TmuxCcEvent.Line("%client-session-changed /dev/pts/1 $$1111111111111111111111 mysession")
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 $2 ")
+        == TmuxCcEvent.Line("%client-session-changed /dev/pts/1 $$2 ")
+    assert tmux_cc_parse_line(b"%client-session-changed  $2 mysession")
+        == TmuxCcEvent.Line("%client-session-changed  $$2 mysession")
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 2 mysession")
+        == TmuxCcEvent.Line("%client-session-changed /dev/pts/1 2 mysession")
+    assert tmux_cc_parse_line(b"%client-session-changed /dev/pts/1 $abc mysession")
+        == TmuxCcEvent.Line("%client-session-changed /dev/pts/1 $$abc mysession")
+    assert tmux_cc_parse_line(b"%pause 12") == TmuxCcEvent.Line("%pause 12")
+    assert tmux_cc_parse_line(b"%unknown foo") == TmuxCcEvent.Line("%unknown foo")
+
+    // Eq & Show coverage
+    assert TmuxCcEvent.Enter == TmuxCcEvent.Enter
+    assert TmuxCcEvent.Enter != TmuxCcEvent.SessionsChanged
+    assert TmuxCcEvent.LayoutChange { window_id: 1u64, layout: "a", visible_layout: "b", raw_flags: "*" }
+        != TmuxCcEvent.LayoutChange { window_id: 1u64, layout: "a", visible_layout: "c", raw_flags: "*" }
+    assert TmuxCcEvent.LayoutChange { window_id: 1u64, layout: "a", visible_layout: "b", raw_flags: "*" }
+        != TmuxCcEvent.LayoutChange { window_id: 1u64, layout: "a", visible_layout: "b", raw_flags: "-" }
+    assert dc_t_show(TmuxCcEvent.Enter) == "Enter"
+    assert dc_t_show(TmuxCcEvent.Begin { time: 1u64, number: 2u64, flags: 3u64 })
+        == "Begin { time: 1, number: 2, flags: 3 }"
+    assert dc_t_show(TmuxCcEvent.Output { pane_id: 4u64, data: dc_t_bytes(b"ok") })
+        == "Output { pane_id: 4, len: 2 }"
+    assert dc_t_show(TmuxCcEvent.WindowAdd(9u64)) == "WindowAdd(9)"
+    assert dc_t_show(TmuxCcEvent.LayoutChange { window_id: 2u64, layout: "a", visible_layout: "b", raw_flags: "*-" })
+        == "LayoutChange { window_id: 2, layout: a, visible_layout: b, raw_flags: *- }"
+    assert dc_t_show(TmuxCcEvent.SessionWindowChanged { session_id: 0u64, window_id: 3u64 })
+        == "SessionWindowChanged { session_id: 0, window_id: 3 }"
+    assert dc_t_show(TmuxCcEvent.ClientDetached("/dev/pts/1")) == "ClientDetached(/dev/pts/1)"
+    assert dc_t_show(TmuxCcEvent.ClientSessionChanged { client: "/dev/pts/1", session_id: 2u64, name: "main" })
+        == "ClientSessionChanged { client: /dev/pts/1, session_id: 2, name: main }"
+}
+
+test "DCS idle paths perform zero heap allocations" {
+    assert dc_t_idle_zero_alloc()
+}
+
+test "Terminal.feed decodes DEC Sixel DCS into KittyGraphicsStore without emitting replies" {
+    let t: Terminal = Terminal.new(10u64, 40u64)
+    t.pixel_size = .Some(PixelSize { width: 320u32, height: 160u32 })
+    // Move to col 3 and emit a 2x6 Sixel (1 cell tall in 8x16 cells): P2=1 (transparent),
+    // register 1 = pure red (100,0,0), two columns with top bit set ('@').
+    t.feed_str("\x1b[1;4H\x1bP0;1;0q#1;2;100;0;0#1@@\x1b\\")
+    assert t.cursor().row == 1u64 && t.cursor().col == 3u64
+    // ESC X aborts a Sixel without storing an image (close SOS with ST to return to ground).
+    t.feed_str("\x1bPq#1@@\x1bX\x1b\\")
+    assert t.kitty_image_count() == 1u64
+    assert t.kitty_placement_count() == 1u64
+    assert t.kitty_revision() == 1u64
+    let img: KittyImage = t.sink.kitty.images[0u64]
+    assert img.width == 2u32 && img.height == 6u32
+    assert match img.root {
+        .Rgba(b) => {
+            let v: [u8] = b.view_of()
+            v.len() == 48u64 && v[0u64] == 255u8 && v[1u64] == 0u8 && v[2u64] == 0u8 && v[3u64] == 255u8
+                && v[8u64] == 0u8 && v[11u64] == 0u8
+        },
+        _ => false,
+    }
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    assert evs.is_empty()
+
+    // Empty, oversized raster, and CAN-aborted Sixel sequences are ignored without corrupting store.
+    let prev_rev: u64 = t.kitty_revision()
+    t.feed_str("\x1bPq\x1b\\")
+    t.feed_str("\x1bPq\"1;1;99999;1~\x1b\\")
+    t.feed_str("\x1bPq#1@@\x18")
+    assert t.kitty_image_count() == 1u64
+    assert t.kitty_placement_count() == 1u64
+    assert t.kitty_revision() == prev_rev
+
+    // Private prefix or >3 params are ignored and not decoded as Sixel.
+    t.feed_str("\x1bP?q#1@@\x1b\\")
+    t.feed_str("\x1bP0;1;0;0q#1@@\x1b\\")
+    assert t.kitty_image_count() == 1u64
+
+    // Opaque default (P2=0) fills unset pixels with register 0 (alpha=255); omitted P1 `;1` stays transparent.
+    t.feed_str("\x1bPq#0;2;0;100;0#1;2;0;0;100#1@\x1b\\")
+    assert t.kitty_image_count() == 2u64
+    assert match t.sink.kitty.images[1u64].root {
+        .Rgba(b) => {
+            let v: [u8] = b.view_of()
+            v.len() == 24u64 && v[0u64] == 0u8 && v[1u64] == 0u8 && v[2u64] == 255u8 && v[3u64] == 255u8
+                && v[4u64] == 0u8 && v[5u64] == 255u8 && v[6u64] == 0u8 && v[7u64] == 255u8
+        },
+        _ => false,
+    }
+    t.feed_str("\x1bP;1q#1;2;100;100;0#1@\x1b\\")
+    assert t.kitty_image_count() == 3u64
+    assert match t.sink.kitty.images[2u64].root {
+        .Rgba(b) => b.view_of()[7u64] == 0u8,
+        _ => false,
+    }
+
+    // Interleaved Sixel does not disturb an in-progress chunked Kitty transmission.
+    t.feed_str("\x1b_Ga=t,f=32,s=1,v=1,m=1;AAAA\x1b\\")
+    assert t.kitty_has_pending()
+    t.feed_str("\x1bPq#1@\x1b\\")
+    assert t.kitty_has_pending()
+    assert t.kitty_image_count() == 4u64
+
+    // Alt-screen placement records `alt_screen == true`.
+    t.feed_str("\x1b[?1049h\x1bPq#1@\x1b\\")
+    assert t.kitty_image_count() == 5u64
+    assert t.sink.kitty.placements[4u64].alt_screen
+
+    // Disabled graphics store (`max_bytes == 0`) skips Sixel without allocating/storing.
+    let disabled: Terminal = Terminal.new(4u64, 10u64)
+    disabled.sink.kitty = KittyGraphicsStore.with_limit(0u64)
+    disabled.feed_str("\x1bPq#1@@\x1b\\")
+    assert disabled.kitty_image_count() == 0u64 && disabled.kitty_revision() == 0u64
+
+    // `place_rgba` rejects zero dimensions, mismatched byte length, and oversized payloads cleanly.
+    let grid: GridSize = GridSize { rows: 10u64, cols: 40u64 }
+    let r_zero: KittyExecResult = t.sink.kitty.place_rgba(0u32, 2u32, move Vec.new<u8>(), 0u32, 0u64, RowId.new(0u64), false, grid, .None)
+    let r_len: KittyExecResult = t.sink.kitty.place_rgba(2u32, 2u32, move Vec.new<u8>(), 0u32, 0u64, RowId.new(0u64), false, grid, .None)
+    assert !r_zero.dirty && !r_len.dirty && t.kitty_image_count() == 5u64
+    let tiny: KittyGraphicsStore = KittyGraphicsStore.with_limit(4u64)
+    let buf8: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    for _ in 0..8 { buf8.push(0xFFu8) }
+    let r_big: KittyExecResult = tiny.place_rgba(2u32, 1u32, move buf8, 0u32, 0u64, RowId.new(0u64), false, grid, .None)
+    assert !r_big.dirty && tiny.images.is_empty() && tiny.revision() == 0u64
+
+    // Multi-row Sixel (18px = 3 bands = 2 cell rows in 8x16 cells) advances 2 rows at same col;
+    // without pixel_size the cursor does not advance.
+    let tc: Terminal = Terminal.new(10u64, 40u64)
+    tc.pixel_size = .Some(PixelSize { width: 320u32, height: 160u32 })
+    tc.feed_str("\x1b[2;5H\x1bPq#1@-#1@-#1@\x1b\\")
+    assert tc.cursor().row == 3u64 && tc.cursor().col == 4u64
+    let no_px: Terminal = Terminal.new(10u64, 40u64)
+    no_px.feed_str("\x1b[2;5H\x1bPq#1@\x1b\\")
+    assert no_px.cursor().row == 1u64 && no_px.cursor().col == 4u64
+
+    // Fresh store: interleaved Sixel skips pending explicit Kitty `i=1` so both survive `m=0`.
+    // Intermediate Kitty chunks must be multiples of 4 base64 chars (`AAAA` + `AAAA` = 6 RGB bytes).
+    let ti: Terminal = Terminal.new(4u64, 10u64)
+    ti.feed_str("\x1b_Ga=t,f=24,s=2,v=1,i=1,m=1;AAAA\x1b\\")
+    assert ti.kitty_has_pending()
+    ti.feed_str("\x1bPq#1@\x1b\\")
+    assert ti.kitty_has_pending() && ti.sink.kitty.images[0u64].id != 1u32
+    ti.feed_str("\x1b_Gm=0;AAAA\x1b\\")
+    assert !ti.kitty_has_pending() && ti.kitty_image_count() == 2u64
+
+    // FIFO eviction: store sized for one 1x6 Sixel (24 bytes) evicts the first on the second.
+    let ev: Terminal = Terminal.new(4u64, 10u64)
+    ev.sink.kitty = KittyGraphicsStore.with_limit(24u64)
+    ev.feed_str("\x1bPq#1@\x1b\\")
+    let first_id: u32 = ev.sink.kitty.images[0u64].id
+    ev.feed_str("\x1bPq#1~\x1b\\")
+    assert ev.kitty_image_count() == 1u64 && ev.sink.kitty.images[0u64].id != first_id
+
+    // Small nonzero `max_bytes` rejects oversized raster before RGBA allocation without bumping rev.
+    // Warm the parser's DCS string buffer first so zero heap allocations proves `max_bytes` was
+    // forwarded into `sixel_decode` rather than rejected after allocating in `place_rgba`.
+    let small: Terminal = Terminal.new(4u64, 10u64)
+    small.sink.kitty = KittyGraphicsStore.with_limit(24u64)
+    small.feed_str("\x1bPq\"1;1;99999;1~\x1b\\")
+    let before_sixel_allocs: u64 = std.perf.heap_allocs()
+    small.feed_str("\x1bPq\"1;1;4096;4096~\x1b\\")
+    assert std.perf.heap_allocs() == before_sixel_allocs
+    assert small.kitty_image_count() == 0u64 && small.kitty_revision() == 0u64
+
+    // Tall Sixel (1x96 = 6 cell rows on a 4-row viewport with 16px cells) scrolls clear of the image.
+    let tall: Terminal = Terminal.new(4u64, 10u64)
+    tall.pixel_size = .Some(PixelSize { width: 80u32, height: 64u32 })
+    tall.feed_str("\x1b[1;3H\x1bPq\"1;1;1;96#1@\x1b\\")
+    assert tall.kitty_image_count() == 1u64
+    assert tall.cursor().row == 3u64 && tall.cursor().col == 2u64
+    assert wrap_add_u64(tall.primary.evicted_rows, tall.primary.live_abs_row(tall.cursor().row)) == 6u64
+}
+
+test "Sixel DCS uses MAX_SIXEL_DCS_BYTES and overflows cleanly above the cap" {
+    assert MAX_SIXEL_DCS_BYTES > DCS_MAX_BYTES
+
+    // '$' (0x24) is Sixel graphics carriage return, so decoding an all-'$' payload emits no image.
+    let over_dcs: Terminal = Terminal.new(4u64, 10u64)
+    over_dcs.feed_str("\x1bPq")
+    over_dcs.parser.str_buf.reserve(DCS_MAX_BYTES + 1u64)
+    over_dcs.parser.str_buf.resize(DCS_MAX_BYTES, 0x24u8)
+    over_dcs.feed(b"$")
+    assert !over_dcs.parser.str_overflow && over_dcs.parser.str_buf.len() == DCS_MAX_BYTES + 1u64
+    over_dcs.feed_str("\x1b\\")
+    assert !over_dcs.parser.str_overflow && over_dcs.parser.str_buf.cap() == 0u64
+    assert over_dcs.kitty_image_count() == 0u64
+
+    let ov: Terminal = Terminal.new(4u64, 10u64)
+    ov.feed_str("\x1bPq")
+    ov.parser.str_buf.reserve(MAX_SIXEL_DCS_BYTES)
+    ov.parser.str_buf.resize(MAX_SIXEL_DCS_BYTES - 1u64, 0x24u8)
+    ov.feed(b"$")
+    assert !ov.parser.str_overflow && ov.parser.str_buf.len() == MAX_SIXEL_DCS_BYTES
+    ov.feed(b"$")
+    assert ov.parser.str_overflow && ov.parser.str_buf.len() == 0u64
+    assert ov.parser.str_buf.cap() == 0u64
+    ov.feed_str("#1~\x1b\\")
+    assert ov.kitty_image_count() == 0u64 && ov.kitty_revision() == 0u64
+
+    ov.feed_str("\x1bPq#1~\x1b\\")
+    assert ov.kitty_image_count() == 1u64
+
+    let dec: Terminal = Terminal.new(4u64, 10u64)
+    dec.feed(b"\x1bP$q")
+    dec.parser.str_buf.resize(DCS_MAX_BYTES, 0x6Du8)
+    dec.feed(b"m")
+    assert dec.parser.str_overflow && dec.parser.str_buf.len() == 0u64
+}
+
+test "DECSDM (CSI ? 80 h/l) anchors Sixel at top-left without scrolling or moving cursor" {
+    let t = Terminal.new(4, 10)
+    t.pixel_size = .Some(PixelSize { width: 80, height: 64 })
+    assert !t.modes().sixel_display
+
+    // Default reset (2), enable via CSI ? 80 h (1); ANSI CSI 80 h/l must not toggle private ?80.
+    t.feed_str("\x1b[?80$$p\x1b[80h\x1b[?80$$p\x1b[?80h\x1b[80l\x1b[?80$$p")
+    assert t.modes().sixel_display
+    let replies = op_take_replies(mut t)
+    assert replies.len() == 3
+    assert replies[0] == "\x1b[?80;2$$y"
+    assert replies[1] == "\x1b[?80;2$$y"
+    assert replies[2] == "\x1b[?80;1$$y"
+
+    // Push lines into scrollback, capture live row 0's RowId independently via CUP 1;1 +
+    // cursor_row_loc(), then park cursor at the last cell (row 2, col 9) with pending_wrap.
+    t.feed_str("L0\r\nL1\r\nL2\r\nL3\r\nL4\r\n\x1b[1;1H")
+    assert t.scrollback_len() == 2
+    let loc0 = t.primary.cursor_row_loc()
+    let want_rid0 = std.buf.get<RowMeta>(t.primary.pages.pages[loc0.page_id.to_u64()].meta, loc0.row_in_page.to_u64()).row_id()
+    let want_live0 = t.primary.live_abs_row(0)
+    assert want_rid0 == t.primary.row_meta(want_live0).row_id()
+    let want_abs0 = wrap_add_u64(t.primary.evicted_rows, want_live0)
+    t.feed_str("\x1b[3;1H0123456789")
+    assert t.cursor().row == 2 && t.cursor().col == 9 && t.cursor().pending_wrap
+
+    // Tall Sixel (1x96 = 6 cell rows on a 4-row viewport): must anchor at (0, 0) with live row 0's
+    // RowId, leaving scrollback, cursor position, and pending_wrap untouched.
+    t.feed_str("\x1bPq\"1;1;1;96#1@\x1b\\")
+    assert t.kitty_placement_count() == 1
+    assert t.scrollback_len() == 2
+    assert t.cursor().row == 2 && t.cursor().col == 9 && t.cursor().pending_wrap
+    let p0 = t.sink.kitty.placements[0]
+    assert !p0.alt_screen
+    assert match p0.anchor {
+        .Absolute { row_id, abs_row, col } => row_id == want_rid0 && abs_row == want_abs0 && col == 0,
+        _ => false,
+    }
+
+    // Alt screen with DECSDM set also anchors at (0, 0) without moving the cursor.
+    t.feed_str("\x1b[?1049h\x1b[1;1H")
+    let alt_loc0 = t.alt.cursor_row_loc()
+    let want_alt_rid0 = std.buf.get<RowMeta>(t.alt.pages.pages[alt_loc0.page_id.to_u64()].meta, alt_loc0.row_in_page.to_u64()).row_id()
+    assert want_alt_rid0 == t.alt.row_meta(0).row_id()
+    t.feed_str("\x1b[4;7H\x1bPq#1@-#1@-#1@\x1b\\")
+    assert t.kitty_placement_count() == 2
+    assert t.cursor().row == 3 && t.cursor().col == 6
+    let p1 = t.sink.kitty.placements[1]
+    assert p1.alt_screen
+    assert match p1.anchor {
+        .Absolute { row_id, abs_row, col } => row_id == want_alt_rid0 && abs_row == 0 && col == 0,
+        _ => false,
+    }
+    t.feed_str("\x1b[?1049l")
+
+    // DECSTR preserves sixel_display (matching xterm and other non-DECSTR private modes);
+    // CSI ? 80 l restores sixel scrolling from the cursor.
+    t.feed_str("\x1b[!p")
+    assert t.modes().sixel_display
+    t.feed_str("\x1b[?80l\x1b[?80$$p")
+    assert !t.modes().sixel_display
+    let r_off = op_take_replies(mut t)
+    assert r_off.len() == 1 && r_off[0] == "\x1b[?80;2$$y"
+
+    t.feed_str("\x1b[2;4H\x1bPq#1@-#1@-#1@\x1b\\")
+    assert t.cursor().row == 3 && t.cursor().col == 3
+    let want_abs1 = wrap_add_u64(t.primary.evicted_rows, t.primary.live_abs_row(1))
+    let p2 = t.sink.kitty.placements[2]
+    assert match p2.anchor {
+        .Absolute { abs_row, col, .. } => abs_row == want_abs1 && col == 3,
+        _ => false,
+    }
+
+    // RIS resets sixel_display back to false.
+    t.feed_str("\x1b[?80h\x1bc")
+    assert !t.modes().sixel_display
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dc_t_push_slice_overflow_zero_alloc(chunk: [u8], limit: u64) -> bool {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, chunk, limit)
+    p.str_overflow && p.str_buf.len() == 0
+}
+
+priv fn dc_t_feed_both(mut bulk: Terminal, mut slow: Terminal, chunk: [u8]) {
+    bulk.feed(chunk)
+    // Call `vt_feed_slow_bytes` directly so the oracle exercises `feed_one_byte`, not `feed_active`.
+    vt_feed_slow_bytes(mut slow, chunk)
+}
+
+test "bulk DCS/APC scan matches feed_one_byte oracle" {
+    let pad = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bulk = Terminal.new(4, 40)
+    let slow = Terminal.new(4, 40)
+
+    // Part 1: ignored DCS/SOS/PM/APC, CAN/SUB cancel, Sixel, Kitty APC, stopping inside Glyph APC.
+    let seg1 = std.bytes.Bytes.new()
+    seg1.push_bytes(b"A\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x00\x07\x0a\x7f\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1b\\B\x1bX")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x1b\\C\x1b^")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x7f\x1b\\D\x1b_Z")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x01\x1b\\E\x1b_X")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x18F\x1bP")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x1aG\x1bPq#1@")
+    let si: u64 = 0
+    while si < 80 { seg1.push_byte(0x24); si += 1 }
+    seg1.push_bytes(b"\x00\x07\x7f\x1b\\H\x1b_Ga=t,i=7,f=32,s=1,v=1,q=0;\x07\x7fAQID/w==\x1b\\I")
+    seg1.push_bytes(b"\x1b_25a1;bad\x90\x9c\xc3\xa9")
+    seg1.push_bytes(pad)
+    seg1.push_bytes(b"\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg1.view_of())
+
+    let want_glyph = std.bytes.Bytes.new()
+    want_glyph.push_bytes(b"bad\x90\x9c\xc3\xa9")
+    want_glyph.push_bytes(pad)
+    assert dc_t_eq(bulk.parser.str_buf, want_glyph.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_glyph.view_of())
+
+    // Part 2: finish Glyph APC, mismatched prefix `2x`, stop right before tmux `-CC` newline.
+    let seg2 = std.bytes.Bytes.new()
+    seg2.push_bytes(b"\x1b\\\x1b_2x")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\x1b\\J\x1bP1000p%output %0 \x90\x9c\xc3\xa9")
+    seg2.push_bytes(pad)
+    seg2.push_bytes(b"\t\r\x07\x7f")
+    dc_t_feed_both(mut bulk, mut slow, seg2.view_of())
+
+    let want_tmux = std.bytes.Bytes.new()
+    want_tmux.push_bytes(b"%output %0 \x90\x9c\xc3\xa9")
+    want_tmux.push_bytes(pad)
+    want_tmux.push_bytes(b"\t\r")
+    assert dc_t_eq(bulk.parser.str_buf, want_tmux.view_of())
+    assert dc_t_eq(slow.parser.str_buf, want_tmux.view_of())
+
+    // Part 3: flush tmux line, exercise DECRQSS and XTGETTCAP.
+    dc_t_feed_both(mut bulk, mut slow, b"\n\x1b\\K\x1bP$q\x07m\x1b\\L\x1bP+q544e\x1b\\M")
+
+    let plain_b = bulk.format_plain(0)
+    assert plain_b == slow.format_plain(0) && plain_b.contains("ABCDEFGHIJKLM")
+    assert bulk.cursor() == slow.cursor()
+    assert bulk.kitty_image_count() == slow.kitty_image_count() && bulk.kitty_image_count() == 2
+    assert bulk.kitty_revision() == slow.kitty_revision()
+    let ev_b = Vec.new<Event>()
+    let ev_s = Vec.new<Event>()
+    bulk.drain_events(mut ev_b)
+    slow.drain_events(mut ev_s)
+    assert ev_b.len() == ev_s.len() && ev_b.len() == 6
+    let ei = 0
+    while ei < ev_b.len() {
+        assert ev_b[ei] == ev_s[ei]
+        ei += 1
+    }
+}
+
+test "bulk DCS overflow across DCS_MAX_BYTES latches and releases capacity" {
+    let ov = Terminal.new(4, 10)
+    ov.feed(b"\x1bP$q")
+    ov.parser.str_buf.resize(DCS_MAX_BYTES - 4, 0x6D)
+    ov.feed(b"1234567890")
+    assert ov.parser.str_overflow && ov.parser.str_buf.len() == 0 && ov.parser.str_buf.cap() == 0
+    ov.feed(b"\x1b\\")
+    assert !ov.parser.str_overflow
+}
+
+test "parser_str_push_bytes accepts exact limit and rejects overflow without allocating" {
+    let p = Parser.new()
+    parser_str_push_bytes(mut p, b"12345678", 8)
+    assert !p.str_overflow && p.str_buf.len() == 8
+    parser_str_push_bytes(mut p, b"9", 8)
+    assert p.str_overflow && p.str_buf.len() == 0
+
+    let big = std.bytes.Bytes.new()
+    big.resize(16, 0x41)
+    assert dc_t_push_slice_overflow_zero_alloc(big.view_of(), 8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xtgettcap_long_zero_alloc(mut out: std.bytes.Bytes) -> bool {
+    let sgr_ok: bool = dcs_xtgettcap_lookup("sgr") is .Some(_)
+    let step: DcXtgettcapStep = dc_emit_xtgettcap_one(b"736772", mut out)
+    sgr_ok && step == .Emitted && out.len() > 200u64
+}
+
+test "packed XTGETTCAP table round-trips all 273 entries via lookup and wire reply" {
+    let scratch = std.bytes.Bytes.new()
+    scratch.reserve(512u64)
+    assert xtgettcap_long_zero_alloc(mut scratch)
+    assert DC_XTGETTCAP_ENTRIES.len() == 273u64
+    assert XTGETTCAP_OFFSETS[XTGETTCAP_COUNT * 2u64].to_u64() == XTGETTCAP_DATA.len()
+    for i in 0u64..DC_XTGETTCAP_ENTRIES.len() {
+        let entry = DC_XTGETTCAP_ENTRIES[i]
+        assert dcs_xtgettcap_lookup(entry.name) == .Some(entry.value.clone())
+        let hex_name = std.bytes.Bytes.new()
+        dc_push_hex_upper(mut hex_name, entry.name)
+        let want = std.bytes.Bytes.new()
+        want.push_str("\x1bP1+r")
+        dc_push_hex_upper(mut want, entry.name)
+        if entry.value.len() > 0u64 {
+            want.push_byte('=')
+            dc_push_hex_upper(mut want, entry.value)
+        }
+        want.push_str("\x1b\\")
+        assert dc_t_eq(dcs_handle_xtgettcap(hex_name.view_of()), want.view_of())
+    }
+}

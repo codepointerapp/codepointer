@@ -1,0 +1,303 @@
+/// The window without a screen: real clicks and keys go through what is drawn.
+namespace codepointer.window_tests
+
+struct Win {
+    a: codepointer.app.App
+    scene: ui.Scene<codepointer.app.Msg>
+}
+
+fn show(mut w: Win) {
+    // The state changed outside of the scene.
+    w.scene.invalidate()
+    let sh = ui.FakeShell {}
+    for _ in 0..3u64 { let _ = w.scene.step_with(w.a, mut sh, ui.OutlineText {}) { a, mut v => codepointer.draw.draw(a, mut v) } }
+}
+
+fn open() -> Win needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let w = Win { a: codepointer.begin([]), scene: ui.Scene.open<codepointer.app.Msg>(512, 1100.0, 720.0) }
+    show(mut w)
+    focus(mut w)
+    w
+}
+
+fn focus(mut w: Win) {
+    let now = Box { a: w.a.clone() }
+    w.scene.input_with(mut now, .Focus { id: codepointer.draw.layer_id(w.a) }, { b, mut v => codepointer.draw.draw(b.a, mut v) }, { mut _b, move _msg, move cmds => cmds })
+    show(mut w)
+}
+
+fn send(mut w: Win, ev: ui.Input) needs { std.sys.Fs, std.sys.Env } {
+    // The messages first: the scene does not let its caller use files.
+    let box = Box { a: w.a.clone() }
+    w.scene.input_with(mut box, ev, { b, mut v => codepointer.draw.draw(b.a, mut v) }, { mut b, move msg, move cmds =>
+        b.sent.push(move msg)
+        cmds
+    })
+    for msg in box.sent { codepointer.update.update(mut w.a, msg.clone()) }
+    show(mut w)
+    focus(mut w)
+}
+
+struct Box {
+    a: codepointer.app.App
+    sent: Vec<codepointer.app.Msg> = []
+}
+
+fn click(mut w: Win, x: f32, y: f32) needs { std.sys.Fs, std.sys.Env } {
+    send(mut w, .Move { x, y })
+    send(mut w, .Down { x, y })
+    send(mut w, .Up { x, y })
+}
+
+fn press(mut w: Win, key: ui.KeyIn, cmd: bool = false, shift: bool = false, alt: bool = false) needs { std.sys.Fs, std.sys.Env } {
+    send(mut w, .Key { key, mods: ui.Mods { cmd, shift, opt: alt } })
+}
+
+fn ctrl(mut w: Win, letter: u32) needs { std.sys.Fs, std.sys.Env } { press(mut w, .Char { ch: std.text.Char(letter) }, true) }
+
+fn write(mut w: Win, text: str) needs { std.sys.Fs, std.sys.Env } { send(mut w, .Commit { text: text.clone() }) }
+
+fn home() -> std.sys.EnvMap { std.sys.EnvMap.from([("HOME", "/home/x")]) catch { _ => std.sys.EnvMap.empty() } }
+
+test "a click on the text, typing and the shortcuts" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        let w = open()
+        ctrl(mut w, 110u32)
+        assert w.a.tabs.len() == 1
+        click(mut w, 300.0, 300.0)
+        write(mut w, "abc")
+        assert w.a.tabs[0].ed.buf.text() == "abc"
+        // A shortcut comes before the text: Alt+1 types no digit.
+        ctrl(mut w, 110u32)
+        press(mut w, .Char { ch: std.text.Char(49u32) }, false, false, true)
+        assert w.a.current == 0 && w.a.tabs[0].ed.buf.text() == "abc"
+        // An input line keeps the keys that edit it.
+        ctrl(mut w, 102u32)
+        assert w.a.tabs[0].form == .Find && w.a.focus == .Edit { id: .Input { id: .Find } }
+        write(mut w, "bc")
+        assert w.a.input(.Find) == "bc" && w.a.tabs[0].ed.selected() == "bc"
+        ctrl(mut w, 97u32)
+        assert w.a.inputs[0].selected() == "bc" && w.a.tabs[0].ed.selected() == "bc"
+        // The same shortcut hides the form again, and so does Escape.
+        ctrl(mut w, 102u32)
+        assert w.a.tabs[0].form == .Hidden
+        ctrl(mut w, 102u32)
+        press(mut w, .Escape)
+        assert w.a.tabs[0].form == .Hidden && w.a.focus == .Edit { id: .Text }
+        assert w.a.tabs[0].ed.buf.text() == "abc"
+    }
+}
+
+test "the menus open, change and close" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        let w = open()
+        let menus = codepointer.menus.build(w.a)
+        // Without a tab nothing offers to edit.
+        assert !menus.any { m => m.place == .Edit }
+        click(mut w, 20.0, 14.0)
+        assert w.a.popup == .Menu { i: 0 }
+        // The first item is New.
+        click(mut w, 60.0, 28.0 + 14.0)
+        assert w.a.tabs.len() == 1
+        assert w.a.popup == .None
+        assert codepointer.menus.build(w.a).any { m => m.place == .Edit }
+        click(mut w, 20.0, 14.0)
+        press(mut w, .Right)
+        assert w.a.popup == .Menu { i: 1 }
+        press(mut w, .Escape)
+        assert w.a.popup == .None
+        // A click beside the menu only closes it.
+        click(mut w, 20.0, 14.0)
+        click(mut w, 700.0, 600.0)
+        assert (match w.a.popup { .None => "none", .Menu { i } => "menu $i", _ => "other" }) == "none"
+        assert w.a.tabs.len() == 1
+    }
+}
+
+test "tabs close, and ask when there are changes" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.Fs.make_dir_all("/p")?
+        codepointer.files.write("/p/a.txt", "one\n")?
+        codepointer.files.write("/p/b.txt", "two\n")?
+        let w = open()
+        codepointer.tabs.open(mut w.a, "/p/a.txt")
+        codepointer.tabs.open(mut w.a, "/p/b.txt")
+        show(mut w)
+        assert w.a.tabs.len() == 2 && w.a.current == 1
+        send(mut w, .Move { x: 20.0, y: 43.0 })
+        assert w.a.hover == w.a.tabs[0].id
+        send(mut w, .Down { x: 20.0, y: 43.0 })
+        send(mut w, .Up { x: 20.0, y: 43.0 })
+        assert w.a.current == 0
+        codepointer.update.update(mut w.a, .Tab { id: w.a.tabs[1].id, button: .Middle, x: 0.0, y: 0.0 })
+        assert w.a.tabs.len() == 1 && w.a.dialog.is_none()
+        write(mut w, "x")
+        ctrl(mut w, 119u32)
+        assert w.a.dialog is .Some(.Unsaved { .. }) && w.a.tabs.len() == 1
+        press(mut w, .Escape)
+        assert w.a.dialog.is_none() && w.a.tabs.len() == 1
+        ctrl(mut w, 119u32)
+        press(mut w, .Enter)
+        assert w.a.tabs.is_empty()
+        assert (codepointer.files.read("/p/a.txt") ?? "") == "xone\n"
+    }
+}
+
+test "closing never asks, and everything comes back" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.Fs.make_dir_all("/p")?
+        codepointer.files.write("/p/a.txt", "one\n")?
+        let w = open()
+        codepointer.tabs.open(mut w.a, "/p/a.txt")
+        show(mut w)
+        write(mut w, "new ")
+        ctrl(mut w, 110u32)
+        write(mut w, "no name")
+        codepointer.update.update(mut w.a, .Close)
+        assert w.a.quitting && w.a.dialog.is_none()
+        assert (codepointer.files.read("/p/a.txt") ?? "") == "one\n"
+
+        let again = open()
+        assert again.a.tabs.len() == 2 && again.a.current == 1
+        assert again.a.tabs[0].ed.buf.text() == "new one\n" && again.a.tabs[1].ed.buf.text() == "no name"
+        assert again.a.tabs[0].doc.is_modified(again.a.tabs[0].ed.buf)
+    }
+}
+
+test "a project: the panel, its filters, Quick Open and the search" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.Fs.make_dir_all("/p/src")?
+        for f in ["/p/a.cpp", "/p/src/b.hpp", "/p/c.txt"] { codepointer.files.write(f, "int one;\n")? }
+        let w = open()
+        assert !w.a.project_on
+        codepointer.projects.open(mut w.a, "/p")
+        while codepointer.projects.has_work(w.a) { codepointer.update.update(mut w.a, .Work) }
+        show(mut w)
+        assert w.a.project_on && w.a.projects[0].files == ["a.cpp", "c.txt", "src/b.hpp"]
+        w.a.focus_input(.Show)
+        focus(mut w)
+        write(mut w, "*.hpp;*.cpp")
+        while codepointer.projects.has_work(w.a) { codepointer.update.update(mut w.a, .Work) }
+        assert w.a.projects[0].files == ["a.cpp", "src/b.hpp"]
+        ctrl(mut w, 112u32)
+        assert w.a.dialog is .Some(.Quick { .. })
+        while codepointer.projects.has_work(w.a) { codepointer.update.update(mut w.a, .Work) }
+        write(mut w, "bh")
+        press(mut w, .Enter)
+        assert w.a.dialog.is_none() && w.a.current_file() == "/p/src/b.hpp"
+        press(mut w, .Char { ch: std.text.Char(102u32) }, true, true)
+        assert w.a.bottom is .Some(.Search) && w.a.focus == .Edit { id: .Input { id: .Pattern } }
+        write(mut w, "one")
+        press(mut w, .Enter)
+        while codepointer.projects.has_work(w.a) { codepointer.update.update(mut w.a, .Work) }
+        assert w.a.finder.query.hits.len() == 3 && w.a.lists[1].count == 6
+        // Long names do not make the panel wider.
+        assert codepointer.layout.of(w.a).left == w.a.project_w
+    }
+}
+
+test "settings change only with OK" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        let w = open()
+        codepointer.update.run(mut w.a, .Settings)
+        show(mut w)
+        focus(mut w)
+        let i = w.a.settings.items.find_index({ s => s.plugin == "editor" && s.key == "font_size" }) ?? 0
+        assert w.a.input(.Item { i }) == "14"
+        w.a.set_input(.Item { i }, "20")
+        press(mut w, .Escape)
+        assert w.a.settings.int("editor", "font_size") == 14
+        codepointer.update.run(mut w.a, .Settings)
+        show(mut w)
+        focus(mut w)
+        w.a.set_input(.Item { i }, "20")
+        press(mut w, .Enter)
+        assert w.a.dialog.is_none() && w.a.settings.int("editor", "font_size") == 20
+    }
+}
+
+test "the mouse in the panels, and the tree of a JSON file" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.Fs.make_dir_all("/p")?
+        codepointer.files.write("/p/a.json", "{\"a\": 1, \"b\": [1, 2]}")?
+        codepointer.files.write("/p/b.txt", "one two")?
+        let w = open()
+        codepointer.projects.open(mut w.a, "/p")
+        while codepointer.projects.has_work(w.a) { codepointer.update.update(mut w.a, .Work) }
+        show(mut w)
+        let top = codepointer.layout.MENU + codepointer.layout.project_rows(w.a).0
+        // The second click on the same row opens the file.
+        click(mut w, 100.0, top + 10.0)
+        assert w.a.tabs.is_empty()
+        click(mut w, 100.0, top + 10.0)
+        assert w.a.current_file() == "/p/a.json" && w.a.lists[6].count == 5
+        codepointer.tabs.open(mut w.a, "/p/b.txt")
+        show(mut w)
+        click(mut w, 280.0 + 5.0 + 20.0, 43.0)
+        assert w.a.current == 0 && w.a.lists[6].count == 5
+        // The edge of the panel follows the mouse.
+        send(mut w, .Down { x: 282.0, y: 400.0 })
+        send(mut w, .Move { x: 350.0, y: 400.0 })
+        send(mut w, .Up { x: 350.0, y: 400.0 })
+        assert w.a.project_w == 350.0
+        // The list of a button chooses the project.
+        click(mut w, 100.0, 28.0 + 26.0 + 14.0)
+        assert w.a.popup is .Choice { of, .. } && of == .Project
+        press(mut w, .Escape)
+        assert w.a.popup is .None
+        // The panel closes with its cross.
+        click(mut w, 350.0 - 20.0, 28.0 + 12.0)
+        assert !w.a.project_on
+        // Nothing behind a dialog takes a click.
+        codepointer.update.run(mut w.a, .About)
+        show(mut w)
+        click(mut w, 20.0, 14.0)
+        assert w.a.popup is .None && w.a.dialog is .Some(.Message { .. })
+        press(mut w, .Enter)
+        assert w.a.dialog.is_none()
+    }
+}
+
+test "a text that cannot be kept stops the closing once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x/.codepointer-dev")?
+        let w = open()
+        // A file is where the folder of the backups should be.
+        std.sys.Fs.remove_tree(codepointer.document.backup_dir()) catch { _ => () }
+        codepointer.files.write(codepointer.document.backup_dir(), "in the way")?
+        ctrl(mut w, 110u32)
+        write(mut w, "dear text")
+        codepointer.update.update(mut w.a, .Close)
+        assert !w.a.quitting && w.a.dialog is .Some(.Message { .. })
+        codepointer.update.update(mut w.a, .Close)
+        assert w.a.quitting
+    }
+}
+
+test "Alt arrives as text, and the terminal follows the font of the editor" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc } {
+        std.sys.Fs.make_dir_all("/home/x/.codepointer-dev")?
+        codepointer.files.write("/home/x/.codepointer-dev/settings.ini", "[editor]\nfont_size = 17\n\n[terminal]\nfont_size = 0\n")?
+        let w = open()
+        assert w.a.term_cell.size == 17.0
+        w.a.settings.set_int("terminal", "font_size", 11)
+        w.a.apply_settings()
+        assert w.a.term_cell.size == 11.0
+        ctrl(mut w, 110u32)
+        ctrl(mut w, 110u32)
+        codepointer.update.update(mut w.a, codepointer.draw.alt_key("1", ui.Mods { opt: true }))
+        assert w.a.current == 0
+        codepointer.update.update(mut w.a, codepointer.draw.alt_key("9", ui.Mods { opt: true }))
+        assert w.a.current == 1
+        // Without a shortcut it does nothing, and types nothing.
+        codepointer.update.update(mut w.a, codepointer.draw.alt_key("x", ui.Mods { opt: true }))
+        assert w.a.tabs[0].ed.buf.text().is_empty() && w.a.tabs[1].ed.buf.text().is_empty()
+    }
+}

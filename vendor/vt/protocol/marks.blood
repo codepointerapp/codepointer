@@ -1,0 +1,657 @@
+/// OSC 133 semantic prompt/command marks and bounded per-screen mark history.
+namespace vt
+
+/// Maximum number of retained semantic prompt marks per screen (oldest evicted first).
+pub const MAX_PROMPT_MARKS: u64 = 2000u64
+
+/// Semantic region introduced by an OSC 133 mark.
+@derive(Copy, Eq, Hash, Show)
+pub enum PromptPhase {
+    Prompt,
+    Input,
+    Output { exit_code: Option<i32> },
+}
+
+/// Outbound `Event.PromptMark` payload corresponding to `OSC 133 ; A/B/C/D`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PromptEvent {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandEnd { exit_code: Option<i32> },
+}
+
+/// One recorded semantic prompt mark anchored in absolute row coordinates.
+@derive(Copy, Eq, Hash, Show)
+pub struct PromptMark {
+    pub row_id: RowId,
+    pub abs_row: u64,
+    pub col: u64,
+    pub phase: PromptPhase,
+}
+
+/// Destination coordinates supplied by reflow when remapping an existing `PromptMark`.
+@derive(Copy, Eq, Hash, Show)
+pub struct MarkTarget {
+    pub abs_row: u64,
+    pub col: u64,
+    pub row_id: RowId,
+}
+
+/// Chronological, bounded list of `PromptMark` entries (zero heap allocation when empty).
+/// Entries live in a lazily-allocated power-of-two ring buffer kept sorted in ascending
+/// `(abs_row, col, seq)` order so prompt navigation stays exact after backward cursor motion
+/// (`CUP` / Ctrl-L), while `seqs` tracks insertion order so capacity eviction drops the
+/// chronologically oldest entry. `mono` is true iff `seqs` is strictly increasing in logical
+/// order, making chronological eviction O(1) on the common ascending-append path.
+pub struct PromptMarks {
+    priv entries: Vec<PromptMark>,
+    priv seqs: Vec<u64>,
+    /// Parallel to `entries`: for each `.Prompt` mark, the latest explicit `OSC 133 ; D ; <code>`
+    /// recorded chronologically after it and before the next `.Prompt`. Always `.None` otherwise.
+    priv exit_codes: Vec<Option<i32>>,
+    priv head: u64,
+    priv count: u64,
+    priv mask: u64,
+    priv mono: bool,
+    priv next_seq: u64,
+    priv last_prompt_seq: u64,
+    /// Validated logical-index hint for `last_prompt_seq` to keep repeated lookups O(1).
+    priv last_prompt_hint: u64,
+}
+
+pub fn PromptMarks.new() -> PromptMarks {
+    PromptMarks {
+        entries: Vec.new<PromptMark>(),
+        seqs: Vec.new<u64>(),
+        exit_codes: Vec.new<Option<i32>>(),
+        head: 0u64,
+        count: 0u64,
+        mask: 0u64,
+        mono: true,
+        next_seq: 1u64,
+        last_prompt_seq: 0,
+        last_prompt_hint: 0,
+    }
+}
+
+pub fn PromptMarks.clear(mut m: PromptMarks) {
+    m.head = 0u64
+    m.count = 0u64
+    m.mono = true
+    m.next_seq = 1u64
+    m.last_prompt_seq = 0
+    m.last_prompt_hint = 0
+}
+
+@inline(always)
+pub fn PromptMarks.len(m: PromptMarks) -> u64 {
+    m.count
+}
+
+@inline(always)
+priv fn mk_same_kind(a: PromptPhase, b: PromptPhase) -> bool {
+    match a {
+        .Prompt => b is .Prompt,
+        .Input => b is .Input,
+        .Output { .. } => b is .Output { .. },
+    }
+}
+
+@inline(always)
+priv fn mk_pos_lt(a: PromptMark, b: PromptMark) -> bool {
+    if a.abs_row != b.abs_row { a.abs_row < b.abs_row } else { a.col < b.col }
+}
+
+@inline(always)
+priv fn mk_before(a: PromptMark, sa: u64, b: PromptMark, sb: u64) -> bool {
+    if a.abs_row != b.abs_row { return a.abs_row < b.abs_row }
+    if a.col != b.col { return a.col < b.col }
+    sa < sb
+}
+
+@inline(always)
+priv fn mk_phys(m: PromptMarks, idx: u64) -> u64 {
+    (m.head + idx) & m.mask
+}
+
+priv fn mk_grow(mut m: PromptMarks) {
+    let cap: u64 = m.entries.len()
+    if m.count < cap { return }
+    let new_cap: u64 = if cap == 0u64 {
+        16u64
+    } else if cap < 2048u64 {
+        cap * 2u64
+    } else {
+        cap
+    }
+    let dummy: PromptMark = PromptMark {
+        row_id: RowId.new(0u64),
+        abs_row: 0u64,
+        col: 0u64,
+        phase: .Prompt,
+    }
+    let fresh_e: Vec<PromptMark> = Vec.filled<PromptMark>(new_cap, dummy)
+    let fresh_s: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let fresh_exit_codes = Vec.filled<Option<i32>>(new_cap, .None)
+    let i: u64 = 0u64
+    while i < m.count {
+        let p: u64 = mk_phys(m, i)
+        fresh_e[i] = m.entries[p]
+        fresh_s[i] = m.seqs[p]
+        fresh_exit_codes[i] = m.exit_codes[p]
+        i += 1u64
+    }
+    m.entries = fresh_e
+    m.seqs = fresh_s
+    m.exit_codes = fresh_exit_codes
+    m.head = 0u64
+    m.mask = new_cap - 1u64
+}
+
+priv fn mk_lower_bound_pos(m: PromptMarks, abs_row: u64, col: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = m.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let e: PromptMark = m.entries[mk_phys(m, mid)]
+        if e.abs_row < abs_row || (e.abs_row == abs_row && e.col < col) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn mk_upper_bound_pos(m: PromptMarks, abs_row: u64, col: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = m.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let e: PromptMark = m.entries[mk_phys(m, mid)]
+        if e.abs_row < abs_row || (e.abs_row == abs_row && e.col <= col) {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn mk_evict_oldest(mut m: PromptMarks) {
+    if m.count == 0u64 { return }
+    if m.mono {
+        let evicted_seq = m.seqs[mk_phys(m, 0)]
+        m.head = (m.head + 1u64) & m.mask
+        m.count -= 1u64
+        if evicted_seq == m.last_prompt_seq {
+            m.last_prompt_seq = 0
+        }
+        return
+    }
+    let n: u64 = m.count
+    let oldest: u64 = 0u64
+    let oldest_seq: u64 = m.seqs[mk_phys(m, 0u64)]
+    let i: u64 = 1u64
+    while i < n {
+        let s: u64 = m.seqs[mk_phys(m, i)]
+        if s < oldest_seq {
+            oldest_seq = s
+            oldest = i
+        }
+        i += 1u64
+    }
+    if oldest_seq == m.last_prompt_seq {
+        m.last_prompt_seq = 0
+    }
+    // Recompute `mono` for the remaining sequence so eviction self-heals after out-of-order inserts.
+    let mono_ok: bool = true
+    let have_prev: bool = false
+    let prev_seq: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        if k != oldest {
+            let s: u64 = m.seqs[mk_phys(m, k)]
+            if have_prev && s <= prev_seq {
+                mono_ok = false
+            }
+            prev_seq = s
+            have_prev = true
+        }
+        k += 1u64
+    }
+    m.mono = mono_ok
+    if oldest == 0u64 {
+        m.head = (m.head + 1u64) & m.mask
+        m.count -= 1u64
+        return
+    }
+    if oldest == n - 1u64 {
+        m.count -= 1u64
+        return
+    }
+    if oldest <= n - 1u64 - oldest {
+        let j: u64 = oldest
+        while j > 0u64 {
+            let dst: u64 = mk_phys(m, j)
+            let src: u64 = mk_phys(m, j - 1u64)
+            m.entries[dst] = m.entries[src]
+            m.seqs[dst] = m.seqs[src]
+            m.exit_codes[dst] = m.exit_codes[src]
+            j -= 1u64
+        }
+        m.head = (m.head + 1u64) & m.mask
+    } else {
+        let j: u64 = oldest
+        while j + 1u64 < n {
+            let dst: u64 = mk_phys(m, j)
+            let src: u64 = mk_phys(m, j + 1u64)
+            m.entries[dst] = m.entries[src]
+            m.seqs[dst] = m.seqs[src]
+            m.exit_codes[dst] = m.exit_codes[src]
+            j += 1u64
+        }
+    }
+    m.count -= 1u64
+}
+
+priv fn mk_sort(mut m: PromptMarks) {
+    let n: u64 = m.count
+    let i: u64 = 1u64
+    while i < n {
+        let ip: u64 = mk_phys(m, i)
+        let key: PromptMark = m.entries[ip]
+        let kseq: u64 = m.seqs[ip]
+        let key_exit = m.exit_codes[ip]
+        let j: u64 = i
+        while j > 0u64 {
+            let prevp: u64 = mk_phys(m, j - 1u64)
+            if !mk_before(key, kseq, m.entries[prevp], m.seqs[prevp]) { break }
+            let jp: u64 = mk_phys(m, j)
+            m.entries[jp] = m.entries[prevp]
+            m.seqs[jp] = m.seqs[prevp]
+            m.exit_codes[jp] = m.exit_codes[prevp]
+            j -= 1u64
+        }
+        let jp: u64 = mk_phys(m, j)
+        m.entries[jp] = key
+        m.seqs[jp] = kseq
+        m.exit_codes[jp] = key_exit
+        i += 1u64
+    }
+}
+
+priv fn find_prompt_index(m: PromptMarks, target: u64) -> Option<u64> {
+    let hint = m.last_prompt_hint
+    if hint < m.count && m.seqs[mk_phys(m, hint)] == target {
+        return .Some(hint)
+    }
+    if m.mono {
+        let lo: u64 = 0
+        let hi = m.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let seq = m.seqs[mk_phys(m, mid)]
+            if seq == target {
+                return .Some(mid)
+            }
+            if seq < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+    let i = m.count
+    while i > 0 {
+        i -= 1
+        if m.seqs[mk_phys(m, i)] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn record_prompt_exit_code(mut m: PromptMarks, code: i32) {
+    let target = m.last_prompt_seq
+    if target == 0 {
+        return
+    }
+    let .Some(index) = find_prompt_index(m, target) else {
+        m.last_prompt_seq = 0
+        return
+    }
+    m.last_prompt_hint = index
+    let slot = mk_phys(m, index)
+    if m.entries[slot].phase is .Prompt {
+        m.exit_codes[slot] = .Some(code)
+    }
+}
+
+/// Append `mark` to a non-empty ring, evicting the oldest entry if at `MAX_PROMPT_MARKS`.
+priv fn append_mark(mut m: PromptMarks, mark: PromptMark, seq: u64) {
+    while m.count >= MAX_PROMPT_MARKS {
+        mk_evict_oldest(mut m)
+    }
+    // Read the tail after eviction: dropping a wrapped tail entry can restore `m.mono` while
+    // leaving a higher sequence at the new tail.
+    let stays_mono = m.mono && seq > m.seqs[mk_phys(m, m.count - 1)]
+    mk_grow(mut m)
+    let slot = mk_phys(m, m.count)
+    m.entries[slot] = mark
+    m.seqs[slot] = seq
+    m.exit_codes[slot] = .None
+    m.count += 1
+    m.mono = stays_mono
+}
+
+/// Insert `mark` in ascending `(abs_row, col, seq)` order, replacing an existing mark with the
+/// same `(abs_row, col)` and phase kind in place, and dropping the chronologically oldest entry
+/// when `len() == MAX_PROMPT_MARKS`.
+pub fn PromptMarks.record(mut m: PromptMarks, mark: PromptMark) {
+    // Skip 0 on rollover because `last_prompt_seq == 0` means no tracked prompt.
+    let seq = m.next_seq
+    let next = wrap_add_u64(seq, 1)
+    m.next_seq = if next == 0 { 1 } else { next }
+    match mark.phase {
+        .Prompt => { m.last_prompt_seq = seq }
+        .Output { exit_code: .Some(code) } => { record_prompt_exit_code(mut m, code) }
+        .Input | .Output { exit_code: .None } => {}
+    }
+    if m.count == 0u64 {
+        mk_grow(mut m)
+        let p: u64 = mk_phys(m, 0u64)
+        m.entries[p] = mark
+        m.seqs[p] = seq
+        m.exit_codes[p] = .None
+        m.count = 1u64
+        m.mono = true
+        return
+    }
+    let last_idx: u64 = m.count - 1u64
+    let last_phys: u64 = mk_phys(m, last_idx)
+    let last: PromptMark = m.entries[last_phys]
+    if mk_pos_lt(last, mark) {
+        append_mark(mut m, mark, seq)
+        return
+    }
+    if last.abs_row == mark.abs_row && last.col == mark.col {
+        let found: bool = false
+        let r: u64 = m.count
+        while r > 0u64 {
+            r -= 1u64
+            let p: u64 = mk_phys(m, r)
+            let e: PromptMark = m.entries[p]
+            if e.abs_row != mark.abs_row || e.col != mark.col { break }
+            if mk_same_kind(e.phase, mark.phase) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            append_mark(mut m, mark, seq)
+            return
+        }
+    }
+    let n: u64 = m.count
+    let k: u64 = mk_lower_bound_pos(m, mark.abs_row, mark.col)
+    let hit: bool = false
+    let hit_idx: u64 = 0u64
+    let scan: u64 = k
+    while scan < n {
+        let p: u64 = mk_phys(m, scan)
+        let e: PromptMark = m.entries[p]
+        if e.abs_row != mark.abs_row || e.col != mark.col { break }
+        if mk_same_kind(e.phase, mark.phase) {
+            hit = true
+            hit_idx = scan
+            break
+        }
+        scan += 1u64
+    }
+    if hit {
+        let end: u64 = hit_idx
+        while end + 1u64 < n {
+            let np: u64 = mk_phys(m, end + 1u64)
+            let ne: PromptMark = m.entries[np]
+            if ne.abs_row != mark.abs_row || ne.col != mark.col { break }
+            end += 1u64
+        }
+        let j: u64 = hit_idx
+        while j < end {
+            let dst: u64 = mk_phys(m, j)
+            let src: u64 = mk_phys(m, j + 1u64)
+            m.entries[dst] = m.entries[src]
+            m.seqs[dst] = m.seqs[src]
+            m.exit_codes[dst] = m.exit_codes[src]
+            j += 1u64
+        }
+        let dp: u64 = mk_phys(m, end)
+        m.entries[dp] = mark
+        m.seqs[dp] = seq
+        m.exit_codes[dp] = .None
+        if end == n - 1u64 {
+            if n <= 1u64 {
+                m.mono = true
+            } else {
+                let prev_seq: u64 = m.seqs[mk_phys(m, n - 2u64)]
+                m.mono = m.mono && seq > prev_seq
+            }
+        } else {
+            m.mono = false
+        }
+        return
+    }
+    let evicted: bool = false
+    while m.count >= MAX_PROMPT_MARKS {
+        mk_evict_oldest(mut m)
+        evicted = true
+    }
+    let pos: u64 = if evicted { mk_upper_bound_pos(m, mark.abs_row, mark.col) } else { scan }
+    let cur_n: u64 = m.count
+    mk_grow(mut m)
+    let j: u64 = cur_n
+    while j > pos {
+        let dst: u64 = mk_phys(m, j)
+        let src: u64 = mk_phys(m, j - 1u64)
+        m.entries[dst] = m.entries[src]
+        m.seqs[dst] = m.seqs[src]
+        m.exit_codes[dst] = m.exit_codes[src]
+        j -= 1u64
+    }
+    let ip: u64 = mk_phys(m, pos)
+    m.entries[ip] = mark
+    m.seqs[ip] = seq
+    m.exit_codes[ip] = .None
+    m.count += 1u64
+    m.mono = false
+}
+
+/// Shift marks down by `evicted_rows` and drop any mark with `abs_row < evicted_rows`.
+pub fn PromptMarks.evict_before(mut m: PromptMarks, evicted_rows: u64) {
+    if evicted_rows == 0u64 || m.count == 0u64 { return }
+    let lo: u64 = 0u64
+    let hi: u64 = m.count
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if m.entries[mk_phys(m, mid)].abs_row < evicted_rows {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0u64 {
+        m.head = (m.head + lo) & m.mask
+        m.count -= lo
+    }
+    if m.count == 0u64 {
+        m.head = 0u64
+        m.mono = true
+        m.last_prompt_seq = 0
+        return
+    }
+    let i: u64 = 0u64
+    while i < m.count {
+        let p: u64 = mk_phys(m, i)
+        let e: PromptMark = m.entries[p]
+        m.entries[p] = PromptMark {
+            row_id: e.row_id,
+            abs_row: e.abs_row - evicted_rows,
+            col: e.col,
+            phase: e.phase,
+        }
+        i += 1u64
+    }
+}
+
+/// Shift trailing marks with `abs_row >= from_abs` down by `n` rows in place (zero allocation),
+/// refreshing each shifted mark's `row_id` from `pages` and truncating any suffix that would
+/// reach or exceed `pages.total_rows`. Preserves `(abs_row, col, seq)` ordering and exits in O(1)
+/// when `m` is empty or the last entry lies before `from_abs`.
+priv fn mk_shift_suffix_down(mut m: PromptMarks, from_abs: u64, n: u64, pages: PageList) {
+    let len: u64 = m.count
+    if n == 0u64 || len == 0u64 { return }
+    let limit: u64 = if n < pages.total_rows { pages.total_rows - n } else { 0u64 }
+    let i: u64 = len
+    let keep: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        let p: u64 = mk_phys(m, i)
+        let mk: PromptMark = m.entries[p]
+        if mk.abs_row < from_abs { break }
+        if mk.abs_row < limit {
+            let new_abs: u64 = mk.abs_row + n
+            let loc: RowLoc = pages.locate(new_abs)
+            let pid: u64 = loc.page_id.to_u64()
+            let meta: RowMeta = if pages.cold_count > 0u64 && pages.pages[pid].is_cold() {
+                cm_read_row_meta(pages, loc)
+            } else {
+                std.buf.get<RowMeta>(pages.pages[pid].meta, loc.row_in_page.to_u64())
+            }
+            m.entries[p] = PromptMark {
+                row_id: meta.row_id(),
+                abs_row: new_abs,
+                col: mk.col,
+                phase: mk.phase,
+            }
+        } else {
+            keep = i
+        }
+    }
+    if keep < len {
+        m.count = keep
+        if keep == 0 {
+            m.head = 0
+            m.mono = true
+            m.last_prompt_seq = 0
+        }
+    }
+}
+
+/// Update every entry in place from `targets` (1:1 with `0..len()`), dropping `.None` entries,
+/// and restore ascending `(abs_row, col, seq)` order if remapping reordered any entries.
+pub fn PromptMarks.remap(mut m: PromptMarks, targets: [Option<MarkTarget>]) {
+    let n: u64 = m.count
+    if n == 0u64 { return }
+    let tn: u64 = targets.len()
+    let write: u64 = 0u64
+    let sorted: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let ip: u64 = mk_phys(m, i)
+        let e: PromptMark = m.entries[ip]
+        let s: u64 = m.seqs[ip]
+        let exit_code = m.exit_codes[ip]
+        let slot: Option<MarkTarget> = if i < tn { targets[i] } else { .None }
+        if slot is .Some(t) {
+            let updated: PromptMark = PromptMark {
+                row_id: t.row_id,
+                abs_row: t.abs_row,
+                col: t.col,
+                phase: e.phase,
+            }
+            if write > 0u64 {
+                let prevp: u64 = mk_phys(m, write - 1u64)
+                if mk_before(updated, s, m.entries[prevp], m.seqs[prevp]) {
+                    sorted = false
+                }
+            }
+            let wp: u64 = mk_phys(m, write)
+            m.entries[wp] = updated
+            m.seqs[wp] = s
+            m.exit_codes[wp] = exit_code
+            write += 1u64
+        }
+        i += 1u64
+    }
+    m.count = write
+    if write == 0u64 {
+        m.head = 0u64
+        m.mono = true
+        m.last_prompt_seq = 0
+        return
+    }
+    if !sorted {
+        mk_sort(mut m)
+    }
+    let mono_ok: bool = true
+    let prev_seq: u64 = m.seqs[mk_phys(m, 0u64)]
+    let k: u64 = 1u64
+    while k < m.count {
+        let s: u64 = m.seqs[mk_phys(m, k)]
+        if s <= prev_seq { mono_ok = false }
+        prev_seq = s
+        k += 1u64
+    }
+    m.mono = mono_ok
+}
+
+/// Return the mark at sorted `(abs_row, col, seq)` index `idx`, or `.None` if out of bounds.
+pub fn PromptMarks.get(m: PromptMarks, idx: u64) -> Option<PromptMark> {
+    if idx >= m.count { return .None }
+    .Some(m.entries[mk_phys(m, idx)])
+}
+
+/// Return the latest explicit `OSC 133 ; D ; <code>` exit code associated chronologically with
+/// the `.Prompt` entry at sorted `index`. Returns `.None` for non-`.Prompt` entries (including
+/// `.Output`, whose own code lives on `PromptPhase.Output`), unfinished prompts, and out-of-bounds
+/// `index`.
+pub fn PromptMarks.exit_code_at(m: PromptMarks, index: u64) -> Option<i32> {
+    if index >= m.count { return .None }
+    m.exit_codes[mk_phys(m, index)]
+}
+
+/// Return the emission sequence number of the mark at sorted `index`, or `.None` if out of bounds.
+pub fn PromptMarks.sequence_at(m: PromptMarks, index: u64) -> Option<u64> {
+    if index >= m.count { return .None }
+    .Some(m.seqs[mk_phys(m, index)])
+}
+
+/// Return the largest `abs_row` strictly less than `abs_row` carrying a `Prompt` mark.
+pub fn PromptMarks.prev_prompt(m: PromptMarks, abs_row: u64) -> Option<u64> {
+    let i: u64 = m.count
+    while i > 0u64 {
+        i -= 1u64
+        let e: PromptMark = m.entries[mk_phys(m, i)]
+        if e.abs_row < abs_row && e.phase is .Prompt {
+            return .Some(e.abs_row)
+        }
+    }
+    .None
+}
+
+/// Return the smallest `abs_row` strictly greater than `abs_row` carrying a `Prompt` mark.
+pub fn PromptMarks.next_prompt(m: PromptMarks, abs_row: u64) -> Option<u64> {
+    let n: u64 = m.count
+    let i: u64 = 0u64
+    while i < n {
+        let e: PromptMark = m.entries[mk_phys(m, i)]
+        if e.abs_row > abs_row && e.phase is .Prompt {
+            return .Some(e.abs_row)
+        }
+        i += 1u64
+    }
+    .None
+}

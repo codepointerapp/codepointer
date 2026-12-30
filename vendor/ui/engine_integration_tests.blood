@@ -1,0 +1,649 @@
+namespace ui.engine_v2_tests
+
+enum FormMsg { InsertSpacer, Edit { change: ui.FieldChange }, Lock, Remove }
+
+struct Form {
+    field: ui.TextField = ui.TextField {}
+    spacer: bool = false
+    removed: bool = false
+    edits: u64 = 0
+}
+
+fn changed(move change: ui.FieldChange) -> FormMsg { .Edit(move change) }
+
+priv fn form_draw(s: Form, mut v: ui.View<FormMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        if s.spacer { v.spacer("spacer", .Fill, .Fixed(12.0)) }
+        if !s.removed { v.text_field("name", "Name", s.field, ui.FieldSpec {}, changed) }
+    })
+}
+
+priv fn form_on(mut s: Form, move msg: FormMsg, move cmds: ui.Cmds<FormMsg>) -> ui.Cmds<FormMsg> {
+    match move msg {
+        .InsertSpacer => s.spacer = true
+        .Edit(change) => {
+            let _ = s.field.apply_change(change)
+            s.edits += 1
+        }
+        .Lock => s.field.read_only = true
+        .Remove => s.removed = true
+    }
+    cmds
+}
+
+fn type_at(at: u64, move text: str) -> ui.FieldChange {
+    ui.FieldChange { operation: .Type, selection: ui.doc.Selection { anchor: at, caret: at }, text: move text }
+}
+
+test "consecutive edits survive a spacer insertion before step and stop on synchronous disable" {
+    let w = ui.Scene.open<FormMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Form {}
+    let id = ui.key("root").child("name")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    w.input_with(mut app, .Focus(id), form_draw, form_on)
+    ui.dispatch_with(mut w, mut app, .InsertSpacer, form_draw, form_on)
+    assert w.edit_field_with(mut app, id, type_at(0, "a"), form_draw, form_on)
+    assert w.edit_field_with(mut app, id, type_at(1, "b"), form_draw, form_on)
+    assert app.field.value == "ab" && app.edits == 2
+    ui.dispatch_with(mut w, mut app, .Lock, form_draw, form_on)
+    assert !w.edit_field_with(mut app, id, type_at(2, "c"), form_draw, form_on)
+    ui.dispatch_with(mut w, mut app, .Remove, form_draw, form_on)
+    assert !w.edit_field_with(mut app, id, type_at(2, "d"), form_draw, form_on)
+    assert app.edits == 2 && sh.core.presented == 1
+}
+
+@derive(Copy)
+enum RowsMsg { Delete, Send, Restore, Disable, Enable, Keep, Narrow, Block, Unblock, Revoke, Retire }
+
+@derive(Copy)
+struct Rows {
+    removed: bool = false
+    disabled: bool = false
+    width: f32 = 55.0
+    sent: u64 = 0
+    kept: u64 = 0
+}
+
+priv fn rows_draw(s: Rows, mut v: ui.View<RowsMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        if s.disabled { v.describe(ui.DISABLED, "") }
+        v.button_box("delete", "Delete", .Fixed(55.0), .Fixed(20.0), ui.StyleId.none(), .Delete)
+        if !s.removed {
+            let action: RowsMsg = if s.width == 55.0 { .Send } else { .Keep }
+            v.button_box("row", "Send", .Fixed(s.width), .Fixed(20.0), ui.StyleId.none(), action)
+            v.key(.Home, ui.Mods {}, action)
+        }
+        v.button_box("keep", "Keep", .Fixed(s.width), .Fixed(20.0), ui.StyleId.none(), .Keep)
+    })
+}
+
+priv fn rows_on(mut s: Rows, move msg: RowsMsg, move cmds: ui.Cmds<RowsMsg>) -> ui.Cmds<RowsMsg> {
+    match msg {
+        .Delete => s.removed = true
+        .Restore => s.removed = false
+        .Disable => s.disabled = true
+        .Enable => s.disabled = false
+        .Narrow => s.width = 37.0
+        .Send => s.sent += 1
+        .Keep => s.kept += 1
+        .Block => cmds.set_enabled(ui.key("root"), false)
+        .Unblock => cmds.set_enabled(ui.key("root"), true)
+        .Revoke => cmds.revoke(ui.key("root"))
+        .Retire => cmds.retire(ui.key("root").child("row"))
+    }
+    cmds
+}
+
+fn click(mut w: ui.Scene<RowsMsg>, mut app: Rows, y: f32) {
+    w.input_with(mut app, .Down { x: 45.0, y }, rows_draw, rows_on)
+    w.input_with(mut app, .Up { x: 45.0, y }, rows_draw, rows_on)
+}
+
+test "delete then click the still visible Send before step cannot reach the retired row" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    click(mut w, mut app, 10.0)
+    assert app.removed
+    click(mut w, mut app, 30.0)
+    assert app.sent == 0 && app.kept == 0
+    click(mut w, mut app, 50.0)
+    assert app.kept == 1 && sh.core.presented == 1
+}
+
+test "a parent disable-enable cycle invalidates an old click, a held release and direct activation" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let id = ui.key("root").child("row")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let picked = w.control(id)
+    assert picked is .Some(_)
+    let .Some(old) = picked else { return }
+    w.input_with(mut app, .Down { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    assert w.eph.press == id
+    ui.dispatch_with(mut w, mut app, .Disable, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Enable, rows_draw, rows_on)
+    let live = w.authority.right(id.bits)
+    assert live is .Some(_)
+    let .Some(now) = live else { return }
+    assert now.enabled && now.target.owner == old.target.owner && now.target.epoch > old.target.epoch
+    assert w.latch.routes().stamp == old.stamp
+    w.input_with(mut app, .Up { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    w.input_with(mut app, .Activate(id), rows_draw, rows_on)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 0 && w.eph.press.is_none()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 1
+    w.input_with(mut app, .Down { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Block, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Unblock, rows_draw, rows_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    w.input_with(mut app, .Up { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    assert app.sent == 1
+    click(mut w, mut app, 30.0)
+    assert app.sent == 2
+}
+
+fn receipt(w: ui.Scene<RowsMsg>, fence: u64) -> ui.authority.Submission {
+    let stamp = w.prepared_stamp() ?? ui.authority.Stamp { window: 0, rev: 0 }
+    ui.authority.Submission { stamp, device_gen: 3, fence }
+}
+
+test "display r1 at 55, submit r2 at 37, prepare r3 and dispatch only the surviving r1 sibling" {
+    let w = ui.Scene.open_in<RowsMsg>(7, 16, 200.0, 80.0)
+    w.auto_confirm = false
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let s1 = receipt(w, 21)
+    assert w.submit_present(s1)
+    assert w.pick(.Control, 45.0, 30.0) is .None
+    assert w.confirm_present(s1, .Displayed)
+    let row = ui.key("root").child("row")
+    let keep = ui.key("root").child("keep")
+    let old = w.pick(.Control, 45.0, 30.0)
+    assert old is .Some(_)
+    assert w.pick(.Control, 45.0, 50.0) == w.control(keep)
+    ui.dispatch_with(mut w, mut app, .Delete, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Narrow, rows_draw, rows_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let s2 = receipt(w, 22)
+    assert w.submit_present(s2)
+    assert w.slab.out.hits[1].id == keep && w.slab.out.hits[1].at.w == 37.0
+    ui.dispatch_with(mut w, mut app, .Narrow, rows_draw, rows_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let s3 = receipt(w, 23)
+    assert s1.stamp.rev == 1 && s2.stamp.rev == 2 && s3.stamp.rev == 3
+    assert !w.submit_present(s3)
+    assert !w.confirm_present(s3, .Displayed)
+    assert w.latch.routes().stamp == s1.stamp
+    assert ui.authority.pick(w.latch.routes(), .Control, 45.0, 30.0) == old
+    assert w.control(row) is .None
+    click(mut w, mut app, 30.0)
+    assert app.sent == 0 && app.kept == 0
+    click(mut w, mut app, 50.0)
+    assert app.kept == 1 && app.sent == 0
+    assert w.confirm_present(s2, .Displayed)
+    assert w.pick(.Control, 45.0, 30.0) is .None
+    assert w.submit_present(s3)
+    assert w.confirm_present(s3, .Dropped)
+    assert w.latch.routes().stamp == s2.stamp
+    click(mut w, mut app, 30.0)
+    assert app.kept == 1
+    w.input_with(mut app, .Activate(keep), rows_draw, rows_on)
+    assert app.kept == 2
+}
+
+test "reusing a deleted row key cannot inherit a press or its outstanding request" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let id = ui.key("root").child("row")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let first = w.control(id)
+    assert first is .Some(_)
+    let .Some(old) = first else { return }
+    let slot = ui.authority.Slot { id: 4, schema_ver: 1 }
+    let request = w.authority.start(old.target.owner, slot)
+    assert request is .Some(_)
+    let .Some(ticket) = request else { return }
+    w.input_with(mut app, .Down { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Delete, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Restore, rows_draw, rows_on)
+    let live = w.authority.right(id.bits)
+    assert live is .Some(_)
+    let .Some(current) = live else { return }
+    assert current.target.owner.gen != old.target.owner.gen
+    assert ui.authority.admit(w.authority, old) is .None
+    assert !w.authority.consume(ticket)
+    click(mut w, mut app, 30.0)
+    w.input_with(mut app, .Activate(id), rows_draw, rows_on)
+    assert app.sent == 0
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 1
+}
+
+@budget(max_heap_allocs: 0)
+fn warm_input(mut w: ui.Scene<RowsMsg>, mut app: Rows, mut sh: ui.Window) {
+    for i in 0..32u64 {
+        w.input_with(mut app, .Move { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+        click(mut w, mut app, 30.0)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+        w.input_with(mut app, .Key { key: .Tab }, rows_draw, rows_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    }
+}
+
+test "warm pointer, admission, update, keyboard and step keep every reserved buffer" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let before = std.perf.heap_allocs()
+    warm_input(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == before
+    assert app.sent == 32 && sh.core.presented == 65
+}
+
+test "a late release from a superseded press does not consume the new capture" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    w.input_serial_with(mut app, .Down { x: 45.0, y: 30.0 }, 31, rows_draw, rows_on)
+    w.input_serial_with(mut app, .Down { x: 45.0, y: 50.0 }, 32, rows_draw, rows_on)
+    w.input_serial_with(mut app, .Up { x: 45.0, y: 50.0 }, 31, rows_draw, rows_on)
+    assert app.kept == 0 && app.sent == 0 && w.eph.press == ui.key("root").child("keep")
+    w.input_serial_with(mut app, .Up { x: 45.0, y: 50.0 }, 32, rows_draw, rows_on)
+    assert app.kept == 1 && w.eph.press.is_none()
+}
+
+test "a changed action and keyboard shortcut wait for their own display and lose parent eligibility together" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    w.auto_confirm = false
+    ui.dispatch_with(mut w, mut app, .Narrow, rows_draw, rows_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let newer = receipt(w, 13)
+    assert w.submit_present(newer)
+    click(mut w, mut app, 30.0)
+    w.input_with(mut app, .Key { key: .Home }, rows_draw, rows_on)
+    assert app.sent == 2 && app.kept == 0
+    assert w.confirm_present(newer, .Displayed)
+    w.input_with(mut app, .Activate(ui.key("root").child("row")), rows_draw, rows_on)
+    w.input_with(mut app, .Key { key: .Home }, rows_draw, rows_on)
+    assert app.sent == 2 && app.kept == 2
+    ui.dispatch_with(mut w, mut app, .Disable, rows_draw, rows_on)
+    ui.dispatch_with(mut w, mut app, .Enable, rows_draw, rows_on)
+    w.input_with(mut app, .Key { key: .Home }, rows_draw, rows_on)
+    assert app.sent == 2 && app.kept == 2
+}
+
+test "measured stops and revision are pinned through a delayed field replacement and a stale offset is rejected" {
+    let w = ui.Scene.open<FormMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Form {}
+    let id = ui.key("root").child("name")
+    app.field.set("é")
+    provide { ui.WindowHost } { app.field.layout(0, ui.FieldFont {}, 120.0) }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    w.input_with(mut app, .Focus(id), form_draw, form_on)
+    let .Some(old) = w.field_route(id) else { assert false; return }
+    assert old.text_rev == app.field.rev && old.stop_count == 2
+    assert w.latch.routes().stops[1].byte == 3
+    w.auto_confirm = false
+    assert w.edit_field_with(mut app, id, type_at(3, "a"), form_draw, form_on)
+    let stale = ui.FieldChange { basis: .Some(old.text_rev), ..type_at(3, "b") }
+    assert !w.edit_field_with(mut app, id, stale, form_draw, form_on)
+    assert !w.edit_field_with(mut app, id, type_at(3, "b"), form_draw, form_on)
+    assert w.edit_field_with(mut app, id, type_at(4, "b"), form_draw, form_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, form_draw)
+    let .Some(stamp) = w.prepared_stamp() else { assert false; return }
+    let receipt = ui.authority.Submission { stamp, device_gen: 1, fence: 2 }
+    assert w.submit_present(receipt)
+    assert w.field_route(id) == .Some(old) && w.latch.routes().stops[1].byte == 3
+    assert w.confirm_present(receipt, .Displayed)
+    let .Some(current) = w.field_route(id) else { assert false; return }
+    assert current.text_rev == old.text_rev + 2 && current.target == old.target
+    assert current.stop_count == 4
+    assert w.latch.routes().stops.len() == 4
+    assert w.latch.routes().stops[3].byte == 5
+    assert app.field.value == "e\u{0301}ab"
+    assert ui.engine.authorize(mut w, .Retire(id))
+    w.input_with(mut app, .Focus(id), form_draw, form_on)
+    assert !w.edit_field_with(mut app, id, type_at(5, "c"), form_draw, form_on) && app.edits == 2
+}
+
+struct Workspace {
+    book: ui.SharedDocument
+    left: ui.authority.Owner
+    right: ui.authority.Owner
+}
+
+priv fn workspace_draw(s: Workspace, mut v: ui.View<u64>) {
+    v.scroll("panes", ui.Box {}, |mut v| {
+        v.editor("left", "Left", s.book, s.left)
+        v.editor("right", "Right", s.book, s.right)
+    })
+}
+
+priv fn workspace_on(mut _s: Workspace, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+fn check_session(s: ui.SharedDocument, owner: ui.authority.Owner, scroll_y: f32) {
+    let .Some(pane) = s.session(owner) else { assert false; return }
+    assert pane.rev == s.doc.rev() && pane.owner == owner && pane.scroll_y == scroll_y
+    let sel = pane.selection
+    assert ui.doc.boundary(s.doc.text(), sel.anchor, .Before) == sel.anchor
+    assert ui.doc.boundary(s.doc.text(), sel.caret, .After) == sel.caret
+}
+
+test "one shared write reconciles both editors, cancels overlapping IME and preserves work across detach" {
+    let first = ui.Scene.open_in<u64>(1, 16, 360.0, 96.0)
+    let second = ui.Scene.open_in<u64>(2, 16, 360.0, 96.0)
+    let sh = ui.Window.headless(.Dark)
+    let sh2 = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "Aé👩‍💻Z", ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    assert book.position(left, 0, ui.doc.Selection { anchor: 15, caret: 1 }, 47.0)
+    assert book.position(right, 0, ui.doc.Selection { anchor: 4, caret: 15 }, 12.0)
+    let app = Workspace { book: move book, left, right }
+    let a = ui.key("panes").child("left")
+    let b = ui.key("panes").child("right")
+    let _ = first.step_with(app, mut sh, text, workspace_draw)
+    first.input_with(mut app, .Focus(a), workspace_draw, workspace_on)
+    let composing = std.bytes.of_str("仮")
+    assert first.mark_document(app.book, a, composing.view_of(), 0, 3)
+    let .Some(mark) = first.eph.preedit else { assert false; return }
+    assert mark.start == 1 && mark.end == 15 && mark.doc_rev == 0
+    let .Some(route) = first.field_route(a) else { assert false; return }
+    assert route.kind is .MultiLine && route.text_rev == 0
+    // B's edit starts inside the 11-byte emoji. The document expands it
+    // to exactly one cluster. No focus change or intervening step clears A.
+    let cut = ui.doc.Selection { anchor: 14, caret: 6 }
+    let change = first.edit_document(mut app.book, b, 0, .Replace { selection: cut, text: "" })
+    assert change == .Some(ui.doc.EditDelta { at: 4, deleted_len: 11, inserted_len: 0, rev: 1 })
+    assert first.eph.focus == a && first.eph.preedit is .None && first.eph.preedit_text().len == 0
+    assert first.eph.cancel_ime && app.book.doc.text() == "AéZ" && app.book.doc.rev() == 1
+    assert first.edit_document(mut app.book, b, 0, .Undo) is .None
+    check_session(app.book, left, 47.0)
+    check_session(app.book, right, 12.0)
+    let undo = first.edit_document(mut app.book, b, 1, .Undo)
+    assert undo == .Some(ui.doc.EditDelta { at: 4, deleted_len: 0, inserted_len: 11, rev: 2 })
+    assert app.book.doc.rev() == 2 && app.book.doc.text() == "Aé👩‍💻Z"
+    assert first.edit_document(mut app.book, b, 2, .Undo) is .None
+    check_session(app.book, left, 47.0)
+    check_session(app.book, right, 12.0)
+    let _ = first.step_with(app, mut sh, text, workspace_draw)
+    assert sh.core.cancel_ime && !first.eph.cancel_ime
+    let .Some(fresh) = first.field_route(a) else { assert false; return }
+    assert fresh.text_rev == 2 && fresh.target.owner == route.target.owner
+    let slot = ui.authority.Slot { id: 1, schema_ver: 1 }
+    let .Some(search) = app.book.lifetimes.start(left, slot) else { assert false; return }
+    let .Some(save) = app.book.lifetimes.start(app.book.owner, slot) else { assert false; return }
+    let .Some(old) = app.book.lifetimes.right(left.key) else { assert false; return }
+    assert first.detach_editor(mut second, mut app.book, a)
+    assert first.control(a) is .None && first.eph.focus.is_none()
+    assert first.edit_document(mut app.book, a, 2, .Redo) is .None
+    assert second.edit_document(mut app.book, a, 2, .Redo) is .None
+    let _ = second.step_with(app, mut sh2, text, workspace_draw)
+    let _ = first.step_with(app, mut sh, text, workspace_draw)
+    assert second.control(a) is .Some(_) && second.control(b) is .None
+    assert first.control(a) is .None && first.control(b) is .Some(_)
+    let .Some(moved) = app.book.lifetimes.right(left.key) else { assert false; return }
+    assert moved.target.window == 2 && moved.target.owner == left && moved.target.epoch != old.target.epoch
+    assert app.book.lifetimes.consume(search) && !app.book.lifetimes.consume(search)
+    assert app.book.lifetimes.consume(save) && !app.book.lifetimes.consume(save)
+    check_session(app.book, left, 47.0)
+    check_session(app.book, right, 12.0)
+    let .Some(redo) = second.edit_document(mut app.book, a, 2, .Redo) else { assert false; return }
+    first.reconcile_document(app.book, redo)
+    assert app.book.doc.rev() == 3 && app.book.doc.text() == "AéZ"
+    check_session(app.book, left, 47.0)
+    check_session(app.book, right, 12.0)
+}
+
+test "scrolling a composing editor out of the displayed routes cannot hide an IME conflict" {
+    let w = ui.Scene.open_in<u64>(1, 16, 320.0, 34.0)
+    let sh = ui.Window.headless(.Dark)
+    let .Some(book) = ui.SharedDocument.new(ui.key("book"), "abcd", ui.doc.HistoryLimit {}, 2) else {
+        assert false
+        return
+    }
+    let .Some(left) = book.mount(ui.key("session-A"), 1) else { assert false; return }
+    let .Some(right) = book.mount(ui.key("session-B"), 1) else { assert false; return }
+    let span = ui.doc.Selection { anchor: 1, caret: 3 }
+    assert book.position(left, 0, span, 0.0)
+    let app = Workspace { book: move book, left, right }
+    let a = ui.key("panes").child("left")
+    let b = ui.key("panes").child("right")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, workspace_draw)
+    w.input_with(mut app, .Focus(a), workspace_draw, workspace_on)
+    let bytes = std.bytes.of_str("仮")
+    assert w.mark_document(app.book, a, bytes.view_of(), 0, 3)
+    w.input_with(mut app, .Wheel { x: 4.0, y: 4.0, dy: 34.0 }, workspace_draw, workspace_on)
+    assert w.step_with(app, mut sh, ui.OutlineText {}, workspace_draw) is .Paint
+    assert w.control(a) is .None && w.control(b) is .Some(_) && w.eph.preedit is .Some(_)
+    assert w.edit_document(mut app.book, b, 0, .Replace { selection: span, text: "" }) is .Some(_)
+    assert w.eph.preedit is .None && w.eph.cancel_ime && app.book.doc.text() == "ad"
+}
+
+test "a disjoint prefix edit shifts the committed preedit range and an interior insert cancels it" {
+    let doc = ui.doc.Document.new("abcd", ui.doc.HistoryLimit {})
+    let field = ui.key("note")
+    let e = ui.engine.Ephemera.with_capacity(8)
+    let _ = e.focus_to(field)
+    let composing = std.bytes.of_str("仮")
+    assert e.begin_preedit(field, doc, ui.doc.Selection { anchor: 3, caret: 1 }, composing.view_of(), 0, 3)
+    let .Some(prefix) = doc.apply(0, .Replace { selection: ui.doc.Selection {}, text: "!" }) else { assert false; return }
+    assert !e.reconcile_preedit(field, doc, prefix)
+    let .Some(p) = e.preedit else { assert false; return }
+    assert p.start == 2 && p.end == 4 && p.doc_rev == 1 && !e.cancel_ime
+    let inside = ui.doc.Selection { anchor: 3, caret: 3 }
+    let .Some(insert) = doc.apply(1, .Replace { selection: inside, text: "!" }) else { assert false; return }
+    assert e.reconcile_preedit(field, doc, insert) && e.cancel_ime
+    assert e.preedit is .None && e.preedit_text().len == 0
+}
+
+@derive(Copy)
+struct Meter { offset: f32 = 0.0 }
+
+priv fn meter_draw(s: Meter, mut v: ui.View<f32>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.spacer("offset", .Fill, .Fixed(s.offset))
+        let id = v.scope_id().child("meter")
+        let st = v.style(ui.Style { focus_for: id, animate: true })
+        v.button_box("meter", "Gain", .Fixed(55.0), .Fixed(20.0), st, 30.0)
+        v.describe(0, "1")
+    })
+}
+
+priv fn meter_on(mut s: Meter, move msg: f32, move cmds: ui.Cmds<f32>) -> ui.Cmds<f32> {
+    s.offset = msg
+    cmds
+}
+
+fn aligned(w: ui.Scene<f32>, sh: ui.Window, id: ui.Id, y: f32) {
+    let .Some(i) = w.slab.shown.find(id) else { assert false; return }
+    let pose = w.slab.shown.presented[i]
+    let .Some(node) = w.a11y.node(id) else { assert false; return }
+    assert pose == ui.Rect.new(0.0, y, 55.0, 20.0) && node.bounds == pose
+    assert w.slab.out.hits.len() == 1 && w.slab.out.hits[0].at == pose
+    assert w.pick(.Control, 45.0, y + 1.0) == w.control(id)
+    assert w.slab.shown.focus_anchor == i.to_u32() && sh.core.fb.quads.len() == 2
+    let ring = std.simd.f32x4.to_array(sh.core.fb.quads[0].rect)
+    let rect = std.simd.f32x4.to_array(sh.core.fb.quads[1].rect)
+    assert ring[0] == pose.x - 3.5 && ring[1] == pose.y - 3.5
+    assert rect[0] == pose.x && rect[1] == pose.y && rect[2] == pose.w && rect[3] == pose.h
+}
+
+test "paint-only value, checked and settled position invalidate Access against the same sealed pose" {
+    let w = ui.Scene.open<f32>(16, 150.0, 100.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Meter {}
+    let text = ui.OutlineText {}
+    let id = ui.key("root").child("meter")
+    let _ = w.step_with(app, mut sh, text, meter_draw)
+    w.input_with(mut app, .Focus(id), meter_draw, meter_on)
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint
+    assert w.a11y.diffs == 1
+    aligned(w, sh, id, 0.0)
+    let at = w.slab.v.decl.marks[0].value_at.to_u64()
+    w.slab.v.decl.bytes[at] = 50u8
+    w.pending = .Paint
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.slab.ran.len() == 2
+    assert w.a11y.update.nodes.len() == 1 && w.a11y.speak(id) == "Gain, button, 2"
+    w.slab.v.decl.marks[0].flags = ui.CHECKED
+    w.pending = .Paint
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint
+    assert w.a11y.update.nodes.len() == 1 && w.a11y.speak(id) == "Gain, button, 2, checked"
+    ui.dispatch_with(mut w, mut app, 30.0, meter_draw, meter_on)
+    let _ = w.step_with(app, mut sh, text, meter_draw)
+    assert w.slab.shown.moving
+    aligned(w, sh, id, 0.0)
+    let updates = sh.core.a11y_updates
+    let diffs = w.a11y.diffs
+    w.input_with(mut app, .Tick { now_ns: 16_666_667 }, meter_draw, meter_on)
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.a11y.diffs == diffs
+    w.input_with(mut app, .Tick { now_ns: 2_000_000_000 }, meter_draw, meter_on)
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.slab.ran.len() == 2
+    assert !w.slab.shown.moving && w.a11y.diffs == diffs + 1
+    assert w.a11y.update.nodes.len() == 1 && sh.core.a11y_updates == updates + 1
+    aligned(w, sh, id, 30.0)
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, meter_draw)
+    assert w.a11y.update.is_empty() && w.a11y.diffs == diffs + 1
+}
+test "a settled translation reaches Access even while another track is busy" {
+    let w = ui.Scene.open<f32>(16, 150.0, 100.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Meter {}
+    let text = ui.OutlineText {}
+    let id = ui.key("root").child("meter")
+    let _ = w.step_with(app, mut sh, text, meter_draw)
+    ui.dispatch_with(mut w, mut app, 30.0, meter_draw, meter_on)
+    let _ = w.step_with(app, mut sh, text, meter_draw)
+    let .Some(start) = w.a11y.node(id) else { assert false; return }
+    assert start.bounds.y == 0.0
+    // A later independent fade is still waiting for its start.
+    w.motion.to(ui.key("root"), .Alpha, motion.Pose { x: 1.0, v: 0.0 }, 0.7, 3_000_000_000)
+    w.input_with(mut app, .Tick { now_ns: 2_000_000_000 }, meter_draw, meter_on)
+    assert w.step_with(app, mut sh, text, meter_draw) is .Paint && w.slab.shown.moving
+    let .Some(rest) = w.a11y.node(id) else { assert false; return }
+    assert rest.bounds.y == 30.0 && w.a11y.update.nodes.len() == 1
+}
+
+const COLUMNS: [str; 5] = ["A", "B", "C", "D", "E"]
+const BARS: [str; 40] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09",
+    "10", "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+    "30", "31", "32", "33", "34", "35", "36", "37", "38", "39"
+]
+
+@derive(Copy)
+struct Bars { width: f32 = 90.0 }
+
+priv fn bars_draw(s: Bars, mut v: ui.View<u64>) {
+    v.row("bars", ui.Box {}, |mut v| {
+        for col in COLUMNS {
+            v.col(col, ui.Box {}, |mut v| {
+                for key in BARS {
+                    let st = v.style(ui.Style { bg: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }) })
+                    v.col(key, ui.Box { w: ui.Sizing.Fixed { pt: s.width }, h: ui.Sizing.Fixed { pt: 12.0 }, style: st }, |mut _v| {})
+                }
+            })
+        }
+    })
+}
+
+priv fn bars_on(mut s: Bars, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    s.width = 90.0 + (msg % 32).to_f32()
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+fn rebuild_bars(mut w: ui.Scene<u64>, mut app: Bars, mut sh: ui.Window, n: u64) {
+    ui.dispatch_with(mut w, mut app, n, bars_draw, bars_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bars_draw)
+}
+
+test "dense rebuild of 200 bars keeps zero warm allocations and emits every quad" {
+    let w = ui.Scene.open<u64>(256, 1000.0, 480.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Bars {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, bars_draw)
+    for i in 0..64u64 { rebuild_bars(mut w, mut app, mut sh, i) }
+    let before = std.perf.heap_allocs()
+    for i in 0..512u64 { rebuild_bars(mut w, mut app, mut sh, i) }
+    assert std.perf.heap_allocs() == before
+    assert sh.core.fb.quads.len() == 200 && sh.core.presented == 577
+    assert std.simd.f32x4.to_array(sh.core.fb.quads[199].rect)[2] == 121.0
+}
+
+test "Cmds.revoke rotates epoch while keeping enablement and Cmds.retire removes the control synchronously" {
+    let w = ui.Scene.open<RowsMsg>(16, 200.0, 80.0)
+    let sh = ui.Window.headless(.Dark)
+    let app = Rows {}
+    let id = ui.key("root").child("row")
+
+    let cmds = ui.Cmds.new<RowsMsg>()
+    assert cmds.is_empty() && cmds.len() == 0u64
+    cmds.revoke(id)
+    assert !cmds.is_empty() && cmds.len() == 1u64
+    let .Some(.Authority(.Revoke { id: rev_id })) = cmds.pop() else { assert false; return }
+    assert rev_id == id && cmds.is_empty()
+
+    cmds.retire(id)
+    assert !cmds.is_empty() && cmds.len() == 1u64
+    let .Some(.Authority(.Retire { id: ret_id })) = cmds.pop() else { assert false; return }
+    assert ret_id == id && cmds.is_empty()
+
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let .Some(old) = w.control(id) else { assert false; return }
+    w.input_with(mut app, .Down { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    assert w.eph.press == id
+
+    ui.dispatch_with(mut w, mut app, .Revoke, rows_draw, rows_on)
+    let .Some(after_rev) = w.authority.right(id.bits) else { assert false; return }
+    assert after_rev.enabled && after_rev.target.owner == old.target.owner && after_rev.target.epoch > old.target.epoch
+    w.input_with(mut app, .Up { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    w.input_with(mut app, .Activate(id), rows_draw, rows_on)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 0 && w.eph.press.is_none()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 1
+
+    w.input_with(mut app, .Down { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    assert w.eph.press == id
+    ui.dispatch_with(mut w, mut app, .Retire, rows_draw, rows_on)
+    assert w.authority.right(id.bits) is .None && w.eph.press.is_none()
+    ui.dispatch_with(mut w, mut app, .Retire, rows_draw, rows_on)
+    assert w.authority.right(id.bits) is .None
+    w.input_with(mut app, .Up { x: 45.0, y: 30.0 }, rows_draw, rows_on)
+    w.input_with(mut app, .Activate(id), rows_draw, rows_on)
+    click(mut w, mut app, 30.0)
+    assert app.sent == 1
+    click(mut w, mut app, 50.0)
+    assert app.kept == 1
+
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rows_draw)
+    let .Some(reborn) = w.authority.right(id.bits) else { assert false; return }
+    assert reborn.target.owner != after_rev.target.owner
+}

@@ -1,0 +1,794 @@
+namespace ui
+
+test "Wayland panels and HUDs default to separate layers and respect non-key modes" {
+    let panel = layer_request(.FloatingPanel {}, WaylandOptions {})
+    assert panel.layer == 2 && panel.keyboard == 2 && panel.output == std.u32.MAX
+    assert panel.anchors == 0 && panel.zone == 0
+    let opts = WaylandOptions { keyboard: .Exclusive }
+    let hud = layer_request(.OverlayHud {}, opts)
+    assert hud.layer == 3 && hud.keyboard == 0
+    assert layer_request(.FloatingPanel { focus: .NoKey }, opts).keyboard == 0
+    assert layer_request(.FloatingPanel {}, opts).keyboard == 1
+}
+
+test "Wayland anchors distinguish an absent edge from a zero margin" {
+    let bar = layer_request(.FloatingPanel {}, WaylandOptions {
+        layer: .Some(.Bottom), top: .Some(0), left: .Some(-2), right: .Some(4)
+        exclusive_zone: 32, keyboard: .None, output: .Some(0)
+    })
+    assert bar.layer == 1 && bar.anchors == 13 && bar.keyboard == 0
+    assert bar.top == 0 && bar.left == -2 && bar.right == 4
+    assert bar.zone == 32 && bar.output == 0
+    let lower = layer_request(.OverlayHud {}, WaylandOptions { bottom: .Some(8), exclusive_zone: -2 })
+    assert lower.anchors == 2 && lower.bottom == 8 && lower.zone == -1
+}
+
+test "Wayland options leave headless windows alone" {
+    provide { ui.WaylandHost } {
+        let sh = ui.Window.headless(.Dark)
+        assert !sh.uses_layer_shell()
+    }
+}
+
+
+// Opt in only on an isolated compositor with a known protocol set.
+test "Wayland uses the advertised role for panels and HUDs and keeps standard windows on xdg" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.SystemEnv, ui.WindowHost, ui.WaylandHost } {
+        let role = std.sys.Env.var("BLOOD_UI_TEST_WAYLAND_ROLE") ?? ""
+        if role == "" { return }
+        assert role == "layer" || role == "xdg"
+        assert (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != ""
+        assert (std.sys.Env.var("DISPLAY") ?? "") == ""
+        let bar = ui.Window.open_layer(240.0, 32.0, "Bar", .Dark, .FloatingPanel {}, WaylandOptions {
+            top: .Some(0), left: .Some(4), right: .Some(4)
+            exclusive_zone: 32, output: .Some(0)
+        })
+        assert bar.is_open() && bar.uses_layer_shell() == (role == "layer")
+        bar.close()
+        assert !bar.uses_layer_shell()
+        let hud = ui.Window.open(160.0, 40.0, "HUD", .Dark, .OverlayHud {})
+        assert hud.is_open() && hud.uses_layer_shell() == (role == "layer")
+        hud.close()
+        let normal = ui.Window.open(320.0, 240.0, "Window", .Dark, .Standard {})
+        assert normal.is_open() && !normal.uses_layer_shell()
+        normal.close()
+    }
+}
+
+test "Window.panel_has_key_focus forwards without CAP_PANEL_ORIGIN" {
+    // macOS and Windows headless hosts return 1 from blood_ui_panel_has_key_focus, so clearing
+    // caps proves the Blood wrapper does not gate on CAP_PANEL_ORIGIN.
+    if std.os.target_os() != 1u8 && std.os.target_os() != 2u8 { return }
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(64.0, 64.0, "pkf", .Dark, .Headless {})
+        defer sh.close()
+        assert sh.is_open()
+        sh.caps = ui.Capabilities.none()
+        assert !sh.has_cap(ui.CAP_PANEL_ORIGIN)
+        assert sh.panel_has_key_focus()
+    }
+}
+
+namespace ui.linux_shell_tests
+
+priv const WL_PEER_WIRE_C: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+static void wl_send_ev(int fd, uint32_t id, uint16_t op, const uint32_t *args, uint32_t n) {
+    uint32_t msg[16] = { id, (((2u + n) * 4u) << 16) | op };
+    assert(n <= 14u);
+    if (n) memcpy(msg + 2, args, n * 4u);
+    assert(write(fd, msg, (2u + n) * 4u) == (ssize_t)((2u + n) * 4u));
+}
+
+static void wl_send_global(int fd, uint32_t reg, uint32_t name, const char *iface, uint32_t ver) {
+    uint32_t args[14] = { name, (uint32_t)strlen(iface) + 1u };
+    assert(args[1] <= 44u);
+    memcpy(args + 2, iface, args[1]);
+    uint32_t end = 2u + (args[1] + 3u) / 4u;
+    args[end] = ver;
+    wl_send_ev(fd, reg, 0u, args, end + 1u);
+}
+
+static bool wl_recv_req(int fd, uint32_t *id, uint32_t *op, uint32_t *size, uint32_t a[64]) {
+    uint32_t head[2];
+    if (recv(fd, head, sizeof(head), MSG_WAITALL) != (ssize_t)sizeof(head)) return false;
+    assert((head[1] >> 16) >= 8u);
+    *id = head[0];
+    *op = head[1] & 0xffffu;
+    *size = (head[1] >> 16) - 8u;
+    assert(*size <= 64u * sizeof(uint32_t) && *size % 4u == 0u);
+    memset(a, 0, 64u * sizeof(uint32_t));
+    assert(*size == 0u || recv(fd, a, *size, MSG_WAITALL) == (ssize_t)*size);
+    return true;
+}
+"##
+
+test "Wayland layer-shell remap destroys pinned v2+ surfaces, recovers from layer_closed, and reports panel key focus" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let body = r##"
+#define STALE_SERIAL 777u
+
+static int dummy_gpu;
+static int retired_calls;
+UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { return (UiGpu *)&dummy_gpu; }
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+void ui_gpu_retire_swapchain(UiGpu *) { retired_calls++; }
+
+typedef struct {
+    int fd;
+    uint32_t layer_ver;
+    _Atomic int close_on_commit; // 0 = configure, 1 = close, 2 = configure then close
+    _Atomic int send_close_on_sync;
+    _Atomic int send_output_on_sync;
+    _Atomic uint32_t created;
+    _Atomic uint32_t destroyed;
+    _Atomic uint32_t set_layer_calls;
+    _Atomic uint32_t last_layer;
+    _Atomic uint32_t last_output;
+    _Atomic uint32_t output_id;
+    _Atomic uint32_t empty_input_regions;
+    _Atomic uint32_t acks;
+} LayerPeer;
+
+static void *layer_compositor(void *arg) {
+    LayerPeer *p = arg;
+    uint32_t reg = 0, comp = 0, lsh = 0, surf = 0, lsurf = 0, old_lsurf = 0;
+    uint32_t region = 0, serial = 0, id = 0, op = 0, size = 0, a[64];
+    bool need_cfg = false;
+    while (wl_recv_req(p->fd, &id, &op, &size, a)) {
+        assert(id != 0u && id != old_lsurf);
+        if (id == 1u && op == WL_DISPLAY_SYNC) {
+            if (lsurf && atomic_exchange(&p->send_close_on_sync, 0)) {
+                wl_send_ev(p->fd, lsurf, 1u, NULL, 0u); // zwlr_layer_surface_v1.closed
+            }
+            if (reg && atomic_exchange(&p->send_output_on_sync, 0)) {
+                wl_send_global(p->fd, reg, 4u, "wl_output", 2u);
+            }
+            wl_send_ev(p->fd, a[0], 0u, (uint32_t[]){ 0 }, 1u);
+        } else if (id == 1u && op == WL_DISPLAY_GET_REGISTRY) {
+            reg = a[0];
+            wl_send_global(p->fd, reg, 1u, "wl_compositor", 4u);
+            wl_send_global(p->fd, reg, 2u, "zwlr_layer_shell_v1", p->layer_ver);
+            wl_send_global(p->fd, reg, 3u, "wl_output", 2u);
+        } else if (id == reg && op == WL_REGISTRY_BIND) {
+            uint32_t nid = a[size / 4u - 1u];
+            if (a[0] == 1u) comp = nid;
+            else if (a[0] == 2u) lsh = nid;
+            else if (a[0] == 3u) atomic_store(&p->output_id, nid);
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_SURFACE) {
+            surf = a[0];
+        } else if (id == comp && op == WL_COMPOSITOR_CREATE_REGION) {
+            region = a[0];
+        } else if (id == surf && op == WL_SURFACE_SET_INPUT_REGION) {
+            assert(a[0] == region && region != 0u);
+            atomic_fetch_add(&p->empty_input_regions, 1u);
+        } else if (id == lsh && op == ZWLR_LAYER_SHELL_V1_GET_LAYER_SURFACE) {
+            assert(lsurf == 0u);
+            lsurf = a[0];
+            atomic_store(&p->last_output, a[2]);
+            atomic_fetch_add(&p->created, 1u);
+            need_cfg = true;
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_SET_LAYER) {
+            atomic_store(&p->last_layer, a[0]);
+            atomic_fetch_add(&p->set_layer_calls, 1u);
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_ACK_CONFIGURE) {
+            assert(a[0] == serial);
+            atomic_fetch_add(&p->acks, 1u);
+        } else if (id == lsurf && op == ZWLR_LAYER_SURFACE_V1_DESTROY) {
+            old_lsurf = lsurf;
+            lsurf = 0;
+            need_cfg = false;
+            atomic_fetch_add(&p->destroyed, 1u);
+        } else if (id == surf && op == WL_SURFACE_ATTACH) {
+            // Layer surface must be destroyed before the null attach; stale configure is ignored.
+            assert(a[0] == 0u && lsurf == 0u);
+            if (old_lsurf) wl_send_ev(p->fd, old_lsurf, 0u, (uint32_t[]){ STALE_SERIAL, 320u, 80u }, 3u);
+        } else if (id == surf && op == WL_SURFACE_COMMIT && need_cfg) {
+            need_cfg = false;
+            int mode = atomic_load(&p->close_on_commit);
+            if (mode == 1) {
+                wl_send_ev(p->fd, lsurf, 1u, NULL, 0u);
+            } else {
+                wl_send_ev(p->fd, lsurf, 0u, (uint32_t[]){ ++serial, 320u, 80u }, 3u);
+                if (mode == 2) wl_send_ev(p->fd, lsurf, 1u, NULL, 0u);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void start_peer(LayerPeer *p, pthread_t *th, uint32_t ver, int close_on_commit) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    memset(p, 0, sizeof(*p));
+    p->fd = sv[1];
+    p->layer_ver = ver;
+    atomic_store(&p->close_on_commit, close_on_commit);
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", sv[0]);
+    assert(setenv("WAYLAND_SOCKET", buf, 1) == 0);
+    assert(pthread_create(th, NULL, layer_compositor, p) == 0);
+}
+
+static uint32_t drain_count(LinuxShell *s, uint32_t *quit_out) {
+    uint32_t hidden = 0u, quit = 0u;
+    HostEvent buf[64];
+    for (;;) {
+        uint64_t n = drain_inbox(s, buf, 64uLL);
+        if (n == 0uLL) break;
+        for (uint64_t i = 0uLL; i < n; i++) {
+            if (buf[i].kind == UI_EV_HIDDEN) {
+                assert(buf[i].mods == 0u && buf[i].a == 0);
+                hidden++;
+            } else if (buf[i].kind == EV_QUIT) {
+                quit++;
+            }
+        }
+    }
+    if (quit_out) *quit_out = quit;
+    return hidden;
+}
+
+int main(void) {
+    // 1. layer_closed during initial open (!s->gpu) still fails open_wayland.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 4u, 1);
+        LinuxShell s = { .w_pt = 320u, .h_pt = 80u, .is_panel = true, .title = "Hud", .wake_fds = { -1, -1 } };
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(!open_wayland(&s) && !s.dead);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+
+    // 2. v1 layer-shell never sends ZWLR_LAYER_SURFACE_V1_SET_LAYER.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 1u, 0);
+        LinuxShell s = { .w_pt = 320u, .h_pt = 80u, .is_panel = true, .title = "Hud", .wake_fds = { -1, -1 } };
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(open_wayland(&s));
+        assert(atomic_load(&p.created) == 1u && atomic_load(&p.set_layer_calls) == 0u);
+        teardown_wayland(&s);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+
+    // 3. v4 pinned layer: remap, idempotent set_visible, focus reset, layer_closed, backoff,
+    //    configure-then-close, output-add recovery, saturated inbox latch, and frozen role.
+    {
+        LayerPeer p; pthread_t th;
+        start_peer(&p, &th, 4u, 0);
+        static LinuxShell s;
+        memset(&s, 0, sizeof(s));
+        s.w_pt = 320u; s.h_pt = 80u; s.is_panel = true; s.ignores_mouse = true;
+        memcpy(s.title, "Hud", 4);
+        s.wake_fds[0] = -1; s.wake_fds[1] = -1;
+        pthread_mutex_init(&s.mu, NULL);
+        ui_shell_core_init(&s.core, true);
+        assert(open_wayland(&s));
+        s.gpu = (UiGpu *)&dummy_gpu;
+        WaylandRegistry *reg = wayland_registry(&s);
+        assert(reg && reg->manager && reg->surface);
+        assert(atomic_load(&p.set_layer_calls) == 1u && atomic_load(&p.empty_input_regions) == 1u);
+
+        uint64_t h = ui_host_table_alloc(&g_shells, &s);
+        assert(h != 0uLL && blood_linux_layer_active(h) == 1uLL);
+        // Already-visible set_visible(1) returns 1 (not 0) so callers do not treat it as failure.
+        assert(blood_linux_set_visible(h, 1uLL) == 1uLL);
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        s.focused = true;
+        assert(blood_ui_panel_has_key_focus(h) == 1uLL);
+        s.is_panel = false;
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        s.is_panel = true;
+
+        // Pin to output 0 and set OVERLAY layer before hiding; hide is idempotent and clears focus.
+        reg->request.output = 0u;
+        reg->request.layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+        assert(blood_linux_set_visible(h, 0uLL) == 1uLL && !s.configured && !s.dead);
+        assert(blood_linux_set_visible(h, 0uLL) == 1uLL);
+        assert(reg->surface == NULL && !s.focused && blood_ui_panel_has_key_focus(h) == 0uLL);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && !s.dead);
+        assert(atomic_load(&p.destroyed) == 1u);
+
+        // Show recreates pinned surface, replays set_layer + empty input region, starts unfocused.
+        assert(blood_linux_set_visible(h, 1uLL) == 1uLL && s.configured && reg->surface && !s.dead);
+        assert(blood_ui_panel_has_key_focus(h) == 0uLL);
+        assert(atomic_load(&p.created) == 2u && atomic_load(&p.set_layer_calls) == 2u);
+        assert(atomic_load(&p.last_output) == atomic_load(&p.output_id) && atomic_load(&p.output_id) != 0u);
+        assert(atomic_load(&p.last_layer) == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY);
+        assert(atomic_load(&p.empty_input_regions) == 2u);
+
+        // Mapped layer_closed retires in-flight frame, hides, clears focus, emits UI_EV_HIDDEN.
+        uint32_t quits = 0u;
+        (void)drain_count(&s, &quits);
+        retired_calls = 0;
+        wayland_request_frame(&s);
+        assert(s.frame_cb != NULL);
+        s.focused = true;
+        atomic_store(&p.send_close_on_sync, 1);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0);
+        assert(!s.dead && !s.configured && reg->surface == NULL && reg->closed);
+        assert(!ui_shell_core_is_visible(&s.core) && !s.focused);
+        assert(retired_calls == 1 && s.frame_cb == NULL && blood_linux_layer_active(h) == 1uLL);
+        assert(drain_count(&s, &quits) == 1u && quits == 0u);
+
+        // Failed remap (close before configure) returns 0 silently and backs off without socket traffic.
+        atomic_store(&p.close_on_commit, 1);
+        assert(blood_linux_set_visible(h, 1uLL) == 0uLL && atomic_load(&p.created) == 3u);
+        assert(!s.dead && !s.configured && reg->surface == NULL && !ui_shell_core_is_visible(&s.core));
+        assert(drain_count(&s, &quits) == 0u && quits == 0u);
+        atomic_store(&p.close_on_commit, 0);
+        for (int i = 0; i < 3; i++) {
+            assert(blood_linux_set_visible(h, 1uLL) == 0uLL);
+        }
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && atomic_load(&p.created) == 3u);
+
+        // Explicit hide clears backoff; configure-then-close in one roundtrip also emits no event.
+        assert(blood_linux_set_visible(h, 0uLL) == 1uLL);
+        atomic_store(&p.close_on_commit, 2);
+        assert(blood_linux_set_visible(h, 1uLL) == 0uLL && atomic_load(&p.created) == 4u);
+        assert(!s.dead && !s.configured && reg->surface == NULL && !ui_shell_core_is_visible(&s.core));
+        assert(drain_count(&s, &quits) == 0u && quits == 0u);
+        atomic_store(&p.close_on_commit, 0);
+        assert(blood_linux_set_visible(h, 1uLL) == 0uLL && atomic_load(&p.created) == 4u);
+
+        // A newly advertised wl_output clears backoff so the next show recovers immediately.
+        atomic_store(&p.send_output_on_sync, 1);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0);
+        assert(blood_linux_set_visible(h, 1uLL) == 1uLL && s.configured && reg->surface && !s.dead);
+        assert(atomic_load(&p.created) == 5u && atomic_load(&p.empty_input_regions) == 5u);
+
+        // Full inbox of protected events latches UI_EV_HIDDEN and delivers it once space frees.
+        (void)drain_count(&s, &quits);
+        for (uint32_t i = 0u; i < INBOX_CAP - 1u; i++) {
+            ui_linux_push(&s, (HostEvent){ .kind = UI_INBOX_EV_UP, .a = (int32_t)i, .t_ns = i + 1u });
+        }
+        atomic_store(&p.send_close_on_sync, 1);
+        assert(wl_display_roundtrip(s.wl_dpy) >= 0 && s.ev_hidden_pending);
+        HostEvent batch[128];
+        uint32_t ups = 0u, hids = 0u;
+        for (int b = 0; b < 2; b++) {
+            uint64_t n = drain_inbox(&s, batch, 128uLL);
+            assert(n == 128uLL);
+            for (uint64_t i = 0uLL; i < n; i++) {
+                if (batch[i].kind == UI_INBOX_EV_UP) ups++;
+                else if (batch[i].kind == UI_EV_HIDDEN) hids++;
+            }
+        }
+        assert(ups == INBOX_CAP - 1u && hids == 1u && !s.ev_hidden_pending);
+
+        // Late zwlr_layer_shell_v1 after wl_surf exists is ignored so an xdg panel keeps its role.
+        WaylandRegistry late_reg = { .shell = &s };
+        reg_global(&late_reg, s.wl_reg, 99u, zwlr_layer_shell_v1_interface.name, 4u);
+        assert(late_reg.manager == NULL);
+        wl_registry_set_user_data(s.wl_reg, &late_reg);
+        assert(blood_linux_layer_active(h) == 0uLL);
+        wl_registry_set_user_data(s.wl_reg, reg);
+
+        (void)ui_host_table_release(&g_shells, h, NULL);
+        teardown_wayland(&s);
+        pthread_join(th, NULL);
+        close(p.fd);
+        pthread_mutex_destroy(&s.mu);
+    }
+    return 0;
+}
+"##
+        assert run_wayland_probe("${WL_PEER_WIRE_C}${body}")?
+    }
+}
+
+test "blood_linux_wake_ui wakes 0-window blood_ui_wait and survives protocol-only and non-blocking polls" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <time.h>
+
+static void *delayed_wake(void *arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000 };
+    nanosleep(&ts, NULL);
+    blood_linux_wake_ui();
+    return NULL;
+}
+
+int main(void) {
+    // 1. Pre-wait wake is not lost on 0-window blood_ui_wait.
+    blood_linux_wake_ui();
+    uint64_t t0 = mono_ns();
+    blood_ui_wait(2000uLL);
+    assert(mono_ns() - t0 < 1000000000uLL);
+
+    // 2. Cross-thread wake interrupts a blocked 0-window blood_ui_wait.
+    pthread_t th;
+    t0 = mono_ns();
+    assert(pthread_create(&th, NULL, delayed_wake, NULL) == 0);
+    blood_ui_wait(2000uLL);
+    uint64_t dt = mono_ns() - t0;
+    assert(pthread_join(th, NULL) == 0);
+    assert(dt < 1000000000uLL);
+
+    // 3. Neither a host == 0 protocol-only wait nor a timeout == 0 poll consumes the global wake.
+    static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .w_pt = 64u, .h_pt = 64u, .wake_fds = { -1, -1 } };
+    assert(pthread_mutex_init(&s.mu, NULL) == 0);
+    assert(pipe(s.wake_fds) == 0);
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(s.wake_fds[i], F_GETFL, 0);
+        assert(fl >= 0 && fcntl(s.wake_fds[i], F_SETFL, fl | O_NONBLOCK) == 0);
+    }
+    ui_shell_core_init(&s.core, true);
+    uint64_t h = ui_host_table_alloc(&g_shells, &s);
+    assert(h != 0uLL);
+
+    blood_linux_wake_ui();
+    (void)ui_linux_poll_fds(&s, 0uLL, NULL, 0);
+    (void)ui_linux_poll_fds(&s, h, NULL, 0);
+    t0 = mono_ns();
+    int ready = ui_linux_poll_fds(&s, h, NULL, 2000);
+    assert(ready > 0 && mono_ns() - t0 < 1000000000uLL);
+
+    (void)ui_host_table_release(&g_shells, h, NULL);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+priv fn wl_clip_stub_source(wl: str, pre_wl: str) -> str {
+    let w1_lo = wl.find("#define WL_CLIP_MAX") ?? 0
+    let w1_hi = wl.find("static void toplevel_min_size(") ?? 0
+    let wd_sig = "UI_LINUX_INTERNAL bool wayland_wait("
+    let wd_lo = wl.find("${wd_sig}LinuxShell *s, uint64_t host, int timeout) {") ?? 0
+    let wd_hi = wl.find("static void frame_done(") ?? 0
+    let w2_sig = "UI_LINUX_INTERNAL uint64_t wayland_clipboard_write("
+    let w2_lo = wl.find("${w2_sig}LinuxShell *s, const uint8_t *text, size_t nbytes) {") ?? 0
+    let w2_hi = wl.find("\n#else\ntypedef int ui_linux_wayland_stub_t;") ?? 0
+    assert w1_lo > 0 && w1_hi > w1_lo
+    assert wd_lo > w1_hi && wd_hi > wd_lo
+    assert w2_lo > wd_hi && w2_hi > w2_lo
+    let src = PEER_CLIP_STUB_C.clone()
+    src.push(pre_wl)
+    src.push(wl[w1_lo..w1_hi])
+    src.push("\n")
+    src.push(wl[wd_lo..wd_hi])
+    src.push("\n")
+    src.push(wl[w2_lo..w2_hi])
+    src.push("\n")
+    src
+}
+
+test "Wayland clipboard send snapshots under lock and sibling reads and clears stay synchronized" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let wl = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        let pre = r##"
+static pthread_mutex_t *g_target_mu;
+static thread_local int g_mu_depth;
+static atomic_int g_mu_locks;
+static thread_local bool g_check_locked_copy;
+static thread_local int g_locked_copies;
+static thread_local int g_unlocked_copies;
+
+static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gate_cv = PTHREAD_COND_INITIALIZER;
+static bool g_pause_write;
+static bool g_in_write;
+static bool g_send_done;
+static bool g_release_write;
+static bool g_fail_create_ds;
+static void (*g_on_create_ds)(void);
+static int g_dispatch_depth = -1;
+static const void *g_write_ptr;
+static size_t g_write_len;
+static atomic_int g_write_calls;
+
+static pthread_mutex_t g_scrub_mu = PTHREAD_MUTEX_INITIALIZER;
+static const void *g_scrub_last;
+static size_t g_scrub_len;
+
+static int test_mu_lock(pthread_mutex_t *m) {
+    int rc = pthread_mutex_lock(m);
+    if (rc == 0 && m == g_target_mu) {
+        g_mu_depth++;
+        atomic_fetch_add(&g_mu_locks, 1);
+    }
+    return rc;
+}
+static int test_mu_unlock(pthread_mutex_t *m) {
+    if (m == g_target_mu) g_mu_depth--;
+    return pthread_mutex_unlock(m);
+}
+static void *test_memcpy(void *dst, const void *src, size_t n) {
+    if (g_check_locked_copy && n > 0u) {
+        if (g_mu_depth > 0) g_locked_copies++;
+        else g_unlocked_copies++;
+    }
+    return memcpy(dst, src, n);
+}
+static void test_scrub(uint8_t *b, size_t n) {
+    ui_linux_scrub(b, n);
+    if (b && n > 0u) {
+        pthread_mutex_lock(&g_scrub_mu);
+        g_scrub_last = b;
+        g_scrub_len = n;
+        pthread_mutex_unlock(&g_scrub_mu);
+    }
+}
+static ssize_t test_write(int fd, const void *buf, size_t n) {
+    atomic_fetch_add(&g_write_calls, 1);
+    pthread_mutex_lock(&g_gate_mu);
+    if (g_pause_write) {
+        g_pause_write = false;
+        g_write_ptr = buf;
+        g_write_len = n;
+        g_in_write = true;
+        pthread_cond_signal(&g_gate_cv);
+        while (!g_release_write) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+    return write(fd, buf, n);
+}
+static struct wl_data_source *test_create_ds(struct wl_data_device_manager *m) {
+    if (g_on_create_ds) { void (*fn)(void) = g_on_create_ds; g_on_create_ds = NULL; fn(); }
+    if (g_fail_create_ds) return NULL;
+    return wl_data_device_manager_create_data_source(m);
+}
+static int test_dispatch_q(struct wl_display *d, struct wl_event_queue *q) {
+    g_dispatch_depth = g_mu_depth;
+    return wl_display_dispatch_queue_pending(d, q);
+}
+#undef memcpy
+#define memcpy test_memcpy
+#define pthread_mutex_lock test_mu_lock
+#define pthread_mutex_unlock test_mu_unlock
+#define ui_linux_scrub test_scrub
+#define write test_write
+#define wl_data_device_manager_create_data_source test_create_ds
+#define wl_display_dispatch_queue_pending test_dispatch_q
+"##
+        let src = wl_clip_stub_source(wl, pre)
+        src.push(r##"
+#undef memcpy
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+#undef ui_linux_scrub
+#undef write
+#undef wl_data_device_manager_create_data_source
+#undef wl_display_dispatch_queue_pending
+
+static void run_deferred_close(LinuxShell *s) {
+    (void)s; (void)g_end_borrow_locked; (void)g_peer_released; (void)g_wl_recv_calls;
+    (void)g_rt_borrows; (void)g_die_borrows; (void)g_x11_convert_calls;
+    (void)g_poll_calls; (void)g_last_poll_timeout; (void)g_last_poll_had_display;
+    (void)pump_x11; (void)xcb_connection_has_error; (void)xcb_flush;
+    (void)xcb_get_file_descriptor; (void)xcb_set_selection_owner;
+    (void)xcb_get_selection_owner; (void)xcb_get_selection_owner_reply;
+    (void)xcb_delete_property; (void)xcb_convert_selection; (void)wayland_dispatch_pending;
+}
+
+typedef struct {
+    WlClipState *cs;
+    struct wl_data_source *src;
+    int fd;
+    int locked_copies;
+    int unlocked_copies;
+} SendArg;
+
+static void *send_thread(void *p) {
+    SendArg *a = (SendArg *)p;
+    g_locked_copies = 0;
+    g_unlocked_copies = 0;
+    g_check_locked_copy = true;
+    wl_clip_ds_send(a->cs, a->src, "text/plain;charset=utf-8", a->fd);
+    g_check_locked_copy = false;
+    a->locked_copies = g_locked_copies;
+    a->unlocked_copies = g_unlocked_copies;
+    pthread_mutex_lock(&g_gate_mu);
+    g_send_done = true;
+    pthread_cond_signal(&g_gate_cv);
+    pthread_mutex_unlock(&g_gate_mu);
+    return NULL;
+}
+
+static WlClipState *g_mid_cs;
+static struct wl_data_source *g_mid_src;
+static int g_mid_fd = -1;
+static void on_create_ds_send_and_cancel(void) {
+    wl_clip_ds_send(g_mid_cs, g_mid_src, "text/plain", g_mid_fd);
+    g_mid_fd = -1;
+    wl_clip_ds_cancelled(g_mid_cs, g_mid_src);
+}
+
+typedef struct { LinuxShell *s; atomic_bool stop; } ChurnArg;
+static void *churn_writer(void *p) {
+    ChurnArg *a = (ChurnArg *)p;
+    for (int i = 0; !atomic_load_explicit(&a->stop, memory_order_acquire); i++) {
+        if ((i & 3) == 0) (void)wayland_clipboard_write(a->s, NULL, 0u);
+        else if ((i & 1) == 0) (void)wayland_clipboard_write(a->s, (const uint8_t *)"alpha-111", 9u);
+        else (void)wayland_clipboard_write(a->s, (const uint8_t *)"beta-222222", 11u);
+    }
+    return NULL;
+}
+
+int main(void) {
+    g_target_mu = &g_wl_clip_mu;
+    struct wl_display dpy = { 0 };
+    struct wl_seat seat = { 1 };
+    struct wl_data_device_manager mgr = { 1 };
+    LinuxShell wa = { .wl_dpy = &dpy, .wl_seat = &seat };
+    WlClipState *cs = wl_clip_acquire(&wa);
+    cs->mgr = &mgr; cs->mgr_ver = 3u;
+    wl_clip_ensure_device(&wa);
+    wl_clip_set_serial(&wa, 7u);
+
+    // 1. wl_clip_ds_send copies under g_wl_clip_mu, writes outside it, survives clear+replace,
+    //    scrubs the snapshot, and closes fd.
+    const char *msg = "hello-snapshot";
+    if (wayland_clipboard_write(&wa, (const uint8_t *)msg, 14u) != 1uLL) return 1;
+    const void *orig_buf = cs->buf;
+    struct wl_data_source *src1 = cs->src;
+    int pfd[2];
+    if (pipe(pfd) != 0) return 2;
+    g_pause_write = true;
+    SendArg sa = { .cs = cs, .src = src1, .fd = pfd[1] };
+    pthread_t th;
+    if (pthread_create(&th, NULL, send_thread, &sa) != 0) return 3;
+
+    pthread_mutex_lock(&g_gate_mu);
+    while (!g_in_write && !g_send_done) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    bool entered = g_in_write;
+    const void *snap_ptr = g_write_ptr;
+    size_t snap_len = g_write_len;
+    pthread_mutex_unlock(&g_gate_mu);
+
+    if (!entered) { pthread_join(th, NULL); return 4; }
+    if (snap_ptr == orig_buf || snap_len != 14u) return 4;
+    if (pthread_mutex_trylock(&g_wl_clip_mu) != 0) return 5;
+    pthread_mutex_unlock(&g_wl_clip_mu);
+
+    int locks_before = atomic_load(&g_mu_locks);
+    if (wayland_clipboard_write(&wa, NULL, 0u) != 1uLL) return 6;
+    // wl_clip_find + clear block + has_local = true.
+    if (atomic_load(&g_mu_locks) - locks_before < 3) return 7;
+    if (wayland_clipboard_write(&wa, (const uint8_t *)"replacement", 11u) != 1uLL) return 8;
+
+    pthread_mutex_lock(&g_gate_mu);
+    g_release_write = true;
+    pthread_cond_signal(&g_gate_cv);
+    pthread_mutex_unlock(&g_gate_mu);
+    if (pthread_join(th, NULL) != 0) return 9;
+    if (sa.locked_copies != 1 || sa.unlocked_copies != 0) return 10;
+
+    char got[32] = { 0 };
+    size_t total = 0u;
+    while (total < sizeof(got)) {
+        ssize_t r = read(pfd[0], got + total, sizeof(got) - total);
+        if (r == 0) break;
+        if (r < 0) { if (errno == EINTR) continue; return 11; }
+        total += (size_t)r;
+    }
+    close(pfd[0]);
+    if (total != 14u || memcmp(got, msg, 14u) != 0) return 12;
+    if (g_scrub_last != snap_ptr || g_scrub_len != 14u) return 13;
+
+    // 2. Local read copies cs->buf under g_wl_clip_mu; dispatch_src_pending locks once and dispatches unlocked.
+    uint8_t out[32] = { 0 };
+    g_locked_copies = 0; g_unlocked_copies = 0; g_check_locked_copy = true;
+    uint64_t n = wayland_clipboard_read(&wa, out, sizeof(out));
+    g_check_locked_copy = false;
+    if (n != 11uLL || memcmp(out, "replacement", 11u) != 0) return 14;
+    if (g_locked_copies != 1 || g_unlocked_copies != 0 || g_mu_depth != 0) return 15;
+
+    g_dispatch_depth = -1;
+    locks_before = atomic_load(&g_mu_locks);
+    if (!wl_clip_dispatch_src_pending(&wa)) return 16;
+    if (atomic_load(&g_mu_locks) - locks_before != 1 || g_dispatch_depth != 0 || g_mu_depth != 0) return 17;
+
+    // Stale src1 is rejected even while cs holds a live replacement buffer, and fd is closed.
+    int pfd_stale[2];
+    if (pipe(pfd_stale) != 0) return 24;
+    int wc_stale = atomic_load(&g_write_calls);
+    wl_clip_ds_send(cs, src1, "text/plain", pfd_stale[1]);
+    if (atomic_load(&g_write_calls) != wc_stale || read(pfd_stale[0], got, sizeof(got)) != 0) return 28;
+    close(pfd_stale[0]);
+
+    // 2b. Mid-replacement send/cancel on the old source sees old bytes, never drops the new
+    //     payload, and destroys the old source only once; failed source creation keeps prior state.
+    struct wl_data_source *src2 = cs->src;
+    int pfd_mid[2];
+    if (pipe(pfd_mid) != 0) return 29;
+    int dseq_before = g_wl_destroy_seq;
+    g_mid_cs = cs; g_mid_src = src2; g_mid_fd = pfd_mid[1];
+    g_on_create_ds = on_create_ds_send_and_cancel;
+    if (wayland_clipboard_write(&wa, (const uint8_t *)"second", 6u) != 1uLL) return 30;
+    ssize_t mr = read(pfd_mid[0], got, sizeof(got));
+    close(pfd_mid[0]);
+    if (mr != 11 || memcmp(got, "replacement", 11u) != 0) return 31;
+    if (!src2->destroyed || g_wl_destroy_seq != dseq_before + 1) return 32;
+    wl_clip_ds_cancelled(cs, src2);
+    if (g_wl_destroy_seq != dseq_before + 1) return 33;
+    struct wl_data_source *src3 = cs->src;
+    if (!src3 || src3 == src2 || !cs->owns_sel) return 34;
+    if (wayland_clipboard_read(&wa, out, sizeof(out)) != 6uLL || memcmp(out, "second", 6u) != 0) return 35;
+    g_fail_create_ds = true;
+    if (wayland_clipboard_write(&wa, (const uint8_t *)"nope", 4u) != 0uLL) return 36;
+    g_fail_create_ds = false;
+    if (cs->src != src3 || !cs->owns_sel) return 37;
+    if (wayland_clipboard_read(&wa, out, sizeof(out)) != 6uLL || memcmp(out, "second", 6u) != 0) return 38;
+
+    // 3. Pending-buffer read copies and clears cs->pend while holding g_wl_clip_mu.
+    wl_clip_ds_cancelled(cs, cs->src);
+    struct wl_data_offer off = { 0 };
+    cs->sel_offer = &off;
+    snprintf(cs->sel_mime, sizeof(cs->sel_mime), "text/plain");
+    g_wl_recv_payload = "pend-ok";
+    if (wayland_clipboard_read(&wa, NULL, 0uLL) != 7uLL || !cs->pend) return 18;
+    g_locked_copies = 0; g_unlocked_copies = 0; g_check_locked_copy = true;
+    n = wayland_clipboard_read(&wa, out, sizeof(out));
+    g_check_locked_copy = false;
+    if (n != 7uLL || memcmp(out, "pend-ok", 7u) != 0 || cs->pend != NULL) return 19;
+    if (g_locked_copies != 1 || g_unlocked_copies != 0 || g_mu_depth != 0) return 20;
+    cs->sel_offer = NULL; cs->sel_mime[0] = '\0';
+
+    // 4. NULL src never matches a local-only slot (cs->src == NULL), and fd is still closed.
+    struct wl_display dpy_l = { 0 };
+    LinuxShell wl_local = { .wl_dpy = &dpy_l };
+    WlClipState *lcs = wl_clip_acquire(&wl_local);
+    if (wayland_clipboard_write(&wl_local, (const uint8_t *)"local", 5u) != 1uLL) return 21;
+    int pfd2[2];
+    if (pipe(pfd2) != 0) return 22;
+    int wc_before = atomic_load(&g_write_calls);
+    wl_clip_ds_send(lcs, NULL, "text/plain", pfd2[1]);
+    if (atomic_load(&g_write_calls) != wc_before || read(pfd2[0], got, sizeof(got)) != 0) return 23;
+    close(pfd2[0]);
+
+    // 5. Concurrent local writes/clears and reads always observe a complete payload or 0.
+    ChurnArg ca = { .s = &wl_local, .stop = false };
+    if (pthread_create(&th, NULL, churn_writer, &ca) != 0) return 25;
+    for (int i = 0; i < 400; i++) {
+        uint64_t r = wayland_clipboard_read(&wl_local, out, sizeof(out));
+        if (r == 0uLL) continue;
+        if (r == 5uLL && memcmp(out, "local", 5u) == 0) continue;
+        if (r == 9uLL && memcmp(out, "alpha-111", 9u) == 0) continue;
+        if (r == 11uLL && memcmp(out, "beta-222222", 11u) == 0) continue;
+        atomic_store_explicit(&ca.stop, true, memory_order_release);
+        pthread_join(th, NULL);
+        return 26;
+    }
+    atomic_store_explicit(&ca.stop, true, memory_order_release);
+    if (pthread_join(th, NULL) != 0) return 27;
+
+    wl_clip_release(&wl_local);
+    wl_clip_release(&wa);
+    return 0;
+}
+"##)
+        let td = std.r#test.TempDir.with_prefix("ui_wl_clip_lock")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath = td.join("wl_clip_lock.c")?
+        let bpath = td.join(bin_name("wl_clip_lock"))?
+        std.sys.write_text(cpath, src)?
+        let built = run([
+            cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-pthread",
+            cpath, "-o", bpath.clone(),
+        ])?
+        assert_built(built)
+        let ran = run([bpath])?
+        assert ran.status is .Code(0)
+    }
+}

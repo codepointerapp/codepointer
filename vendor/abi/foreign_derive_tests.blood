@@ -1,0 +1,154 @@
+namespace abi
+
+/// Run the real C deriver once per op so a refusal cannot hide the rest
+/// of the corpus. Retain the cases' reflected types and layouts.
+@deriver(abi.derive_crossings)
+pub trait Crossings { fn crossings() -> str }
+
+/// Wrap the case's reflected signature as the sole callback argument, retaining
+/// binders and result for callback cases.
+priv fn callback_case(mut probe: std.meta.Schema, mut op: std.meta.OpSig) {
+    let params: Vec<std.meta.Binder> = []
+    for p in op.sig.params {
+        params.push(match p.convention {
+            .Read => std.meta.Binder.View { ty: p.ty }
+            .Inout => std.meta.Binder.Mut { ty: p.ty }
+            .Move => std.meta.Binder.Move { ty: p.ty }
+        })
+    }
+    let ty = std.meta.Ty { id: probe.types.len() }
+    probe.types.push(std.meta.TyNode.Fn { ty: std.meta.FnType {
+        from: std.meta.FromClause { rows: [] }, params, ret: op.sig.return_type,
+    } })
+    op.sig.params = [std.meta.ParamSig { name: "cb", ty, convention: .Read, attrs: [], refined: .None }]
+    op.sig.return_type = std.meta.Ty { id: probe.types.len() }
+    probe.types.push(std.meta.TyNode.Unit)
+}
+
+priv fn expected_refusal(name: str) -> str {
+    match name {
+        "no_cb_size" => "target-sized C integer `std.ffi.CSize` cannot cross on C callbacks"
+        "no_cb_mut_handle" => "a C callback cannot take a `mut` handle out-parameter"
+        "no_cb_result" | "no_export_string" => "`@export` cannot return `Option<str>`"
+        "no_mut_port" => "refined parameter `n` crosses only by view (not `mut` or `move`)"
+        "no_export_port" => "refined parameter `n` cannot cross from C on `@export` or callbacks"
+        "no_mut_bound" => "`mut WireBound` cannot contain a handle or refined field"
+        "no_bound_result" | "no_ptr_bound" => "refined field `port` cannot cross from C without re-checking its predicate"
+        "no_errno" => "a failing extern C op must return `i32` or `i64` for errno"
+        "no_wide" => "SIMD vector has no C ABI crossing"
+        "no_extra" => "`@repr(transparent)` struct `WireExtra` has 2 fields and does not match a single-field C typedef"
+        "no_export_mut_string" => "`@export` refuses a mutable `CStr`"
+        "no_export_mut_size" => "`@export` refuses a mutable target-sized C integer `std.ffi.CSize`"
+        "no_csym_handle" | "no_csym_enum" | "no_csym_int" | "no_csym_opt" | "no_csym_fake_ptr" => {
+            "must return a non-null `CFn<F>`, `Ptr<T>`, or `MutPtr<T>`"
+        }
+        "no_csym_param" | "no_csym_fail" => "takes no parameters and cannot declare `fails`"
+        "no_csym_zero_array" | "no_zero" | "no_ptr_zero" => "a zero-length array has no C layout"
+        "no_csym_ptr_fn" | "no_csym_mut_ptr_fn" => "`@c_symbol(\"${name}\")` binds a C data global when returning `Ptr<T>` or `MutPtr<T>`"
+        "no_str_result" | "no_export_text" | "no_view" | "no_csym_cfn_bad_ret" | "no_cfn_bad_ret" => "bare `str` and `view str` cannot cross C ABI"
+        "no_unit" | "no_buf" | "no_array" => "parameter type has no C ABI crossing"
+        "no_move" => "`uint64_t` crosses by view or `mut`, not `move`"
+        "no_move_tag" => "`WireTag` crosses by view or `mut`, not `move`"
+        "no_slice_result" | "no_result_array" => "return type has no C ABI crossing"
+        "no_owned_slice" => "slices cross by view or `mut`, not `move`"
+        "no_mut_argv" => "`[str]` argv crosses only by view"
+        "no_mut_iov" => "`[[u8]]` iovecs cross only by view"
+        "no_read_vec" => "`Vec<T>` crosses as a `mut Vec<T>` out-sink"
+        "no_read_bytes" => "`Bytes` crosses as a `mut Bytes` out-sink"
+        "no_simd" => "a SIMD parameter needs a `@repr(C)` record or a slice"
+        "no_result_simd" => "a SIMD result needs a `@repr(C)` record"
+        "no_native" => "`WireNative` is not `@repr(C)`"
+        "no_native_tag" => "`WireNativeTag` is not `@repr(C)`"
+        "no_payload" => "`WirePayload` is not `@repr(C)`"
+        "no_empty" | "no_ptr_empty" => "an empty struct has no C layout"
+        "no_depth" => "type nests deeper than the 16-level C ABI limit"
+        "no_cb_argv" | "no_csym_bad_ptr" | "no_nested" | "no_slice" | "no_ptr_text" | "no_ptr_nested"
+        | "no_ptr_ptr" | "no_cfn" | "no_bad_event" | "no_export_argv" => "type has no flat C ABI crossing"
+        "no_ptr_owned" | "no_owned" => "linear type `WireOwned` is owned by Blood and has no C layout"
+        "no_linear_mut" => "a linear handle crosses by view or `move`, not `mut`"
+        "no_mut_held" => "`mut WireHeld` cannot contain a handle or refined field"
+        "no_mut_tokens" => "writable slice `mut [T]` cannot contain a handle or refined field"
+        "no_push_tokens" => "out-sink `mut Vec<T>` element cannot contain a handle or refined field"
+        "no_option" => "`Option` parameter requires a handle, `CStr`, `CFn`, `Ptr`, or `@repr(C)` type"
+        "no_option_record_result" => "`Option` return requires a `@repr(transparent)` handle or `str`"
+        "no_export_enum" => "`@export` refuses a mutable enum handle"
+        "no_export_nullable" | "no_export_nullable_ptr" | "no_export_nullable_record" => {
+            "`@export` refuses nullable `mut Option<T>`"
+        }
+        "no_export_sink" => "`Vec<T>` is only permitted on `extern service` ops, not `@export` or callbacks"
+        _ => ""
+    }
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_crossings(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let std.meta.DefShape.Service { ops, .. } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "expected the ABI corpus service" }
+    }
+    let probe = s.clone()
+    let lines: str = ""
+    let mismatches: str = ""
+    while (try ops.pop()).ok() is .Some(op) {
+        let name = op.sig.name.clone()
+        let want = name.starts_with("ok_")
+        if !want && !name.starts_with("no_") {
+            return .Refuse { field: name, reason: "case needs an ok_ or no_ verdict" }
+        }
+        if name.starts_with("ok_cb_") || name.starts_with("no_cb_") {
+            callback_case(mut probe, mut op)
+        }
+        if name.starts_with("ok_csym_") || name.starts_with("no_csym_") {
+            op.symbol = Option.Some { value: "c_symbol:${name}" }
+        }
+        probe.defs[s.target.id].shape = if name.starts_with("ok_export_") || name.starts_with("no_export_") {
+            std.meta.DefShape.Fn { sig: op.sig, doc: "" }
+        } else {
+            std.meta.DefShape.Service { ops: [op], mounts: [], attrs: [], doc: "" }
+        }
+        match derive_c(probe) {
+            std.meta.DerivePlan.Define { exprs, body, .. } => {
+                if !want { return .Refuse { field: name, reason: "unexpected C prototype" } }
+                let std.meta.ExprNode.Str { value } = exprs[body.id] else {
+                    return .Refuse { field: name, reason: "missing C prototype" }
+                }
+                lines.push(value)
+            }
+            std.meta.DerivePlan.Refuse { reason, .. } => {
+                if want { return .Refuse { field: name, reason } }
+                let expect = expected_refusal(name)
+                if expect == "" {
+                    mismatches.push("${name}: missing expected refusal substring (got `${reason}`); ")
+                } else if !reason.contains(expect) {
+                    mismatches.push("${name}: expected `${expect}`, got `${reason}`; ")
+                }
+            }
+            _ => return .Refuse { field: name, reason: "unexpected derive plan" }
+        }
+    }
+    if mismatches != "" {
+        return .Refuse { field: "no_*", reason: mismatches }
+    }
+    let b = std.meta.builder(s)
+    let body = quote { $lines }
+    std.meta.define(b, [], std.meta.push_ty(mut b, std.meta.TyNode.Str), body)
+}
+
+test "shared foreign ABI corpus runs every signature through abi.derive_c" {
+    let c = Crossings_for_WireCases()
+    assert c.contains("extern void ok_void(void);")
+    assert c.contains("extern WirePoint ok_point(const struct WirePoint *p, struct WirePoint *q, WirePoint r);")
+    assert c.contains("extern WireEvent ok_export_record(WireFrame f, WireHandle *h);")
+    assert c.contains("extern void ok_slices(const uint8_t *src_ptr, size_t src_len, WirePoint *dst_ptr, size_t dst_len);")
+    assert c.contains("extern void ok_cb_scalars(bool (*cb)(uint64_t a0, int32_t *a1));")
+    assert c.contains("extern void ok_nullable_word(const WireWord *p);")
+    assert c.contains("extern void ok_mut_size(size_t *n);")
+    assert c.contains("extern void ok_csym_fn(void);")
+    assert c.contains("extern const struct WirePoint ok_csym_ptr;")
+    assert c.contains("extern uint32_t ok_csym_mut_ptr;")
+    assert c.contains("extern const uint8_t ok_csym_void_ptr;")
+    assert c.contains("extern const uint32_t *const ok_csym_ptr_ptr;")
+    assert c.contains("extern const uint32_t ok_csym_array[4];")
+    assert c.contains("extern uint32_t ok_csym_mut_array[4];")
+    assert c.contains("extern const uint32_t *const ok_csym_ptr_array[2];")
+    assert !c.contains(" no_")
+}

@@ -1,0 +1,391 @@
+/// Pure-Blood UAX #9 implicit bidirectional visual-reordering helpers for terminal lines
+/// (zero FFI, zero `unsafe`).
+///
+/// Delegates implicit level resolution (`W1`–`W7`, `N1`–`N2`, `I1`–`I2`, `L1`) and `L2` run
+/// reordering to `pkg/ui/tokens/bidi.blood` (`ui.tokens.bidi_resolve_implicit_in_place` and
+/// `ui.tokens.bidi_coalesce_and_reorder`), adding `P2`/`P3` base detection, terminal-specific
+/// `WIDE_TAIL` handling (`bidi_reorder_line`), and curated `L4` bracket mirroring (22 pairs):
+/// - `N0` bracket pairing is intentionally omitted.
+/// - `BN` characters are ignored during `W1`–`W7`/`N1`–`N2` per `X9` and inherit the preceding
+///   resolved level in `I1`/`I2` so they do not split runs.
+/// - `L1` resets only trailing `WS`, `BN` (including paired wide-character tails before they
+///   inherit their primary's level), and isolate formatters (`U+2066..=U+2069`) to the paragraph
+///   embedding level; it does **not** reset embedded `B`/`S` segment separators (such as `TAB`
+///   or `LF`) because terminal grid rows are single-line cell buffers.
+///
+/// Explicit embedding, override, and isolate controls (`LRE`/`RLE`/`PDF`/`LRO`/`RLO`/`LRI`/
+/// `RLI`/`FSI`/`PDI`) do not push an isolate stack yet; they retain the `BN`/`ON` classes
+/// assigned by `ui.tokens.bidi_class`, with `U+2066..=U+2069` additionally tagged as
+/// trailing-resettable for `L1`.
+namespace vt
+
+/// Maximum implicit embedding level produced by `bidi_resolve_levels` (UAX #9 `I1`/`I2`
+/// without explicit embeddings, overrides, or isolates).
+pub const MAX_BIDI_LEVEL: u8 = ui.tokens.MAX_BIDI_LEVEL
+
+/// Requested base direction for bidirectional line resolution.
+@derive(Copy, Eq, Hash, Show)
+pub enum BidiDirection {
+    /// Force a left-to-right base paragraph level (`0`).
+    Ltr,
+    /// Force a right-to-left base paragraph level (`1`).
+    Rtl,
+    /// Infer the base paragraph level from the first strong character (UAX #9 `P2`/`P3`).
+    Auto,
+}
+
+/// Resolved paragraph base direction (`Ltr` = level `0`, `Rtl` = level `1`).
+@derive(Copy, Eq, Hash, Show)
+pub enum BidiBase {
+    Ltr,
+    Rtl,
+}
+
+/// Return `true` when `i` is a `WIDE_TAIL` cell immediately preceded by a `WIDE_PRIMARY` cell.
+/// Returns `false` when `widths` is empty or `i` is out of bounds.
+priv fn bidi_is_paired_tail(widths: [u8], i: u64) -> bool {
+    i > 0u64
+        && i < widths.len()
+        && widths[i] == WIDE_TAIL.to_u8()
+        && widths[i - 1u64] == WIDE_PRIMARY.to_u8()
+}
+
+/// Determine paragraph base direction over a cell row, skipping paired `WIDE_TAIL` placeholders.
+priv fn bidi_detect_base_cells(codepoints: [u32], widths: [u8], direction: BidiDirection) -> BidiBase {
+    match direction {
+        .Ltr => .Ltr,
+        .Rtl => .Rtl,
+        .Auto => {
+            let n: u64 = codepoints.len()
+            let i: u64 = 0u64
+            while i < n {
+                if !bidi_is_paired_tail(widths, i) {
+                    let cls: u8 = ui.tokens.bidi_class(codepoints[i])
+                    if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL {
+                        return .Rtl
+                    }
+                    if cls == ui.tokens.BIDI_L {
+                        return .Ltr
+                    }
+                }
+                i += 1u64
+            }
+            .Ltr
+        },
+    }
+}
+
+/// Determine the paragraph base direction according to `direction` (UAX #9 `P2`/`P3`).
+/// Under `.Auto`, returns `.Rtl` on the first `BIDI_R` or `BIDI_AL`, `.Ltr` on the first
+/// `BIDI_L`, and `.Ltr` when no strong character is present.
+pub fn bidi_detect_base(codepoints: [u32], direction: BidiDirection) -> BidiBase {
+    let empty_w: [u8] = []
+    bidi_detect_base_cells(codepoints, empty_w, direction)
+}
+
+/// Return `true` when `codepoints` contains any strong right-to-left letter or mark (`BIDI_R`
+/// or `BIDI_AL`, including `U+200F` RLM and `U+061C` ALM). Does **not** match Arabic-Indic
+/// digits (`BIDI_AN`); callers looking for an LTR skip guard should call `bidi_needs_reorder`
+/// instead because expressions such as `١+٢` reorder under `.Ltr`.
+pub fn bidi_has_rtl(codepoints: [u32]) -> bool {
+    let n: u64 = codepoints.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cp: u32 = codepoints[i]
+        if cp >= ui.tokens.BIDI_RTL_MIN_CP {
+            let cls: u8 = ui.tokens.bidi_class(cp)
+            if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return `true` when a cell row may contain any non-zero implicit level under `.Ltr`
+/// (`BIDI_R`, `BIDI_AL`, or `BIDI_AN`), skipping paired `WIDE_TAIL` placeholders. Without any
+/// of these, `W1`–`W7` folds every `EN` to `L` and `I1` leaves every cell at level `0`.
+priv fn bidi_has_rtl_or_an_cells(codepoints: [u32], widths: [u8]) -> bool {
+    let n: u64 = codepoints.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !bidi_is_paired_tail(widths, i) {
+            let cp: u32 = codepoints[i]
+            if cp >= ui.tokens.BIDI_RTL_MIN_CP {
+                let cls: u8 = ui.tokens.bidi_class(cp)
+                if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL || cls == ui.tokens.BIDI_AN {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bidi_needs_reorder_cells(codepoints: [u32], widths: [u8], direction: BidiDirection) -> bool {
+    if direction is .Rtl { return true }
+    bidi_has_rtl_or_an_cells(codepoints, widths)
+}
+
+/// Return `true` when `codepoints` cannot skip bidirectional reordering under `direction`
+/// (either `direction` is `.Rtl`, or `codepoints` contains any `BIDI_R`, `BIDI_AL`, or
+/// `BIDI_AN` scalar).
+///
+/// Use this as an LTR skip guard instead of `bidi_has_rtl`, because Arabic-Indic digits
+/// (`BIDI_AN`, such as `١+٢`) reorder under `.Ltr` without any strong RTL letter or mark.
+pub fn bidi_needs_reorder(codepoints: [u32], direction: BidiDirection) -> bool {
+    let empty_w: [u8] = []
+    bidi_needs_reorder_cells(codepoints, empty_w, direction)
+}
+
+/// Mirror a curated subset of UAX #9 `BidiMirroring.txt` (22 common paired ASCII and Unicode
+/// brackets, delimiters, and inequalities) for characters rendered inside RTL runs (UAX #9
+/// `L4`). Returns `cp` unchanged for all other codepoints.
+pub fn bidi_mirror_bracket(cp: u32) -> u32 {
+    match cp {
+        0x0028u32 => 0x0029u32,
+        0x0029u32 => 0x0028u32,
+        0x003Cu32 => 0x003Eu32,
+        0x003Eu32 => 0x003Cu32,
+        0x005Bu32 => 0x005Du32,
+        0x005Du32 => 0x005Bu32,
+        0x007Bu32 => 0x007Du32,
+        0x007Du32 => 0x007Bu32,
+        0x00ABu32 => 0x00BBu32,
+        0x00BBu32 => 0x00ABu32,
+        0x2039u32 => 0x203Au32,
+        0x203Au32 => 0x2039u32,
+        0x207Du32 => 0x207Eu32,
+        0x207Eu32 => 0x207Du32,
+        0x208Du32 => 0x208Eu32,
+        0x208Eu32 => 0x208Du32,
+        0x2264u32 => 0x2265u32,
+        0x2265u32 => 0x2264u32,
+        0x27E8u32 => 0x27E9u32,
+        0x27E9u32 => 0x27E8u32,
+        0x3008u32 => 0x3009u32,
+        0x3009u32 => 0x3008u32,
+        0x300Au32 => 0x300Bu32,
+        0x300Bu32 => 0x300Au32,
+        0x300Cu32 => 0x300Du32,
+        0x300Du32 => 0x300Cu32,
+        0x300Eu32 => 0x300Fu32,
+        0x300Fu32 => 0x300Eu32,
+        0x3010u32 => 0x3011u32,
+        0x3011u32 => 0x3010u32,
+        0x3014u32 => 0x3015u32,
+        0x3015u32 => 0x3014u32,
+        0xFF08u32 => 0xFF09u32,
+        0xFF09u32 => 0xFF08u32,
+        0xFF1Cu32 => 0xFF1Eu32,
+        0xFF1Eu32 => 0xFF1Cu32,
+        0xFF3Bu32 => 0xFF3Du32,
+        0xFF3Du32 => 0xFF3Bu32,
+        0xFF5Bu32 => 0xFF5Du32,
+        0xFF5Du32 => 0xFF5Bu32,
+        0xFF5Fu32 => 0xFF60u32,
+        0xFF60u32 => 0xFF5Fu32,
+        0xFF62u32 => 0xFF63u32,
+        0xFF63u32 => 0xFF62u32,
+        _ => cp,
+    }
+}
+
+/// Pack cell classes (treating paired `WIDE_TAIL` cells as transparent `BIDI_BN` with `L1` reset)
+/// and invoke the shared in-place UAX #9 implicit resolver in `ui.tokens`.
+priv fn bidi_resolve_levels_cells(
+    codepoints: [u32],
+    widths: [u8],
+    base: BidiBase,
+    mut levels: Vec<u8>,
+) {
+    let n: u64 = codepoints.len()
+    let i: u64 = 0u64
+    while i < n {
+        let cp: u32 = codepoints[i]
+        let paired_tail: bool = bidi_is_paired_tail(widths, i)
+        let packed: u8 = if paired_tail {
+            ui.tokens.bidi_pack_class(ui.tokens.BIDI_BN, true)
+        } else {
+            ui.tokens.bidi_pack_class(ui.tokens.bidi_class(cp), ui.tokens.bidi_is_isolate_formatter(cp))
+        }
+        levels.push(packed)
+        i += 1u64
+    }
+    let is_rtl_base: bool = match base {
+        .Ltr => false,
+        .Rtl => true,
+    }
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, is_rtl_base)
+}
+
+/// Clear `levels` and fill it with the resolved UAX #9 implicit embedding level for every
+/// entry in `codepoints` (`levels.len() == codepoints.len()`).
+///
+/// Pure left-to-right lines (`.Ltr` base with no `BIDI_R`, `BIDI_AL`, or `BIDI_AN` scalars)
+/// take a tight fill-zero fast path. All work happens in-place inside `levels`, so reusing a
+/// buffer with capacity `>= codepoints.len()` performs zero heap allocations.
+pub fn bidi_resolve_levels(codepoints: [u32], base: BidiBase, mut levels: Vec<u8>) {
+    levels.clear()
+    let n: u64 = codepoints.len()
+    if n == 0u64 { return }
+    if levels.cap() < n {
+        levels.reserve(n)
+    }
+    let empty_w: [u8] = []
+    if base is .Ltr && !bidi_has_rtl_or_an_cells(codepoints, empty_w) {
+        let i: u64 = 0u64
+        while i < n {
+            levels.push(0u8)
+            i += 1u64
+        }
+        return
+    }
+    bidi_resolve_levels_cells(codepoints, empty_w, base, mut levels)
+}
+
+/// Clear `runs`, append visual left-to-right `BidiRun` slices for `codepoints`, and return
+/// the resolved `BidiBase`, using caller-owned `levels` as scratch storage.
+pub fn bidi_reorder_runs(
+    codepoints: [u32],
+    direction: BidiDirection,
+    mut levels: Vec<u8>,
+    mut runs: Vec<ui.tokens.BidiRun>,
+) -> BidiBase {
+    runs.clear()
+    let base: BidiBase = bidi_detect_base(codepoints, direction)
+    let n: u64 = codepoints.len()
+    if n == 0u64 { return base }
+    if base is .Ltr && !bidi_needs_reorder(codepoints, .Ltr) {
+        runs.push(ui.tokens.BidiRun { start: 0u64, len: n, level: 0u8 })
+        return base
+    }
+    levels.clear()
+    if levels.cap() < n {
+        levels.reserve(n)
+    }
+    let empty_w: [u8] = []
+    bidi_resolve_levels_cells(codepoints, empty_w, base, mut levels)
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+    base
+}
+
+/// Clear `runs` and `visual_cols`, write the logical cell index for each visual column `v`
+/// (`0..n`), and return the resolved `BidiBase` over the
+/// `n = min(codepoints.len(), widths.len())` prefix, using caller-owned `levels` and `runs`
+/// as scratch storage. Any extra trailing elements beyond `n` are ignored.
+///
+/// `runs` and `visual_cols` are always cleared; `levels` is cleared and populated when full
+/// resolution runs (left untouched on empty input or the pure left-to-right fast path).
+/// Reusing pre-reserved `levels` (capacity `>= n`), `runs` (capacity `>=` emitted run count,
+/// at most `n`), and `visual_cols` (capacity `>= n`) performs zero heap allocations on both
+/// LTR and RTL lines.
+///
+/// Each `widths[i]` entry follows `Cell.width_bits()` (`0` = `WIDE_NARROW`, `1` = `WIDE_PRIMARY`,
+/// `2` = `WIDE_TAIL`, `3` = `WIDE_HEAD`). A `WIDE_TAIL` cell immediately preceded by
+/// `WIDE_PRIMARY` is skipped during base detection and the LTR fast path, treated as
+/// transparent `BIDI_BN` (with `L1` reset) during resolution, assigned its primary cell's
+/// embedding level after `L1`, and kept in `(i - 1, i)` order when an RTL run is reversed.
+/// Orphaned `WIDE_TAIL` cells (at index `0` or not preceded by `WIDE_PRIMARY`, including
+/// consecutive `WIDE_TAIL` cells) are resolved and emitted as single cells.
+pub fn bidi_reorder_line(
+    codepoints: [u32],
+    widths: [u8],
+    direction: BidiDirection,
+    mut levels: Vec<u8>,
+    mut runs: Vec<ui.tokens.BidiRun>,
+    mut visual_cols: Vec<u64>,
+) -> BidiBase {
+    runs.clear()
+    visual_cols.clear()
+    let n: u64 = if codepoints.len() < widths.len() { codepoints.len() } else { widths.len() }
+    if n == 0u64 {
+        return match direction {
+            .Rtl => .Rtl,
+            .Ltr => .Ltr,
+            .Auto => .Ltr,
+        }
+    }
+    let cps: [u32] = codepoints[0u64..n]
+    let ws: [u8] = widths[0u64..n]
+    let base: BidiBase = bidi_detect_base_cells(cps, ws, direction)
+    if visual_cols.cap() < n {
+        visual_cols.reserve(n)
+    }
+    if base is .Ltr && !bidi_needs_reorder_cells(cps, ws, .Ltr) {
+        let i: u64 = 0u64
+        while i < n {
+            visual_cols.push(i)
+            i += 1u64
+        }
+        return base
+    }
+    levels.clear()
+    if levels.cap() < n {
+        levels.reserve(n)
+    }
+    bidi_resolve_levels_cells(cps, ws, base, mut levels)
+    let wi: u64 = 1u64
+    while wi < n {
+        if bidi_is_paired_tail(ws, wi) {
+            levels[wi] = levels[wi - 1u64]
+        }
+        wi += 1u64
+    }
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+    let run_count: u64 = runs.len()
+    let ri: u64 = 0u64
+    while ri < run_count {
+        let run: ui.tokens.BidiRun = runs[ri]
+        let start: u64 = run.start
+        let end: u64 = start + run.len
+        if run.is_rtl() {
+            let cur: u64 = end
+            while cur > start {
+                let idx: u64 = cur - 1u64
+                if idx > start && bidi_is_paired_tail(ws, idx) {
+                    visual_cols.push(idx - 1u64)
+                    visual_cols.push(idx)
+                    cur -= 2u64
+                } else {
+                    visual_cols.push(idx)
+                    cur -= 1u64
+                }
+            }
+        } else {
+            let idx: u64 = start
+            while idx < end {
+                visual_cols.push(idx)
+                idx += 1u64
+            }
+        }
+        ri += 1u64
+    }
+    base
+}
+
+/// Look up the logical cell index at `visual_col` in a map produced by `bidi_reorder_line`.
+/// Returns `.None` when `visual_col >= visual_cols.len()`.
+pub fn bidi_visual_to_logical(visual_cols: [u64], visual_col: u64) -> Option<u64> {
+    if visual_col < visual_cols.len() {
+        .Some(visual_cols[visual_col])
+    } else {
+        .None
+    }
+}
+
+/// Find the visual column holding `logical_col` in a map produced by `bidi_reorder_line`.
+/// Returns `.None` when `logical_col` is absent from `visual_cols`.
+pub fn bidi_logical_to_visual(visual_cols: [u64], logical_col: u64) -> Option<u64> {
+    let n: u64 = visual_cols.len()
+    let v: u64 = 0u64
+    while v < n {
+        if visual_cols[v] == logical_col {
+            return .Some(v)
+        }
+        v += 1u64
+    }
+    .None
+}

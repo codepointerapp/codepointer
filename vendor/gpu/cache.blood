@@ -1,0 +1,447 @@
+/// Content-addressed 128-bit cache keys, bounded byte-budgeted LRU slot index, and a 48-byte
+/// little-endian binary cache envelope for compiled shader libraries, pipelines, and LUT tables.
+namespace gpu
+
+priv const CACHE_EMPTY: u32 = std.u32.MAX
+priv const KEY_DOMAIN_SINGLE: str = "blood.gpu.cache_key.single.v1"
+priv const KEY_DOMAIN_PAIR: str = "blood.gpu.cache_key.pair.v1"
+
+/// 128-bit opaque cache key (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct CacheKey {
+    pub lo: u64
+    pub hi: u64
+}
+
+@inline
+pub fn CacheKey.from_u64(value: u64) -> CacheKey { CacheKey { lo: value, hi: 0u64 } }
+
+@inline
+pub fn CacheKey.from_digest(digest: [u8; 32]) -> CacheKey {
+    CacheKey {
+        lo: std.bytes.load_u64_le(digest, 0u64)
+        hi: std.bytes.load_u64_le(digest, 8u64)
+    }
+}
+
+priv fn u64_le_bytes(v: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v)
+    out
+}
+
+/// Domain-separated 128-bit BLAKE3 key for a single byte payload (zero heap allocation).
+pub fn CacheKey.hash_bytes(bytes: [u8]) -> CacheKey {
+    let h = std.hash.Blake3.derive_key(KEY_DOMAIN_SINGLE)
+    h.update(bytes)
+    CacheKey.from_digest(h.finish())
+}
+
+/// Domain-separated 128-bit BLAKE3 key for a pair of byte payloads (e.g. shader source + entry
+/// point). Length-prefixed and streamed with zero heap allocation so `("ab", "c")` and `("a", "bc")`
+/// never collide.
+pub fn CacheKey.hash_pair(first: [u8], second: [u8]) -> CacheKey {
+    let h = std.hash.Blake3.derive_key(KEY_DOMAIN_PAIR)
+    h.update(u64_le_bytes(first.len()))
+    h.update(first)
+    h.update(u64_le_bytes(second.len()))
+    h.update(second)
+    CacheKey.from_digest(h.finish())
+}
+
+@derive(Copy, Eq)
+priv struct LruSlot {
+    priv key: CacheKey
+    priv bytes: u64
+    priv gen: u64
+}
+
+/// Fixed-capacity LRU index with an optional `byte_budget` (`0` disables byte-budget eviction).
+///
+/// Eviction is explicit: check `peek`/`touch` for a miss first (so a duplicate key never evicts an
+/// existing entry), then loop on `next_evict(bytes)`, free the caller's backend resource at the
+/// returned slot, call `remove(slot)`, and call `insert(key, bytes)`. Lookup, recency updates,
+/// eviction selection, fresh-slot insertion, and clearing are `O(1)` expected; reusing a removed
+/// slot is `O(log n)` for the freed-slot min-heap (and removal pays the same `O(log n)` to record
+/// the slot), so `insert` still returns the lowest free slot. Only `LruIndex.new` allocates.
+pub struct LruIndex {
+    priv entry_cap: u32
+    priv byte_budget: u64
+    priv slots: Vec<LruSlot>
+    priv used_count: u32
+    priv used_bytes: u64
+    priv table: Vec<u32>
+    priv table_gen: Vec<u64>
+    priv prev: Vec<u32>
+    priv next: Vec<u32>
+    priv head: u32
+    priv tail: u32
+    priv freed: Vec<u32>
+    priv fresh_next: u32
+    priv gen: u64
+}
+
+/// Asymmetric mix of both key halves so equal halves do not cancel to one hash value.
+@inline
+priv fn lru_hash(key: CacheKey) -> u64 {
+    std.hash.mix64(key.lo ^ std.hash.mix64(key.hi ^ 0x9E37_79B9_7F4A_7C15u64))
+}
+
+/// Returns the bucket holding `key` in the current table generation using linear probing, or
+/// `.None` when absent.
+priv fn lru_find_bucket(c: LruIndex, key: CacheKey) -> Option<u64> {
+    let n = c.table.len()
+    if n == 0u64 { return .None }
+    let mask = n - 1u64
+    let start = lru_hash(key) & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        if c.table_gen[bucket] != c.gen { return .None }
+        let entry = c.table[bucket]
+        if entry == CACHE_EMPTY { return .None }
+        let s = c.slots[entry.to_u64()]
+        if s.gen == c.gen && s.key == key { return .Some(bucket) }
+        step += 1u64
+    }
+    .None
+}
+
+/// Finds the slot holding `key` in the current generation, or `CACHE_EMPTY` on a miss.
+priv fn lru_find(c: LruIndex, key: CacheKey) -> u32 {
+    let .Some(bucket) = lru_find_bucket(c, key) else { return CACHE_EMPTY }
+    c.table[bucket]
+}
+
+priv fn lru_table_insert(mut c: LruIndex, key: CacheKey, slot: u32) {
+    let n = c.table.len()
+    if n == 0u64 { assert false; return }
+    let mask = n - 1u64
+    let start = lru_hash(key) & mask
+    let step: u64 = 0u64
+    while step < n {
+        let bucket = (start + step) & mask
+        if c.table_gen[bucket] != c.gen {
+            c.table[bucket] = slot
+            c.table_gen[bucket] = c.gen
+            return
+        }
+        step += 1u64
+    }
+    assert false
+}
+
+/// Knuth linear-probing backward-shift deletion: closes the hole without tombstones.
+priv fn lru_table_remove(mut c: LruIndex, key: CacheKey) {
+    let n = c.table.len()
+    if n == 0u64 { assert false; return }
+    let .Some(hole0) = lru_find_bucket(c, key) else { assert false; return }
+    let mask = n - 1u64
+    let hole: u64 = hole0
+    let scan = (hole + 1u64) & mask
+    let remaining: u64 = 1u64
+    while remaining < n {
+        if c.table_gen[scan] != c.gen { break }
+        let entry = c.table[scan]
+        if entry == CACHE_EMPTY { break }
+        let s = c.slots[entry.to_u64()]
+        let home = lru_hash(s.key) & mask
+        let dist_hole = (hole + n - home) & mask
+        let dist_scan = (scan + n - home) & mask
+        if dist_hole < dist_scan {
+            c.table[hole] = entry
+            hole = scan
+        }
+        scan = (scan + 1u64) & mask
+        remaining += 1u64
+    }
+    c.table[hole] = CACHE_EMPTY
+    c.table_gen[hole] = 0u64
+}
+
+/// Inserts `slot` as the most-recently-used list head.
+priv fn lru_push_head(mut c: LruIndex, slot: u32) {
+    let idx = slot.to_u64()
+    c.prev[idx] = CACHE_EMPTY
+    c.next[idx] = c.head
+    if c.head != CACHE_EMPTY {
+        c.prev[c.head.to_u64()] = slot
+    } else {
+        c.tail = slot
+    }
+    c.head = slot
+}
+
+priv fn lru_unlink(mut c: LruIndex, slot: u32) {
+    let idx = slot.to_u64()
+    let p = c.prev[idx]
+    let n = c.next[idx]
+    if p != CACHE_EMPTY {
+        c.next[p.to_u64()] = n
+    } else {
+        c.head = n
+    }
+    if n != CACHE_EMPTY {
+        c.prev[n.to_u64()] = p
+    } else {
+        c.tail = p
+    }
+    c.prev[idx] = CACHE_EMPTY
+    c.next[idx] = CACHE_EMPTY
+}
+
+priv fn lru_move_to_head(mut c: LruIndex, slot: u32) {
+    if c.head == slot { return }
+    lru_unlink(mut c, slot)
+    lru_push_head(mut c, slot)
+}
+
+/// Pushes `slot` into the preallocated min-heap of removed slots (`O(log n)`, no allocation).
+priv fn lru_freed_push(mut c: LruIndex, slot: u32) {
+    let end = c.freed.len()
+    c.freed.push(slot)
+    let i = end
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        let pslot = c.freed[parent]
+        if pslot <= slot { break }
+        c.freed[i] = pslot
+        i = parent
+    }
+    c.freed[i] = slot
+}
+
+/// Pops the lowest removed slot from the min-heap in `O(log n)` without allocating.
+priv fn lru_freed_pop(mut c: LruIndex) -> u32 {
+    let n = c.freed.len()
+    let top = c.freed[0]
+    let last = c.freed[n - 1u64]
+    c.freed.truncate(n - 1u64)
+    if n == 1u64 { return top }
+    let heap_len = n - 1u64
+    let i: u64 = 0u64
+    loop {
+        let left = i * 2u64 + 1u64
+        if left >= heap_len { break () }
+        let right = left + 1u64
+        let child = left
+        if right < heap_len && c.freed[right] < c.freed[left] {
+            child = right
+        }
+        let cslot = c.freed[child]
+        if last <= cslot { break () }
+        c.freed[i] = cslot
+        i = child
+    }
+    c.freed[i] = last
+    top
+}
+
+/// Pops the lowest removed slot from the min-heap, else takes the next fresh slot in
+/// `0, 1, 2, ...` order. `clear` resets both in `O(1)`.
+priv fn lru_alloc_slot(mut c: LruIndex) -> Option<u32> {
+    if !c.freed.is_empty() { return .Some(lru_freed_pop(mut c)) }
+    if c.fresh_next >= c.entry_cap { return .None }
+    let slot = c.fresh_next
+    c.fresh_next = slot + 1u32
+    .Some(slot)
+}
+
+/// Computes `(slot_cap, table_cap)` before `LruIndex.new` allocates. Slot indices stay in
+/// `0..entry_cap`, strictly below `CACHE_EMPTY` even at `std.u32.MAX`.
+priv fn lru_layout(entry_cap: u32) -> (u64, u64) {
+    let slot_cap = entry_cap.to_u64()
+    (slot_cap, lease_table_cap(slot_cap))
+}
+
+/// Creates an empty index with capacity `entry_cap` and optional `byte_budget` (`0` disables
+/// byte-budget eviction). Eagerly allocates backing storage proportional to `entry_cap`.
+pub fn LruIndex.new(entry_cap: u32, byte_budget: u64) -> LruIndex {
+    let (slot_cap, table_cap) = lru_layout(entry_cap)
+    let empty = LruSlot { key: CacheKey.from_u64(0u64), bytes: 0u64, gen: 0u64 }
+    LruIndex {
+        entry_cap
+        byte_budget
+        slots: Vec.filled(slot_cap, empty)
+        used_count: 0u32
+        used_bytes: 0u64
+        table: Vec.filled<u32>(table_cap, CACHE_EMPTY)
+        table_gen: Vec.filled<u64>(table_cap, 0u64)
+        prev: Vec.filled<u32>(slot_cap, CACHE_EMPTY)
+        next: Vec.filled<u32>(slot_cap, CACHE_EMPTY)
+        head: CACHE_EMPTY
+        tail: CACHE_EMPTY
+        freed: Vec.with_capacity<u32>(slot_cap)
+        fresh_next: 0u32
+        gen: 1u64
+    }
+}
+
+@inline pub fn LruIndex.len(c: LruIndex) -> u32 { c.used_count }
+@inline pub fn LruIndex.capacity(c: LruIndex) -> u32 { c.entry_cap }
+@inline pub fn LruIndex.used_bytes(c: LruIndex) -> u64 { c.used_bytes }
+@inline pub fn LruIndex.byte_budget(c: LruIndex) -> u64 { c.byte_budget }
+
+/// Expected `O(1)`. Looks up `key` without modifying recency order.
+pub fn LruIndex.peek(c: LruIndex, key: CacheKey) -> Option<u32> {
+    let slot = lru_find(c, key)
+    if slot == CACHE_EMPTY { return .None }
+    .Some(slot)
+}
+
+/// Expected `O(1)`. Looks up `key` and marks its slot most-recently used.
+pub fn LruIndex.touch(mut c: LruIndex, key: CacheKey) -> Option<u32> {
+    let slot = lru_find(c, key)
+    if slot == CACHE_EMPTY { return .None }
+    lru_move_to_head(mut c, slot)
+    .Some(slot)
+}
+
+/// Returns the least-recently-used occupied slot that must be evicted before inserting a new entry
+/// of `needed_bytes`, or `.None` when room already exists (or when the cache is empty / `needed_bytes`
+/// itself exceeds `byte_budget`).
+pub fn LruIndex.next_evict(c: LruIndex, needed_bytes: u64) -> Option<u32> {
+    if c.entry_cap == 0u32 || c.used_count == 0u32 { return .None }
+    if c.byte_budget > 0u64 && needed_bytes > c.byte_budget { return .None }
+    let full = c.used_count >= c.entry_cap
+    let sum_overflow = needed_bytes > std.u64.MAX - c.used_bytes
+    let over_budget = c.byte_budget > 0u64 && needed_bytes > c.byte_budget - c.used_bytes
+    if !full && !sum_overflow && !over_budget { return .None }
+    if c.tail == CACHE_EMPTY { return .None }
+    .Some(c.tail)
+}
+
+/// Clears `slot` and returns its former key, updating entry and byte counts. Expected `O(1)` for
+/// table deletion plus `O(log n)` to record the slot in the freed min-heap.
+pub fn LruIndex.remove(mut c: LruIndex, slot: u32) -> Option<CacheKey> {
+    if slot >= c.entry_cap { return .None }
+    let idx = slot.to_u64()
+    let s = c.slots[idx]
+    if s.gen != c.gen { return .None }
+    lru_table_remove(mut c, s.key)
+    lru_unlink(mut c, slot)
+    c.slots[idx] = LruSlot { key: CacheKey.from_u64(0u64), bytes: 0u64, gen: 0u64 }
+    lru_freed_push(mut c, slot)
+    c.used_count -= 1u32
+    c.used_bytes -= s.bytes
+    .Some(s.key)
+}
+
+/// Inserts a new unique `key` accounting for `bytes` into the lowest free slot. Returns `.None`
+/// if `key` is already present, no slot is free, `used_bytes + bytes` overflows, or `byte_budget`
+/// would be exceeded (check `peek`/`touch` first, then drain `next_evict` + `remove`). Fresh-slot
+/// insertion is `O(1)` expected; reusing a removed slot pops the min-heap in `O(log n)`.
+pub fn LruIndex.insert(mut c: LruIndex, key: CacheKey, bytes: u64) -> Option<u32> {
+    if c.used_count >= c.entry_cap { return .None }
+    if bytes > std.u64.MAX - c.used_bytes { return .None }
+    if c.byte_budget > 0u64 && c.used_bytes + bytes > c.byte_budget { return .None }
+    if lru_find(c, key) != CACHE_EMPTY { return .None }
+    let .Some(slot) = lru_alloc_slot(mut c) else { return .None }
+    let idx = slot.to_u64()
+    c.slots[idx] = LruSlot { key, bytes, gen: c.gen }
+    lru_push_head(mut c, slot)
+    lru_table_insert(mut c, key, slot)
+    c.used_count += 1u32
+    c.used_bytes += bytes
+    .Some(slot)
+}
+
+/// Removes every entry in expected `O(1)` by advancing the generation stamp; stale table and slot
+/// entries become unreachable and are reused lazily by later inserts. If the stamp would wrap, all
+/// generation tags are reset to `0` in place in `O(table_cap + entry_cap)` and the stamp restarts
+/// at `1`.
+pub fn LruIndex.clear(mut c: LruIndex) {
+    if c.gen == std.u64.MAX {
+        let table_len = c.table_gen.len()
+        for i in 0..table_len { c.table_gen[i] = 0u64 }
+        let slot_len = c.slots.len()
+        for i in 0..slot_len {
+            let s = c.slots[i]
+            c.slots[i] = LruSlot { key: s.key, bytes: s.bytes, gen: 0u64 }
+        }
+        c.gen = 1u64
+    } else {
+        c.gen += 1u64
+    }
+    c.used_count = 0u32
+    c.used_bytes = 0u64
+    c.head = CACHE_EMPTY
+    c.tail = CACHE_EMPTY
+    c.freed.clear()
+    c.fresh_next = 0u32
+}
+
+/// Byte size of an encoded `CacheHeader`.
+pub const CACHE_HEADER_BYTES: u64 = 48u64
+
+/// Fixed 48-byte versioned envelope for on-disk binary GPU caches (pipelines, LUTs, noise tables).
+@repr(C, nopad)
+@derive(Copy, Eq, Show)
+pub struct CacheHeader {
+    pub magic: u64
+    pub version: u64
+    pub device_hash: u64
+    pub source_hash: u64
+    pub payload_bytes: u64
+    pub payload_hash: u64
+}
+
+/// Computes the 64-bit integrity checksum stored in `CacheHeader.payload_hash`.
+@inline
+pub fn CacheHeader.payload_digest(payload: [u8]) -> u64 { std.hash.wyhash(payload, 0u64) }
+
+/// Builds a `CacheHeader` matching `payload`.
+@inline
+pub fn CacheHeader.for_payload(magic: u64, version: u64, device_hash: u64, source_hash: u64, payload: [u8]) -> CacheHeader {
+    CacheHeader {
+        magic
+        version
+        device_hash
+        source_hash
+        payload_bytes: payload.len()
+        payload_hash: CacheHeader.payload_digest(payload)
+    }
+}
+
+/// Encodes `h` as 48 little-endian bytes into `dst[0..48]`. Returns `false` if `dst` is too small.
+pub fn CacheHeader.encode_le(h: CacheHeader, mut dst: [u8]) -> bool {
+    if dst.len() < CACHE_HEADER_BYTES { return false }
+    std.bytes.store_u64_le_slice(mut dst, 0u64, h.magic)
+    std.bytes.store_u64_le_slice(mut dst, 8u64, h.version)
+    std.bytes.store_u64_le_slice(mut dst, 16u64, h.device_hash)
+    std.bytes.store_u64_le_slice(mut dst, 24u64, h.source_hash)
+    std.bytes.store_u64_le_slice(mut dst, 32u64, h.payload_bytes)
+    std.bytes.store_u64_le_slice(mut dst, 40u64, h.payload_hash)
+    true
+}
+
+/// Decodes 48 little-endian bytes from `src[0..48]`, or `.None` if `src` is shorter.
+pub fn CacheHeader.decode_le(src: [u8]) -> Option<CacheHeader> {
+    if src.len() < CACHE_HEADER_BYTES { return .None }
+    .Some(CacheHeader {
+        magic: std.bytes.load_u64_le(src, 0u64)
+        version: std.bytes.load_u64_le(src, 8u64)
+        device_hash: std.bytes.load_u64_le(src, 16u64)
+        source_hash: std.bytes.load_u64_le(src, 24u64)
+        payload_bytes: std.bytes.load_u64_le(src, 32u64)
+        payload_hash: std.bytes.load_u64_le(src, 40u64)
+    })
+}
+
+/// Returns `true` iff every metadata field matches and `payload` matches `payload_bytes` and
+/// `payload_hash`.
+pub fn CacheHeader.matches(
+    h: CacheHeader,
+    magic: u64,
+    version: u64,
+    device_hash: u64,
+    source_hash: u64,
+    payload: [u8],
+) -> bool {
+    h.magic == magic
+        && h.version == version
+        && h.device_hash == device_hash
+        && h.source_hash == source_hash
+        && h.payload_bytes == payload.len()
+        && h.payload_hash == CacheHeader.payload_digest(payload)
+}

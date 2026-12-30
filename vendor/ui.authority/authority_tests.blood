@@ -1,0 +1,1045 @@
+namespace ui.authority
+
+@budget(max_heap_allocs: 0)
+priv fn check_warm_pick_zero_alloc(mut a: ControlRegistry, frame: RouteTable, p: Pick, target: Target, owner: Owner, slot: Slot) needs { std.r#test.Asserts } {
+    for _: u64 in 0..64 {
+        assert pick(frame, .Control, 1.0, 1.0) == .Some(p)
+        assert lookup(frame, 10) == .Some(p)
+        assert field_route(frame, p) is .Some(_)
+        assert admit(a, p) == .Some(target)
+        start_and_consume_once(mut a, owner, slot)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_exercise_rows_twice_zero_alloc(mut a: ControlRegistry, mut rows: Vec<Owner>) needs { std.r#test.Asserts } {
+    exercise_rows(mut a, mut rows)
+    let old = rows[0]
+    exercise_rows(mut a, mut rows)
+    assert old.gen != rows[0].gen && !a.retire(old)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_fill_reserved_zero_alloc(mut a: ControlRegistry, below: Mount, s1: Slot, mut added: Vec<Owner>, mut tickets: Vec<Ticket>) -> bool needs { std.r#test.Asserts } {
+    for i in 0..125u64 {
+        let .Some(o) = a.attach(1000 + i, below, 1) else { assert false; return false }
+        added.push(o)
+    }
+    assert a.attach(9999, below, 1) is .None
+    for i in 0..30u64 {
+        let .Some(tk) = a.start(added[i], s1) else { assert false; return false }
+        tickets.push(tk)
+    }
+    assert a.start(added[30], s1) is .None
+    true
+}
+
+fn control(key: u64) -> Target {
+    Target { owner: Owner { key, gen: 2 }, window: 7, epoch: 3, action: 12 }
+}
+
+fn projection(rev: u64, width: f32, target: Target) -> RouteTable {
+    let frame = RouteTable { stamp: Stamp { window: 7, rev } }
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: width, h: 10.0, target: .Some(target) })
+    frame.fields.push(FieldRoute { target, kind: .SingleLine, text_rev: rev + 40, stop_count: 1 })
+    frame.stops.push(GlyphStop { byte: 5, x: width })
+    frame
+}
+
+test "picking respects paint order, separate lanes, half-open edges and opaque blockers" {
+    let back = control(10)
+    let front = control(20)
+    let frame = projection(1, 55.0, back)
+    let overlap = Region { x: 5.0, y: 0.0, w: 10.0, h: 10.0, target: .Some(front) }
+    frame.rows.push(overlap)
+    frame.rows.push(Region { lane: .Scroll, target: .Some(back), ..overlap })
+    assert pick(frame, .Control, 5.0, 3.0) == .Some(Pick { stamp: frame.stamp, target: front })
+    assert pick(frame, .Control, 15.0, 3.0) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert pick(frame, .Scroll, 6.0, 3.0) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert pick(frame, .Control, 55.0, 3.0) is .None
+    frame.rows.push(Region { target: .None, ..overlap })
+    assert pick(frame, .Control, 6.0, 3.0) is .None
+    assert pick(frame, .Scroll, 6.0, 3.0) is .None
+}
+
+test "three revisions retain displayed geometry and glyph stops until the exact confirmation" {
+    let target = control(10)
+    let l = DisplayedLatch.new(7, 8, 8)
+    let one = projection(1, 55.0, target)
+    let two = projection(2, 37.0, target)
+    let three = projection(3, 37.0, target)
+    let s1 = Submission { stamp: one.stamp, device_gen: 4, fence: 11 }
+    let s2 = Submission { stamp: two.stamp, device_gen: 4, fence: 12 }
+    let s3 = Submission { stamp: three.stamp, device_gen: 4, fence: 13 }
+    let old = Pick { stamp: s1.stamp, target }
+    assert l.prepare(mut one)
+    assert l.submit(s1)
+    assert pick(l.routes(), .Control, 45.0, 5.0) is .None
+    assert l.confirm(s1, .Displayed)
+    assert l.prepare(mut two)
+    assert l.submit(s2)
+    assert l.prepare(mut three)
+    assert !l.submit(s3)
+    assert !l.confirm(Submission { device_gen: 5, ..s2 }, .Displayed)
+    assert pick(l.routes(), .Control, 45.0, 5.0) == .Some(old)
+    assert lookup(l.routes(), 10) == .Some(old)
+    assert field_route(l.routes(), old) is .Some(FieldRoute { text_rev: 41, stop_count: 1, .. })
+    assert l.routes().stops.len() == 1
+    assert l.routes().stops[0].x == 55.0
+    assert l.confirm(s2, .Displayed)
+    assert pick(l.routes(), .Control, 45.0, 5.0) is .None
+    assert field_route(l.routes(), old) is .None
+    assert l.submit(s3)
+    assert l.confirm(s3, .Dropped)
+    assert l.routes().stamp == s2.stamp
+}
+
+test "live admission rejects a disable and re-enable between draws and recycled keys" {
+    let a = ControlRegistry.new(1, 1)
+    let at = Mount { window: 7 }
+    let assert .Some(owner) = a.attach(10, at, 12)
+    let assert .Some(right) = a.right(10)
+    let p = Pick { stamp: Stamp { window: 7, rev: 1 }, target: right.target }
+    assert admit(a, p) == .Some(p.target)
+    assert admit(a, Pick { target: Target { action: 19, ..p.target }, ..p }) is .None
+    assert admit(a, Pick { target: Target { window: 3, ..p.target }, ..p }) is .None
+    assert a.set_enabled(owner, false)
+    assert admit(a, p) is .None
+    assert a.set_enabled(owner, true)
+    assert admit(a, p) is .None
+    let assert .Some(r) = a.right(10)
+    assert r.enabled
+    assert r.target.epoch > p.target.epoch
+    let fresh = Pick { target: r.target, ..p }
+    assert admit(a, fresh) == .Some(r.target)
+    assert a.revoke(owner)
+    assert admit(a, fresh) is .None
+    assert a.retire(owner)
+    let next = a.attach(10, at, 12)
+    assert next is .Some(_)
+    assert next != .Some(owner)
+    assert admit(a, p) is .None
+}
+
+test "jobs survive a move, supersede per slot and consume once without aliasing a replacement" {
+    let a = ControlRegistry.new(2, 1)
+    let assert .Some(parent) = a.attach(10, Mount { window: 7 }, 0)
+    let assert .Some(editor) = a.attach(20, Mount { window: 7, parent: .Some(parent) }, 12)
+    let search = Slot { id: 1, schema_ver: 3 }
+    let assert .Some(stale) = a.start(editor, search)
+    let assert .Some(current) = a.start(editor, search)
+    assert current.rev > stale.rev
+    assert !a.consume(stale)
+    assert a.move_owner(editor, Mount { window: 8 })
+    assert a.retire(parent)
+    assert a.consume(current)
+    assert !a.consume(current)
+    let assert .Some(before) = a.start(editor, search)
+    assert a.retire(editor)
+    let assert .Some(replacement) = a.attach(20, Mount { window: 8 }, 12)
+    let assert .Some(after) = a.start(replacement, search)
+    assert !a.consume(before)
+    assert a.consume(after)
+    assert !a.consume(after)
+    assert a.start(replacement, search) is .Some(_)
+}
+
+test "inherited disable and enable rotate only the affected subtree and revoke keeps enablement" {
+    let a = ControlRegistry.new(4, 2)
+    let assert .Some(root) = a.attach(1, Mount { window: 7 }, 1)
+    let assert .Some(parent) = a.attach(2, Mount { window: 7, parent: .Some(root) }, 2)
+    assert a.attach(3, Mount { window: 7, parent: .Some(parent) }, 3) is .Some(_)
+    assert a.attach(4, Mount { window: 7, parent: .Some(root) }, 4) is .Some(_)
+    assert a.attach(2, Mount { window: 7 }, 2) is .None
+    assert a.attach(9, Mount { window: 7, parent: .Some(Owner { key: 2, gen: 900 }) }, 0) is .None
+    assert a.attach(9, Mount { window: 8, parent: .Some(root) }, 0) is .None
+    let assert .Some(leaf_right) = a.right(3)
+    assert leaf_right.enabled
+    let assert .Some(side_right) = a.right(4)
+    assert a.set_enabled(parent, false)
+    assert a.right(3) is .Some(Right { enabled: false, .. })
+    assert a.right(2) is .Some(Right { enabled: false, .. })
+    assert a.right(4) is .Some(Right { enabled: true, .. })
+    let assert .Some(leaf_after) = a.right(3)
+    assert leaf_after.target.epoch > leaf_right.target.epoch
+    assert admit(a, Pick { stamp: Stamp { window: 7, rev: 1 }, target: leaf_right.target }) is .None
+    let assert .Some(side_same) = a.right(4)
+    assert side_same.target == side_right.target
+    assert a.set_enabled(parent, false)
+    let assert .Some(steady_right) = a.right(3)
+    assert steady_right.target.epoch == leaf_after.target.epoch
+    assert a.set_enabled(parent, true)
+    let assert .Some(fresh_right) = a.right(3)
+    assert fresh_right.enabled
+    assert fresh_right.target.epoch > steady_right.target.epoch
+    assert admit(a, Pick { stamp: Stamp { window: 7, rev: 2 }, target: fresh_right.target }) == .Some(fresh_right.target)
+    assert a.revoke(root)
+    assert a.right(3) is .Some(Right { enabled: true, .. })
+    let assert .Some(revoked_right) = a.right(4)
+    assert revoked_right.target.epoch > side_right.target.epoch
+    assert a.retire(root)
+    assert a.right(1) is .None
+    assert a.right(2) is .None
+    assert a.right(3) is .None
+    assert a.right(4) is .None
+    assert admit(a, Pick { stamp: Stamp { window: 7, rev: 3 }, target: fresh_right.target }) is .None
+}
+
+test "invalid moves refuse without mutation and retirement spares a subtree that already moved" {
+    let a = ControlRegistry.new(4, 2)
+    let assert .Some(root) = a.attach(10, Mount { window: 7 }, 1)
+    let assert .Some(child) = a.attach(11, Mount { window: 7, parent: .Some(root) }, 2)
+    let assert .Some(grand) = a.attach(12, Mount { window: 7, parent: .Some(child) }, 3)
+    let assert .Some(before) = a.right(12)
+    assert !a.move_owner(root, Mount { window: 7, parent: .Some(root) })
+    assert !a.move_owner(root, Mount { window: 7, parent: .Some(grand) })
+    assert !a.move_owner(root, Mount { window: 7, parent: .Some(Owner { key: 11, gen: 900 }) })
+    assert !a.move_owner(root, Mount { window: 8, parent: .Some(child) })
+    assert !a.move_owner(Owner { key: 99, gen: 1 }, Mount { window: 7 })
+    let assert .Some(unchanged) = a.right(12)
+    assert unchanged.target == before.target
+    assert a.move_owner(child, Mount { window: 8 })
+    let assert .Some(after) = a.right(12)
+    assert after.target.window == 8
+    assert after.target.epoch > before.target.epoch
+    let assert .Some(search) = a.start(child, Slot { id: 5, schema_ver: 1 })
+    assert a.retire(root)
+    assert a.right(10) is .None
+    assert a.right(11) is .Some(Right { enabled: true, .. })
+    assert a.right(12) is .Some(_)
+    assert a.consume(search)
+    assert a.attach(13, Mount { window: 8, parent: .Some(child) }, 5) is .Some(_)
+    assert a.retire(child)
+    assert a.right(12) is .None
+    assert a.right(13) is .None
+    assert a.start(grand, Slot { id: 5, schema_ver: 1 }) is .None
+}
+
+test "a front region blocks by every target dimension while admission re-reads live authority" {
+    let live = control(10)
+    let frame = projection(1, 55.0, live)
+    let newer = Target { owner: Owner { key: 10, gen: 9 }, window: 7, epoch: 4, action: 12 }
+    frame.rows.push(Region { x: 5.0, y: 0.0, w: 10.0, h: 10.0, target: .Some(newer) })
+    assert pick(frame, .Control, 6.0, 3.0) == .Some(Pick { stamp: frame.stamp, target: newer })
+    assert pick(frame, .Control, 4.0, 3.0) == .Some(Pick { stamp: frame.stamp, target: live })
+    assert lookup(frame, 10) == .Some(Pick { stamp: frame.stamp, target: newer })
+    let a = ControlRegistry.new(4, 4)
+    let assert .Some(owner) = a.attach(10, Mount { window: 7 }, 12)
+    let assert .Some(right) = a.right(10)
+    let stamp = Stamp { window: 7, rev: 3 }
+    assert admit(a, Pick { stamp, target: right.target }) == .Some(right.target)
+    assert admit(a, Pick { stamp, target: Target { owner: Owner { key: 10, gen: owner.gen + 5u64 }, ..right.target } }) is .None
+    assert admit(a, Pick { stamp, target: Target { owner: Owner { key: 11, gen: owner.gen }, ..right.target } }) is .None
+    assert admit(a, Pick { stamp, target: Target { action: 13, ..right.target } }) is .None
+    assert admit(a, Pick { stamp, target: Target { epoch: right.target.epoch + 1u64, ..right.target } }) is .None
+    assert admit(a, Pick { stamp, target: Target { window: 8, ..right.target } }) is .None
+    assert admit(a, Pick { stamp: Stamp { window: 8, rev: 3 }, target: right.target }) is .None
+    assert admit(a, Pick { stamp, target: newer }) is .None
+}
+
+test "tickets stay independent per owner and slot id while a schema change supersedes" {
+    let a = ControlRegistry.new(2, 2)
+    let assert .Some(alpha) = a.attach(10, Mount { window: 7 }, 1)
+    let assert .Some(beta) = a.attach(20, Mount { window: 7 }, 2)
+    let first = Slot { id: 1, schema_ver: 1 }
+    let second = Slot { id: 2, schema_ver: 1 }
+    let assert .Some(ta) = a.start(alpha, first)
+    let assert .Some(tb) = a.start(alpha, second)
+    assert tb.rev > ta.rev
+    assert a.consume(ta)
+    assert !a.consume(ta)
+    let assert .Some(third) = a.start(alpha, Slot { id: 1, schema_ver: 2 })
+    assert third.rev > tb.rev
+    let assert .Some(fourth) = a.start(alpha, first)
+    assert !a.consume(third)
+    assert a.consume(fourth)
+    assert !a.consume(fourth)
+    let assert .Some(other) = a.start(beta, first)
+    assert a.consume(other)
+    assert a.start(alpha, second) is .Some(_)
+    assert a.start(beta, second) is .Some(_)
+    assert a.start(beta, Slot { id: 3, schema_ver: 1 }) is .None
+}
+
+test "prepare refuses foreign windows, stale revisions, mismatched fields and invalid stop spans" {
+    let target = control(10)
+    let l = DisplayedLatch.new(7, 8, 8)
+    let first = projection(1, 55.0, target)
+    let s1 = Submission { stamp: first.stamp, device_gen: 1, fence: 1 }
+    assert l.prepare(mut first)
+    assert l.submit(s1)
+    assert l.confirm(s1, .Displayed)
+    let stale = projection(1, 55.0, target)
+    assert !l.prepare(mut stale)
+    let zero = projection(0, 55.0, target)
+    assert !l.prepare(mut zero)
+    let foreign = projection(2, 9.0, target)
+    foreign.stamp = Stamp { window: 9, rev: 2 }
+    assert !l.prepare(mut foreign)
+    let mismatched = projection(5, 9.0, target)
+    mismatched.fields.clear()
+    mismatched.fields.push(FieldRoute { target: control(99), kind: .SingleLine, text_rev: 1, stop_count: 1 })
+    assert !l.prepare(mut mismatched)
+    let span = projection(6, 9.0, target)
+    span.fields.clear()
+    span.fields.push(FieldRoute { target, kind: .MultiLine, text_rev: 1, first_stop: 1, stop_count: 2 })
+    assert !l.prepare(mut span)
+    let off_window = projection(7, 9.0, target)
+    off_window.rows.clear()
+    off_window.fields.clear()
+    off_window.rows.push(Region { x: 0.0, y: 0.0, w: 2.0, h: 2.0, target: .Some(Target { window: 8, ..target }) })
+    assert !l.prepare(mut off_window)
+    assert l.routes().stamp == s1.stamp
+    assert l.routes().stops.len() == 1
+    assert pick(l.routes(), .Control, 45.0, 5.0) == .Some(Pick { stamp: s1.stamp, target })
+    assert lookup(l.routes(), 10) == .Some(Pick { stamp: s1.stamp, target })
+    assert field_route(l.routes(), Pick { stamp: s1.stamp, target }) is .Some(FieldRoute { kind: .SingleLine, .. })
+}
+
+test "dropped and reordered confirmations never change the visible frame" {
+    let target = control(10)
+    let l = DisplayedLatch.new(7, 4, 4)
+    let first = projection(1, 100.0, target)
+    let s1 = Submission { stamp: first.stamp, device_gen: 2, fence: 10 }
+    assert l.prepare(mut first)
+    assert l.submit(s1)
+    assert l.confirm(s1, .Dropped)
+    assert !l.confirm(s1, .Displayed)
+    assert l.routes().stamp.rev == 0u64
+    assert l.routes().rows.len() == 0u64
+    let again = projection(1, 100.0, target)
+    let s2 = Submission { stamp: again.stamp, device_gen: 3, fence: 10 }
+    assert l.prepare(mut again)
+    assert l.submit(s2)
+    assert !l.confirm(Submission { fence: 9, ..s2 }, .Displayed)
+    assert l.routes().stamp.rev == 0u64
+    assert l.confirm(s2, .Displayed)
+    assert l.routes().stamp.rev == 1u64
+    let next = projection(2, 100.0, target)
+    let s3 = Submission { stamp: next.stamp, device_gen: 3, fence: 11 }
+    assert l.prepare(mut next)
+    assert l.submit(s3)
+    assert !l.confirm(s2, .Displayed)
+    assert l.routes().stamp.rev == 1u64
+    assert l.confirm(s3, .Dropped)
+    assert l.routes().stamp.rev == 1u64
+    assert l.routes().rows.len() == 1u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn start_and_consume_once(mut a: ControlRegistry, owner: Owner, slot: Slot) {
+    let .Some(ticket) = a.start(owner, slot) else { assert false; return }
+    assert a.consume(ticket)
+    assert !a.consume(ticket)
+}
+
+test "warm picks, admission and job consumption allocate nothing" {
+    let a = ControlRegistry.new(2, 2)
+    let assert .Some(owner) = a.attach(10, Mount { window: 7 }, 12)
+    let assert .Some(live) = a.right(10)
+    let frame = projection(1, 55.0, live.target)
+    let p = Pick { stamp: frame.stamp, target: live.target }
+    let slot = Slot { id: 1, schema_ver: 1 }
+    let assert .Some(opened) = a.start(owner, slot)
+    assert a.consume(opened)
+    assert pick(frame, .Control, 1.0, 1.0) == .Some(p)
+    assert admit(a, p) == .Some(live.target)
+    check_warm_pick_zero_alloc(mut a, frame, p, live.target, owner, slot)
+}
+
+test "degenerate extents never hit or block while half-open edges exclude right and bottom" {
+    let back = control(10)
+    let frame = projection(1, 55.0, back)
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 0.0, h: 10.0, target: .Some(control(20)) })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: -2.0, target: .Some(control(30)) })
+    assert pick(frame, .Control, 1.0, 1.0) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert pick(frame, .Control, 0.0, 0.0) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert pick(frame, .Control, 54.5, 9.5) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert pick(frame, .Control, 55.0, 9.5) is .None
+    assert pick(frame, .Control, 54.5, 10.0) is .None
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 0.0, h: 10.0, target: .None })
+    assert pick(frame, .Control, 1.0, 1.0) == .Some(Pick { stamp: frame.stamp, target: back })
+    assert lookup(frame, 20) is .None
+    assert lookup(frame, 30) is .None
+}
+
+test "lookup skips zero-sized and non-finite controls like pick and returns the usable one" {
+    let shown = control(10)
+    let frame = projection(1, 55.0, shown)
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 0.0, h: 0.0, target: .Some(Target { epoch: 101, action: 21, ..shown }) })
+    frame.rows.push(Region { x: nan, y: 0.0, w: 10.0, h: 10.0, target: .Some(Target { epoch: 102, action: 22, ..shown }) })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: nan, target: .Some(Target { epoch: 103, action: 23, ..shown }) })
+    assert lookup(frame, 10) == .Some(Pick { stamp: frame.stamp, target: shown })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 0.0, h: 10.0, target: .Some(control(20)) })
+    frame.rows.push(Region { x: nan, y: 0.0, w: 10.0, h: 10.0, target: .Some(control(30)) })
+    assert lookup(frame, 20) is .None
+    assert lookup(frame, 30) is .None
+}
+
+test "coalescing replaces only staged work and the submitted frame keeps its exact receipt" {
+    let target = control(10)
+    let l = DisplayedLatch.new(7, 4, 4)
+    let one = projection(1, 55.0, target)
+    let two = projection(2, 37.0, target)
+    let three = projection(3, 37.0, target)
+    let s1 = Submission { stamp: one.stamp, device_gen: 2, fence: 30 }
+    let s2 = Submission { stamp: two.stamp, device_gen: 2, fence: 31 }
+    let s3 = Submission { stamp: three.stamp, device_gen: 2, fence: 32 }
+    assert l.prepare(mut one)
+    assert l.submit(s1)
+    assert l.prepare(mut two)
+    assert l.prepare(mut three)
+    assert !l.submit(s2)
+    assert !l.submit(s3)
+    assert pick(l.routes(), .Control, 45.0, 5.0) is .None
+    assert l.confirm(s1, .Displayed)
+    assert l.submit(s3)
+    assert l.confirm(s3, .Displayed)
+    assert l.routes().stamp == s3.stamp
+    assert l.routes().rows.len() == 1u64
+    assert pick(l.routes(), .Control, 45.0, 5.0) is .None
+    assert pick(l.routes(), .Control, 5.0, 5.0) == .Some(Pick { stamp: s3.stamp, target })
+    let replay = projection(3, 37.0, target)
+    assert !l.prepare(mut replay)
+}
+
+test "a displaced preparation returns cleared, window-matched storage that is reusable in place" {
+    let target = control(10)
+    let l = DisplayedLatch.new(7, 4, 4)
+    let first = projection(1, 55.0, target)
+    assert l.prepare(mut first)
+    assert first.stamp.window == 7u64
+    assert first.stamp.rev == 0u64
+    assert first.rows.len() == 0u64
+    assert first.fields.len() == 0u64
+    assert first.stops.len() == 0u64
+    let second = projection(2, 37.0, target)
+    assert l.prepare(mut second)
+    assert second.stamp.rev == 0u64
+    assert second.rows.len() == 0u64
+    first.stamp = Stamp { window: 7, rev: 3 }
+    first.rows.push(Region { x: 0.0, y: 0.0, w: 20.0, h: 10.0, target: .Some(target) })
+    first.fields.push(FieldRoute { target, kind: .MultiLine, text_rev: 9, stop_count: 1 })
+    first.stops.push(GlyphStop { byte: 2, x: 4.0 })
+    assert l.prepare(mut first)
+    let s3 = Submission { stamp: Stamp { window: 7, rev: 3 }, device_gen: 6, fence: 40 }
+    assert l.submit(s3)
+    assert l.confirm(s3, .Displayed)
+    assert l.routes().stamp == s3.stamp
+    let p = Pick { stamp: s3.stamp, target }
+    assert field_route(l.routes(), p) is .Some(FieldRoute { kind: .MultiLine, text_rev: 9, .. })
+    assert field_route(l.routes(), Pick { stamp: Stamp { window: 7, rev: 2 }, ..p }) is .None
+    assert field_route(l.routes(), Pick { target: Target { epoch: 4, ..target }, ..p }) is .None
+}
+
+test "a same-mount move is idempotent while a reparent rotates only the moved subtree and keeps work" {
+    let a = ControlRegistry.new(4, 2)
+    let assert .Some(root) = a.attach(1, Mount { window: 7 }, 1)
+    let assert .Some(left) = a.attach(2, Mount { window: 7, parent: .Some(root) }, 2)
+    let assert .Some(right) = a.attach(3, Mount { window: 7, parent: .Some(root) }, 3)
+    let root_before = a.right(1)
+    let assert .Some(left_before) = a.right(2)
+    let assert .Some(side_before) = a.right(3)
+    assert a.move_owner(left, Mount { window: 7, parent: .Some(root) })
+    let assert .Some(steady_right) = a.right(2)
+    assert steady_right.target == left_before.target
+    let assert .Some(ticket) = a.start(left, Slot { id: 4, schema_ver: 2 })
+    assert a.move_owner(left, Mount { window: 7, parent: .Some(right) })
+    let assert .Some(moved_right) = a.right(2)
+    assert moved_right.target.window == 7u64
+    assert moved_right.enabled
+    assert moved_right.target.epoch > steady_right.target.epoch
+    assert a.right(3) == .Some(side_before)
+    assert a.right(1) == root_before
+    assert admit(a, Pick { stamp: Stamp { window: 7, rev: 1 }, target: left_before.target }) is .None
+    assert a.consume(ticket)
+    assert !a.consume(ticket)
+}
+
+test "retiring a root removes a deep subtree even when compaction overwrites its ancestors first" {
+    let a = ControlRegistry.new(5, 0)
+    let assert .Some(r) = a.attach(1, Mount { window: 7 }, 1)
+    let assert .Some(m) = a.attach(2, Mount { window: 7, parent: .Some(r) }, 2)
+    assert a.attach(3, Mount { window: 7 }, 3) is .Some(_)
+    assert a.attach(4, Mount { window: 7 }, 4) is .Some(_)
+    assert a.attach(5, Mount { window: 7, parent: .Some(m) }, 5) is .Some(_)
+    assert a.retire(r)
+    assert a.right(1) is .None
+    assert a.right(2) is .None
+    assert a.right(5) is .None
+    assert a.right(3) is .Some(Right { enabled: true, .. })
+    assert a.right(4) is .Some(Right { enabled: true, .. })
+    assert a.attach(5, Mount { window: 7 }, 5) is .Some(_)
+    assert a.attach(6, Mount { window: 7 }, 6) is .Some(_)
+    assert a.attach(7, Mount { window: 7 }, 7) is .Some(_)
+    assert a.attach(8, Mount { window: 7 }, 8) is .None
+}
+
+test "lookup matches only control rows and ignores scroll rows carrying the key" {
+    let scroll = control(10)
+    let lone = RouteTable { stamp: Stamp { window: 7, rev: 1 } }
+    lone.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0, lane: .Scroll, target: .Some(scroll) })
+    assert lookup(lone, 10) is .None
+    let button = Target { owner: Owner { key: 10, gen: 2 }, window: 7, epoch: 5, action: 13 }
+    let frame = RouteTable { stamp: Stamp { window: 7, rev: 2 } }
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0, target: .Some(button) })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0, lane: .Scroll, target: .Some(scroll) })
+    assert lookup(frame, 10) == .Some(Pick { stamp: frame.stamp, target: button })
+    assert lookup(lone, 10, .Scroll) == .Some(Pick { stamp: lone.stamp, target: scroll })
+    assert lookup(frame, 10, .Scroll) == .Some(Pick { stamp: frame.stamp, target: scroll })
+    let degenerate = Target { owner: Owner { key: 10, gen: 3 }, window: 7, epoch: 6, action: 3 }
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 0.0, h: 10.0, lane: .Scroll, target: .Some(degenerate) })
+    assert lookup(frame, 10, .Scroll) == .Some(Pick { stamp: frame.stamp, target: scroll })
+    let ctrl_only = RouteTable { stamp: Stamp { window: 7, rev: 3 } }
+    ctrl_only.rows.push(Region { x: 0.0, y: 0.0, w: 10.0, h: 10.0, target: .Some(button) })
+    assert lookup(ctrl_only, 10, .Scroll) is .None
+}
+
+/// Keep every row independent: removing one may not inspect the other
+/// 19,998 members. Run the full lifecycle twice to reuse every freed slot.
+@budget(max_heap_allocs: 0)
+fn exercise_rows(mut a: ControlRegistry, mut rows: Vec<Owner>) {
+    rows.clear()
+    for i in 0..10_000u64 {
+        let .Some(row) = a.attach(i, Mount { window: 1 }, 0) else { assert false; return }
+        rows.push(row)
+        let at = Mount { window: 1, parent: .Some(row) }
+        assert a.attach(i + 10_000, at, 1) is .Some(_)
+    }
+    assert a.attach(20_000, Mount { window: 1 }, 0) is .None
+    for i in 0..10_000u64 {
+        assert a.right(i) is .Some(r) && r.target.owner == rows[i]
+        let .Some(c) = a.right(i + 10_000) else { assert false; return }
+        let p = Pick { stamp: Stamp { window: 1, rev: 1 }, target: c.target }
+        assert admit(a, p) == .Some(c.target)
+    }
+    for i in 0..10_000u64 {
+        let row = rows[(i * 7919) % 10_000]
+        assert a.retire(row)
+        assert a.right(row.key) is .None && a.right(row.key + 10_000) is .None
+    }
+}
+
+test "10000 rows attach, look up and retire 20000 targets twice inside the original allocation" {
+    let a = ControlRegistry.new(20_000, 0)
+    let rows = Vec.with_capacity<Owner>(10_000)
+    check_exercise_rows_twice_zero_alloc(mut a, mut rows)
+}
+
+test "a wrapped collision chain survives interior deletes, key recycling and moving the middle sibling" {
+    let a = ControlRegistry.new(10, 4)
+    let keys = Vec.with_capacity<u64>(7)
+    let key: u64 = 0
+    while keys.len() < 7 {
+        if std.hash.mix64(key) & 15 == 15 { keys.push(key) }
+        key += 1
+    }
+    let .Some(root) = a.attach(keys[0], Mount { window: 1 }, 0) else { assert false; return }
+    let below = Mount { window: 1, parent: .Some(root) }
+    let children = Vec.with_capacity<Owner>(6)
+    for i in 1..7u64 {
+        let .Some(child) = a.attach(keys[i], below, 1) else { assert false; return }
+        children.push(child)
+    }
+    let slot = Slot { id: 0, schema_ver: 1 }
+    let .Some(gone) = a.start(children[1], slot) else { assert false; return }
+    let .Some(kept) = a.start(children[2], slot) else { assert false; return }
+    let .Some(other) = a.start(children[2], Slot { id: 1, schema_ver: 1 }) else { assert false; return }
+    assert a.retire(children[1])
+    assert a.attach(keys[2], below, 1) is .Some(fresh) && fresh != children[1]
+    assert !a.retire(children[1]) && !a.consume(gone)
+    for key in keys { assert a.right(key) is .Some(r) && r.enabled }
+    assert a.set_enabled(root, false)
+    assert a.move_owner(children[2], Mount { window: 2 })
+    assert a.retire(root)
+    assert a.right(keys[3]) is .Some(r) && r.enabled && r.target.window == 2
+    for i in 0..keys.len() {
+        if i != 3 { assert a.right(keys[i]) is .None }
+    }
+    assert a.consume(kept) && a.consume(other)
+}
+
+test "a deep chain disables and retires without recursion or a global orphan pass" {
+    let a = ControlRegistry.new(10_001, 1)
+    let .Some(root) = a.attach(0, Mount { window: 1 }, 0) else { assert false; return }
+    let leaf = root
+    for i in 1..10_001u64 {
+        let .Some(child) = a.attach(i, Mount { window: 1, parent: .Some(leaf) }, 1) else { assert false; return }
+        leaf = child
+    }
+    assert a.set_enabled(root, false)
+    assert a.right(leaf.key) is .Some(r) && !r.enabled
+    assert !a.move_owner(root, Mount { window: 1, parent: .Some(leaf) })
+    assert a.retire(root)
+    assert a.right(leaf.key) is .None
+}
+
+test "Registry.reserve grows owner, bucket and job tables in place while preserving owners, slots and tickets" {
+    let a = ControlRegistry.new(4, 2)
+    let .Some(root) = a.attach(100, Mount { window: 1 }, 0) else { assert false; return }
+    let below = Mount { window: 1, parent: .Some(root) }
+    let .Some(c1) = a.attach(101, below, 1) else { assert false; return }
+    let .Some(c2) = a.attach(102, below, 1) else { assert false; return }
+    let .Some(c3) = a.attach(103, below, 1) else { assert false; return }
+    assert a.attach(104, below, 1) is .None
+    let s1 = Slot { id: 1, schema_ver: 1 }
+    let s2 = Slot { id: 2, schema_ver: 1 }
+    let .Some(t1) = a.start(c1, s1) else { assert false; return }
+    let .Some(t2) = a.start(c2, s1) else { assert false; return }
+    assert a.start(c3, s1) is .None
+    // Retire c1 to populate both free and free_job lists before growing.
+    assert a.retire(c1)
+    let .Some(t3) = a.start(c3, s2) else { assert false; return }
+    let root_before = a.right(100)
+    let c2_before = a.right(102)
+    let c3_before = a.right(103)
+
+    a.reserve(128, 32)
+    assert a.right(100) == root_before
+    assert a.right(102) == c2_before
+    assert a.right(103) == c3_before
+    assert a.right(101) is .None
+    assert !a.consume(t1)
+
+    let added = Vec.with_capacity<Owner>(125)
+    let tickets = Vec.with_capacity<Ticket>(30)
+    if !check_fill_reserved_zero_alloc(mut a, below, s1, mut added, mut tickets) { return }
+    assert a.consume(t2) && !a.consume(t2)
+    assert a.consume(t3) && !a.consume(t3)
+    for tk in tickets { assert a.consume(tk) }
+}
+
+priv fn hit_eq(got: Option<(Pick, u64)>, stamp: Stamp, target: Target, row: u64) -> bool {
+    let .Some((p, idx)) = got else { return false }
+    p == Pick { stamp, target } && idx == row
+}
+
+test "a none-target blocker stops pick_below across lanes while other-lane targets pass through" {
+    let back_ctrl = control(10)
+    let back_scroll = control(20)
+    let front_ctrl = control(30)
+    let frame = RouteTable { stamp: Stamp { window: 7, rev: 1 } }
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 40.0, h: 20.0, lane: .Control, target: .Some(back_ctrl) })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 40.0, h: 20.0, lane: .Scroll, target: .Some(back_scroll) })
+    frame.rows.push(Region { x: 5.0, y: 0.0, w: 10.0, h: 20.0, lane: .Scroll, target: .None })
+    frame.rows.push(Region { x: 0.0, y: 0.0, w: 40.0, h: 20.0, lane: .Control, target: .Some(front_ctrl) })
+    frame.rows.push(Region { x: 20.0, y: 0.0, w: 10.0, h: 20.0, lane: .Control, target: .None })
+    assert hit_eq(pick_below(frame, .Control, 6.0, 5.0, 5), frame.stamp, front_ctrl, 3)
+    assert pick_below(frame, .Control, 6.0, 5.0, 3) is .None
+    assert pick_below(frame, .Scroll, 6.0, 5.0, 5) is .None
+    assert hit_eq(pick_below(frame, .Scroll, 2.0, 5.0, 5), frame.stamp, back_scroll, 1)
+    assert hit_eq(pick_below(frame, .Control, 2.0, 5.0, 3), frame.stamp, back_ctrl, 0)
+    assert pick_below(frame, .Scroll, 22.0, 5.0, 5) is .None
+    assert pick_below(frame, .Control, 22.0, 5.0, 5) is .None
+    assert hit_eq(pick_below(frame, .Scroll, 22.0, 5.0, 4), frame.stamp, back_scroll, 1)
+    assert hit_eq(pick_below(frame, .Control, 6.0, 5.0, 2), frame.stamp, back_ctrl, 0)
+    assert hit_eq(pick_below(frame, .Scroll, 6.0, 5.0, 2), frame.stamp, back_scroll, 1)
+}
+
+test "clamp_slot_cap and bucket_capacity stay bounded without overflow near u32 and u64 limits" {
+    let max_slots: u64 = 0xffff_ffffu64
+    let max_buckets: u64 = 1u64 << 33
+    assert clamp_slot_cap(0u64) == 0u64
+    assert clamp_slot_cap(12u64) == 12u64
+    assert clamp_slot_cap(max_slots - 1u64) == max_slots - 1u64
+    assert clamp_slot_cap(max_slots) == max_slots
+    assert clamp_slot_cap(max_slots + 1u64) == max_slots
+    assert clamp_slot_cap(std.u64.MAX) == max_slots
+
+    assert bucket_capacity(0u64, 0u64) == 16u64
+    assert bucket_capacity(0u64, 16u64) == 16u64
+    assert bucket_capacity(11u64, 16u64) == 16u64
+    assert bucket_capacity(12u64, 16u64) == 32u64
+    assert bucket_capacity(22u64, 16u64) == 32u64
+    assert bucket_capacity(23u64, 16u64) == 64u64
+    assert bucket_capacity(12u64, 64u64) == 64u64
+    assert bucket_capacity(max_slots, 16u64) == max_buckets
+    assert bucket_capacity(max_slots + 1u64, 16u64) == max_buckets
+    assert bucket_capacity(std.u64.MAX / 10u64, 16u64) == max_buckets
+    assert bucket_capacity(std.u64.MAX / 10u64 + 1u64, 16u64) == max_buckets
+    assert bucket_capacity(std.u64.MAX, 16u64) == max_buckets
+    assert bucket_capacity(std.u64.MAX, 1u64 << 62) == (1u64 << 62)
+    assert bucket_capacity(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_authority_registry_zero_alloc(
+    mut controls: ControlRegistry,
+    mut registry: Registry,
+    colliding: [u64],
+) needs { std.test.Asserts } {
+    let window_mount = Mount { window: 7 }
+    let .Some(root) = controls.attach(1, window_mount, 10) else { assert false; return }
+    assert controls.attach(1, window_mount, 10) is .None
+    let under_root = Mount { window: 7, parent: .Some(root) }
+    let .Some(first_child) = controls.attach(2, under_root, 11) else { assert false; return }
+    let .Some(second_child) = controls.attach(3, under_root, 12) else { assert false; return }
+    let under_first = Mount { window: 7, parent: .Some(first_child) }
+    let .Some(grandchild) = controls.attach(4, under_first, 13) else { assert false; return }
+    let .Some(initial_right) = controls.right(4) else { assert false; return }
+    assert initial_right.enabled
+    assert controls.right(999) is .None
+
+    assert controls.set_enabled(first_child, false)
+    assert controls.set_enabled(first_child, false)
+    let .Some(disabled_right) = controls.right(4) else { assert false; return }
+    assert !disabled_right.enabled
+    assert disabled_right.target.epoch > initial_right.target.epoch
+    assert controls.set_enabled(first_child, true)
+    let .Some(reenabled_right) = controls.right(4) else { assert false; return }
+    assert reenabled_right.enabled
+    assert reenabled_right.target.epoch > disabled_right.target.epoch
+    assert controls.revoke(root)
+    let .Some(revoked_right) = controls.right(4) else { assert false; return }
+    assert revoked_right.enabled
+    assert revoked_right.target.epoch > reenabled_right.target.epoch
+
+    let under_grandchild = Mount { window: 7, parent: .Some(grandchild) }
+    assert !controls.move_owner(root, under_grandchild)
+    assert controls.move_owner(first_child, under_root)
+    let under_second = Mount { window: 7, parent: .Some(second_child) }
+    assert controls.move_owner(first_child, under_second)
+    assert controls.move_owner(first_child, Mount { window: 8 })
+    let .Some(moved_right) = controls.right(4) else { assert false; return }
+    assert moved_right.target.window == 8
+
+    let primary_slot = Slot { id: 1, schema_ver: 1 }
+    let upgraded_slot = Slot { id: 1, schema_ver: 2 }
+    let secondary_slot = Slot { id: 2, schema_ver: 1 }
+    let assert .Some(stale_ticket) = controls.start(first_child, primary_slot)
+    let assert .Some(current_ticket) = controls.start(first_child, upgraded_slot)
+    let assert .Some(extra_ticket) = controls.start(first_child, secondary_slot)
+    assert !controls.consume(stale_ticket)
+    assert controls.consume(current_ticket)
+    assert !controls.consume(current_ticket)
+    let assert .Some(reused_ticket) = controls.start(first_child, primary_slot)
+    assert controls.consume(reused_ticket)
+    assert controls.retire(first_child)
+    assert !controls.consume(extra_ticket)
+    assert !controls.retire(first_child)
+    assert !controls.set_enabled(first_child, true)
+    assert !controls.revoke(first_child)
+    assert !controls.move_owner(first_child, window_mount)
+    assert controls.start(first_child, primary_slot) is .None
+    assert controls.retire(root)
+    assert controls.right(1) is .None
+    let .Some(recycled) = controls.attach(1, window_mount, 10) else { assert false; return }
+    assert recycled.gen > root.gen
+    assert controls.retire(recycled)
+
+    // Exercise Registry methods and private free helpers directly on a wrapped collision chain.
+    let .Some(head) = registry.attach(colliding[0], window_mount, 1) else { assert false; return }
+    let under_head = Mount { window: 7, parent: .Some(head) }
+    let .Some(middle) = registry.attach(colliding[1], under_head, 2) else { assert false; return }
+    let .Some(tail) = registry.attach(colliding[2], under_head, 3) else { assert false; return }
+    let .Some(head_index) = member_index(registry, head.key) else { assert false; return }
+    assert member_index(registry, 999) is .None
+    assert owner_index(registry, head) == .Some(head_index)
+    assert owner_index(registry, Owner { key: head.key, gen: head.gen + 1 }) is .None
+    let .Some(middle_index) = owner_index(registry, middle) else { assert false; return }
+    let .Some(tail_index) = owner_index(registry, tail) else { assert false; return }
+    assert registry.buckets[bucket(registry, tail.key)] == tail_index
+    assert parent_enabled(registry, NO_IDX)
+    assert parent_enabled(registry, head_index)
+
+    // Back-shift across the wrapped cluster, then restore head so every member stays live.
+    remove_key(mut registry, head.key)
+    assert member_index(registry, head.key) is .None
+    assert member_index(registry, middle.key) == .Some(middle_index)
+    assert member_index(registry, tail.key) == .Some(tail_index)
+    let restored_slot = bucket(registry, head.key)
+    registry.buckets[restored_slot] = head_index
+    assert member_index(registry, head.key) == .Some(head_index)
+
+    unlink(mut registry, head_index.to_u64())
+    unlink(mut registry, middle_index.to_u64())
+    link(mut registry, middle_index, tail_index)
+    let .Some(before_rotate) = registry.right(middle.key) else { assert false; return }
+    rotate_subtree(mut registry, head_index, 7)
+    let .Some(after_rotate) = registry.right(middle.key) else { assert false; return }
+    assert after_rotate.target.epoch > before_rotate.target.epoch
+
+    // Crossing 11 -> 12 live members triggers grow_index (16 -> 32); call it directly for 32 -> 64.
+    for key in 10..19 {
+        assert registry.attach(key, under_head, 4) is .Some
+    }
+    assert registry.buckets.len() == 32
+    grow_index(mut registry)
+    assert registry.buckets.len() == 64
+    assert owner_index(registry, head) == .Some(head_index)
+    assert owner_index(registry, middle) == .Some(middle_index)
+    assert owner_index(registry, tail) == .Some(tail_index)
+
+    assert registry.set_enabled(head, false)
+    assert !parent_enabled(registry, head_index)
+    assert registry.set_enabled(head, true)
+    assert registry.revoke(tail)
+    assert registry.move_owner(middle, under_head)
+
+    let .Some(first_job) = registry.start(middle, primary_slot) else { assert false; return }
+    let .Some(second_job) = registry.start(middle, secondary_slot) else { assert false; return }
+    assert registry.consume(first_job)
+    let middle_slot = middle_index.to_u64()
+    let job_head = registry.members[middle_slot].first_job
+    assert job_head != NO_IDX
+    let job_next = release_job(mut registry, job_head)
+    registry.members[middle_slot].first_job = job_next
+    assert job_next == NO_IDX
+    assert !registry.consume(second_job)
+
+    assert registry.retire(head)
+    assert registry.right(head.key) is .None
+    assert registry.right(middle.key) is .None
+    assert registry.right(18) is .None
+    let .Some(reborn) = registry.attach(head.key, window_mount, 5) else { assert false; return }
+    assert reborn.gen > head.gen
+    let .Some(reborn_job) = registry.start(reborn, primary_slot) else { assert false; return }
+    assert registry.consume(reborn_job)
+    assert registry.retire(reborn)
+}
+
+test "authority registry entry points perform zero heap allocations" {
+    let controls = ControlRegistry.new(8, 4)
+    let registry = Registry.new(24, 4)
+    let colliding = Vec.with_capacity<u64>(3)
+    let candidate: u64 = 1000
+    while colliding.len() < 3 {
+        if std.hash.mix64(candidate) & 15 == 15 { colliding.push(candidate) }
+        candidate += 1
+    }
+    exercise_authority_registry_zero_alloc(mut controls, mut registry, colliding.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_authority_latch_zero_alloc(
+    mut latch: DisplayedLatch,
+    mut first_frame: RouteTable,
+    mut second_frame: RouteTable,
+    mut third_frame: RouteTable,
+    mut invalid_frame: RouteTable,
+    back_target: Target,
+    front_target: Target,
+) {
+    assert newest_rev(latch) == 0
+    assert field_projected(first_frame, back_target)
+    assert field_projected(first_frame, front_target)
+    assert !field_projected(first_frame, control(99))
+    assert frame_ok(first_frame)
+    assert !frame_ok(invalid_frame)
+    assert !latch.prepare(mut invalid_frame)
+    invalid_frame.fields[0] = FieldRoute {
+        target: back_target
+        kind: .SingleLine
+        text_rev: 1
+        first_stop: 0
+        stop_count: 2
+    }
+    assert !frame_ok(invalid_frame)
+
+    let first_receipt = Submission { stamp: first_frame.stamp, device_gen: 1, fence: 10 }
+    let second_receipt = Submission { stamp: second_frame.stamp, device_gen: 1, fence: 11 }
+    let third_receipt = Submission { stamp: third_frame.stamp, device_gen: 1, fence: 12 }
+    assert latch.prepare(mut first_frame)
+    assert first_frame.stamp.rev == 0
+    assert first_frame.rows.len() == 0
+    assert newest_rev(latch) == 1
+    assert latch.submit(first_receipt)
+    assert newest_rev(latch) == 1
+    assert prepare_frame(mut latch, mut second_frame)
+    assert newest_rev(latch) == 2
+    assert !submit_frame(mut latch, second_receipt)
+    assert !latch.confirm(Submission { fence: 99, ..first_receipt }, .Displayed)
+    assert latch.confirm(first_receipt, .Displayed)
+    assert latch.routes().stamp == first_receipt.stamp
+    assert latch.routes().fields.len() == 2
+
+    assert submit_frame(mut latch, second_receipt)
+    assert confirm_frame(mut latch, second_receipt, .Dropped)
+    assert latch.routes().stamp == first_receipt.stamp
+    assert prepare_frame(mut latch, mut third_frame)
+    assert submit_frame(mut latch, third_receipt)
+    assert confirm_frame(mut latch, third_receipt, .Displayed)
+    assert latch.routes().stamp == third_receipt.stamp
+    assert newest_rev(latch) == 3
+
+    invalid_frame.stamp = Stamp { window: 7, rev: 3 }
+    assert !prepare_frame(mut latch, mut invalid_frame)
+    invalid_frame.stamp = Stamp { window: 9, rev: 4 }
+    assert !prepare_frame(mut latch, mut invalid_frame)
+    invalid_frame.stamp = Stamp { window: 7, rev: 4 }
+    release(mut invalid_frame)
+    assert invalid_frame.stamp == Stamp { window: 7, rev: 0 }
+    assert invalid_frame.rows.len() == 0
+    assert invalid_frame.fields.len() == 0
+    assert invalid_frame.stops.len() == 0
+    assert !prepare_frame(mut latch, mut invalid_frame)
+}
+
+test "authority latch entry points perform zero heap allocations" {
+    let back_target = control(10)
+    let front_target = control(20)
+    let latch = DisplayedLatch.new(7, 4, 4)
+    let first_frame = RouteTable { stamp: Stamp { window: 7, rev: 1 } }
+    first_frame.rows.push(Region { x: 0.0, y: 0.0, w: 50.0, h: 10.0, target: .Some(back_target) })
+    first_frame.rows.push(Region { x: 5.0, y: 0.0, w: 20.0, h: 10.0, target: .Some(front_target) })
+    // Reverse field order relative to rows so frame_ok takes its field_projected fallback scan.
+    first_frame.fields.push(FieldRoute {
+        target: front_target
+        kind: .SingleLine
+        text_rev: 1
+        first_stop: 0
+        stop_count: 1
+    })
+    first_frame.fields.push(FieldRoute {
+        target: back_target
+        kind: .MultiLine
+        text_rev: 2
+        first_stop: 1
+        stop_count: 1
+    })
+    first_frame.stops.push(GlyphStop { byte: 0, x: 0.0 })
+    first_frame.stops.push(GlyphStop { byte: 4, x: 20.0 })
+    let second_frame = projection(2, 30.0, back_target)
+    let third_frame = projection(3, 25.0, front_target)
+    let invalid_frame = projection(4, 20.0, back_target)
+    invalid_frame.fields[0] = FieldRoute {
+        target: control(99)
+        kind: .SingleLine
+        text_rev: 1
+        stop_count: 1
+    }
+    exercise_authority_latch_zero_alloc(
+        mut latch,
+        mut first_frame,
+        mut second_frame,
+        mut third_frame,
+        mut invalid_frame,
+        back_target,
+        front_target,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_authority_picking_zero_alloc(
+    controls: ControlRegistry,
+    frame: RouteTable,
+    back_target: Target,
+    front_target: Target,
+    scroll_target: Target,
+) {
+    let rounded = frame.rows[2]
+    let degenerate = frame.rows[4]
+    let clipped = Region { clip_x: 10.0, clip_y: 10.0, clip_w: 80.0, clip_h: 80.0, ..rounded }
+
+    assert rect_ok(rounded)
+    assert !rect_ok(degenerate)
+    assert !rect_ok(Region { x: std.f32.NAN, ..rounded })
+    assert corner_radius(20.0) == 20.0
+    assert corner_radius(0.01) == 0.0
+    assert corner_radius(std.f32.NAN) == 0.0
+    assert corner_radius(1.0e9) == 0.0
+
+    assert rect_holds(frame.rows[0], 0.0, 0.0)
+    assert !rect_holds(frame.rows[0], 100.0, 50.0)
+    assert rect_holds(rounded, 50.0, 50.0)
+    assert rect_holds(rounded, 10.0, 10.0)
+    assert !rect_holds(rounded, 2.0, 2.0)
+    assert !rect_holds(rounded, 98.0, 2.0)
+    assert !rect_holds(rounded, 98.0, 98.0)
+    assert !rect_holds(rounded, 2.0, 98.0)
+    assert rect_holds(clipped, 50.0, 50.0)
+    assert !rect_holds(clipped, 5.0, 50.0)
+    assert !rect_holds(clipped, 12.0, 12.0)
+
+    let front_pick = Pick { stamp: frame.stamp, target: front_target }
+    let back_pick = Pick { stamp: frame.stamp, target: back_target }
+    let scroll_pick = Pick { stamp: frame.stamp, target: scroll_target }
+    assert pick(frame, .Control, 50.0, 50.0) == .Some(front_pick)
+    assert pick(frame, .Control, 2.0, 2.0) == .Some(back_pick)
+    assert pick(frame, .Scroll, 50.0, 50.0) == .Some(scroll_pick)
+    assert pick(frame, .Control, 85.0, 50.0) is .None
+    assert pick_region(frame.stamp, frame.rows, .Control, 50.0, 50.0) == .Some(front_pick)
+    assert pick_region(frame.stamp, frame.rows, .Control, std.f32.NAN, 50.0) is .None
+    assert pick_region(frame.stamp, frame.rows, .Control, 150.0, 50.0) is .None
+
+    assert hit_eq(pick_below(frame, .Control, 50.0, 50.0, 2), frame.stamp, back_target, 0)
+    assert pick_below(frame, .Scroll, 85.0, 50.0, 99) is .None
+    let top_hit = pick_region_below(frame.stamp, frame.rows, .Control, 50.0, 50.0, 5)
+    assert hit_eq(top_hit, frame.stamp, front_target, 2)
+    let scroll_hit = pick_region_below(frame.stamp, frame.rows, .Scroll, 85.0, 50.0, 3)
+    assert hit_eq(scroll_hit, frame.stamp, scroll_target, 1)
+    assert pick_region_below(frame.stamp, frame.rows, .Control, 50.0, 50.0, 0) is .None
+
+    assert lookup(frame, 20) == .Some(front_pick)
+    assert lookup(frame, 30) is .None
+    assert find_control(frame.stamp, frame.rows, 10) == .Some(back_pick)
+    assert find_control(frame.stamp, frame.rows, 999) is .None
+
+    assert field_route(frame, front_pick) == .Some(frame.fields[1])
+    assert field_route(frame, scroll_pick) is .None
+    assert find_field(frame.stamp, frame.fields, back_pick) == .Some(frame.fields[0])
+    let stale_pick = Pick { stamp: Stamp { window: 7, rev: 4 }, target: back_target }
+    assert find_field(frame.stamp, frame.fields, stale_pick) is .None
+
+    assert admit(controls, front_pick) == .Some(front_target)
+    let wrong_window = Pick { stamp: Stamp { window: 8, rev: 5 }, target: front_target }
+    assert admit(controls, wrong_window) is .None
+    let live_right = Right { target: front_target, enabled: true }
+    assert check_right(front_pick, .Some(live_right)) == .Some(front_target)
+    assert check_right(wrong_window, .Some(live_right)) is .None
+    assert check_right(front_pick, .None) is .None
+    assert check_right(front_pick, .Some(Right { target: front_target, enabled: false })) is .None
+    assert check_right(front_pick, .Some(Right { target: back_target, enabled: true })) is .None
+}
+
+test "authority picking and admission entry points perform zero heap allocations" {
+    let controls = ControlRegistry.new(4, 0)
+    let window_mount = Mount { window: 7 }
+    assert controls.attach(10, window_mount, 1) is .Some
+    assert controls.attach(20, window_mount, 2) is .Some
+    assert controls.attach(30, window_mount, 3) is .Some
+    let .Some(back_right) = controls.right(10) else { assert false; return }
+    let .Some(front_right) = controls.right(20) else { assert false; return }
+    let .Some(scroll_right) = controls.right(30) else { assert false; return }
+
+    let frame = RouteTable { stamp: Stamp { window: 7, rev: 5 } }
+    frame.rows.push(Region {
+        x: 0.0, y: 0.0, w: 100.0, h: 100.0, lane: .Control, target: .Some(back_right.target)
+    })
+    frame.rows.push(Region {
+        x: 0.0, y: 0.0, w: 100.0, h: 100.0, lane: .Scroll, target: .Some(scroll_right.target)
+    })
+    frame.rows.push(Region {
+        x: 0.0
+        y: 0.0
+        w: 100.0
+        h: 100.0
+        lane: .Control
+        target: .Some(front_right.target)
+        r_tl: 20.0
+        r_tr: 20.0
+        r_br: 20.0
+        r_bl: 20.0
+    })
+    frame.rows.push(Region { x: 80.0, y: 40.0, w: 20.0, h: 20.0, lane: .Control, target: .None })
+    frame.rows.push(Region {
+        x: 0.0, y: 0.0, w: 0.0, h: 10.0, lane: .Control, target: .Some(front_right.target)
+    })
+    frame.fields.push(FieldRoute {
+        target: back_right.target, kind: .SingleLine, text_rev: 1, stop_count: 1
+    })
+    frame.fields.push(FieldRoute {
+        target: front_right.target, kind: .MultiLine, text_rev: 2, first_stop: 1, stop_count: 1
+    })
+    frame.stops.push(GlyphStop { byte: 0, x: 0.0 })
+    frame.stops.push(GlyphStop { byte: 3, x: 12.0 })
+    exercise_authority_picking_zero_alloc(
+        controls,
+        frame,
+        back_right.target,
+        front_right.target,
+        scroll_right.target,
+    )
+}

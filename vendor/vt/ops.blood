@@ -1,0 +1,4310 @@
+/// Core VT500/xterm screen operations: cell printing (including wide & combining),
+/// C0 controls, ESC/CSI/SGR/OSC dispatch, erase/insert/delete, scroll regions,
+/// cursor save/restore, modes, replies, reset, and resize.
+namespace vt
+
+priv const MAX_REP_COUNT: u64 = 65536u64
+priv const MAX_REP_SCROLL_CELLS: u64 = 262144u64
+/// Maximum `?` queries answered in one OSC 4 sequence (twice the 256-entry palette, matching
+/// OSC 21's `2 * max` convention and keeping a full coalesced reply under 15 KiB).
+priv const MAX_OSC4_QUERIES: u64 = 512u64
+
+@inline(always)
+priv fn clamp_u8(v: u64) -> u8 {
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+/// Row-index mapping returned by `screen_resize` so saved cursors shift with scrollback.
+@derive(Copy, Eq)
+pub struct ResizeMap {
+    pub old_sb: u64,
+    pub src_start: u64,
+    pub new_sb: u64,
+    pub old_cols: u64,
+}
+
+/// Map a viewport row through `rmap`, returning `.None` when pushed above the new active top.
+priv fn remap_row(row: u64, new_rows: u64, rmap: ResizeMap) -> Option<u64> {
+    let cur_abs = rmap.old_sb.saturating_add(row)
+    if cur_abs < rmap.src_start {
+        return .None
+    }
+    let new_abs: u64 = cur_abs - rmap.src_start
+    if new_abs < rmap.new_sb {
+        return .None
+    }
+    let rel: u64 = new_abs - rmap.new_sb
+    .Some(if rel >= new_rows { new_rows - 1 } else { rel })
+}
+
+priv fn remap_col_pw(mut col: u64, mut pending_wrap: bool, old_cols: u64, new_cols: u64) {
+    if new_cols > old_cols {
+        if pending_wrap && col + 1u64 < new_cols {
+            col += 1u64
+        }
+        pending_wrap = false
+    } else if col >= new_cols {
+        col = new_cols - 1u64
+    }
+}
+
+priv fn remap_col_pw_dw(mut col: u64, mut pending_wrap: bool, dst_eff: u64) {
+    let max_col: u64 = if dst_eff > 0u64 { dst_eff - 1u64 } else { 0u64 }
+    if pending_wrap {
+        let next_c: u64 = col + 1u64
+        if next_c < dst_eff {
+            col = next_c
+            pending_wrap = false
+        } else {
+            col = max_col
+            pending_wrap = true
+        }
+    } else if col > max_col {
+        col = max_col
+        pending_wrap = false
+    }
+}
+
+@cold
+priv fn op_clamp_cursor_dw(mut s: Screen) {
+    let clamped: u64 = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+    if clamped != s.cursor.col {
+        s.cursor.col = clamped
+        s.cursor.pending_wrap = false
+    }
+}
+
+/// Shift a `SavedCursor` through `rmap` on a single-width row, resetting it to `(0, 0)` when
+/// pushed above the active viewport top and advancing for `pending_wrap` only when no scrollback
+/// remains (`rmap.new_sb == 0`, matching `libghostty-vt` 1.1.0).
+priv fn remap_saved_cursor(mut sc: SavedCursor, new_rows_in: u64, new_cols_in: u64, rmap: ResizeMap) {
+    let new_rows: u64 = clamp_dim(new_rows_in, MIN_DIM, MAX_ROWS)
+    let new_cols: u64 = clamp_dim(new_cols_in, MIN_DIM, MAX_COLS)
+    if remap_row(sc.row, new_rows, rmap) is .Some(row) {
+        sc.row = row
+        remap_col_pw(mut sc.col, mut sc.pending_wrap, rmap.old_cols, new_cols)
+    } else {
+        let clamped = rf_clamp_top_cursor(rmap.new_sb == 0 && sc.pending_wrap, new_cols)
+        sc.row = clamped.row
+        sc.col = clamped.col
+        sc.pending_wrap = clamped.pending_wrap
+    }
+}
+
+/// Shift a `SavedCursor` onto resized `s`, honoring double-width effective columns and
+/// top-of-viewport eviction.
+priv fn remap_saved_on_screen(s: Screen, sc: SavedCursor, rmap: ResizeMap) -> SavedCursor {
+    let updated = sc
+    if s.has_double_width {
+        let mapped = remap_row(sc.row, s.rows, rmap)
+        let sz = screen_row_line_size(s, mapped ?? 0)
+        if sz.is_double_width() {
+            let eff = line_size_effective_cols(s.cols, sz)
+            if mapped is .Some(row) {
+                updated.row = row
+                remap_col_pw_dw(mut updated.col, mut updated.pending_wrap, eff)
+                return updated
+            }
+            let clamped = rf_clamp_top_cursor(rmap.new_sb == 0 && sc.pending_wrap, eff)
+            return SavedCursor { row: clamped.row, col: clamped.col, pending_wrap: clamped.pending_wrap, ..sc }
+        }
+    }
+    remap_saved_cursor(mut updated, s.rows, s.cols, rmap)
+    updated
+}
+
+@inline(always)
+priv fn set_row_flag(mut s: Screen, loc: RowLoc, flag: u16) {
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    if (m.flags & flag) != flag {
+        std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+            id: m.id,
+            gen: m.gen,
+            flags: m.flags | flag,
+            used_cols: m.used_cols,
+        })
+    }
+}
+
+@inline(always)
+priv fn clear_row_flag(mut s: Screen, loc: RowLoc, flag: u16) {
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    if (m.flags & flag) != 0u16 {
+        std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+            id: m.id,
+            gen: m.gen,
+            flags: m.flags & ~flag,
+            used_cols: m.used_cols,
+        })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WideHeadExit {
+    Erase,
+    Demote,
+}
+
+/// Turn a `WIDE_HEAD` spacer into a narrow empty cell, keeping its page-local
+/// `style_id` and `CELL_PROTECTED_BIT`. Callers must unbind any hyperlink first.
+@inline(always)
+priv fn demote_wide_head_raw(raw: u64) -> u64 {
+    raw & ~((CELL_WIDTH_MASK << CELL_WIDTH_SHIFT) | CELL_HYPERLINK_BIT)
+}
+
+@inline(always)
+priv fn write_unlinked_cell(mut page: Page, off: u64, raw: u64, repl: u64) {
+    if (raw & CELL_HYPERLINK_BIT) != 0 {
+        page.links.unbind(off.to_u32())
+    }
+    std.buf.set<u64>(mut page.cells, off, repl)
+}
+
+@inline(always)
+priv fn demote_wide_head_at(mut page: Page, off: u64) {
+    let raw = std.buf.get<u64>(page.cells, off)
+    if Cell.from_raw(raw).width_bits() == WIDE_HEAD {
+        write_unlinked_cell(mut page, off, raw, demote_wide_head_raw(raw))
+    }
+}
+
+/// Replace a trailing `WIDE_HEAD` at `cell_off + row_cols - 1` (`row_cols > 0`)
+/// and return the updated `used_cols`, shrinking only when the cell becomes zero.
+priv fn exit_trailing_wide_head(
+    mut page: Page,
+    cell_off: u64,
+    row_cols: u64,
+    used_cols: u64,
+    mode: WideHeadExit,
+) -> u64 {
+    let off = cell_off + row_cols - 1
+    let raw = std.buf.get<u64>(page.cells, off)
+    let repl = match mode {
+        .Erase => 0,
+        .Demote => demote_wide_head_raw(raw),
+    }
+    write_unlinked_cell(mut page, off, raw, repl)
+    if repl != 0 || used_cols < row_cols {
+        return used_cols
+    }
+    let uc = row_cols - 1
+    while uc > 0 && std.buf.get<u64>(page.cells, cell_off + uc - 1) == 0 {
+        uc -= 1
+    }
+    uc
+}
+
+/// Erase or demote a trailing `WIDE_HEAD` wrap spacer on absolute row `prev_abs`
+/// when its following row no longer holds the matching `WIDE_PRIMARY` continuation.
+priv fn clear_abs_wide_head(mut s: Screen, prev_abs: u64, mode: WideHeadExit) {
+    if prev_abs >= s.pages.total_rows || s.cols == 0u64 { return }
+    let ploc: RowLoc = s.pages.locate(prev_abs)
+    let ppid: u64 = ploc.page_id.to_u64()
+    let prip: u64 = ploc.row_in_page.to_u64()
+    let pm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[ppid].meta, prip)
+    if (pm.flags & ROW_HAS_WIDE) == 0u16 { return }
+    let row_cols: u64 = if pm.is_double_width() { line_size_effective_cols(s.cols, pm.line_size()) } else { s.cols }
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[ppid].cells, ploc.cell_off + row_cols - 1)
+    if Cell.from_raw(raw).width_bits() != WIDE_HEAD { return }
+    let uc = exit_trailing_wide_head(mut s.pages.pages[ppid], ploc.cell_off, row_cols, pm.used_cols.to_u64(), mode)
+    std.buf.set<RowMeta>(mut s.pages.pages[ppid].meta, prip, RowMeta {
+        id: pm.id,
+        gen: wrap_add_u32(pm.gen, 1u32),
+        flags: pm.flags,
+        used_cols: uc.to_u16(),
+    })
+    mark_abs_row_dirty(mut s, prev_abs)
+}
+
+priv fn mark_abs_row_dirty(mut s: Screen, abs_r: u64) {
+    let vp_base = s.scrollback_len().saturating_sub(s.scroll_offset)
+    if abs_r >= vp_base {
+        let vis = abs_r - vp_base
+        if vis < s.rows {
+            let one: u64 = 1
+            s.dirty[vis >> 6] = s.dirty[vis >> 6] | (one << (vis & 63))
+            s.dirty_any = true
+        }
+    }
+    s.generation = wrap_add_u64(s.generation, 1)
+}
+
+/// Clear `ROW_WRAP` on absolute row `abs_r`, bumping `gen` and marking its visible bit dirty.
+priv fn clear_abs_wrap(mut s: Screen, abs_r: u64) {
+    if abs_r >= s.pages.total_rows { return }
+    let loc: RowLoc = s.pages.locate(abs_r)
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    if (m.flags & ROW_WRAP) == 0u16 { return }
+    std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+        id: m.id,
+        gen: wrap_add_u32(m.gen, 1u32),
+        flags: m.flags & ~ROW_WRAP,
+        used_cols: m.used_cols,
+    })
+    mark_abs_row_dirty(mut s, abs_r)
+}
+
+/// Erase a trailing `WIDE_HEAD` wrap spacer directly on live row `row`.
+priv fn clear_row_wide_head(mut s: Screen, row: u64) {
+    if row >= s.rows { return }
+    clear_abs_wide_head(mut s, s.live_abs_row(row), .Erase)
+}
+
+/// Erase a trailing `WIDE_HEAD` wrap spacer on the row immediately preceding live `row`.
+priv fn clear_prev_wide_head(mut s: Screen, row: u64) {
+    let abs_r: u64 = s.live_abs_row(row)
+    if abs_r == 0u64 { return }
+    clear_abs_wide_head(mut s, abs_r - 1, .Erase)
+}
+
+/// Demote a trailing `WIDE_HEAD` wrap spacer directly on live row `row`, keeping style and protection.
+priv fn demote_row_wide_head(mut s: Screen, row: u64) {
+    if row >= s.rows { return }
+    clear_abs_wide_head(mut s, s.live_abs_row(row), .Demote)
+}
+
+/// Demote a trailing `WIDE_HEAD` wrap spacer on the row immediately preceding live `row`.
+priv fn demote_prev_wide_head(mut s: Screen, row: u64) {
+    let abs_r = s.live_abs_row(row)
+    if abs_r == 0 { return }
+    clear_abs_wide_head(mut s, abs_r - 1, .Demote)
+}
+
+/// Recompute `RowMeta.used_cols` by scanning backward from `upper` (clamped to `s.cols`).
+priv fn recompute_used_cols(mut s: Screen, loc: RowLoc, upper: u64) {
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    let u: u64 = if upper > s.cols { s.cols } else { upper }
+    while u > 0u64 && std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + u - 1u64) == 0u64 {
+        u -= 1u64
+    }
+    if u != m.used_cols.to_u64() {
+        std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+            id: m.id,
+            gen: m.gen,
+            flags: m.flags,
+            used_cols: u.to_u16(),
+        })
+    }
+}
+
+/// Mark the current cursor row wrapped (dirtying it if the flag flips) and linefeed.
+priv fn wrap_cursor_row(mut s: Screen) {
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
+    let prev_loc: RowLoc = s.cursor_row_loc()
+    let ppid: u64 = prev_loc.page_id.to_u64()
+    let prip: u64 = prev_loc.row_in_page.to_u64()
+    let pm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[ppid].meta, prip)
+    if can_advance {
+        if (pm.flags & ROW_HAS_WIDE) != 0u16 {
+            clear_row_wide_head(mut s, s.cursor.row)
+            pm = std.buf.get<RowMeta>(s.pages.pages[ppid].meta, prip)
+        }
+        if (pm.flags & ROW_WRAP) == 0u16 {
+            let wrap_cols: u64 = if pm.is_double_width() { line_size_effective_cols(s.cols, pm.line_size()) } else { s.cols }
+            s.mark_dirty_loc(s.cursor.row, prev_loc, ROW_WRAP, wrap_cols)
+        }
+        s.cursor.col = 0u64
+        screen_linefeed_ext(mut s, true)
+    } else {
+        if (pm.flags & ROW_WRAP) != 0u16 {
+            clear_row_flag(mut s, prev_loc, ROW_WRAP)
+            s.mark_dirty(s.cursor.row)
+        }
+        s.cursor.col = 0u64
+        s.cursor.pending_wrap = false
+    }
+}
+
+/// Clear wide-character partner and hyperlink metadata before overwriting `col` on `loc`.
+priv fn clear_cell_overlap(mut s: Screen, loc: RowLoc, col: u64) {
+    let pid: u64 = loc.page_id.to_u64()
+    let off: u64 = loc.cell_off + col
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, off)
+    let c: Cell = Cell.from_raw(raw)
+    if c.has_hyperlink() {
+        s.pages.pages[pid].links.unbind(off.to_u32())
+    }
+    let wb: u64 = c.width_bits()
+    let fill: u64 = s.cached_erase_raw
+    if wb == WIDE_PRIMARY && col + 1u64 < s.cols {
+        let poff: u64 = off + 1u64
+        let praw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, poff)
+        if (praw & CELL_HYPERLINK_BIT) != 0u64 {
+            s.pages.pages[pid].links.unbind(poff.to_u32())
+        }
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, poff, fill)
+        if fill != 0u64 { set_row_flag(mut s, loc, ROW_STYLED) }
+    } else if wb == WIDE_TAIL && col > 0u64 {
+        let poff: u64 = off - 1u64
+        let praw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, poff)
+        if (praw & CELL_HYPERLINK_BIT) != 0u64 {
+            s.pages.pages[pid].links.unbind(poff.to_u32())
+        }
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, poff, fill)
+        if fill != 0u64 { set_row_flag(mut s, loc, ROW_STYLED) }
+    }
+}
+
+/// Clear wide partners / hyperlink bindings for a contiguous range `[start_col..end_col)`.
+priv fn clear_range_overlaps(mut s: Screen, loc: RowLoc, start_col: u64, end_col: u64) {
+    if start_col >= end_col { return }
+    let pid: u64 = loc.page_id.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+    if (m.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) == 0u16 {
+        return
+    }
+    if (m.flags & ROW_HAS_HYPERLINK) != 0u16 {
+        s.pages.pages[pid].links.unbind_range((loc.cell_off + start_col).to_u32(), (loc.cell_off + end_col).to_u32())
+    }
+    if (m.flags & ROW_HAS_WIDE) != 0u16 {
+        if start_col > 0u64 {
+            let first_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + start_col)
+            if Cell.from_raw(first_raw).width_bits() == WIDE_TAIL {
+                clear_cell_overlap(mut s, loc, start_col)
+            }
+        }
+        let last_col: u64 = end_col - 1u64
+        if last_col + 1u64 < s.cols {
+            let last_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + last_col)
+            if Cell.from_raw(last_raw).width_bits() == WIDE_PRIMARY {
+                clear_cell_overlap(mut s, loc, last_col)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn erase_row_range_raw(mut s: Screen, row: u64, start_col: u64, end_col: u64, check_prev_wide: bool, preserve_line_size: bool) {
+    if row >= s.rows || start_col >= s.cols { return }
+    let ec: u64 = if end_col > s.cols { s.cols } else { end_col }
+    if start_col >= ec { return }
+    let loc: RowLoc = if row == s.cursor.row { s.cursor_row_loc() } else { s.pages.locate(s.live_abs_row(row)) }
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let old_m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    let old_uc: u64 = old_m.used_cols.to_u64()
+    let fill_raw: u64 = s.cached_erase_raw
+    let has_wh: bool = (old_m.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16
+    if has_wh && start_col < old_uc {
+        if check_prev_wide && start_col <= 1u64 && (old_m.flags & ROW_HAS_WIDE) != 0u16 {
+            let c0: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)
+            if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
+                clear_prev_wide_head(mut s, row)
+            }
+        }
+        clear_range_overlaps(mut s, loc, start_col, ec)
+    }
+    let fill_end: u64 = if fill_raw == 0u64 && !has_wh && old_uc < ec { old_uc } else { ec }
+    if start_col < fill_end {
+        fill_u64_range(mut s.pages.pages[pid].cells, loc.cell_off + start_col, fill_end - start_col, fill_raw)
+    }
+    let new_flags: u16 = if start_col == 0u64 && ec == s.cols {
+        let kept_sz: u16 = if preserve_line_size { old_m.flags & ROW_SIZE_MASK } else { 0u16 }
+        kept_sz | (if fill_raw != 0u64 { ROW_STYLED } else { 0u16 })
+    } else {
+        (if ec == s.cols { old_m.flags & ~ROW_WRAP } else { old_m.flags }) | (if fill_raw != 0u64 { ROW_STYLED } else { 0u16 })
+    }
+    let new_uc: u64 = old_uc
+    if start_col == 0u64 && ec == s.cols {
+        new_uc = if fill_raw != 0u64 { s.cols } else { 0u64 }
+    } else if fill_raw != 0u64 {
+        if ec > new_uc { new_uc = ec }
+    } else if ec + 1u64 >= old_uc {
+        let u: u64 = if ec >= old_uc && start_col < old_uc { start_col } else { old_uc }
+        while u > 0u64 && std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + u - 1u64) == 0u64 { u -= 1u64 }
+        new_uc = u
+    }
+    std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta { id: old_m.id, gen: old_m.gen + 1u32, flags: new_flags, used_cols: new_uc.to_u16() })
+    screen_set_live_dirty_bit(mut s, row)
+    s.generation += 1u64
+}
+
+/// Erase cells in `[start_col..end_col)` on live row `row` using `cached_erase_raw`, preserving `ROW_SIZE_MASK`.
+priv fn screen_erase_row_range(mut s: Screen, row: u64, start_col: u64, end_col: u64) {
+    erase_row_range_raw(mut s, row, start_col, end_col, true, true)
+}
+
+/// Erase cells in `[start_col..end_col)` on live row `row`, clearing `ROW_SIZE_MASK` on full-row erases.
+priv fn screen_erase_row_reset_size(mut s: Screen, row: u64, start_col: u64, end_col: u64) {
+    erase_row_range_raw(mut s, row, start_col, end_col, true, false)
+}
+
+/// Shift prompt marks up by `n` rows on a non-scrollback full-screen copy-scroll,
+/// evicting `abs_row < n` and refreshing each survivor's `RowId` to match its destination slot.
+priv fn op_shift_marks_up(mut s: Screen, n: u64) {
+    let mc: u64 = s.marks.len()
+    let targets: Vec<Option<MarkTarget>> = Vec.new<Option<MarkTarget>>()
+    targets.reserve(mc)
+    let i: u64 = 0u64
+    while i < mc {
+        if s.marks.get(i) is .Some(mk) {
+            if mk.abs_row >= n {
+                let new_abs: u64 = mk.abs_row - n
+                if new_abs < s.pages.total_rows {
+                    let rid: RowId = s.row_meta(new_abs).row_id()
+                    targets.push(.Some(MarkTarget { abs_row: new_abs, col: mk.col, row_id: rid }))
+                } else {
+                    targets.push(.None)
+                }
+            } else {
+                targets.push(.None)
+            }
+        } else {
+            targets.push(.None)
+        }
+        i += 1u64
+    }
+    let target_slice: [Option<MarkTarget>] = targets[0u64..targets.len()]
+    s.marks.remap(target_slice)
+}
+
+/// Shift prompt marks at or below `from_abs` down by `n` rows in place after a top-anchored
+/// partial-region scroll pushes top rows into scrollback and preserves pinned rows.
+priv fn op_shift_pinned_marks_down(mut s: Screen, from_abs: u64, n: u64) {
+    mk_shift_suffix_down(mut s.marks, from_abs, n, s.pages)
+}
+
+@inline(always)
+priv fn op_on_scroll_evict(mut s: Screen, evicted: u64) {
+    s.evicted_rows = wrap_add_u64(s.evicted_rows, evicted)
+    if s.marks.len() > 0u64 { s.marks.evict_before(evicted) }
+    if s.selection is .Some(sel) { s.selection = selection_evict_before(sel, evicted) }
+}
+
+/// Scroll `[top..=bottom]` upward by `count` lines, filling vacated bottom lines with BCE.
+/// Pushes top rows into scrollback when `allow_scrollback` is true, `top == 0`, and the screen
+/// retains scrollback (linefeed and `SU`, not `DL`), keeping `bottom + 1..s.rows` pinned.
+priv fn screen_scroll_up_ext(
+    mut s: Screen,
+    top: u64,
+    bottom: u64,
+    count: u64,
+    allow_scrollback: bool,
+    keep_bottom_wide_head: bool,
+) {
+    if count == 0u64 || top > bottom || bottom >= s.rows { return }
+    let region_len: u64 = bottom - top + 1u64
+    let n: u64 = if count > region_len { region_len } else { count }
+    let fill_raw: u64 = s.cached_erase_raw
+    let full_screen: bool = top == 0u64 && bottom == s.rows - 1u64
+    if allow_scrollback && top == 0u64 && s.has_scrollback {
+        if n == 1u64 && full_screen && s.scroll_offset == 0u64 {
+            let (evicted, nloc): (u64, RowLoc) = page_list_append_blank_loc(mut s.pages, fill_raw)
+            if evicted > 0u64 { op_on_scroll_evict(mut s, evicted) }
+            s.cached_row = if s.cursor.row + 1u64 == s.rows { .Some(nloc) } else { .None }
+            if s.all_dirty { s.generation = wrap_add_u64(s.generation, 1u64) } else { s.mark_all_dirty() }
+            return
+        }
+        let last_loc: RowLoc = RowLoc { page_id: 0u32, row_in_page: 0u32, cell_off: 0u64 }
+        let k: u64 = 0u64
+        while k < n {
+            let (evicted, nloc): (u64, RowLoc) = page_list_append_blank_loc(mut s.pages, fill_raw)
+            last_loc = nloc
+            if evicted > 0u64 { op_on_scroll_evict(mut s, evicted) }
+            if s.scroll_offset > 0u64 {
+                s.scroll_offset += 1u64
+                let sb: u64 = s.scrollback_len()
+                if s.scroll_offset > sb { s.scroll_offset = sb }
+                if evicted > 0u64 && s.pages.cold_count > 0u64 {
+                    s.materialize_viewport()
+                }
+            }
+            k += 1u64
+        }
+        if !full_screen {
+            s.invalidate_row_cache()
+            let new_sb: u64 = s.scrollback_len()
+            let r: u64 = s.rows - 1u64
+            while r > bottom {
+                s.pages.copy_row_within(new_sb + r, new_sb + r - n)
+                s.mark_dirty(r)
+                r -= 1u64
+            }
+            let erase_start: u64 = bottom + 1u64 - n
+            let er: u64 = erase_start
+            while er <= bottom {
+                erase_row_range_raw(mut s, er, 0u64, s.cols, false, false)
+                er += 1u64
+            }
+            if !keep_bottom_wide_head && new_sb + erase_start > 0u64 {
+                let prev_abs: u64 = new_sb + erase_start - 1u64
+                clear_abs_wide_head(mut s, prev_abs, .Demote)
+                clear_abs_wrap(mut s, prev_abs)
+            }
+            let pinned_from: u64 = new_sb + erase_start
+            if s.marks.len() > 0u64 {
+                op_shift_pinned_marks_down(mut s, pinned_from, n)
+            }
+            if s.selection is .Some(sel) {
+                if sel.anchor.abs_row >= pinned_from || sel.focus.abs_row >= pinned_from {
+                    let na: u64 = if sel.anchor.abs_row >= pinned_from { sel.anchor.abs_row + n } else { sel.anchor.abs_row }
+                    let nf: u64 = if sel.focus.abs_row >= pinned_from { sel.focus.abs_row + n } else { sel.focus.abs_row }
+                    if na < s.pages.total_rows && nf < s.pages.total_rows {
+                        s.selection = .Some(Selection {
+                            anchor: AbsPoint.new(na, sel.anchor.col),
+                            focus: AbsPoint.new(nf, sel.focus.col),
+                            kind: sel.kind,
+                        })
+                    } else {
+                        s.selection = .None
+                    }
+                }
+            }
+        } else {
+            s.cached_row = if s.cursor.row + 1u64 == s.rows { .Some(last_loc) } else { .None }
+        }
+        if s.all_dirty { s.generation = wrap_add_u64(s.generation, 1u64) } else { s.mark_all_dirty() }
+        return
+    }
+    if s.in_feed_batch
+        && !s.has_scrollback
+        && region_len >= 2u64
+        && n == 1u64
+        && !keep_bottom_wide_head
+        && s.cursor.row == bottom
+        && s.pages.ring_count == 1u64
+        && s.pages.cold_count == 0u64
+        && s.rows <= s.pages.rows_cap
+        && s.pages.total_rows == s.rows
+        && s.pages.head_skip == 0u64
+        && s.marks.len() == 0u64
+        && (s.selection is .None) {
+        if s.pages.deferred_scroll > 0u64 && (s.pages.defer_top != top || s.pages.defer_len != region_len) {
+            s.flush_sb0_ring()
+        }
+        let was_idle: bool = s.pages.deferred_scroll == 0u64
+        if was_idle && top > 0u64 {
+            demote_prev_wide_head(mut s, top)
+            clear_abs_wrap(mut s, top - 1u64)
+        }
+        let bf: u16 = if fill_raw != 0u64 { ROW_STYLED } else { 0u16 }
+        let bu: u16 = if fill_raw != 0u64 { s.cols.to_u16() } else { 0u16 }
+        let (pid_u32, new_rip, new_off, prev_flags): (u32, u32, u64, u16) = s.pages.sb0_defer_scroll_up_one(top, region_len, fill_raw, bf, bu)
+        s.cached_row = .Some(RowLoc { page_id: pid_u32, row_in_page: new_rip, cell_off: new_off })
+        // While deferred_scroll > 0, scroll deferral works in-place over [top..=bottom] for
+        // region_len >= 2, keeping cursor.row == bottom and flushing before cursor moves,
+        // EL, non-SGR CSI, OSC, feed_one_byte, and any wrap/scroll-region change. Because
+        // deferral also requires !keep_bottom_wide_head and flushes below whenever prev_flags
+        // has ROW_HAS_WIDE or ROW_WRAP, row (bottom - 1) cannot keep a WIDE_HEAD spacer or
+        // ROW_WRAP flag while deferred; when flushed below, demote_row_wide_head and
+        // clear_abs_wrap clear them directly.
+        if (prev_flags & (ROW_HAS_WIDE | ROW_WRAP)) != 0u16 {
+            s.flush_sb0_ring()
+            if (prev_flags & ROW_HAS_WIDE) != 0u16 {
+                demote_row_wide_head(mut s, bottom - 1)
+            }
+            if (prev_flags & ROW_WRAP) != 0u16 {
+                clear_abs_wrap(mut s, bottom - 1u64)
+            }
+        }
+        let gen_add: u64 = wrap_sub_u64(wrap_add_u64(region_len, region_len), 1u64)
+        if was_idle && !s.all_dirty {
+            if full_screen && s.scroll_offset == 0u64 {
+                s.mark_all_dirty()
+                gen_add = wrap_sub_u64(gen_add, 1u64)
+            } else {
+                let dr: u64 = top
+                while dr <= bottom {
+                    screen_set_live_dirty_bit(mut s, dr)
+                    dr += 1u64
+                }
+            }
+        }
+        s.generation = wrap_add_u64(s.generation, gen_add)
+        if full_screen {
+            s.evicted_rows = wrap_add_u64(s.evicted_rows, 1u64)
+        }
+        return
+    }
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let sb: u64 = s.scrollback_len()
+    let top_abs: u64 = sb + top
+    if top_abs > 0u64 {
+        demote_prev_wide_head(mut s, top)
+        clear_abs_wrap(mut s, top_abs - 1u64)
+    }
+    let erase_start: u64 = bottom + 1u64 - n
+    let (did_fast, prev_flags): (bool, u16) = op_try_scroll_same_page(mut s, sb, top, bottom, n, fill_raw, true)
+    if !did_fast {
+        // Release doomed rows `[top..top+n)` first so cross-page copies can reclaim their pool slots.
+        let doomed_end: u64 = top + n
+        let d: u64 = top
+        while d < doomed_end {
+            erase_row_range_raw(mut s, d, 0u64, s.cols, false, false)
+            d += 1u64
+        }
+        let r: u64 = top
+        while r + n <= bottom {
+            s.pages.copy_row_within(sb + r, sb + r + n)
+            erase_row_range_raw(mut s, r + n, 0u64, s.cols, false, false)
+            r += 1u64
+        }
+        let dr: u64 = top
+        while dr < erase_start {
+            s.mark_dirty(dr)
+            dr += 1u64
+        }
+    }
+    if !keep_bottom_wide_head && erase_start > top {
+        if !did_fast || (prev_flags & ROW_HAS_WIDE) != 0u16 {
+            demote_row_wide_head(mut s, erase_start - 1)
+        }
+        if !did_fast || (prev_flags & ROW_WRAP) != 0u16 {
+            clear_abs_wrap(mut s, sb + erase_start - 1u64)
+        }
+    }
+    if full_screen && !s.has_scrollback {
+        s.evicted_rows = wrap_add_u64(s.evicted_rows, n)
+        if s.marks.len() > 0u64 {
+            op_shift_marks_up(mut s, n)
+        }
+        if s.selection is .Some(sel) {
+            s.selection = selection_evict_before(sel, n)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn op_try_scroll_same_page(mut s: Screen, sb: u64, top: u64, bottom: u64, n: u64, fill_raw: u64, up: bool) -> (bool, u16) {
+    let pid: u64 = 0u64
+    let trip: u64 = 0u64
+    if s.pages.ring_count == 1u64 && sb == 0u64 && s.pages.head_skip == 0u64 {
+        pid = s.pages.ring[s.pages.ring_head & s.pages.ring_mask].to_u64()
+        if bottom >= s.pages.pages[pid].row_count { return (false, 0u16) }
+        trip = top
+    } else {
+        let tloc: RowLoc = s.pages.locate(sb + top)
+        let bloc: RowLoc = s.pages.locate(sb + bottom)
+        pid = tloc.page_id.to_u64()
+        trip = tloc.row_in_page.to_u64()
+        let brip: u64 = bloc.row_in_page.to_u64()
+        if tloc.page_id != bloc.page_id || brip < trip || brip - trip != bottom - top { return (false, 0u16) }
+    }
+    if s.pages.cold_count > 0u64 && s.pages.pages[pid].is_cold() { return (false, 0u16) }
+    let cols: u64 = s.cols
+    let region_len: u64 = bottom - top + 1u64
+    let shift: u64 = region_len - n
+    let bf: u16 = if fill_raw != 0u64 { ROW_STYLED } else { 0u16 }
+    let bu: u16 = if fill_raw != 0u64 { cols.to_u16() } else { 0u16 }
+    let cur_in: bool = s.cursor.row >= top && s.cursor.row <= bottom
+    let cur_rel: u64 = if cur_in { s.cursor.row - top } else { region_len }
+    let prev_flags: u16 = 0u16
+    if up && n == 1u64 && shift > 0u64 {
+        let (cur_slot, pf): (u64, u16) = s.pages.pages[pid].scroll_up_one_meta(
+            s.pages.rows_cap, cols, trip, shift, fill_raw, bf, bu, cur_rel,
+        )
+        prev_flags = pf
+        if !s.pages.has_permuted { s.pages.has_permuted = true }
+        s.cached_row = if cur_in {
+            .Some(RowLoc { page_id: pid.to_u32(), row_in_page: (trip + cur_rel).to_u32(), cell_off: cur_slot * cols })
+        } else {
+            .None
+        }
+    } else {
+        let (cur_slot, pf): (u64, u16) = s.pages.pages[pid].scroll_general_meta(
+            s.pages.rows_cap, cols, trip, n, shift, fill_raw, bf, bu, up, cur_rel,
+        )
+        prev_flags = pf
+        if shift > 0u64 {
+            if !s.pages.has_permuted { s.pages.has_permuted = true }
+            s.cached_row = if cur_in {
+                .Some(RowLoc { page_id: pid.to_u32(), row_in_page: (trip + cur_rel).to_u32(), cell_off: cur_slot * cols })
+            } else {
+                .None
+            }
+        }
+    }
+    let gen_add: u64 = (region_len * 2u64) - n
+    if !s.all_dirty {
+        if top == 0u64 && bottom + 1u64 == s.rows && s.scroll_offset == 0u64 {
+            s.mark_all_dirty()
+            gen_add -= 1u64
+        } else {
+            let dr: u64 = top
+            while dr <= bottom { screen_set_live_dirty_bit(mut s, dr); dr += 1u64 }
+        }
+    }
+    s.generation += gen_add
+    (true, prev_flags)
+}
+
+/// Scroll `[top..=bottom]` downward by `count` lines, filling vacated top lines with BCE.
+priv fn screen_scroll_down(mut s: Screen, top: u64, bottom: u64, count: u64) {
+    if count == 0u64 || top > bottom || bottom >= s.rows { return }
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let region_len: u64 = bottom - top + 1u64
+    let n: u64 = if count > region_len { region_len } else { count }
+    let sb: u64 = s.scrollback_len()
+    let top_abs: u64 = sb + top
+    if top_abs > 0u64 {
+        demote_prev_wide_head(mut s, top)
+        clear_abs_wrap(mut s, top_abs - 1u64)
+    }
+    let (did_fast, _prev_flags): (bool, u16) = op_try_scroll_same_page(mut s, sb, top, bottom, n, s.cached_erase_raw, false)
+    if !did_fast {
+        // Release doomed rows `[bottom+1-n..=bottom]` first so cross-page copies can reclaim pool slots.
+        let doomed_start: u64 = bottom + 1u64 - n
+        let d: u64 = doomed_start
+        while d <= bottom {
+            erase_row_range_raw(mut s, d, 0u64, s.cols, false, false)
+            d += 1u64
+        }
+        let r: u64 = bottom
+        while r >= top + n {
+            s.pages.copy_row_within(sb + r, sb + r - n)
+            erase_row_range_raw(mut s, r - n, 0u64, s.cols, false, false)
+            if r == 0u64 { break }
+            r -= 1u64
+        }
+        let dr: u64 = top + n
+        while dr <= bottom {
+            s.mark_dirty(dr)
+            dr += 1u64
+        }
+    }
+    if n < region_len {
+        demote_row_wide_head(mut s, bottom)
+        clear_abs_wrap(mut s, sb + bottom)
+    }
+}
+
+priv fn blank_cell_and_unbind(mut s: Screen, loc: RowLoc, col: u64) {
+    let pid: u64 = loc.page_id.to_u64()
+    let off: u64 = loc.cell_off + col
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, off)
+    if (raw & CELL_HYPERLINK_BIT) != 0u64 {
+        s.pages.pages[pid].links.unbind(off.to_u32())
+    }
+    let fill: u64 = s.cached_erase_raw
+    std.buf.set<u64>(mut s.pages.pages[pid].cells, off, fill)
+    if fill != 0u64 { set_row_flag(mut s, loc, ROW_STYLED) }
+}
+
+/// Blank any wide-character pair straddling the boundaries of `[start_col..end_col)` on `loc`
+/// without unbinding hyperlinks strictly inside the range (used on source rows before copying).
+priv fn op_clear_edge_wide_overlaps(mut s: Screen, loc: RowLoc, start_col: u64, end_col: u64) {
+    if start_col >= end_col { return }
+    let pid: u64 = loc.page_id.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+    if (m.flags & ROW_HAS_WIDE) == 0u16 { return }
+    if start_col > 0u64 {
+        let first_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + start_col)
+        if Cell.from_raw(first_raw).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, start_col - 1u64)
+            blank_cell_and_unbind(mut s, loc, start_col)
+        }
+    }
+    if end_col < s.cols {
+        let last_col: u64 = end_col - 1u64
+        let last_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + last_col)
+        if Cell.from_raw(last_raw).width_bits() == WIDE_PRIMARY {
+            blank_cell_and_unbind(mut s, loc, last_col)
+            blank_cell_and_unbind(mut s, loc, end_col)
+        }
+    }
+}
+
+priv fn op_copy_cells_range(
+    mut s: Screen,
+    dloc: RowLoc,
+    sloc: RowLoc,
+    sm_flags: u16,
+    left: u64,
+    end_col: u64,
+    new_flags_in: u16,
+) -> u16 {
+    let dp: u64 = dloc.page_id.to_u64()
+    let sp: u64 = sloc.page_id.to_u64()
+    let d_off: u64 = dloc.cell_off
+    let s_off: u64 = sloc.cell_off
+    let count: u64 = end_col - left
+    let extra_mask: u16 = ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK | ROW_STYLED | ROW_HAS_WIDE
+    let new_flags: u16 = new_flags_in
+    if sp == dp {
+        std.buf.copy_within<u64>(mut s.pages.pages[dp].cells, d_off + left, s_off + left, count)
+        if (sm_flags & ROW_HAS_HYPERLINK) != 0u16 {
+            s.pages.pages[dp].links.copy_range(d_off + left, s_off + left, count)
+        }
+        return new_flags | (sm_flags & extra_mask)
+    }
+    let has_extras: bool = (sm_flags & (ROW_HAS_GRAPHEME | ROW_HAS_HYPERLINK | ROW_STYLED)) != 0u16
+    if !has_extras {
+        let k: u64 = left
+        while k < end_col {
+            let raw: u64 = std.buf.get<u64>(s.pages.pages[sp].cells, s_off + k)
+            std.buf.set<u64>(mut s.pages.pages[dp].cells, d_off + k, raw)
+            k += 1u64
+        }
+        return new_flags | (sm_flags & ROW_HAS_WIDE)
+    }
+    let cols: u64 = s.cols
+    let gbuf: Vec<u32> = Vec.new<u32>()
+    let last_src_lid: u16 = 0u16
+    let last_dst_lid: u16 = 0u16
+    let last_link_ep: u64 = 0u64
+    let k: u64 = left
+    while k < end_col {
+        let raw: u64 = std.buf.get<u64>(s.pages.pages[sp].cells, s_off + k)
+        let cell: Cell = Cell.from_raw(raw)
+        let tag: u64 = cell.tag_bits()
+        let sid: u16 = cell.style_id()
+        let new_raw: u64 = raw
+        if cell.width_bits() != WIDE_NARROW {
+            new_flags = new_flags | ROW_HAS_WIDE
+        }
+        if sid != 0u16 && (tag == TAG_CODEPOINT || tag == TAG_GRAPHEME) {
+            let st: Style = s.pages.pages[sp].styles.get(sid)
+            let nid: u16 = s.pages.pages[dp].intern_style(st, cols)
+            new_raw = (new_raw & ~(CELL_STYLE_MASK << CELL_STYLE_SHIFT))
+                | (nid.to_u64() << CELL_STYLE_SHIFT)
+            if nid != 0u16 { new_flags = new_flags | ROW_STYLED }
+        } else if tag == TAG_BG_PALETTE || tag == TAG_BG_RGB {
+            new_flags = new_flags | ROW_STYLED
+        }
+        if tag == TAG_GRAPHEME {
+            gbuf.clear()
+            let sc: [u32] = s.pages.pages[sp].graphemes.get(cell.grapheme_index())
+            let j: u64 = 0u64
+            while j < sc.len() {
+                gbuf.push(sc[j])
+                j += 1u64
+            }
+            let gl: u64 = gbuf.len()
+            if s.pages.pages[dp].push_grapheme_slice(gbuf[0u64..gl], cols) is .Some(ng) {
+                new_raw = (new_raw & ~CELL_SCALAR_MASK) | (ng.to_u64() & CELL_SCALAR_MASK)
+                new_flags = new_flags | ROW_HAS_GRAPHEME
+            } else {
+                let fb: u64 = if gl > 0u64 { gbuf[0u64].to_u64() } else { 0xFFFDu64 }
+                new_raw = (new_raw & ~(CELL_SCALAR_MASK | (CELL_TAG_MASK << CELL_TAG_SHIFT))) | fb
+            }
+        }
+        if cell.has_hyperlink() {
+            let slid: u16 = s.pages.pages[sp].links.get_id_for_cell((s_off + k).to_u32())
+            let doff_k: u32 = (d_off + k).to_u32()
+            let bound: bool = if slid == 0u16 {
+                false
+            } else if slid == last_src_lid && s.pages.pages[dp].links.epoch == last_link_ep && last_dst_lid != 0u16 {
+                s.pages.pages[dp].links.bind(doff_k, last_dst_lid)
+                true
+            } else if s.pages.pages[sp].links.get_for_cell((s_off + k).to_u32()) is .Some(hl) {
+                if s.pages.pages[dp].links.intern_and_bind(doff_k, hl.id, hl.uri) is .Some(nlid) {
+                    last_src_lid = slid
+                    last_dst_lid = nlid
+                    last_link_ep = s.pages.pages[dp].links.epoch
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if bound {
+                new_flags = new_flags | ROW_HAS_HYPERLINK
+            } else {
+                new_raw = new_raw & ~CELL_HYPERLINK_BIT
+            }
+        }
+        std.buf.set<u64>(mut s.pages.pages[dp].cells, d_off + k, new_raw)
+        k += 1u64
+    }
+    new_flags
+}
+
+@cold
+priv fn op_copy_row_cols_dw(mut s: Screen, dst_row: u64, src_row: u64, left: u64, end_col: u64) {
+    let dloc: RowLoc = s.pages.locate(s.live_abs_row(dst_row))
+    let sloc: RowLoc = s.pages.locate(s.live_abs_row(src_row))
+    let dp: u64 = dloc.page_id.to_u64()
+    let sp: u64 = sloc.page_id.to_u64()
+    let d_off: u64 = dloc.cell_off
+    let dm0: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
+    let sm0: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
+    let dst_eff: u64 = line_size_effective_cols(s.cols, dm0.line_size())
+    let src_eff: u64 = line_size_effective_cols(s.cols, sm0.line_size())
+    let dst_end: u64 = if end_col < dst_eff { end_col } else { dst_eff }
+    if left >= dst_end { return }
+    let copy_end: u64 = if dst_end < src_eff { dst_end } else { src_eff }
+    clear_range_overlaps(mut s, dloc, left, dst_end)
+    if left < copy_end {
+        op_clear_edge_wide_overlaps(mut s, sloc, left, copy_end)
+    }
+    let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
+    let sm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
+    let new_flags: u16 = dm_old.flags & ~ROW_WRAP
+    if left < copy_end {
+        new_flags = op_copy_cells_range(mut s, dloc, sloc, sm.flags, left, copy_end, new_flags)
+        if copy_end == src_eff || (end_col >= dst_eff && copy_end == dst_eff) {
+            demote_wide_head_at(mut s.pages.pages[dp], d_off + copy_end - 1)
+        }
+    }
+    let erase_start: u64 = if copy_end < left { left } else { copy_end }
+    if erase_start < dst_end {
+        let fill_raw: u64 = s.cached_erase_raw
+        fill_u64_range(mut s.pages.pages[dp].cells, d_off + erase_start, dst_end - erase_start, fill_raw)
+        if fill_raw != 0u64 { new_flags = new_flags | ROW_STYLED }
+    }
+    std.buf.set<RowMeta>(mut s.pages.pages[dp].meta, dloc.row_in_page.to_u64(), RowMeta {
+        id: dm_old.id,
+        gen: dm_old.gen,
+        flags: new_flags,
+        used_cols: dm_old.used_cols,
+    })
+    let hi: u64 = if dm_old.used_cols.to_u64() > dst_end { dm_old.used_cols.to_u64() } else { dst_end }
+    recompute_used_cols(mut s, dloc, hi)
+}
+
+/// Copy columns `[left..end_col)` from live `src_row` to live `dst_row` (re-interning styles,
+/// graphemes, and hyperlinks when crossing page boundaries). Callers must demote preceding
+/// `WIDE_HEAD` spacers for rows whose leading wide cell will be erased or split (see `scroll_rect`).
+priv fn op_copy_row_cols(mut s: Screen, dst_row: u64, src_row: u64, left: u64, end_col: u64) {
+    if dst_row == src_row || left >= end_col || dst_row >= s.rows || src_row >= s.rows { return }
+    let dloc: RowLoc = s.pages.locate(s.live_abs_row(dst_row))
+    let sloc: RowLoc = s.pages.locate(s.live_abs_row(src_row))
+    let dp: u64 = dloc.page_id.to_u64()
+    let sp: u64 = sloc.page_id.to_u64()
+    let d_off: u64 = dloc.cell_off
+    if s.has_double_width && (left > 0u64 || end_col < s.cols) {
+        let dm_chk: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
+        let sm_chk: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
+        if dm_chk.is_double_width() || sm_chk.is_double_width() {
+            op_copy_row_cols_dw(mut s, dst_row, src_row, left, end_col)
+            return
+        }
+    }
+    clear_range_overlaps(mut s, dloc, left, end_col)
+    op_clear_edge_wide_overlaps(mut s, sloc, left, end_col)
+    let dm_old: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dp].meta, dloc.row_in_page.to_u64())
+    let sm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[sp].meta, sloc.row_in_page.to_u64())
+    let new_flags: u16 = dm_old.flags & ~ROW_WRAP
+    if left == 0u64 && end_col == s.cols {
+        new_flags = (new_flags & ~ROW_SIZE_MASK) | (sm.flags & ROW_SIZE_MASK)
+    }
+    new_flags = op_copy_cells_range(mut s, dloc, sloc, sm.flags, left, end_col, new_flags)
+    if end_col == s.cols {
+        let eff_end: u64 = if (new_flags & ROW_SIZE_MASK) != 0u16 {
+            line_size_effective_cols(s.cols, LineSize.from_bits((new_flags >> ROW_SIZE_SHIFT) & 3u16))
+        } else {
+            s.cols
+        }
+        demote_wide_head_at(mut s.pages.pages[dp], d_off + eff_end - 1)
+    }
+    std.buf.set<RowMeta>(mut s.pages.pages[dp].meta, dloc.row_in_page.to_u64(), RowMeta {
+        id: dm_old.id,
+        gen: dm_old.gen,
+        flags: new_flags,
+        used_cols: dm_old.used_cols,
+    })
+    let hi: u64 = if dm_old.used_cols.to_u64() > end_col { dm_old.used_cols.to_u64() } else { end_col }
+    recompute_used_cols(mut s, dloc, hi)
+}
+
+@inline(always)
+priv fn op_erase_rect_row(mut s: Screen, row: u64, left: u64, end_col: u64) {
+    let ec: u64 = if s.has_double_width && (left > 0u64 || end_col < s.cols) {
+        let eff: u64 = screen_row_effective_cols(s, row)
+        if end_col < eff { end_col } else { eff }
+    } else {
+        end_col
+    }
+    if left < ec {
+        erase_row_range_raw(mut s, row, left, ec, false, false)
+        if s.has_double_width && left == 0u64 && ec < s.cols && ec == screen_row_effective_cols(s, row) {
+            clear_abs_wrap(mut s, s.live_abs_row(row))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ScrollDir {
+    Up,
+    Down,
+}
+
+/// Scroll rectangular region `[top..=bottom] x [left..=right]` by `count` lines (no scrollback).
+priv fn scroll_rect(mut s: Screen, top: u64, bottom: u64, left: u64, right: u64, count: u64, dir: ScrollDir) {
+    if count == 0 || top > bottom || bottom >= s.rows || left > right || right >= s.cols { return }
+    if s.pages.deferred_scroll > 0 { s.flush_sb0_ring() }
+    let region_len = bottom - top + 1
+    let n = std.num.min(count, region_len)
+    let shift = region_len - n
+    let end_col = right + 1
+    if left <= 1 {
+        demote_prev_wide_head(mut s, top)
+        // Demote before erasing or splitting any row in the region so column 0 is still intact.
+        for r in top + 1..bottom + 1 {
+            let loc = s.pages.locate(s.live_abs_row(r))
+            let pid = loc.page_id.to_u64()
+            let m = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+            if left == 1 && m.is_double_width() && line_size_effective_cols(s.cols, m.line_size()) <= 1 {
+                continue
+            }
+            if (m.flags & ROW_HAS_WIDE) != 0u16
+                && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)).width_bits() == WIDE_PRIMARY {
+                demote_prev_wide_head(mut s, r)
+            }
+        }
+    }
+    let up = dir is .Up
+    let doomed_start = if up { top } else { top + shift }
+    for d in doomed_start..doomed_start + n {
+        op_erase_rect_row(mut s, d, left, end_col)
+    }
+    for k in 0..shift {
+        let (dst, src) = if up { (top + k, top + k + n) } else { (bottom - k, bottom - k - n) }
+        op_copy_row_cols(mut s, dst, src, left, end_col)
+        op_erase_rect_row(mut s, src, left, end_col)
+    }
+    let dirty_start = if up { top } else { top + n }
+    for dr in dirty_start..dirty_start + shift {
+        s.mark_dirty(dr)
+    }
+    if end_col == s.cols && shift > 0 {
+        let last = dirty_start + shift - 1
+        let sb = s.scrollback_len()
+        demote_row_wide_head(mut s, last)
+        clear_abs_wrap(mut s, sb + last)
+    }
+}
+
+priv fn op_scroll_up_margins(
+    mut s: Screen,
+    modes: Modes,
+    top: u64,
+    bottom: u64,
+    count: u64,
+    allow_scrollback: bool,
+    keep_bottom_wide_head: bool,
+) {
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if left == 0u64 && right + 1u64 == s.cols {
+        screen_scroll_up_ext(mut s, top, bottom, count, allow_scrollback, keep_bottom_wide_head)
+    } else {
+        scroll_rect(mut s, top, bottom, left, right, count, .Up)
+    }
+}
+
+priv fn op_scroll_down_margins(mut s: Screen, modes: Modes, top: u64, bottom: u64, count: u64) {
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if left == 0u64 && right + 1u64 == s.cols {
+        screen_scroll_down(mut s, top, bottom, count)
+    } else {
+        scroll_rect(mut s, top, bottom, left, right, count, .Down)
+    }
+}
+
+@inline(always)
+priv fn op_carriage_return(mut s: Screen, modes: Modes) {
+    let left: u64 = s.effective_left(modes)
+    s.cursor.col = if s.cursor.col >= left { left } else { 0u64 }
+    s.cursor.pending_wrap = false
+}
+
+@derive(Copy, Eq)
+priv enum EraseKind {
+    All,
+    Selective,
+}
+
+@derive(Copy, Eq)
+priv enum EraseWrap {
+    Keep,
+    ClearAtEnd,
+}
+
+/// Erase the unprotected cells in `[start_col..end_col)` on live row `row`, keeping its line size.
+/// `.ClearAtEnd` clears a trailing `WideHead` spacer and `ROW_WRAP` when `end_col` reaches the row's
+/// effective width, matching `EL 0/2` / `DECSEL 0/2` and `libghostty-vt`'s `cursorResetWrap` at the edge.
+priv fn op_erase_unprotected(
+    mut s: Screen,
+    row: u64,
+    start_col: u64,
+    end_col: u64,
+    wrap: EraseWrap,
+) {
+    if row >= s.rows || start_col >= s.cols { return }
+    let ec: u64 = if end_col > s.cols { s.cols } else { end_col }
+    if start_col >= ec { return }
+    let abs_r: u64 = s.live_abs_row(row)
+    let loc: RowLoc = s.pages.locate(abs_r)
+    let pid: u64 = loc.page_id.to_u64()
+    let row_cols = if s.has_double_width { screen_row_effective_cols(s, row) } else { s.cols }
+    if (wrap is .ClearAtEnd) && ec >= row_cols {
+        clear_row_wide_head(mut s, row)
+        clear_abs_wrap(mut s, abs_r)
+    }
+    let wrapped: bool = s.row_meta(abs_r).is_wrapped()
+    let col: u64 = start_col
+    while col < ec {
+        let run: u64 = col
+        while col < ec {
+            let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col)
+            if (raw & CELL_PROTECTED_BIT) != 0u64 { break }
+            col += 1u64
+        }
+        if run < col { screen_erase_row_range(mut s, row, run, col) }
+        col += 1u64
+    }
+    if wrapped { set_row_flag(mut s, loc, ROW_WRAP) }
+}
+
+/// Full-width column range `[start, end)` for `EL`/`DECSEL` mode `0..=2` (ignores `DECSLRM`).
+priv fn op_erase_line_range(s: Screen, mode: u64) -> Option<(u64, u64)> {
+    match mode {
+        0u64 => .Some((s.cursor.col, s.cols)),
+        1u64 => .Some((0u64, s.cursor.col + 1u64)),
+        2u64 => .Some((0u64, s.cols)),
+        _ => .None,
+    }
+}
+
+/// `EL` (`CSI Ps K`) and `DECSEL` (`CSI ? Ps K`): erase across `[0, cols)`, ignoring `DECSLRM`.
+/// Unsupported `Ps` values are ignored without clearing `pending_wrap`.
+priv fn op_erase_line(mut s: Screen, mode: u64, kind: EraseKind) {
+    let .Some((start, end)) = op_erase_line_range(s, mode) else { return }
+    s.cursor.pending_wrap = false
+    let eff: EraseKind = if s.protected_mode is .Iso { .Selective } else { kind }
+    match eff {
+        .All => { screen_erase_row_range(mut s, s.cursor.row, start, end) },
+        .Selective => {
+            let wrap: EraseWrap = if mode == 1u64 { .Keep } else { .ClearAtEnd }
+            op_erase_unprotected(mut s, s.cursor.row, start, end, wrap)
+        },
+    }
+}
+
+/// `ED` (`CSI Ps J`) and `DECSED` (`CSI ? Ps J`): erase across `[0, cols)`, ignoring `DECSLRM`.
+/// `DECSED` keeps line sizes and only clears the cursor row's soft wrap for `Ps = 0` (`Ps = 1, 2`
+/// and all other rows keep their soft wrap), matching `libghostty-vt`. `Ps = 3` erases scrollback;
+/// unsupported `Ps` values are ignored without clearing `pending_wrap`.
+priv fn op_erase_display(mut s: Screen, mode: u64, kind: EraseKind) {
+    if mode > 3u64 { return }
+    s.cursor.pending_wrap = false
+    if mode == 3u64 {
+        op_erase_scrollback(mut s)
+        return
+    }
+    let eff: EraseKind = if s.protected_mode is .Iso { .Selective } else { kind }
+    if mode < 2u64 {
+        if (eff is .All) && mode == 0u64 && s.cursor.col == 0u64 {
+            screen_erase_row_reset_size(mut s, s.cursor.row, 0u64, s.cols)
+        } else {
+            op_erase_line(mut s, mode, eff)
+        }
+    }
+    let r: u64 = if mode == 0u64 { s.cursor.row + 1u64 } else { 0u64 }
+    let stop: u64 = if mode == 1u64 { s.cursor.row } else { s.rows }
+    while r < stop {
+        match eff {
+            .All => { screen_erase_row_reset_size(mut s, r, 0u64, s.cols) },
+            .Selective => { op_erase_unprotected(mut s, r, 0u64, s.cols, .Keep) },
+        }
+        r += 1u64
+    }
+}
+
+/// Erase scrollback (`CSI 3 J`), leaving the live screen alone.
+priv fn op_erase_scrollback(mut s: Screen) {
+    if !s.has_scrollback { return }
+    let sb_before: u64 = s.scrollback_len()
+    s.pages.drop_oldest(s.rows)
+    if sb_before > 0u64 {
+        s.evicted_rows = wrap_add_u64(s.evicted_rows, sb_before)
+        if s.marks.len() > 0u64 { s.marks.evict_before(sb_before) }
+        if s.selection is .Some(sel) { s.selection = selection_evict_before(sel, sb_before) }
+    }
+    s.scroll_offset = 0u64
+    s.invalidate_row_cache()
+    s.all_dirty = false
+    s.mark_all_dirty()
+}
+
+priv fn op_wrap_cursor_row(mut s: Screen, modes: Modes) {
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if left == 0u64 && right + 1u64 == s.cols {
+        wrap_cursor_row(mut s)
+        return
+    }
+    let inside_right: bool = s.cursor.col <= right
+    clear_abs_wrap(mut s, s.live_abs_row(s.cursor.row))
+    if s.cursor.row == s.scroll_bottom {
+        if inside_right {
+            scroll_rect(mut s, s.scroll_top, s.scroll_bottom, left, right, 1, .Up)
+            s.cursor.col = left
+        } else {
+            s.cursor.col = 0u64
+        }
+        s.cursor.pending_wrap = false
+    } else if s.cursor.row + 1u64 < s.rows {
+        s.cursor.row += 1u64
+        s.cursor.col = if inside_right { left } else { 0u64 }
+        s.cursor.pending_wrap = false
+        s.invalidate_row_cache()
+    } else {
+        s.cursor.col = if inside_right { left } else { 0u64 }
+        s.cursor.pending_wrap = false
+    }
+    if s.has_double_width {
+        s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+    }
+}
+
+@inline(always)
+priv fn op_advance_row(mut s: Screen) {
+    s.cursor.row += 1u64
+    if s.cached_row is .Some(loc) && !s.pages.has_permuted && loc.row_in_page.to_u64() + 1u64 < s.pages.rows_cap {
+        s.cached_row = .Some(RowLoc { page_id: loc.page_id, row_in_page: loc.row_in_page + 1u32, cell_off: loc.cell_off + s.cols })
+    } else {
+        s.invalidate_row_cache()
+    }
+    if s.has_double_width {
+        s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+    }
+}
+
+@inline(always)
+priv fn screen_linefeed_ext(mut s: Screen, keep_bottom_wide_head: bool) {
+    s.cursor.pending_wrap = false
+    if s.cursor.row == s.scroll_bottom {
+        screen_scroll_up_ext(mut s, s.scroll_top, s.scroll_bottom, 1u64, true, keep_bottom_wide_head)
+    } else if s.cursor.row + 1u64 < s.rows {
+        op_advance_row(mut s)
+    }
+}
+
+@inline(always)
+priv fn screen_linefeed(mut s: Screen) {
+    screen_linefeed_ext(mut s, false)
+}
+
+/// Advance the cursor down one row (respecting vertical and `DECLRMM` margins) without CR.
+priv fn screen_index(mut s: Screen, modes: Modes) {
+    op_linefeed(mut s, modes, false)
+}
+
+@inline(always)
+priv fn op_linefeed(mut s: Screen, modes: Modes, keep_bottom_wide_head: bool) {
+    s.cursor.pending_wrap = false
+    if s.cursor.row == s.scroll_bottom {
+        let left: u64 = s.effective_left(modes)
+        let right: u64 = s.effective_right(modes)
+        if s.cursor.col >= left && s.cursor.col <= right {
+            op_scroll_up_margins(mut s, modes, s.scroll_top, s.scroll_bottom, 1u64, true, keep_bottom_wide_head)
+        }
+    } else if s.cursor.row + 1u64 < s.rows {
+        op_advance_row(mut s)
+    }
+}
+
+priv fn screen_reverse_index(mut s: Screen, modes: Modes) {
+    if s.cursor.row == s.scroll_top {
+        let left: u64 = s.effective_left(modes)
+        let right: u64 = s.effective_right(modes)
+        if s.cursor.col >= left && s.cursor.col <= right {
+            op_scroll_down_margins(mut s, modes, s.scroll_top, s.scroll_bottom, 1u64)
+            if s.has_double_width {
+                op_clamp_cursor_dw(mut s)
+            }
+            // Scrolling at the top margin preserves pending_wrap, matching SD and libghostty-vt.
+            return
+        }
+    } else if s.cursor.row > 0u64 {
+        s.cursor.row -= 1u64
+        s.invalidate_row_cache()
+        if s.has_double_width {
+            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+        }
+    }
+    s.cursor.pending_wrap = false
+}
+
+/// Shift cells right within `[col..end_col)` on live `row` by `count`, filling vacated slots with BCE.
+priv fn op_insert_chars_range(mut s: Screen, row: u64, col: u64, end_col: u64, count: u64, check_prev_wide: bool) {
+    if row >= s.rows || col >= end_col || end_col > s.cols { return }
+    let avail: u64 = end_col - col
+    let n: u64 = if count == 0u64 { 1u64 } else if count > avail { avail } else { count }
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+    let has_wide: bool = (m.flags & ROW_HAS_WIDE) != 0u16
+    let has_link: bool = (m.flags & ROW_HAS_HYPERLINK) != 0u16
+    if has_wide {
+        if check_prev_wide && col <= 1u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)).width_bits() == WIDE_PRIMARY {
+            clear_prev_wide_head(mut s, row)
+        }
+        // Splitting a wide pair at `col`: blank both primary at `col - 1` and tail at `col` before moving.
+        if col > 0u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col)).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, col - 1u64)
+            blank_cell_and_unbind(mut s, loc, col)
+        }
+        // Wide pair straddling the right margin boundary `end_col - 1 .. end_col`.
+        if end_col < s.cols && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + end_col)).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, end_col - 1u64)
+            blank_cell_and_unbind(mut s, loc, end_col)
+        }
+        if end_col == s.cols && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + s.cols - 1u64)).width_bits() == WIDE_HEAD {
+            blank_cell_and_unbind(mut s, loc, s.cols - 1u64)
+        }
+    }
+    let move_n: u64 = avail - n
+    if has_link {
+        s.pages.pages[pid].links.unbind_range((loc.cell_off + col + move_n).to_u32(), (loc.cell_off + end_col).to_u32())
+    }
+    if move_n > 0u64 {
+        std.buf.copy_within<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col + n, loc.cell_off + col, move_n)
+        if has_link {
+            s.pages.pages[pid].links.copy_range(loc.cell_off + col + n, loc.cell_off + col, move_n)
+        }
+    }
+    // If a wide character was truncated off the right boundary, blank its lone primary (and unbind its link).
+    let end_wb: u64 = Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + end_col - 1u64)).width_bits()
+    if end_wb == WIDE_PRIMARY || end_wb == WIDE_HEAD {
+        blank_cell_and_unbind(mut s, loc, end_col - 1u64)
+    }
+    if has_link {
+        s.pages.pages[pid].links.unbind_range((loc.cell_off + col).to_u32(), (loc.cell_off + col + n).to_u32())
+    }
+    fill_u64_range(mut s.pages.pages[pid].cells, loc.cell_off + col, n, s.cached_erase_raw)
+    if s.cached_erase_raw != 0u64 {
+        set_row_flag(mut s, loc, ROW_STYLED)
+    }
+    let old_uc: u64 = m.used_cols.to_u64()
+    let shifted: u64 = old_uc + n
+    let hi: u64 = if old_uc > end_col {
+        old_uc
+    } else if shifted > end_col {
+        end_col
+    } else if s.cached_erase_raw != 0u64 && col + n > shifted {
+        col + n
+    } else {
+        shifted
+    }
+    recompute_used_cols(mut s, loc, hi)
+    s.mark_dirty(row)
+}
+
+/// Shift cells left within `[col..end_col)` on live `row` by `count`, filling vacated slots with BCE.
+priv fn op_delete_chars_range(mut s: Screen, row: u64, col: u64, end_col: u64, count: u64) {
+    if row >= s.rows || col >= end_col || end_col > s.cols { return }
+    let avail: u64 = end_col - col
+    let n: u64 = if count == 0u64 { 1u64 } else if count > avail { avail } else { count }
+    let loc: RowLoc = s.pages.locate(s.live_abs_row(row))
+    let pid: u64 = loc.page_id.to_u64()
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+    let has_wide: bool = (m.flags & ROW_HAS_WIDE) != 0u16
+    let has_link: bool = (m.flags & ROW_HAS_HYPERLINK) != 0u16
+    if has_wide {
+        if col <= 1u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)).width_bits() == WIDE_PRIMARY {
+            clear_prev_wide_head(mut s, row)
+        }
+        if col > 0u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col)).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, col - 1u64)
+        }
+        if end_col < s.cols && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + end_col)).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, end_col - 1u64)
+            blank_cell_and_unbind(mut s, loc, end_col)
+        }
+        if col + n < end_col && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col + n)).width_bits() == WIDE_TAIL {
+            blank_cell_and_unbind(mut s, loc, col + n)
+        }
+        // Never shift a trailing WideHead wrap spacer into the interior of the row.
+        if end_col == s.cols && Cell.from_raw(std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + s.cols - 1u64)).width_bits() == WIDE_HEAD {
+            blank_cell_and_unbind(mut s, loc, s.cols - 1u64)
+        }
+    }
+    if has_link {
+        s.pages.pages[pid].links.unbind_range((loc.cell_off + col).to_u32(), (loc.cell_off + col + n).to_u32())
+    }
+    let move_n: u64 = avail - n
+    if move_n > 0u64 {
+        std.buf.copy_within<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, loc.cell_off + col + n, move_n)
+        if has_link {
+            s.pages.pages[pid].links.copy_range(loc.cell_off + col, loc.cell_off + col + n, move_n)
+        }
+    }
+    if has_link {
+        s.pages.pages[pid].links.unbind_range((loc.cell_off + col + move_n).to_u32(), (loc.cell_off + end_col).to_u32())
+    }
+    fill_u64_range(mut s.pages.pages[pid].cells, loc.cell_off + col + move_n, n, s.cached_erase_raw)
+    if s.cached_erase_raw != 0u64 {
+        set_row_flag(mut s, loc, ROW_STYLED)
+        let hi: u64 = if m.used_cols.to_u64() > end_col { m.used_cols.to_u64() } else { end_col }
+        recompute_used_cols(mut s, loc, hi)
+    } else {
+        recompute_used_cols(mut s, loc, m.used_cols.to_u64())
+    }
+    clear_row_flag(mut s, loc, ROW_WRAP)
+    s.mark_dirty(row)
+}
+
+/// Shift cells right at cursor by `count` (used by `ICH` and `IRM` insert mode).
+priv fn screen_insert_chars(mut s: Screen, modes: Modes, count: u64) {
+    screen_insert_chars_ext(mut s, modes, count, true)
+}
+
+priv fn screen_insert_chars_ext(mut s: Screen, modes: Modes, count: u64, check_prev_wide: bool) {
+    s.cursor.pending_wrap = false
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if s.has_double_width { right = screen_clamp_col_dw(s, s.cursor.row, right) }
+    let col: u64 = s.cursor.col
+    if col < left || col > right { return }
+    op_insert_chars_range(mut s, s.cursor.row, col, right + 1u64, count, check_prev_wide)
+}
+
+/// Shift cells left at cursor by `count` (used by `DCH`).
+priv fn screen_delete_chars(mut s: Screen, modes: Modes, count: u64) {
+    s.cursor.pending_wrap = false
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if s.has_double_width { right = screen_clamp_col_dw(s, s.cursor.row, right) }
+    let col: u64 = s.cursor.col
+    if col < left || col > right { return }
+    op_delete_chars_range(mut s, s.cursor.row, col, right + 1u64, count)
+}
+
+priv fn bind_active_link(mut s: Screen, loc: RowLoc, col: u64) -> bool {
+    s.bind_active_link_at(loc.page_id, (loc.cell_off + col).to_u32())
+}
+
+priv fn op_is_conjunct_linker(c: u32) -> bool {
+    if c < 0x094Du32 || c > 0x11F42u32 { return false }
+    c == 0x094Du32 || c == 0x09CDu32 || c == 0x0ACDu32 || c == 0x0B4Du32
+        || c == 0x0C4Du32 || c == 0x0D4Du32 || c == 0x1039u32 || c == 0x17D2u32
+        || c == 0x1A60u32 || c == 0x1B44u32 || c == 0x1BABu32 || c == 0x1CF5u32
+        || c == 0x1CF6u32 || c == 0xA9C0u32 || c == 0xAAF6u32 || c == 0x10A3Fu32
+        || c == 0x11133u32 || c == 0x113D0u32 || c == 0x1193Eu32 || c == 0x11A3Au32
+        || c == 0x11A47u32 || c == 0x11A99u32 || c == 0x11F42u32
+}
+
+/// Scan backward past zero-width extenders in a pooled cluster to detect a preceding
+/// `InCB=Linker` so UAX #29 GB9c conjuncts such as `क + U+094D + U+0300 + ष` or
+/// `क + U+094D + U+093C + ष` reach `std.text.cluster_bounded`.
+priv fn op_has_preceding_conjunct_linker(sc: [u32]) -> bool {
+    let i: u64 = sc.len()
+    while i > 0u64 {
+        i -= 1u64
+        let prev: u32 = sc[i]
+        if op_is_conjunct_linker(prev) { return true }
+        if ui.tokens.scalar_width(prev) != 0u64 { return false }
+    }
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn op_enc_utf8(cp: u32, mut out: [u8], at: u64) -> u64 {
+    if cp < 0x80u32 {
+        out[at] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        out[at] = 0xC0u8 | (cp >> 6u32).to_u8()
+        out[at + 1u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        2u64
+    } else if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out[at] = 0xEFu8
+        out[at + 1u64] = 0xBFu8
+        out[at + 2u64] = 0xBDu8
+        3u64
+    } else if cp < 0x10000u32 {
+        out[at] = 0xE0u8 | (cp >> 12u32).to_u8()
+        out[at + 1u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        out[at + 2u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        3u64
+    } else {
+        out[at] = 0xF0u8 | (cp >> 18u32).to_u8()
+        out[at + 1u64] = 0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8()
+        out[at + 2u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        out[at + 3u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        4u64
+    }
+}
+
+@cold
+priv fn op_width_from_utf8(bytes: [u8], method: ui.tokens.WidthMethod) -> u64 {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    tmp.push_bytes(bytes)
+    let combined: str = tmp.into_str() ?? ""
+    if combined.len() == 0u64 { return 0u64 }
+    ui.tokens.str_width_with(combined, method)
+}
+
+priv fn op_slice_has_widener(prev: [u32]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = prev.len()
+    while i < n {
+        let x: u32 = prev[i]
+        if x == 0xFE0Fu32 || x == 0x200Du32
+            || (x >= 0x1F1E6u32 && x <= 0x1F1FFu32)
+            || (x >= 0x1F3FBu32 && x <= 0x1F3FFu32)
+            || op_is_conjunct_linker(x)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fast subset of `Extended_Pictographic` (`cls == 16`) scalars with `width == 2` in `std/unicode`.
+@inline(always)
+priv fn op_is_ext_pict_w2_fast(cp: u32) -> bool {
+    utf8_is_fast_emoji_wide(cp) || cp == 0x2705 || cp == 0x2728
+}
+
+/// Fast subset of valid nonzero-width, non-control scalars (`cls` not in `1..=3`, excluding
+/// `U+E0000+` Control tags) that a Fitzpatrick modifier (`U+1F3FB..=U+1F3FF`, GB9 `Extend`)
+/// always joins in `std/unicode`.
+@inline(always)
+priv fn op_is_fitz_prev_fast(cp: u32) -> bool {
+    (cp >= 0x1F000u32 && cp <= 0xDFFFFu32)
+        || (cp >= 0x20u32 && cp < 0x7Fu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+}
+
+/// Return true when `cp` joins even a plain ASCII base `'a'` under UAX #29 (`SpacingMark`,
+/// `Extend`, or `ZWJ`), so nonzero-width `SpacingMark` vowel signs (e.g. `U+093E`) cannot slip
+/// through the `ZWJ` or GB9c conjunct-linker checks when `scalar_width(cp) > 0`.
+priv fn op_is_spacing_mark(cp: u32) -> bool {
+    if cp < 0x0300u32 { return false }
+    if cp >= 0x1F000u32 && cp <= 0x1FAFFu32 { return cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 }
+    let raw: [u8; 5] = [0u8; 5]
+    raw[0u64] = 'a'
+    let n: u64 = 1u64 + op_enc_utf8(cp, mut raw, 1u64)
+    if n <= 1u64 { return false }
+    std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == n
+}
+
+/// Fast pre-filter for nonzero-width scalars that may join the preceding cell under `?2027h`.
+/// `SpacingMark` scalars (e.g. Devanagari `U+093E`, `scalar_width == 1`) are intentionally not
+/// listed here because `ui.tokens.WidthMethod.Unicode` scores `क + U+093E` as width 1, whereas
+/// libghostty-vt advances 2 columns (`काX` ends at `col == 3`); leaving them separate preserves
+/// cursor-column parity with Ghostty without collapsing `का` into 1 cell.
+priv fn op_is_join_candidate(prev_last: u32, cp: u32) -> bool {
+    if prev_last == 0x200Du32 && !op_is_spacing_mark(cp) { return true }
+    if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 { return true }
+    if cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 && prev_last >= 0x1F1E6u32 && prev_last <= 0x1F1FFu32 { return true }
+    if cp >= 0x0900u32 && op_is_conjunct_linker(prev_last) { return !op_is_spacing_mark(cp) }
+    let cp_jamo: bool = (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0xA960u32 && cp <= 0xA97Cu32)
+        || (cp >= 0xD7B0u32 && cp <= 0xD7FFu32)
+    if cp_jamo {
+        return (prev_last >= 0x1100u32 && prev_last <= 0x11FFu32)
+            || (prev_last >= 0xA960u32 && prev_last <= 0xA97Cu32)
+            || (prev_last >= 0xAC00u32 && prev_last <= 0xD7A3u32)
+    }
+    false
+}
+
+priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMethod, require_join: bool, need_width: bool) -> Option<u64> {
+    if !require_join && !need_width { return .Some(1u64) }
+    let plen: u64 = prev.len()
+    if !require_join && (method is .Unicode) {
+        if ((cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32)
+            && !op_slice_has_widener(prev)
+        {
+            return .Some(1u64)
+        }
+    }
+    let join_req: bool = require_join
+    if join_req && plen > 0u64 {
+        let prev_last: u32 = prev[plen - 1u64]
+        let fast_join: bool = if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+            op_is_fitz_prev_fast(prev_last)
+        } else if prev_last == 0x200Du32 && plen >= 2u64 && op_is_ext_pict_w2_fast(cp) {
+            let j: u64 = plen - 1u64
+            let matched: bool = false
+            while j > 0u64 {
+                j -= 1u64
+                let sc: u32 = prev[j]
+                if op_is_ext_pict_w2_fast(sc) {
+                    matched = true
+                    break
+                }
+                if sc != 0xFE0Fu32 && (sc < 0x1F3FBu32 || sc > 0x1F3FFu32) {
+                    break
+                }
+            }
+            matched
+        } else {
+            false
+        }
+        if fast_join {
+            if !need_width { return .Some(1u64) }
+            join_req = false
+        }
+    }
+    if plen > MAX_GRAPHEME_SCALARS {
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity((plen + 1u64) * 4u64)
+        let i: u64 = 0u64
+        while i < plen {
+            let _ = tmp.push_scalar(prev[i])
+            i += 1u64
+        }
+        let _ = tmp.push_scalar(cp)
+        let n: u64 = tmp.len()
+        if n == 0u64 { return .None }
+        if join_req && std.text.next_grapheme_bytes(tmp.view_of(), 0u64) != n { return .None }
+        if !need_width { return .Some(1u64) }
+        let combined: str = tmp.into_str() ?? ""
+        if combined.len() == 0u64 { return .None }
+        return .Some(ui.tokens.str_width_with(combined, method))
+    }
+    let raw: [u8; 68] = [0u8; 68]
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < plen {
+        n += op_enc_utf8(prev[i], mut raw, n)
+        i += 1u64
+    }
+    n += op_enc_utf8(cp, mut raw, n)
+    if n == 0u64 { return .None }
+    if join_req && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) != n { return .None }
+    if !need_width { return .Some(1u64) }
+    if (method is .Unicode) && cp == 0xFE0F && std.text.next_grapheme_bytes(raw[0..n], 0) == n {
+        return .Some(2)
+    }
+    .Some(op_width_from_utf8(raw[0u64..n], method))
+}
+
+priv fn op_measure_join_pair(base_cp: u32, cp: u32, method: ui.tokens.WidthMethod, require_join: bool, need_width: bool) -> Option<u64> {
+    if !require_join && !need_width { return .Some(1u64) }
+    if !require_join && (method is .Unicode) {
+        // U+00AD is the sole width-1 Control scalar (UAX #29 GB4 breaks before U+FE0F).
+        if cp == 0xFE0F && base_cp != 0x00AD { return .Some(2) }
+        if (cp < 0x2000u32 && !op_is_conjunct_linker(cp)) || cp == 0x200Du32 {
+            return .Some(1u64)
+        }
+    }
+    let join_req: bool = require_join
+    if join_req && cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 && op_is_fitz_prev_fast(base_cp) {
+        if !need_width { return .Some(1u64) }
+        join_req = false
+    }
+    let raw: [u8; 8] = [0u8; 8]
+    let n: u64 = op_enc_utf8(base_cp, mut raw, 0u64)
+    n += op_enc_utf8(cp, mut raw, n)
+    if n == 0u64 { return .None }
+    if join_req && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) != n { return .None }
+    if !need_width { return .Some(1u64) }
+    .Some(op_width_from_utf8(raw[0u64..n], method))
+}
+
+/// Probe whether `cp` joins the pooled grapheme at `idx`.
+/// Returns `.None` to reject, `.Some(0)` if joined at `MAX_GRAPHEME_SCALARS` cap (no promotion),
+/// or `.Some(width)` for the measured cluster width (or `1` when `need_width` is false).
+priv fn op_probe_grapheme_join(
+    pool: GraphemePool,
+    idx: u32,
+    cp: u32,
+    method: ui.tokens.WidthMethod,
+    require_join: bool,
+    need_width: bool,
+) -> Option<u64> {
+    let sc: [u32] = pool.get(idx)
+    let n: u64 = sc.len()
+    if n == 0u64 { return .None }
+    if require_join && !op_is_join_candidate(sc[n - 1u64], cp) {
+        if !(cp >= 0x0900u32 && !op_is_spacing_mark(cp) && op_has_preceding_conjunct_linker(sc)) { return .None }
+    }
+    let w: u64 = 1u64
+    let probe_width: bool = need_width && n < MAX_GRAPHEME_SCALARS
+    if require_join || probe_width {
+        let .Some(mw) = op_measure_join_slice(sc, cp, method, require_join, probe_width) else { return .None }
+        w = mw
+    }
+    if n >= MAX_GRAPHEME_SCALARS { .Some(0u64) } else { .Some(w) }
+}
+
+@cold
+priv fn op_attach_combining_slow(mut s: Screen, modes: Modes, cp: u32) {
+    let _ = op_attach_to_prev(mut s, modes, cp, false)
+}
+
+/// Fast path for attaching a Combining Diacritical Mark (`U+0300..=U+036F`) onto a preceding
+/// narrow cell when `DECLRMM` (`modes.left_right_margin`) is disabled.
+/// Caller guarantees `cp >= 0x0300u32 && cp <= 0x036Fu32` and `!modes.left_right_margin`.
+@inline(always)
+priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
+    if s.cursor.pending_wrap || s.cursor.col == 0u64 || (modes.width_method() is .UnicodeWide) {
+        op_attach_combining_slow(mut s, modes, cp)
+        return
+    }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let tc: u64 = s.cursor.col - 1u64
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + tc)
+    let c: Cell = Cell.from_raw(raw)
+    let old_wb: u64 = c.width_bits()
+    if old_wb != WIDE_NARROW {
+        op_attach_combining_slow(mut s, modes, cp)
+        return
+    }
+    let tb: u64 = c.tag_bits()
+    let new_gidx: u32 = 0u32
+    if tb == TAG_CODEPOINT {
+        let base_cp: u32 = c.codepoint()
+        if base_cp == 0u32 {
+            op_attach_combining_slow(mut s, modes, cp)
+            return
+        }
+        let .Some(gidx) = s.pages.pages[pid].push_grapheme_pair(base_cp, cp, s.cols) else { return }
+        new_gidx = gidx
+    } else if tb == TAG_GRAPHEME {
+        let cur_idx: u32 = c.grapheme_index()
+        let sc: [u32] = s.pages.pages[pid].graphemes.get(cur_idx)
+        let sn: u64 = sc.len()
+        if sn == 0u64
+            || (modes.grapheme_cluster
+                && sn < MAX_GRAPHEME_SCALARS
+                && op_slice_has_widener(sc))
+        {
+            op_attach_combining_slow(mut s, modes, cp)
+            return
+        }
+        new_gidx = s.pages.pages[pid].append_grapheme(cur_idx, cp, s.cols)
+    } else {
+        return
+    }
+    let base: Cell = cell_grapheme_raw(new_gidx, WIDE_NARROW, c.style_id(), c.has_hyperlink())
+    let nc: Cell = cell_with_pen(base, raw)
+    std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + tc, nc.raw())
+    s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME, tc + 1u64)
+}
+
+/// Attach a combining or cluster-joining scalar `cp` to the cell immediately preceding the cursor,
+/// promoting narrow cells to wide when `modes.grapheme_cluster` (`WidthMethod.Unicode`) widens the
+/// resulting cluster (e.g. VS16, ZWJ emoji sequences, regional-indicator flag pairs).
+priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bool) -> bool {
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    // Ignore C0/DEL/C1 control scalars; never glue them onto the previous cell.
+    if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return false }
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    if modes.left_right_margin && !s.cursor.pending_wrap && s.cursor.col == right + 1u64 {
+        return false
+    }
+    let start_in_margin: bool = s.cursor.col >= left
+    let target_col: u64 = if s.cursor.pending_wrap && (modes.autowrap || modes.grapheme_cluster) {
+        s.cursor.col
+    } else if s.cursor.col > left || (!start_in_margin && s.cursor.col > 0u64) {
+        s.cursor.col - 1u64
+    } else {
+        return false
+    }
+    let eff_right: u64 = if target_col <= right { right } else { s.cols - 1u64 }
+    if s.has_double_width { eff_right = screen_clamp_col_dw(s, s.cursor.row, eff_right) }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + target_col)
+    let c: Cell = Cell.from_raw(raw)
+    if c.width_bits() == WIDE_TAIL {
+        if target_col == 0u64 || (start_in_margin && target_col == left) { return false }
+        target_col -= 1u64
+        raw = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + target_col)
+        c = Cell.from_raw(raw)
+    }
+    let tb: u64 = c.tag_bits()
+    let old_wb: u64 = c.width_bits()
+    let sid: u16 = c.style_id()
+    let has_link: bool = c.has_hyperlink()
+    let pen: u64 = raw & CELL_PEN_MASK
+    let method: ui.tokens.WidthMethod = modes.width_method()
+    let need_width: bool = modes.grapheme_cluster && old_wb == WIDE_NARROW
+    let new_w: u64 = 1u64
+    let new_gidx: u32 = 0u32
+    if tb == TAG_CODEPOINT {
+        let base_cp: u32 = c.codepoint()
+        if base_cp == 0u32 { return false }
+        if require_join && base_cp >= 0x1F1E6u32 && base_cp <= 0x1F1FFu32 && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+            if need_width { new_w = 2u64 }
+        } else if require_join && !need_width && cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 && op_is_ext_pict_w2_fast(base_cp) {
+            new_w = 1u64
+        } else {
+            if require_join && !op_is_join_candidate(base_cp, cp) { return false }
+            if require_join || need_width {
+                if !require_join && cp < 0x2000u32 && !(method is .UnicodeWide) {
+                    new_w = 1u64
+                } else {
+                    let .Some(mw) = op_measure_join_pair(base_cp, cp, method, require_join, need_width) else { return false }
+                    new_w = mw
+                }
+            }
+        }
+        let .Some(gidx) = s.pages.pages[pid].push_grapheme_pair(base_cp, cp, s.cols) else { return true }
+        new_gidx = gidx
+    } else if tb == TAG_GRAPHEME {
+        let cur_idx: u32 = c.grapheme_index()
+        let need_probe: bool = true
+        if !require_join && (!need_width || (cp >= 0x0300u32 && cp <= 0x036Fu32 && !(method is .UnicodeWide))) {
+            let sc: [u32] = s.pages.pages[pid].graphemes.get(cur_idx)
+            let sn: u64 = sc.len()
+            if sn == 0u64 { return false }
+            if !need_width || sn >= MAX_GRAPHEME_SCALARS || !op_slice_has_widener(sc) {
+                need_probe = false
+            }
+        } else if require_join && !need_width && cp >= 0x1F000u32 && op_is_ext_pict_w2_fast(cp) {
+            let sc: [u32] = s.pages.pages[pid].graphemes.get(cur_idx)
+            let sn: u64 = sc.len()
+            if sn >= 2u64 && sc[sn - 1u64] == 0x200Du32 && op_is_ext_pict_w2_fast(sc[sn - 2u64]) {
+                need_probe = false
+            }
+        }
+        if need_probe {
+            let .Some(mw) = op_probe_grapheme_join(s.pages.pages[pid].graphemes, cur_idx, cp, method, require_join, need_width) else {
+                return false
+            }
+            new_w = mw
+        }
+        new_gidx = s.pages.pages[pid].append_grapheme(cur_idx, cp, s.cols)
+    } else {
+        return false
+    }
+    let can_promote: bool = modes.grapheme_cluster && old_wb == WIDE_NARROW && new_w >= 2u64 && target_col + 1u64 <= eff_right
+    let eff_left: u64 = if target_col <= right { left } else { 0u64 }
+    let can_wrap_promote: bool = !can_promote
+        && modes.grapheme_cluster
+        && old_wb == WIDE_NARROW
+        && new_w >= 2u64
+        && modes.autowrap
+        && target_col == eff_right
+        && eff_right > eff_left
+    if can_promote {
+        if modes.insert_mode {
+            op_insert_chars_range(mut s, s.cursor.row, target_col + 1u64, eff_right + 1u64, 1u64, false)
+        }
+        clear_cell_overlap(mut s, loc, target_col + 1u64)
+        let tail_link: bool = false
+        if has_link {
+            let lid: u16 = s.pages.pages[pid].links.get_id_for_cell((loc.cell_off + target_col).to_u32())
+            if lid != 0u16 {
+                s.pages.pages[pid].links.bind((loc.cell_off + target_col + 1u64).to_u32(), lid)
+                tail_link = true
+            }
+        }
+        let nc: Cell = cell_with_pen(cell_grapheme_raw(new_gidx, WIDE_PRIMARY, sid, has_link), pen)
+        let tail: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link), pen)
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col, nc.raw())
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col + 1u64, tail.raw())
+        s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME | ROW_HAS_WIDE, target_col + 2u64)
+        if target_col + 2u64 > eff_right {
+            s.cursor.col = eff_right
+            s.cursor.pending_wrap = true
+        } else {
+            s.cursor.col = target_col + 2u64
+            s.cursor.pending_wrap = false
+        }
+    } else if can_wrap_promote {
+        // Right-edge promotion under DECAWM moves the widened cluster to the next row
+        // (leaving a `WideHead` spacer when full-width), matching libghostty-vt.
+        let old_ep: u64 = s.pages.pages[pid].epoch
+        let old_style: Style = if sid != 0u16 { s.pages.pages[pid].styles.get(sid) } else { Style.default() }
+        let saved_link: Option<Hyperlink> = if has_link {
+            s.pages.pages[pid].links.get_for_cell((loc.cell_off + target_col).to_u32())
+        } else {
+            .None
+        }
+        let saved_g: Vec<u32> = Vec.new<u32>()
+        let sc_view: [u32] = s.pages.pages[pid].graphemes.get(new_gidx)
+        saved_g.reserve(sc_view.len())
+        let gi: u64 = 0u64
+        while gi < sc_view.len() {
+            saved_g.push(sc_view[gi])
+            gi += 1u64
+        }
+        let has_lr: bool = left > 0u64 || right + 1u64 < s.cols
+        let did_scroll: bool = false
+        if !has_lr {
+            let last_c: u64 = if s.has_double_width { screen_clamp_col_dw(s, s.cursor.row, s.cols - 1u64) } else { s.cols - 1u64 }
+            clear_cell_overlap(mut s, loc, last_c)
+            let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
+            if can_advance {
+                did_scroll = s.cursor.row == s.scroll_bottom
+                let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, sid, false)
+                let spacer: Cell = cell_with_pen(spacer_base, pen & CELL_PROTECTED_BIT)
+                let sp_flags: u16 = ROW_WRAP | ROW_HAS_WIDE
+                    | (if sid != 0u16 { ROW_STYLED } else { 0u16 })
+                std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + last_c, spacer.raw())
+                s.mark_dirty_loc(s.cursor.row, loc, sp_flags, last_c + 1u64)
+                s.cursor.col = 0u64
+                screen_linefeed_ext(mut s, true)
+            } else {
+                blank_cell_and_unbind(mut s, loc, last_c)
+                clear_row_flag(mut s, loc, ROW_WRAP)
+                recompute_used_cols(mut s, loc, s.cols)
+                s.mark_dirty(s.cursor.row)
+                s.cursor.col = 0u64
+                s.cursor.pending_wrap = false
+            }
+        } else {
+            did_scroll = s.cursor.row == s.scroll_bottom && target_col <= right
+            clear_cell_overlap(mut s, loc, eff_right)
+            blank_cell_and_unbind(mut s, loc, eff_right)
+            recompute_used_cols(mut s, loc, s.cols)
+            s.mark_dirty(s.cursor.row)
+            op_wrap_cursor_row(mut s, modes)
+        }
+        if modes.insert_mode {
+            screen_insert_chars_ext(mut s, modes, 2u64, false)
+        }
+        let dcol: u64 = s.cursor.col
+        let dpost_r: u64 = if dcol <= right { right } else { s.cols - 1u64 }
+        if s.has_double_width {
+            dpost_r = screen_clamp_col_dw(s, s.cursor.row, dpost_r)
+            if dcol > dpost_r { dcol = dpost_r; s.cursor.col = dcol }
+        }
+        if dcol + 1u64 > dpost_r {
+            return true
+        }
+        let dloc: RowLoc = s.cursor_row_loc()
+        let dpid: u64 = dloc.page_id.to_u64()
+        let dm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[dpid].meta, dloc.row_in_page.to_u64())
+        if (dm.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16 {
+            if dcol == 1u64 && (dm.flags & ROW_HAS_WIDE) != 0u16 {
+                let c0: u64 = std.buf.get<u64>(s.pages.pages[dpid].cells, dloc.cell_off)
+                if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
+                    demote_prev_wide_head(mut s, s.cursor.row)
+                }
+            }
+            clear_range_overlaps(mut s, dloc, dcol, dcol + 2u64)
+        }
+        let same_page: bool = dpid == pid && s.pages.pages[dpid].epoch == old_ep
+        let dsid: u16 = if sid == 0u16 {
+            0u16
+        } else if same_page {
+            sid
+        } else {
+            s.pages.pages[dpid].intern_style(old_style, s.cols)
+        }
+        let dgidx: u32 = new_gidx
+        let use_grapheme: bool = true
+        if !same_page || did_scroll {
+            if s.pages.pages[dpid].push_grapheme_slice(saved_g[0u64..saved_g.len()], s.cols) is .Some(ng) {
+                dgidx = ng
+            } else {
+                use_grapheme = false
+            }
+        }
+        let dhas_link: bool = false
+        let dtail_link: bool = false
+        if saved_link is .Some(hl) {
+            if s.pages.pages[dpid].links.intern_and_bind((dloc.cell_off + dcol).to_u32(), hl.id, hl.uri) is .Some(nlid) {
+                dhas_link = true
+                s.pages.pages[dpid].links.bind((dloc.cell_off + dcol + 1u64).to_u32(), nlid)
+                dtail_link = true
+            }
+        }
+        let nc: Cell = if use_grapheme {
+            cell_with_pen(cell_grapheme_raw(dgidx, WIDE_PRIMARY, dsid, dhas_link), pen)
+        } else {
+            let fb: u32 = if saved_g.len() > 0u64 { saved_g[0u64] } else { 0xFFFDu32 }
+            cell_with_pen(cell_codepoint_raw(fb, WIDE_PRIMARY, dsid, dhas_link), pen)
+        }
+        let tail: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, dsid, dtail_link), pen)
+        std.buf.set<u64>(mut s.pages.pages[dpid].cells, dloc.cell_off + dcol, nc.raw())
+        std.buf.set<u64>(mut s.pages.pages[dpid].cells, dloc.cell_off + dcol + 1u64, tail.raw())
+        let dflags: u16 = ROW_HAS_WIDE | (if use_grapheme { ROW_HAS_GRAPHEME } else { 0u16 })
+        if dsid != 0u16 { dflags = dflags | ROW_STYLED }
+        if dhas_link { dflags = dflags | ROW_HAS_HYPERLINK }
+        s.mark_dirty_loc(s.cursor.row, dloc, dflags, dcol + 2u64)
+        if dcol + 2u64 > dpost_r {
+            s.cursor.col = dpost_r
+            s.cursor.pending_wrap = true
+        } else {
+            s.cursor.col = dcol + 2u64
+            s.cursor.pending_wrap = false
+        }
+    } else {
+        let nc: Cell = cell_with_pen(cell_grapheme_raw(new_gidx, old_wb, sid, has_link), pen)
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + target_col, nc.raw())
+        let end_c: u64 = if old_wb == WIDE_PRIMARY { target_col + 2u64 } else { target_col + 1u64 }
+        s.mark_dirty_loc(s.cursor.row, loc, ROW_HAS_GRAPHEME, end_c)
+    }
+    true
+}
+
+/// Write a single valid Unicode scalar `cp_in` at the cursor position.
+@inline(always)
+priv fn screen_put_scalar(mut s: Screen, modes: Modes, cp_in: u32) {
+    screen_put_scalar_width(mut s, modes, cp_in, 0u64)
+}
+
+/// Write a single valid Unicode scalar `cp_in` at the cursor position with an optional
+/// explicit cell width (`0` uses the default Unicode scalar width).
+priv fn screen_put_scalar_width(mut s: Screen, modes: Modes, cp_in: u32, width_override: u64) {
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let use_dec: bool = s.active_is_dec_graphics()
+    if s.has_single_shift() { s.single_shift = .None }
+    let cp: u32 = if use_dec && cp_in >= 0x5Fu32 && cp_in <= 0x7Eu32 {
+        map_dec_graphics(cp_in)
+    } else {
+        cp_in
+    }
+    let w: u64 = if width_override > 0u64 {
+        width_override
+    } else if cp >= 0x20u32 && cp < 0x7Fu32 {
+        1u64
+    } else if cp < 0x110000u32 && (cp < 0xD800u32 || cp > 0xDFFFu32) {
+        ui.tokens.scalar_width(cp)
+    } else {
+        1u64
+    }
+    if w == 0u64 {
+        let _ = op_attach_to_prev(mut s, modes, cp, false)
+        return
+    }
+    if width_override == 0u64 && modes.grapheme_cluster && cp >= 0xA0u32 && op_attach_to_prev(mut s, modes, cp, true) {
+        return
+    }
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    let has_lr: bool = left > 0u64 || right + 1u64 < s.cols
+    if s.cursor.pending_wrap {
+        let edge_r: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
+        if s.has_double_width { edge_r = screen_clamp_col_dw(s, s.cursor.row, edge_r) }
+        if modes.autowrap {
+            op_wrap_cursor_row(mut s, modes)
+        } else {
+            s.cursor.col = edge_r
+            s.cursor.pending_wrap = false
+        }
+    }
+    let row_right: u64 = if s.has_double_width { screen_clamp_col_dw(s, s.cursor.row, s.cols - 1u64) } else { s.cols - 1u64 }
+    if row_right + 1u64 < s.cols && s.cursor.col > row_right {
+        s.cursor.col = row_right
+    }
+    let eff_r: u64 = if s.cursor.col <= right { right } else { row_right }
+    if eff_r > row_right { eff_r = row_right }
+    let eff_l: u64 = if s.cursor.col <= right { left } else { 0u64 }
+    if eff_l > eff_r { eff_l = eff_r }
+    let region_w: u64 = eff_r - eff_l + 1u64
+    if w >= 2u64 && region_w < 2u64 {
+        // 2-column glyphs cannot fit in a 1-column grid/region: replace with a blank cell
+        // (no WideTail, no hyperlink binding) and arm pending_wrap, matching libghostty-vt.
+        let col: u64 = s.cursor.col
+        let loc: RowLoc = s.cursor_row_loc()
+        clear_cell_overlap(mut s, loc, col)
+        blank_cell_and_unbind(mut s, loc, col)
+        recompute_used_cols(mut s, loc, s.cols)
+        s.mark_dirty(s.cursor.row)
+        s.last_cp = cp_in
+        s.cursor.col = eff_r
+        s.cursor.pending_wrap = true
+        return
+    }
+    let eff_w: u64 = if w >= 2u64 { 2u64 } else { 1u64 }
+    // Wide char at right edge: place a `WideHead` spacer (full-width only) and wrap, or ignore when DECAWM is off.
+    if eff_w == 2u64 && s.cursor.col + 1u64 > eff_r {
+        if modes.autowrap {
+            let prev_loc: RowLoc = s.cursor_row_loc()
+            let ppid: u64 = prev_loc.page_id.to_u64()
+            if !has_lr {
+                let last_c: u64 = row_right
+                if last_c <= 1u64 && Cell.from_raw(std.buf.get<u64>(s.pages.pages[ppid].cells, prev_loc.cell_off)).width_bits() == WIDE_PRIMARY {
+                    demote_prev_wide_head(mut s, s.cursor.row)
+                }
+                clear_cell_overlap(mut s, prev_loc, last_c)
+                let can_advance: bool = s.cursor.row == s.scroll_bottom || s.cursor.row + 1u64 < s.rows
+                if can_advance {
+                    let sp_sid: u16 = s.resolve_style_for_page(prev_loc.page_id)
+                    let spacer_base: Cell = cell_codepoint_raw(0u32, WIDE_HEAD, sp_sid, false)
+                    let prot: u64 = screen_pen_bits(s) & CELL_PROTECTED_BIT
+                    let spacer: Cell = cell_with_pen(spacer_base, prot)
+                    let sp_flags: u16 = ROW_WRAP | ROW_HAS_WIDE
+                        | (if sp_sid != 0u16 { ROW_STYLED } else { 0u16 })
+                    std.buf.set<u64>(mut s.pages.pages[ppid].cells, prev_loc.cell_off + last_c, spacer.raw())
+                    s.mark_dirty_loc(s.cursor.row, prev_loc, sp_flags, row_right + 1u64)
+                    s.cursor.col = 0u64
+                    screen_linefeed_ext(mut s, true)
+                } else {
+                    blank_cell_and_unbind(mut s, prev_loc, last_c)
+                    clear_row_flag(mut s, prev_loc, ROW_WRAP)
+                    recompute_used_cols(mut s, prev_loc, row_right + 1u64)
+                    s.mark_dirty(s.cursor.row)
+                    s.cursor.col = 0u64
+                    s.cursor.pending_wrap = false
+                }
+            } else {
+                clear_cell_overlap(mut s, prev_loc, eff_r)
+                blank_cell_and_unbind(mut s, prev_loc, eff_r)
+                recompute_used_cols(mut s, prev_loc, s.cols)
+                s.mark_dirty(s.cursor.row)
+                op_wrap_cursor_row(mut s, modes)
+            }
+        } else {
+            return
+        }
+    }
+    s.last_cp = cp_in
+    if modes.insert_mode {
+        let check_pw: bool = !(s.cursor.col == 0u64 && eff_w == 2u64)
+        screen_insert_chars_ext(mut s, modes, eff_w, check_pw)
+    }
+    let col: u64 = s.cursor.col
+    let post_r: u64 = if col <= right { right } else { s.cols - 1u64 }
+    if s.has_double_width {
+        post_r = screen_clamp_col_dw(s, s.cursor.row, post_r)
+        if col > post_r {
+            col = post_r
+            s.cursor.col = col
+        }
+        if eff_w == 2u64 && col + 1u64 > post_r {
+            let loc_b: RowLoc = s.cursor_row_loc()
+            clear_cell_overlap(mut s, loc_b, col)
+            blank_cell_and_unbind(mut s, loc_b, col)
+            recompute_used_cols(mut s, loc_b, post_r + 1u64)
+            s.mark_dirty(s.cursor.row)
+            s.cursor.col = post_r
+            s.cursor.pending_wrap = true
+            return
+        }
+    }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let sid: u16 = s.resolve_style_for_page(loc.page_id)
+    let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, loc.row_in_page.to_u64())
+    if (m.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16 {
+        if (col == 1u64 || (col == 0u64 && eff_w != 2u64)) && (m.flags & ROW_HAS_WIDE) != 0u16 {
+            let c0: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)
+            if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
+                demote_prev_wide_head(mut s, s.cursor.row)
+            }
+        }
+        clear_range_overlaps(mut s, loc, col, col + eff_w)
+    }
+    let has_link: bool = if s.has_active_link() { bind_active_link(mut s, loc, col) } else { false }
+    let flags: u16 = if sid != 0u16 { ROW_STYLED } else { 0u16 }
+    if has_link { flags = flags | ROW_HAS_HYPERLINK }
+    let pen: u64 = screen_pen_bits(s)
+    if eff_w == 2u64 {
+        let cell0: Cell = cell_with_pen(cell_codepoint_raw(cp, WIDE_PRIMARY, sid, has_link), pen)
+        let tail_link: bool = if has_link { bind_active_link(mut s, loc, col + 1u64) } else { false }
+        let cell1: Cell = cell_with_pen(cell_codepoint_raw(0u32, WIDE_TAIL, sid, tail_link), pen)
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, cell0.raw())
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col + 1u64, cell1.raw())
+        s.mark_dirty_loc(s.cursor.row, loc, flags | ROW_HAS_WIDE, col + 2u64)
+        if col + 2u64 > post_r {
+            s.cursor.col = post_r
+            s.cursor.pending_wrap = true
+        } else {
+            s.cursor.col = col + 2u64
+        }
+    } else {
+        let cell0: Cell = cell_with_pen(cell_codepoint_raw(cp, WIDE_NARROW, sid, has_link), pen)
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, cell0.raw())
+        s.mark_dirty_loc(s.cursor.row, loc, flags, col + 1u64)
+        if col + 1u64 > post_r {
+            s.cursor.col = post_r
+            s.cursor.pending_wrap = true
+        } else {
+            s.cursor.col = col + 1u64
+        }
+    }
+}
+
+priv fn save_cursor_into(s: Screen, modes: Modes) -> SavedCursor {
+    SavedCursor {
+        row: s.cursor.row,
+        col: s.cursor.col,
+        style: s.style,
+        protected: s.protected,
+        origin: modes.origin,
+        pending_wrap: s.cursor.pending_wrap,
+        g0: s.g0,
+        g1: s.g1,
+        g2: s.g2,
+        g3: s.g3,
+        active_charset: s.active_charset,
+        single_shift: s.single_shift,
+    }
+}
+
+priv fn restore_cursor_from(mut s: Screen, mut modes: Modes, saved: Option<SavedCursor>) {
+    let .Some(sc) = saved else {
+        s.cursor.row = 0u64
+        s.cursor.col = 0u64
+        s.cursor.pending_wrap = false
+        s.style = Style.default()
+        s.protected = false
+        s.invalidate_style_cache()
+        modes.origin = false
+        s.g0 = .Ascii
+        s.g1 = .Ascii
+        s.g2 = .Ascii
+        s.g3 = .Ascii
+        s.active_charset = .G0
+        s.single_shift = .None
+        s.invalidate_row_cache()
+        return
+    }
+    let rr: u64 = if sc.row >= s.rows { s.rows - 1u64 } else { sc.row }
+    s.cursor.row = if sc.origin {
+        if rr < s.scroll_top { s.scroll_top } else if rr > s.scroll_bottom { s.scroll_bottom } else { rr }
+    } else {
+        rr
+    }
+    let rc: u64 = if sc.col >= s.cols { s.cols - 1u64 } else { sc.col }
+    s.cursor.col = if sc.origin {
+        let left: u64 = s.effective_left(modes)
+        let right: u64 = s.effective_right(modes)
+        if rc < left { left } else if rc > right { right } else { rc }
+    } else {
+        rc
+    }
+    if s.has_double_width {
+        s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+    }
+    s.cursor.pending_wrap = sc.pending_wrap
+    s.style = sc.style
+    s.protected = sc.protected
+    s.invalidate_style_cache()
+    modes.origin = sc.origin
+    s.g0 = sc.g0
+    s.g1 = sc.g1
+    s.g2 = sc.g2
+    s.g3 = sc.g3
+    s.active_charset = sc.active_charset
+    s.single_shift = sc.single_shift
+    s.invalidate_row_cache()
+}
+
+priv fn push_reply_str(mut sink: TermSink, text: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    sink.push_event(.Reply(move b))
+}
+
+/// Decode a semicolon-form extended color tail after `38`/`48`/`58` (`kind == 5` with `a = idx`,
+/// or `kind == 2` with `a = r, b = g, c = b`), where `rem` counts remaining parameters starting at
+/// `kind`. Returns total parameters consumed including the leading `38`/`48`/`58` (`3` or `5`), or
+/// `0` when `kind` is unsupported or truncated. Shared by `parse_sgr_ext_color` and `try_fast_csi`.
+@inline(always)
+priv fn decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: ui.tokens.PackedColor) -> u64 {
+    if kind == 5u64 && rem >= 2u64 {
+        target = ui.tokens.PackedColor.indexed(clamp_u8(a))
+        return 3u64
+    }
+    if kind == 2u64 && rem >= 4u64 {
+        target = ui.tokens.PackedColor.rgb(clamp_u8(a), clamp_u8(b), clamp_u8(c))
+        return 5u64
+    }
+    0u64
+}
+
+/// Assign a decoded extended SGR color (`38` fg, `48` bg, `58` underline) onto `st`.
+@inline(always)
+priv fn set_sgr_ext_color(mut st: Style, code: u64, col: ui.tokens.PackedColor) {
+    if code == 38u64 { st.fg = col }
+    else if code == 48u64 { st.bg = col }
+    else if code == 58u64 { st.underline_color = col }
+}
+
+/// Apply one extended color specification (`38` fg, `48` bg, `58` underline) starting at
+/// `csi` index `i` (where `csi.params[i]` is `38`/`48`/`58`). Returns the next index.
+priv fn parse_sgr_ext_color(csi: CsiParams, n: u64, i: u64, mut target: ui.tokens.PackedColor) -> u64 {
+    if i + 1u64 >= n { return i + 1u64 }
+    let kind_is_sub: bool = csi.is_sub(i + 1u64)
+    let kind: u64 = csi.param(i + 1u64, 0u64)
+    let rem: u64 = n - (i + 1u64)
+    if !kind_is_sub {
+        let a: u64 = if i + 2u64 < n { csi.param(i + 2u64, 0u64) } else { 0u64 }
+        let b: u64 = if i + 3u64 < n { csi.param(i + 3u64, 0u64) } else { 0u64 }
+        let c: u64 = if i + 4u64 < n { csi.param(i + 4u64, 0u64) } else { 0u64 }
+        let consumed: u64 = decode_sgr_ext_semi(kind, rem, a, b, c, mut target)
+        if consumed > 0u64 { return i + consumed }
+        if kind == 5u64 { return i + 2u64 }
+        if kind == 2u64 { return n }
+        return i + 1u64
+    }
+    if kind == 5u64 {
+        // Colon form: `38:5:idx` (only consume `i + 2` when it is a colon subparameter so a
+        // truncated `38:5;1m` leaves the following `;1` attribute intact).
+        if i + 2u64 < n && csi.is_sub(i + 2u64) {
+            let _ = decode_sgr_ext_semi(5u64, 2u64, csi.param(i + 2u64, 0u64), 0u64, 0u64, mut target)
+            return i + 3u64
+        }
+        return i + 2u64
+    }
+    if kind == 2u64 {
+        // Colon form: `38:2:colorspace:r:g:b` (or shorthand `38:2:r:g:b` when only 3 follow).
+        let sub_end: u64 = i + 2u64
+        while sub_end < n && csi.is_sub(sub_end) {
+            sub_end += 1u64
+        }
+        let sub_count: u64 = sub_end - (i + 2u64)
+        if sub_count >= 4u64 {
+            let _ = decode_sgr_ext_semi(2u64, 4u64, csi.param(i + 3u64, 0u64), csi.param(i + 4u64, 0u64), csi.param(i + 5u64, 0u64), mut target)
+        } else if sub_count == 3u64 {
+            let _ = decode_sgr_ext_semi(2u64, 4u64, csi.param(i + 2u64, 0u64), csi.param(i + 3u64, 0u64), csi.param(i + 4u64, 0u64), mut target)
+        }
+        return sub_end
+    }
+    i + 1u64
+}
+
+/// Apply a single basic SGR code `code` to `st`. Used by both `apply_sgr` and `feed` fast path.
+@inline(always)
+@overflow(wrap)
+priv fn apply_sgr_basic(mut st: Style, code: u64) {
+    match code {
+        0u64 => { st = Style.default() },
+        1u64 => { st.attrs = st.attrs | ATTR_BOLD },
+        2u64 => { st.attrs = st.attrs | ATTR_DIM },
+        3u64 => { st.attrs = st.attrs | ATTR_ITALIC },
+        4u64 => { st.set_underline(.Single) },
+        5u64 | 6u64 => { st.attrs = st.attrs | ATTR_BLINK },
+        7u64 => { st.attrs = st.attrs | ATTR_REVERSE },
+        8u64 => { st.attrs = st.attrs | ATTR_HIDDEN },
+        9u64 => { st.attrs = st.attrs | ATTR_STRIKE },
+        21u64 => { st.set_underline(.Double) },
+        22u64 => { st.attrs = st.attrs & ~(ATTR_BOLD | ATTR_DIM) },
+        23u64 => { st.attrs = st.attrs & ~ATTR_ITALIC },
+        24u64 => { st.set_underline(.None) },
+        25u64 => { st.attrs = st.attrs & ~ATTR_BLINK },
+        27u64 => { st.attrs = st.attrs & ~ATTR_REVERSE },
+        28u64 => { st.attrs = st.attrs & ~ATTR_HIDDEN },
+        29u64 => { st.attrs = st.attrs & ~ATTR_STRIKE },
+        c if c >= 30u64 && c <= 37u64 => { st.fg = ui.tokens.PackedColor.indexed((c - 30u64).to_u8()) },
+        39u64 => { st.fg = ui.tokens.PackedColor.default() },
+        c if c >= 40u64 && c <= 47u64 => { st.bg = ui.tokens.PackedColor.indexed((c - 40u64).to_u8()) },
+        49u64 => { st.bg = ui.tokens.PackedColor.default() },
+        53u64 => { st.attrs = st.attrs | ATTR_OVERLINE },
+        55u64 => { st.attrs = st.attrs & ~ATTR_OVERLINE },
+        59u64 => { st.underline_color = ui.tokens.PackedColor.default() },
+        c if c >= 90u64 && c <= 97u64 => { st.fg = ui.tokens.PackedColor.indexed((c - 90u64 + 8u64).to_u8()) },
+        c if c >= 100u64 && c <= 107u64 => { st.bg = ui.tokens.PackedColor.indexed((c - 100u64 + 8u64).to_u8()) },
+        _ => {},
+    }
+}
+
+priv fn screen_apply_sgr(mut s: Screen, csi: CsiParams) {
+    let n: u64 = csi.len.to_u64()
+    if n == 0u64 {
+        s.style = Style.default()
+        s.invalidate_style_cache()
+        return
+    }
+    // Ignore a single trailing empty `;` parameter (e.g. `1;m` -> `1m`, `1;;m` -> `1;0m`),
+    // matching `libghostty-vt` 1.1.0.
+    if n >= 2u64 && !csi.overflow && !csi.has_value(n - 1u64) && !csi.is_sub(n - 1u64) {
+        n -= 1u64
+    }
+    let st: Style = s.style
+    let i: u64 = 0u64
+    while i < n {
+        if csi.is_sub(i) {
+            i += 1u64
+            continue
+        }
+        let code: u64 = csi.param(i, 0u64)
+        if code == 4u64 && i + 1u64 < n && csi.is_sub(i + 1u64) {
+            let sub: u64 = csi.param(i + 1u64, 0u64)
+            st.set_underline(Underline.from_sgr(sub))
+            i += 2u64
+            while i < n && csi.is_sub(i) { i += 1u64 }
+        } else if code == 38u64 || code == 48u64 || code == 58u64 {
+            let col: ui.tokens.PackedColor = if code == 38u64 { st.fg } else if code == 48u64 { st.bg } else { st.underline_color }
+            i = parse_sgr_ext_color(csi, n, i, mut col)
+            set_sgr_ext_color(mut st, code, col)
+        } else {
+            apply_sgr_basic(mut st, code)
+            i += 1u64
+            while i < n && csi.is_sub(i) { i += 1u64 }
+        }
+    }
+    s.style = st
+    s.invalidate_style_cache()
+}
+
+priv fn screen_execute_c0(mut s: Screen, modes: Modes, mut sink: TermSink, b: u8) {
+    match b {
+        0x07u8 => { sink.push_event(.Bell) },
+        0x08u8 => {
+            s.cursor.pending_wrap = false
+            let left: u64 = s.effective_left(modes)
+            if s.cursor.col != left && s.cursor.col > 0u64 {
+                s.cursor.col -= 1u64
+            }
+        },
+        0x09u8 => {
+            let right: u64 = s.effective_right(modes)
+            let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
+            if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
+            if s.cursor.col < limit {
+                let c: u64 = s.cursor.col + 1u64
+                while c < limit && !s.has_tab(c) {
+                    c += 1u64
+                }
+                s.cursor.col = c
+            }
+        },
+        0x0Au8 | 0x0Bu8 | 0x0Cu8 => {
+            op_linefeed(mut s, modes, false)
+            if modes.newline_mode {
+                op_carriage_return(mut s, modes)
+            }
+        },
+        0x0Du8 => {
+            op_carriage_return(mut s, modes)
+        },
+        0x0Eu8 => { s.active_charset = .G1 },
+        0x0Fu8 => { s.active_charset = .G0 },
+        _ => {},
+    }
+}
+
+/// Update the cell-protection pen; `.Off` leaves the sticky `protected_mode` unchanged.
+priv fn set_protected_mode(mut s: Screen, mode: ProtectedMode) {
+    match mode {
+        .Off => { s.protected = false },
+        .Dec | .Iso => {
+            s.protected = true
+            s.protected_mode = mode
+        },
+    }
+    s.invalidate_style_cache()
+}
+
+priv fn screen_dispatch_esc(mut s: Screen, mut modes: Modes, csi: CsiParams, mut sink: TermSink, final_b: u8) {
+    if csi.inter_len == 0u8 {
+        match final_b {
+            '6' => {
+                // DECBI: back index (move left, or shift scroll region right when at left margin).
+                s.cursor.pending_wrap = false
+                let left: u64 = s.effective_left(modes)
+                let right: u64 = s.effective_right(modes)
+                if s.cursor.col == left {
+                    if s.cursor.row >= s.scroll_top && s.cursor.row <= s.scroll_bottom {
+                        let r: u64 = s.scroll_top
+                        while r <= s.scroll_bottom {
+                            op_insert_chars_range(mut s, r, left, right + 1u64, 1u64, true)
+                            r += 1u64
+                        }
+                    }
+                } else if s.cursor.col > 0u64 {
+                    s.cursor.col -= 1u64
+                }
+            },
+            '7' => { s.saved = .Some(save_cursor_into(s, modes)) },
+            '8' => { restore_cursor_from(mut s, mut modes, s.saved) },
+            '9' => {
+                // DECFI: forward index (move right, or shift scroll region left when at right margin).
+                s.cursor.pending_wrap = false
+                let left: u64 = s.effective_left(modes)
+                let right: u64 = s.effective_right(modes)
+                let max_c: u64 = s.cols - 1u64
+                if s.has_double_width {
+                    max_c = screen_clamp_col_dw(s, s.cursor.row, max_c)
+                    if right > max_c { right = max_c }
+                }
+                if s.cursor.col == right {
+                    if s.cursor.row >= s.scroll_top && s.cursor.row <= s.scroll_bottom {
+                        let r: u64 = s.scroll_top
+                        while r <= s.scroll_bottom {
+                            op_delete_chars_range(mut s, r, left, right + 1u64, 1u64)
+                            r += 1u64
+                        }
+                    }
+                } else if s.cursor.col < max_c {
+                    s.cursor.col += 1u64
+                }
+            },
+            '=' => { modes.app_keypad = true },
+            '>' => { modes.app_keypad = false },
+            'D' => { op_linefeed(mut s, modes, false) },
+            'E' => {
+                op_carriage_return(mut s, modes)
+                op_linefeed(mut s, modes, false)
+            },
+            'H' => { s.set_tab(s.cursor.col) },
+            'M' => { screen_reverse_index(mut s, modes) },
+            'N' => { s.single_shift = .Some(.G2) },
+            'O' => { s.single_shift = .Some(.G3) },
+            'V' => { set_protected_mode(mut s, .Iso) },
+            'W' => { set_protected_mode(mut s, .Off) },
+            'c' => { sink.action = .HardReset },
+            _ => {},
+        }
+    } else if csi.inter_len == 1u8 {
+        let inter: u8 = csi.intermediates[0u64]
+        if inter == '(' {
+            s.g0 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == ')' {
+            s.g1 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == '*' {
+            s.g2 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == '+' {
+            s.g3 = if final_b == '0' { .DecSpecial } else { .Ascii }
+        } else if inter == '#' && final_b == '8' {
+            // DECALN: clear SGR attributes/underline/underline_color (keeping fg/bg and active
+            // hyperlink, matching `libghostty-vt` 1.1.0), reset margins and cursor, and fill the
+            // viewport with unlinked `'E'` cells in the resulting style.
+            s.scroll_top = 0u64
+            s.scroll_bottom = s.rows - 1u64
+            s.scroll_left = 0u64
+            s.scroll_right = s.cols - 1u64
+            s.style.attrs = 0u16
+            s.style.set_underline(.None)
+            s.style.underline_color = ui.tokens.PackedColor.default()
+            s.invalidate_style_cache()
+            let r: u64 = 0u64
+            clear_prev_wide_head(mut s, 0u64)
+            while r < s.rows {
+                let loc: RowLoc = s.pages.locate(s.live_abs_row(r))
+                let pid: u64 = loc.page_id.to_u64()
+                clear_range_overlaps(mut s, loc, 0u64, s.cols)
+                let sid: u16 = s.resolve_style_for_page(loc.page_id)
+                let fill_raw: u64 = Cell.codepoint_styled(0x45u32, .Narrow, sid, false).raw()
+                let row_flags: u16 = if sid != 0u16 { ROW_STYLED } else { 0u16 }
+                fill_u64_range(mut s.pages.pages[pid].cells, loc.cell_off, s.cols, fill_raw)
+                let rip: u64 = loc.row_in_page.to_u64()
+                let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+                std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+                    id: m.id,
+                    gen: wrap_add_u32(m.gen, 1u32),
+                    flags: row_flags,
+                    used_cols: s.cols.to_u16(),
+                })
+                r += 1u64
+            }
+            s.cursor.row = 0u64
+            s.cursor.col = 0u64
+            s.cursor.pending_wrap = false
+            if s.scrollback_len() == 0u64 {
+                s.has_double_width = false
+            }
+            s.invalidate_row_cache()
+            s.all_dirty = false
+            s.mark_all_dirty()
+        } else if inter == '#' {
+            if line_size_from_esc_hash(final_b) is .Some(sz) {
+                screen_set_line_size(mut s, sz)
+            }
+        }
+    }
+}
+
+priv fn set_dec_mode(mut s: Screen, mut modes: Modes, mut sink: TermSink, pixel_size: Option<PixelSize>, mode: u64, on: bool) {
+    match mode {
+        1u64 => { modes.app_cursor = on },
+        5u64 => { modes.reverse_video = on },
+        6u64 => {
+            modes.origin = on
+            s.cursor.row = if on { s.scroll_top } else { 0u64 }
+            s.cursor.col = if on { s.effective_left(modes) } else { 0u64 }
+            s.cursor.pending_wrap = false
+            s.invalidate_row_cache()
+        },
+        7u64 => { modes.autowrap = on },
+        9u64 | 1000u64 | 1002u64 | 1003u64 => { modes.set_mouse_tracking_bit(mode, on) },
+        12u64 => {
+            modes.cursor_blink = on
+            s.cursor.blink = on
+        },
+        25u64 => {
+            modes.cursor_visible = on
+            s.cursor.visible = on
+        },
+        47u64 => {
+            let is_alt: bool = modes.screen is .Alternate
+            if on && !is_alt {
+                sink.action = .EnterAlt { save_cursor: false, clear_alt: false }
+            } else if !on && is_alt {
+                sink.action = .LeaveAlt { restore_cursor: false, clear_alt: false }
+            }
+        },
+        69u64 => {
+            modes.left_right_margin = on
+            if !on {
+                s.scroll_left = 0u64
+                s.scroll_right = s.cols - 1u64
+                sink.action = .ResetInactiveMargins { include_vertical: false }
+            }
+        },
+        80u64 => { modes.sixel_display = on },
+        1004u64 => { modes.focus_events = on },
+        1005u64 | 1006u64 | 1015u64 | 1016u64 => { modes.set_mouse_encoding_bit(mode, on) },
+        1007u64 => { modes.alt_scroll = on },
+        1047u64 => {
+            let is_alt: bool = modes.screen is .Alternate
+            if on && !is_alt {
+                sink.action = .EnterAlt { save_cursor: false, clear_alt: false }
+            } else if !on && is_alt {
+                sink.action = .LeaveAlt { restore_cursor: false, clear_alt: true }
+            }
+        },
+        1048u64 => {
+            if on {
+                s.saved = .Some(save_cursor_into(s, modes))
+            } else {
+                restore_cursor_from(mut s, mut modes, s.saved)
+            }
+        },
+        1049u64 => {
+            let is_alt: bool = modes.screen is .Alternate
+            if on {
+                if is_alt {
+                    s.saved = .Some(save_cursor_into(s, modes))
+                    sink.action = .EnterAlt { save_cursor: false, clear_alt: true }
+                } else {
+                    sink.action = .EnterAlt { save_cursor: true, clear_alt: true }
+                }
+            } else if is_alt {
+                sink.action = .LeaveAlt { restore_cursor: true, clear_alt: false }
+            } else {
+                restore_cursor_from(mut s, mut modes, s.saved)
+            }
+        },
+        2004u64 => { modes.bracketed_paste = on },
+        2026u64 => { modes.sync_output = on },
+        2027u64 => { modes.grapheme_cluster = on },
+        2031u64 => { modes.color_scheme_reports = on },
+        2048u64 => {
+            modes.in_band_resize = on
+            if on {
+                let rep: std.bytes.Bytes = std.bytes.Bytes.new()
+                encode_resize_report_into(GridSize { rows: s.rows, cols: s.cols }, pixel_size, mut rep)
+                if rep.len() > 0u64 {
+                    sink.push_event(.Reply(move rep))
+                }
+            }
+        },
+        9001u64 => { modes.win32_input = on },
+        _ => {},
+    }
+}
+
+priv fn query_dec_mode(modes: Modes, mode: u64) -> DecrqmStatus {
+    match mode {
+        1u64 => DecrqmStatus.from_bool(modes.app_cursor),
+        5u64 => DecrqmStatus.from_bool(modes.reverse_video),
+        6u64 => DecrqmStatus.from_bool(modes.origin),
+        7u64 => DecrqmStatus.from_bool(modes.autowrap),
+        9u64 | 1000u64 | 1002u64 | 1003u64 => DecrqmStatus.from_bool(modes.has_mouse_tracking_bit(mode)),
+        12u64 => DecrqmStatus.from_bool(modes.cursor_blink),
+        25u64 => DecrqmStatus.from_bool(modes.cursor_visible),
+        47u64 | 1047u64 | 1049u64 => DecrqmStatus.from_bool(modes.screen is .Alternate),
+        69u64 => DecrqmStatus.from_bool(modes.left_right_margin),
+        80u64 => DecrqmStatus.from_bool(modes.sixel_display),
+        1004u64 => DecrqmStatus.from_bool(modes.focus_events),
+        1005u64 | 1006u64 | 1015u64 | 1016u64 => DecrqmStatus.from_bool(modes.has_mouse_encoding_bit(mode)),
+        1007u64 => DecrqmStatus.from_bool(modes.alt_scroll),
+        2004u64 => DecrqmStatus.from_bool(modes.bracketed_paste),
+        2026u64 => DecrqmStatus.from_bool(modes.sync_output),
+        2027u64 => DecrqmStatus.from_bool(modes.grapheme_cluster),
+        2031u64 => DecrqmStatus.from_bool(modes.color_scheme_reports),
+        2048u64 => DecrqmStatus.from_bool(modes.in_band_resize),
+        9001u64 => DecrqmStatus.from_bool(modes.win32_input),
+        _ => .Unknown,
+    }
+}
+
+priv fn query_ansi_mode(modes: Modes, mode: u64) -> DecrqmStatus {
+    match mode {
+        4u64 => DecrqmStatus.from_bool(modes.insert_mode),
+        8u64 => DecrqmStatus.from_bool(modes.bidi_implicit),
+        20u64 => DecrqmStatus.from_bool(modes.newline_mode),
+        _ => .Unknown,
+    }
+}
+
+priv fn push_decrqm_reply(mut sink: TermSink, is_private: bool, mode: u64, status: DecrqmStatus) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x1Bu8)
+    b.push_str(if is_private { "[?" } else { "[" })
+    b.push_u64(mode)
+    b.push_byte(';')
+    b.push_u64(status.code())
+    b.push_byte('$')
+    b.push_byte('y')
+    sink.push_event(.Reply(move b))
+}
+
+@inline(always)
+priv fn op_resolve_row(s: Screen, modes: Modes, row_1: u64) -> u64 {
+    let r0: u64 = if row_1 > 0u64 { row_1 - 1u64 } else { 0u64 }
+    if modes.origin {
+        let span: u64 = s.scroll_bottom - s.scroll_top
+        let off: u64 = if r0 > span { span } else { r0 }
+        s.scroll_top + off
+    } else if r0 >= s.rows {
+        s.rows - 1u64
+    } else {
+        r0
+    }
+}
+
+@inline(always)
+priv fn op_resolve_col(s: Screen, modes: Modes, col_1: u64) -> u64 {
+    let c0: u64 = if col_1 > 0u64 { col_1 - 1u64 } else { 0u64 }
+    if modes.origin {
+        let left: u64 = s.effective_left(modes)
+        let right: u64 = s.effective_right(modes)
+        let cspan: u64 = right - left
+        let coff: u64 = if c0 > cspan { cspan } else { c0 }
+        left + coff
+    } else if c0 >= s.cols {
+        s.cols - 1u64
+    } else {
+        c0
+    }
+}
+
+priv fn screen_set_cursor(mut s: Screen, modes: Modes, row_1: u64, col_1: u64) {
+    let nr: u64 = op_resolve_row(s, modes, row_1)
+    let nc: u64 = op_resolve_col(s, modes, col_1)
+    if s.has_double_width {
+        nc = screen_clamp_col_dw(s, nr, nc)
+    }
+    if nr != s.cursor.row {
+        s.cursor.row = nr
+        s.invalidate_row_cache()
+    }
+    s.cursor.col = nc
+    s.cursor.pending_wrap = false
+}
+
+/// Repeat `s.last_cp` up to `raw_n` times, charging actual `DECLRMM` rectangle copy-scroll cells
+/// (`(scroll_bottom - scroll_top + 1) * cols`) and top-anchored partial-region pinned-row copy
+/// cells (`(rows - 1 - scroll_bottom) * cols`, when scrollback is active without `DECLRMM`)
+/// against `MAX_REP_SCROLL_CELLS` and stopping before any scroll that would exceed the budget.
+priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
+    if s.last_cp == 0u32 || s.rows == 0u64 || s.cols == 0u64 || raw_n == 0u64 {
+        return
+    }
+    let cp: u32 = s.last_cp
+    let had_single_shift = s.has_single_shift()
+    let cp_eff: u32 = if s.active_is_dec_graphics() && cp >= 0x5Fu32 && cp <= 0x7Eu32 {
+        map_dec_graphics(cp)
+    } else {
+        cp
+    }
+    let w: u64 = if width_override > 0u64 {
+        width_override
+    } else if cp_eff >= 0x20u32 && cp_eff < 0x7Fu32 {
+        1u64
+    } else if cp_eff < 0x110000u32 && (cp_eff < 0xD800u32 || cp_eff > 0xDFFFu32) {
+        ui.tokens.scalar_width(cp_eff)
+    } else {
+        1u64
+    }
+    let eff_w: u64 = if w >= 2u64 { 2u64 } else { 1u64 }
+    let has_dw: bool = s.has_double_width
+    let prod: u64 = s.rows * s.cols
+    let full_cap: u64 = if prod > MAX_REP_COUNT / 2u64 {
+        MAX_REP_COUNT
+    } else {
+        prod * 2u64
+    }
+    let left: u64 = s.effective_left(modes)
+    let right: u64 = s.effective_right(modes)
+    let has_lr: bool = left > 0u64 || right + 1u64 < s.cols
+    let has_pinned_scroll: bool = !has_lr
+        && s.has_scrollback
+        && s.scroll_top == 0u64
+        && s.scroll_bottom + 1u64 < s.rows
+    let rw: u64 = right - left + 1u64
+    let step: u64 = if eff_w == 2u64 && rw >= 2u64 { rw / 2u64 } else { rw }
+    let capped_n: u64 = if !has_lr && raw_n > full_cap {
+        if !has_dw && step > 0u64 && full_cap >= step {
+            let rem_mod: u64 = (raw_n - full_cap) % step
+            if rem_mod == 0u64 { full_cap } else { full_cap - (step - rem_mod) }
+        } else {
+            full_cap
+        }
+    } else {
+        raw_n
+    }
+    if !has_lr && !has_pinned_scroll {
+        let k: u64 = 0u64
+        while k < capped_n {
+            screen_put_scalar_width(mut s, modes, cp, width_override)
+            k += 1u64
+        }
+        return
+    }
+    let rh: u64 = s.scroll_bottom - s.scroll_top + 1u64
+    // When entering with a pending SS2/SS3 and wrapping on iteration 0, the shifted first cell
+    // lands on the first newly scrolled row, so one extra scroll is needed before modulo-skipping.
+    let min_scrolls = if had_single_shift { rh + 1 } else { rh }
+    let cost: u64 = if has_lr {
+        rh * s.cols
+    } else {
+        (s.rows - 1u64 - s.scroll_bottom) * s.cols
+    }
+    let non_joining: bool = has_lr
+        && !has_dw
+        && w > 0u64
+        && (!modes.grapheme_cluster || cp_eff < 0xA0u32 || !op_is_join_candidate(cp_eff, cp_eff))
+    let scroll_cells_spent: u64 = 0u64
+    let rect_scrolls: u64 = 0u64
+    let done: u64 = 0u64
+    let rem: u64 = capped_n
+    while rem > 0u64 && done < full_cap {
+        let cur_right: u64 = if has_dw { screen_clamp_col_dw(s, s.cursor.row, right) } else { right }
+        let cur_rw: u64 = if cur_right >= left { cur_right - left + 1u64 } else { 1u64 }
+        let will_scroll: bool = w > 0u64
+            && modes.autowrap
+            && s.cursor.row == s.scroll_bottom
+            && s.cursor.col <= cur_right
+            && (s.cursor.pending_wrap || (eff_w == 2u64 && cur_rw >= 2u64 && s.cursor.col + 1u64 > cur_right))
+        if will_scroll {
+            if non_joining && rect_scrolls >= min_scrolls && s.cursor.col >= left && step > 0u64 && rem >= step {
+                rem = rem % step
+                if rem == 0u64 {
+                    break
+                }
+            }
+            if scroll_cells_spent + cost > MAX_REP_SCROLL_CELLS {
+                break
+            }
+            let gen_before: u64 = s.generation
+            screen_put_scalar_width(mut s, modes, cp, width_override)
+            if wrap_sub_u64(s.generation, gen_before) >= 2u64 {
+                scroll_cells_spent += cost
+                rect_scrolls += 1u64
+            }
+        } else {
+            screen_put_scalar_width(mut s, modes, cp, width_override)
+        }
+        rem -= 1u64
+        done += 1u64
+    }
+}
+
+priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
+    modes.cursor_visible = true
+    s.cursor.visible = true
+    modes.cursor_blink = false
+    s.cursor.blink = false
+    s.cursor.shape = .Block
+    modes.insert_mode = false
+    modes.bidi_implicit = true
+    modes.origin = false
+    modes.autowrap = true
+    modes.app_cursor = false
+    modes.app_keypad = false
+    modes.left_right_margin = false
+    s.scroll_top = 0u64
+    s.scroll_bottom = s.rows - 1u64
+    s.scroll_left = 0u64
+    s.scroll_right = s.cols - 1u64
+    s.style = Style.default()
+    s.protected = false
+    s.protected_mode = .Off
+    s.semantic = .None
+    s.active_link = .None
+    s.invalidate_style_cache()
+    s.saved = .None
+    s.g0 = .Ascii
+    s.g1 = .Ascii
+    s.g2 = .Ascii
+    s.g3 = .Ascii
+    s.active_charset = .G0
+    s.single_shift = .None
+    s.cursor.pending_wrap = false
+}
+
+priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut sink: TermSink, pixel_size: Option<PixelSize>, final_b: u8) {
+    if csi.private_prefix == '?' {
+        if csi.inter_len == 0u8 && (final_b == 'h' || final_b == 'l') {
+            let on: bool = final_b == 'h'
+            let n: u64 = csi.len.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                if !csi.is_sub(i) {
+                    set_dec_mode(mut s, mut modes, mut sink, pixel_size, csi.param(i, 0u64), on)
+                    if !(sink.action is .None) {
+                        let plen: u64 = 0u64
+                        let j: u64 = i + 1u64
+                        while j < n && plen < 32u64 {
+                            if !csi.is_sub(j) {
+                                sink.pending_dec[plen] = csi.param(j, 0u64).to_u16()
+                                plen += 1u64
+                            }
+                            j += 1u64
+                        }
+                        sink.pending_dec_len = plen.to_u8()
+                        sink.pending_dec_on = on
+                        return
+                    }
+                }
+                i += 1u64
+            }
+        } else if csi.inter_len == 0u8 && final_b == 'J' {
+            op_erase_display(mut s, csi.primary_val(0u64, 0u64), .Selective)
+        } else if csi.inter_len == 0u8 && final_b == 'K' {
+            op_erase_line(mut s, csi.primary_val(0u64, 0u64), .Selective)
+        } else if csi.inter_len == 0u8 && final_b == 'n' {
+            if csi.primary_val(0u64, 0u64) == 996u64 {
+                let rep: std.bytes.Bytes = std.bytes.Bytes.new()
+                encode_color_scheme_report_into(modes.color_scheme, mut rep)
+                if rep.len() > 0u64 {
+                    sink.push_event(.Reply(move rep))
+                }
+            }
+        } else if csi.inter_len == 0u8 && final_b == 'u' && csi.len == 0u8 {
+            let bits: u64 = s.kitty.current().bits().to_u64()
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte(0x1Bu8)
+            b.push_str("[?")
+            b.push_u64(bits)
+            b.push_byte('u')
+            sink.push_event(.Reply(move b))
+        } else if csi.inter_len == 1u8 && csi.intermediates[0u64] == '$' && final_b == 'p' {
+            let mode: u64 = csi.primary_val(0u64, 0u64)
+            push_decrqm_reply(mut sink, true, mode, query_dec_mode(modes, mode))
+        }
+        return
+    }
+    if csi.private_prefix == '>' {
+        if csi.inter_len == 0u8 && final_b == 'c' {
+            if csi.primary_val(0u64, 0u64) == 0u64 {
+                push_reply_str(mut sink, "\x1b[>1;10;0c")
+            }
+        } else if csi.inter_len == 0u8 && final_b == 'q' {
+            if csi.primary_val(0u64, 0u64) == 0u64 {
+                push_reply_str(mut sink, "\x1bP>|blood-vt 0.1\x1b\\")
+            }
+        } else if csi.inter_len == 0u8 && final_b == 'm' {
+            if csi.len == 0u8 {
+                modes.modify_other_keys = .Off
+            } else if csi.primary_val(0u64, 0u64) == 4u64 {
+                let level: u64 = csi.primary_val(1u64, 0u64)
+                match level {
+                    0u64 => { modes.modify_other_keys = .Off },
+                    1u64 => { modes.modify_other_keys = .Other },
+                    2u64 => { modes.modify_other_keys = .All },
+                    _ => {},
+                }
+            }
+        } else if csi.inter_len == 0u8 && final_b == 'u' {
+            let flags: u64 = csi.primary_val(0u64, 0u64)
+            s.kitty.push(KittyFlags.from_bits((flags & 0x1Fu64).to_u8()))
+        }
+        return
+    }
+    if csi.private_prefix == '<' {
+        if csi.inter_len == 0u8 && final_b == 'u' {
+            let count: u64 = csi.primary_nz(0u64, 1u64)
+            s.kitty.pop(count)
+        }
+        return
+    }
+    if csi.private_prefix == '=' {
+        if csi.inter_len == 0u8 && final_b == 'u' {
+            let flags: u64 = csi.primary_val(0u64, 0u64)
+            let mode_val: u64 = csi.primary_nz(1u64, 1u64)
+            let kf: KittyFlags = KittyFlags.from_bits((flags & 0x1Fu64).to_u8())
+            match mode_val {
+                1u64 => { s.kitty.set(kf, .Replace) },
+                2u64 => { s.kitty.set(kf, .Set) },
+                3u64 => { s.kitty.set(kf, .Clear) },
+                _ => {},
+            }
+        }
+        return
+    }
+    if csi.private_prefix != 0u8 {
+        return
+    }
+    if csi.inter_len == 1u8 {
+        let inter: u8 = csi.intermediates[0u64]
+        if inter == ' ' && final_b == 'q' {
+            let ps: u64 = csi.primary_val(0u64, 0u64)
+            match ps {
+                0u64 | 1u64 => { s.cursor.shape = .Block; s.cursor.blink = ps == 1u64 },
+                2u64 => { s.cursor.shape = .Block; s.cursor.blink = false },
+                3u64 => { s.cursor.shape = .Underline; s.cursor.blink = true },
+                4u64 => { s.cursor.shape = .Underline; s.cursor.blink = false },
+                5u64 => { s.cursor.shape = .Bar; s.cursor.blink = true },
+                6u64 => { s.cursor.shape = .Bar; s.cursor.blink = false },
+                _ => {},
+            }
+            modes.cursor_blink = s.cursor.blink
+        } else if inter == '"' && final_b == 'q' {
+            // DECSCA: 1 protects printed cells from DECSED/DECSEL; 0 and 2 stop protecting.
+            let ps: u64 = csi.primary_val(0u64, 0u64)
+            if ps <= 2u64 {
+                set_protected_mode(mut s, if ps == 1 { .Dec } else { .Off })
+            }
+        } else if inter == '!' && final_b == 'p' {
+            screen_soft_reset(mut s, mut modes)
+            sink.action = .ResetInactiveMargins { include_vertical: true }
+        } else if inter == '$' && final_b == 'p' {
+            let mode: u64 = csi.primary_val(0u64, 0u64)
+            push_decrqm_reply(mut sink, false, mode, query_ansi_mode(modes, mode))
+        } else if inter == 0x27u8 && (final_b == '}' || final_b == '~') {
+            // DECIC (`CSI Pn ' }`) and DECDC (`CSI Pn ' ~`).
+            let left: u64 = s.effective_left(modes)
+            let right: u64 = s.effective_right(modes)
+            if s.cursor.row >= s.scroll_top
+                && s.cursor.row <= s.scroll_bottom
+                && s.cursor.col >= left
+                && s.cursor.col <= right {
+                let n: u64 = csi.primary_nz(0u64, 1u64)
+                s.cursor.pending_wrap = false
+                let r: u64 = s.scroll_top
+                while r <= s.scroll_bottom {
+                    if final_b == '}' {
+                        op_insert_chars_range(mut s, r, s.cursor.col, right + 1u64, n, true)
+                    } else {
+                        op_delete_chars_range(mut s, r, s.cursor.col, right + 1u64, n)
+                    }
+                    r += 1u64
+                }
+            }
+        }
+        return
+    }
+    if csi.inter_len != 0u8 {
+        return
+    }
+    match final_b {
+        'A' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let limit: u64 = if s.cursor.row >= s.scroll_top { s.scroll_top } else { 0u64 }
+            let nr: u64 = if s.cursor.row > limit + n { s.cursor.row - n } else { limit }
+            if nr != s.cursor.row { s.cursor.row = nr; s.invalidate_row_cache() }
+            if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
+            s.cursor.pending_wrap = false
+        },
+        'B' | 'e' => {
+            // VPR ('e') clamps to screen bottom outside origin mode (not DECSTBM scroll_bottom).
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let clamp_bottom = if final_b == 'e' { modes.origin } else { s.cursor.row <= s.scroll_bottom }
+            let limit: u64 = if clamp_bottom { s.scroll_bottom } else { s.rows - 1u64 }
+            let nr: u64 = if s.cursor.row + n < limit { s.cursor.row + n } else { limit }
+            if nr != s.cursor.row { s.cursor.row = nr; s.invalidate_row_cache() }
+            if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
+            s.cursor.pending_wrap = false
+        },
+        'C' | 'a' => {
+            // HPR ('a') clamps to right screen edge outside origin mode (not DECSLRM right margin).
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let right: u64 = s.effective_right(modes)
+            let clamp_right = if final_b == 'a' { modes.origin } else { s.cursor.col <= right }
+            let limit: u64 = if clamp_right { right } else { s.cols - 1u64 }
+            if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
+            s.cursor.col = if s.cursor.col + n < limit { s.cursor.col + n } else { limit }
+            s.cursor.pending_wrap = false
+        },
+        'D' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let left: u64 = s.effective_left(modes)
+            let limit: u64 = if s.cursor.col >= left { left } else { 0u64 }
+            s.cursor.col = if s.cursor.col > limit + n { s.cursor.col - n } else { limit }
+            s.cursor.pending_wrap = false
+        },
+        'E' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let limit: u64 = if s.cursor.row <= s.scroll_bottom { s.scroll_bottom } else { s.rows - 1u64 }
+            let nr: u64 = if s.cursor.row + n < limit { s.cursor.row + n } else { limit }
+            if nr != s.cursor.row { s.cursor.row = nr; s.invalidate_row_cache() }
+            op_carriage_return(mut s, modes)
+            if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
+        },
+        'F' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let limit: u64 = if s.cursor.row >= s.scroll_top { s.scroll_top } else { 0u64 }
+            let nr: u64 = if s.cursor.row > limit + n { s.cursor.row - n } else { limit }
+            if nr != s.cursor.row { s.cursor.row = nr; s.invalidate_row_cache() }
+            op_carriage_return(mut s, modes)
+            if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
+        },
+        'G' | '`' => {
+            let c1: u64 = csi.primary_nz(0u64, 1u64)
+            let nc: u64 = op_resolve_col(s, modes, c1)
+            if s.has_double_width { nc = screen_clamp_col_dw(s, s.cursor.row, nc) }
+            s.cursor.col = nc
+            s.cursor.pending_wrap = false
+        },
+        'H' | 'f' => {
+            let r1: u64 = csi.primary_nz(0u64, 1u64)
+            let c1: u64 = csi.primary_nz(1u64, 1u64)
+            screen_set_cursor(mut s, modes, r1, c1)
+        },
+        'I' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let right: u64 = s.effective_right(modes)
+            let limit: u64 = if s.cursor.col <= right { right } else { s.cols - 1u64 }
+            if s.has_double_width { limit = screen_clamp_col_dw(s, s.cursor.row, limit) }
+            let k: u64 = 0u64
+            while k < n && s.cursor.col < limit {
+                screen_execute_c0(mut s, modes, mut sink, 0x09u8)
+                k += 1u64
+            }
+        },
+        'Z' => {
+            // CBT: stops at left margin only in origin mode; otherwise column 0.
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            s.cursor.pending_wrap = false
+            let left: u64 = if modes.origin { s.effective_left(modes) } else { 0u64 }
+            let limit: u64 = if s.cursor.col >= left { left } else { 0u64 }
+            let k: u64 = 0u64
+            while k < n && s.cursor.col > limit {
+                let c: u64 = s.cursor.col - 1u64
+                while c > limit && !s.has_tab(c) {
+                    c -= 1u64
+                }
+                s.cursor.col = c
+                k += 1u64
+            }
+        },
+        'd' => {
+            let r1: u64 = csi.primary_nz(0u64, 1u64)
+            let nr: u64 = op_resolve_row(s, modes, r1)
+            if nr != s.cursor.row {
+                s.cursor.row = nr
+                s.invalidate_row_cache()
+            }
+            if s.has_double_width { s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col) }
+            s.cursor.pending_wrap = false
+        },
+        'J' => {
+            let mode = csi.primary_val(0, 0)
+            op_erase_display(mut s, mode, .All)
+            if mode == 2 && sink.kitty.placement_count() > 0 && s.rows > 0 {
+                let (alt_screen, live_top_abs, _, grid) =
+                    feed_graphics_anchor(s, modes, mut sink, 0)
+                if kg_clear_visible(mut sink.kitty, live_top_abs, alt_screen, grid) {
+                    s.generation = wrap_add_u64(s.generation, 1)
+                }
+            }
+        },
+        'K' => {
+            op_erase_line(mut s, csi.primary_val(0u64, 0u64), .All)
+        },
+        'X' => {
+            // ECH ignores DECSLRM horizontal margins and erases [col, min(col + n, end)).
+            s.cursor.pending_wrap = false
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            let right: u64 = s.cols - 1u64
+            if s.has_double_width { right = screen_clamp_col_dw(s, s.cursor.row, right) }
+            let end_col: u64 = right + 1u64
+            let stop: u64 = if s.cursor.col + n > end_col { end_col } else { s.cursor.col + n }
+            if s.cursor.col < stop {
+                if s.protected_mode is .Iso {
+                    op_erase_unprotected(mut s, s.cursor.row, s.cursor.col, stop, .ClearAtEnd)
+                } else {
+                    screen_erase_row_range(mut s, s.cursor.row, s.cursor.col, stop)
+                }
+            }
+        },
+        'L' | 'M' => {
+            let left = s.effective_left(modes)
+            let right = s.effective_right(modes)
+            if s.cursor.row >= s.scroll_top
+                && s.cursor.row <= s.scroll_bottom
+                && s.cursor.col >= left
+                && s.cursor.col <= right {
+                let n = csi.primary_nz(0, 1)
+                s.cursor.col = left
+                s.cursor.pending_wrap = false
+                if final_b == 'L' {
+                    op_scroll_down_margins(mut s, modes, s.cursor.row, s.scroll_bottom, n)
+                } else {
+                    op_scroll_up_margins(mut s, modes, s.cursor.row, s.scroll_bottom, n, false, false)
+                }
+                if s.has_double_width {
+                    op_clamp_cursor_dw(mut s)
+                }
+            }
+        },
+        '@' => { screen_insert_chars(mut s, modes, csi.primary_nz(0u64, 1u64)) },
+        'P' => { screen_delete_chars(mut s, modes, csi.primary_nz(0u64, 1u64)) },
+        'S' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            op_scroll_up_margins(mut s, modes, s.scroll_top, s.scroll_bottom, n, true, false)
+            if s.has_double_width && s.cursor.row >= s.scroll_top && s.cursor.row <= s.scroll_bottom {
+                op_clamp_cursor_dw(mut s)
+            }
+        },
+        'T' => {
+            let n: u64 = csi.primary_nz(0u64, 1u64)
+            op_scroll_down_margins(mut s, modes, s.scroll_top, s.scroll_bottom, n)
+            if s.has_double_width && s.cursor.row >= s.scroll_top && s.cursor.row <= s.scroll_bottom {
+                op_clamp_cursor_dw(mut s)
+            }
+        },
+        'b' => {
+            let wo: u64 = if sink.glyphs.len() > 0u64 && glyph_is_pua(s.last_cp) {
+                if sink.glyphs.width_override(s.last_cp) is .Some(gw) { gw.to_u64() } else { 0u64 }
+            } else {
+                0u64
+            }
+            op_rep(mut s, modes, csi.primary_nz(0u64, 1u64), wo)
+        },
+        'c' => {
+            if csi.primary_val(0u64, 0u64) == 0u64 {
+                push_reply_str(mut sink, "\x1b[?62;22c")
+            }
+        },
+        'g' => {
+            let mode: u64 = csi.primary_val(0u64, 0u64)
+            if mode == 0u64 {
+                s.clear_tab(s.cursor.col)
+            } else if mode == 3u64 {
+                s.clear_all_tabs()
+            }
+        },
+        'h' | 'l' => {
+            let on: bool = final_b == 'h'
+            let n: u64 = csi.len.to_u64()
+            let i: u64 = 0u64
+            while i < n {
+                if !csi.is_sub(i) {
+                    let m: u64 = csi.param(i, 0u64)
+                    if m == 4u64 { modes.insert_mode = on }
+                    else if m == 8u64 { modes.bidi_implicit = on }
+                    else if m == 20u64 { modes.newline_mode = on }
+                }
+                i += 1u64
+            }
+        },
+        'm' => { screen_apply_sgr(mut s, csi) },
+        'n' => {
+            let ps: u64 = csi.primary_val(0u64, 0u64)
+            if ps == 5u64 {
+                push_reply_str(mut sink, "\x1b[0n")
+            } else if ps == 6u64 {
+                let rr: u64 = if modes.origin && s.cursor.row >= s.scroll_top {
+                    s.cursor.row - s.scroll_top + 1u64
+                } else {
+                    s.cursor.row + 1u64
+                }
+                let left: u64 = s.effective_left(modes)
+                let cc: u64 = if modes.origin && s.cursor.col >= left {
+                    s.cursor.col - left + 1u64
+                } else {
+                    s.cursor.col + 1u64
+                }
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_byte(0x1Bu8)
+                b.push_byte('[')
+                b.push_u64(rr)
+                b.push_byte(';')
+                b.push_u64(cc)
+                b.push_byte('R')
+                sink.push_event(.Reply(move b))
+            }
+        },
+        'r' => {
+            let t1: u64 = csi.primary_nz(0u64, 1u64)
+            let b1: u64 = csi.primary_nz(1u64, s.rows)
+            let top: u64 = t1 - 1u64
+            let bot: u64 = if b1 > s.rows { s.rows - 1u64 } else { b1 - 1u64 }
+            if top < bot {
+                s.scroll_top = top
+                s.scroll_bottom = bot
+                screen_set_cursor(mut s, modes, 1u64, 1u64)
+            }
+        },
+        's' => {
+            if modes.left_right_margin {
+                let l1: u64 = csi.primary_nz(0u64, 1u64)
+                let r1: u64 = csi.primary_nz(1u64, s.cols)
+                let left: u64 = l1 - 1u64
+                let right: u64 = if r1 > s.cols { s.cols - 1u64 } else { r1 - 1u64 }
+                if left < right {
+                    s.scroll_left = left
+                    s.scroll_right = right
+                    screen_set_cursor(mut s, modes, 1u64, 1u64)
+                }
+            } else if csi.len == 0u8 {
+                s.saved = .Some(save_cursor_into(s, modes))
+            }
+        },
+        't' => {
+            let ps: u64 = csi.primary_val(0u64, 0u64)
+            if ps == 14u64 {
+                if pixel_size is .Some(px) {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    b.push_byte(0x1Bu8)
+                    b.push_str("[4;")
+                    b.push_u64(px.height.to_u64())
+                    b.push_byte(';')
+                    b.push_u64(px.width.to_u64())
+                    b.push_byte('t')
+                    sink.push_event(.Reply(move b))
+                }
+            } else if ps == 18u64 {
+                let b: std.bytes.Bytes = std.bytes.Bytes.new()
+                b.push_byte(0x1Bu8)
+                b.push_str("[8;")
+                b.push_u64(s.rows)
+                b.push_byte(';')
+                b.push_u64(s.cols)
+                b.push_byte('t')
+                sink.push_event(.Reply(move b))
+            }
+        },
+        'u' => { restore_cursor_from(mut s, mut modes, s.saved) },
+        _ => {},
+    }
+}
+
+/// Extract `id=<value>` from an OSC 8 colon-separated parameter slice.
+priv fn parse_osc8_id(params: [u8]) -> str {
+    let n: u64 = params.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = find_byte(params, i, ':')
+        if end - i >= 3u64 && params[i] == 'i' && params[i + 1u64] == 'd' && params[i + 2u64] == '=' {
+            let vlen: u64 = end - (i + 3u64)
+            let take: u64 = if vlen > MAX_HYPERLINK_ID_BYTES { MAX_HYPERLINK_ID_BYTES } else { vlen }
+            if take == 0u64 { return "" }
+            return std.bytes.to_str(params[i + 3u64..i + 3u64 + take]) ?? ""
+        }
+        if end >= n { break }
+        i = end + 1u64
+    }
+    ""
+}
+
+priv fn op_parse_hex_comp(bs: [u8]) -> Option<u8> {
+    let n: u64 = bs.len()
+    if n == 0u64 || n > 4u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.enc.hex_nibble(bs[i])?.to_u64()
+        acc = (acc << 4u64) | d
+        i += 1u64
+    }
+    match n {
+        1u64 => .Some((acc * 0x11u64).to_u8()),
+        2u64 => .Some(acc.to_u8()),
+        3u64 => .Some((acc >> 4u64).to_u8()),
+        _ => .Some((acc >> 8u64).to_u8()),
+    }
+}
+
+priv fn op_parse_osc_color(spec: [u8]) -> Option<Rgb> {
+    let n: u64 = spec.len()
+    if n >= 4u64
+        && (spec[0u64] == 'r' || spec[0u64] == 'R')
+        && (spec[1u64] == 'g' || spec[1u64] == 'G')
+        && (spec[2u64] == 'b' || spec[2u64] == 'B')
+        && spec[3u64] == ':' {
+        let body: [u8] = spec[4u64..n]
+        let s1: u64 = find_byte(body, 0u64, '/')
+        if s1 >= body.len() { return .None }
+        let s2: u64 = find_byte(body, s1 + 1u64, '/')
+        if s2 >= body.len() { return .None }
+        let .Some(r) = op_parse_hex_comp(body[0u64..s1]) else { return .None }
+        let .Some(g) = op_parse_hex_comp(body[s1 + 1u64..s2]) else { return .None }
+        let .Some(b) = op_parse_hex_comp(body[s2 + 1u64..body.len()]) else { return .None }
+        return .Some(Rgb.new(r, g, b))
+    }
+    if n >= 4u64 && spec[0u64] == '#' {
+        let hex_len: u64 = n - 1u64
+        if hex_len == 3u64 || hex_len == 6u64 || hex_len == 9u64 || hex_len == 12u64 {
+            let cw: u64 = hex_len / 3u64
+            let .Some(r) = op_parse_hex_comp(spec[1u64..1u64 + cw]) else { return .None }
+            let .Some(g) = op_parse_hex_comp(spec[1u64 + cw..1u64 + cw * 2u64]) else { return .None }
+            let .Some(b) = op_parse_hex_comp(spec[1u64 + cw * 2u64..1u64 + cw * 3u64]) else { return .None }
+            return .Some(Rgb.new(r, g, b))
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn op_push_hex_u8_doubled(mut b: std.bytes.Bytes, v: u8) {
+    let hi = std.enc.hex_digit_lower((v >> 4).to_u64())
+    let lo = std.enc.hex_digit_lower(v.to_u64())
+    b.push_byte(hi)
+    b.push_byte(lo)
+    b.push_byte(hi)
+    b.push_byte(lo)
+}
+
+priv fn op_push_rgb_spec(mut b: std.bytes.Bytes, c: Rgb) {
+    b.push_str("rgb:")
+    op_push_hex_u8_doubled(mut b, c.r)
+    b.push_byte('/')
+    op_push_hex_u8_doubled(mut b, c.g)
+    b.push_byte('/')
+    op_push_hex_u8_doubled(mut b, c.b)
+}
+
+@inline(always)
+priv fn op_push_osc_term(mut b: std.bytes.Bytes, term: OscTerminator) {
+    match term {
+        .Bel => { b.push_byte(0x07u8) },
+        .St => { b.push_byte(0x1Bu8); b.push_byte('\\') },
+    }
+}
+
+priv fn op_osc4_reply_len(index: u8, term: OscTerminator) -> u64 {
+    let digits: u64 = if index >= 100u8 { 3 } else if index >= 10u8 { 2 } else { 1 }
+    let term_len: u64 = match term { .Bel => 1, .St => 2 }
+    // "\x1b]4;" (4) + index + ";rgb:rrrr/gggg/bbbb" (19) + terminator.
+    23 + digits + term_len
+}
+
+priv fn op_push_osc4_reply(mut out: std.bytes.Bytes, index: u8, rgb: Rgb, term: OscTerminator) {
+    out.reserve(op_osc4_reply_len(index, term))
+    out.push_byte(0x1Bu8)
+    out.push_str("]4;")
+    out.push_u64(index.to_u64())
+    out.push_byte(';')
+    op_push_rgb_spec(mut out, rgb)
+    op_push_osc_term(mut out, term)
+}
+
+priv fn op_reply_osc_dynamic(mut sink: TermSink, cmd: u64, rgb: Rgb, term: OscTerminator) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+    b.push_byte(0x1Bu8)
+    b.push_byte(']')
+    b.push_u64(cmd)
+    b.push_byte(';')
+    op_push_rgb_spec(mut b, rgb)
+    op_push_osc_term(mut b, term)
+    sink.push_event(.Reply(move b))
+}
+
+priv fn op_dispatch_osc4(mut sink: TermSink, mut palette: Palette, term: OscTerminator, rest: [u8]) {
+    // Coalesce query replies from one OSC 4 into one Event.Reply (up to MAX_OSC4_QUERIES and the
+    // remaining sink byte budget) so a full-palette query fits in one slot without oversized buffers.
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    let byte_budget: u64 = if sink.reply_count < MAX_QUEUED_REPLIES {
+        MAX_QUEUED_REPLY_BYTES.saturating_sub(sink.reply_bytes)
+    } else {
+        0u64
+    }
+    let can_reply: bool = byte_budget > 0u64
+    let query_count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < rest.len() {
+        let p1: u64 = find_byte(rest, pos, ';')
+        if p1 >= rest.len() { break }
+        let p2: u64 = find_byte(rest, p1 + 1u64, ';')
+        if parse_ascii_u8_max(rest[pos..p1], 255) is .Some(idx) {
+            let spec: [u8] = rest[p1 + 1u64..p2]
+            let target: ColorTarget = .Palette(idx)
+            if spec.len() == 1u64 && spec[0u64] == '?' {
+                if can_reply {
+                    let needed = op_osc4_reply_len(idx, term)
+                    if query_count < MAX_OSC4_QUERIES && needed <= byte_budget - reply.len() {
+                        op_push_osc4_reply(mut reply, idx, palette.get(target), term)
+                        query_count += 1u64
+                    } else {
+                        // Stop on the first query that does not fit so replies stay a strict prefix.
+                        can_reply = false
+                    }
+                }
+            } else if op_parse_osc_color(spec) is .Some(rgb) {
+                palette.set(target, rgb)
+                sink.push_event(.PaletteChanged { target, color: .Some(rgb) })
+            }
+        }
+        if p2 >= rest.len() { break }
+        pos = p2 + 1u64
+    }
+    if reply.len() > 0u64 {
+        sink.push_event(.Reply(move reply))
+    }
+}
+
+priv fn op_dispatch_osc_dynamic(mut sink: TermSink, mut palette: Palette, term: OscTerminator, start_cmd: u64, rest: [u8]) {
+    let cur_cmd: u64 = start_cmd
+    let pos: u64 = 0u64
+    while cur_cmd <= 12u64 && pos <= rest.len() {
+        let end: u64 = find_byte(rest, pos, ';')
+        let spec: [u8] = rest[pos..end]
+        let target: ColorTarget = match cur_cmd {
+            10u64 => .Foreground,
+            11u64 => .Background,
+            _ => .Cursor,
+        }
+        if spec.len() == 1u64 && spec[0u64] == '?' {
+            op_reply_osc_dynamic(mut sink, cur_cmd, palette.get(target), term)
+        } else if op_parse_osc_color(spec) is .Some(rgb) {
+            palette.set(target, rgb)
+            sink.push_event(.PaletteChanged { target, color: .Some(rgb) })
+        }
+        if end >= rest.len() { break }
+        pos = end + 1u64
+        cur_cmd += 1u64
+    }
+}
+
+priv fn op_dispatch_osc104(mut sink: TermSink, mut palette: Palette, has_rest: bool, rest: [u8]) {
+    if !has_rest || rest.len() == 0u64 {
+        let idx: u64 = 0u64
+        while idx < 256u64 && idx < palette.overrides.len() {
+            if palette.overrides[idx] is .Some(_) {
+                palette.overrides[idx] = .None
+                sink.push_event(.PaletteChanged { target: .Palette(idx.to_u8()), color: .None })
+            }
+            idx += 1u64
+        }
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < rest.len() {
+        let end: u64 = find_byte(rest, pos, ';')
+        if parse_ascii_u8_max(rest[pos..end], 255) is .Some(idx) {
+            let target: ColorTarget = .Palette(idx)
+            palette.reset(target)
+            sink.push_event(.PaletteChanged { target, color: .None })
+        }
+        if end >= rest.len() { break }
+        pos = end + 1u64
+    }
+}
+
+priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest: [u8]) {
+    let n: u64 = rest.len()
+    if n == 0u64 { return }
+    let semi2: u64 = find_byte(rest, 0u64, ';')
+    if semi2 != 1u64 { return }
+    let kind: u8 = rest[0u64]
+    if kind == 'A' && s.cursor.col > 0u64 && s.cursor.col != s.effective_left(modes) {
+        op_carriage_return(mut s, modes)
+        op_linefeed(mut s, modes, false)
+    }
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let abs_row: u64 = s.live_abs_row(s.cursor.row)
+    let row_id: RowId = s.row_meta(abs_row).row_id()
+    let col: u64 = s.cursor.col
+    if kind == 'A' {
+        s.semantic = .Prompt
+        s.invalidate_style_cache()
+        s.marks.record(PromptMark { row_id, abs_row, col, phase: .Prompt })
+        sink.push_event(.PromptMark(.PromptStart))
+    } else if kind == 'B' {
+        s.semantic = .Input
+        s.invalidate_style_cache()
+        s.marks.record(PromptMark { row_id, abs_row, col, phase: .Input })
+        sink.push_event(.PromptMark(.CommandStart))
+    } else if kind == 'C' {
+        s.semantic = .Output
+        s.invalidate_style_cache()
+        s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code: .None } })
+        sink.push_event(.PromptMark(.CommandExecuted))
+    } else if kind == 'D' {
+        let exit_code: Option<i32> = if semi2 < n {
+            let semi3: u64 = find_byte(rest, semi2 + 1u64, ';')
+            parse_ascii_i32(rest[semi2 + 1..semi3])
+        } else {
+            .None
+        }
+        s.semantic = .None
+        s.invalidate_style_cache()
+        s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code } })
+        sink.push_event(.PromptMark(.CommandEnd { exit_code }))
+    }
+}
+
+priv fn screen_dispatch_osc(mut s: Screen, modes: Modes, mut sink: TermSink, mut palette: Palette, term: OscTerminator, payload: [u8]) {
+    let n: u64 = payload.len()
+    if n == 0u64 { return }
+    let semi: u64 = find_byte(payload, 0u64, ';')
+    if semi == 0u64 { return }
+    let cmd: u64 = 0u64
+    let i: u64 = 0u64
+    while i < semi {
+        let b: u8 = payload[i]
+        if b < '0' || b > '9' { return }
+        if cmd < 1000000u64 {
+            cmd = cmd * 10u64 + (b - '0').to_u64()
+        }
+        i += 1u64
+    }
+    let has_rest: bool = semi < n
+    let rest: [u8] = if has_rest { payload[semi + 1u64..n] } else { payload[n..n] }
+    if cmd == 0u64 || cmd == 1u64 || cmd == 2u64 {
+        if !has_rest { return }
+        if cmd != 1u64 && !std.bytes.eq(sink.title_str[0u64..sink.title_str.len()], rest) {
+            sink.title_str = std.bytes.to_str(rest) ?? ""
+        }
+        if cmd == 1u64 && !std.bytes.eq(sink.icon_str[0u64..sink.icon_str.len()], rest) {
+            sink.icon_str = std.bytes.to_str(rest) ?? ""
+        }
+        if cmd == 0u64 && !std.bytes.eq(sink.icon_str[0u64..sink.icon_str.len()], sink.title_str[0u64..sink.title_str.len()]) {
+            sink.icon_str = sink.title_str.clone()
+        }
+        if cmd != 1u64 && sink.other_count < MAX_QUEUED_OTHER { sink.push_event(.Title(sink.title_str.clone())) }
+        if cmd != 2u64 && sink.other_count < MAX_QUEUED_OTHER { sink.push_event(.IconTitle(sink.icon_str.clone())) }
+    } else if cmd == 4u64 {
+        if has_rest { op_dispatch_osc4(mut sink, mut palette, term, rest) }
+    } else if cmd == 7u64 {
+        if !has_rest { return }
+        if !std.bytes.eq(sink.cwd_str[0u64..sink.cwd_str.len()], rest) { sink.cwd_str = std.bytes.to_str(rest) ?? "" }
+        if sink.other_count < MAX_QUEUED_OTHER { sink.push_event(.Cwd(sink.cwd_str.clone())) }
+    } else if cmd == 8u64 {
+        if !has_rest { return }
+        let semi2: u64 = find_byte(rest, 0u64, ';')
+        if semi2 >= rest.len() { return }
+        let uri_bytes: [u8] = rest[semi2 + 1u64..rest.len()]
+        let uri_s: str = if uri_bytes.len() == 0u64 { "" } else { std.bytes.to_str(uri_bytes) ?? "" }
+        if uri_s.len() == 0u64 {
+            if s.active_link is .Some(_) { s.active_link = .None; s.invalidate_style_cache() }
+        } else {
+            s.active_link = .Some(Hyperlink { id: parse_osc8_id(rest[0u64..semi2]), uri: uri_s })
+            s.invalidate_style_cache()
+        }
+    } else if cmd == 9u64 {
+        if !has_rest { return }
+        if rest.len() >= 2 && rest[0] == '9' && rest[1] == ';' {
+            let path_bytes = rest[2..]
+            if !std.bytes.eq(sink.cwd_str[..], path_bytes) {
+                sink.cwd_str = std.bytes.to_str(path_bytes) ?? ""
+            }
+            if sink.other_count < MAX_QUEUED_OTHER {
+                sink.push_event(.Cwd(sink.cwd_str.clone()))
+            }
+        } else if sink.other_count < MAX_QUEUED_OTHER {
+            if parse_osc9(rest) is .Some(ev) {
+                sink.push_event(.OscExt(move ev))
+            }
+        }
+    } else if cmd == 10u64 || cmd == 11u64 || cmd == 12u64 {
+        if has_rest { op_dispatch_osc_dynamic(mut sink, mut palette, term, cmd, rest) }
+    } else if cmd == 104u64 {
+        op_dispatch_osc104(mut sink, mut palette, has_rest, rest)
+    } else if cmd == 110u64 {
+        palette.reset(.Foreground)
+        sink.push_event(.PaletteChanged { target: .Foreground, color: .None })
+    } else if cmd == 111u64 {
+        palette.reset(.Background)
+        sink.push_event(.PaletteChanged { target: .Background, color: .None })
+    } else if cmd == 112u64 {
+        palette.reset(.Cursor)
+        sink.push_event(.PaletteChanged { target: .Cursor, color: .None })
+    } else if cmd == 133u64 {
+        if has_rest { op_dispatch_osc133(mut s, modes, mut sink, rest) }
+    } else if osc_ext_handles_cmd(cmd) {
+        if has_rest || cmd == 117u64 || cmd == 119u64 {
+            op_dispatch_osc_ext(mut sink, mut palette, cmd, term, rest)
+        }
+    }
+}
+
+@inline(always)
+priv fn op_kitty_color_target(key: KittyColorKey) -> Option<ColorTarget> {
+    match key {
+        .Palette(idx) => .Some(.Palette(idx)),
+        .Special(.Foreground) => .Some(.Foreground),
+        .Special(.Background) => .Some(.Background),
+        .Special(.Cursor) => .Some(.Cursor),
+        .Special(.SelectionForeground)
+        | .Special(.SelectionBackground)
+        | .Special(.CursorText)
+        | .Special(.VisualBell)
+        | .Special(.SecondTransparentBackground) => .None,
+    }
+}
+
+@cold
+priv fn op_dispatch_osc_ext(mut sink: TermSink, mut palette: Palette, cmd: u64, term: OscTerminator, rest: [u8]) {
+    if (cmd == 22 || cmd == 52 || cmd == 777) && sink.other_count >= MAX_QUEUED_OTHER {
+        return
+    }
+    let .Some(ev) = osc_ext_parse(cmd, rest, term) else { return }
+    match move ev {
+        .KittyColor { ops, term: kt } => {
+            let (reply_opt, remaining): (Option<std.bytes.Bytes>, Vec<KittyColorOp>) =
+                osc_ext_apply_kitty_color(mut palette, ops.view_of(), kt)
+            let oi: u64 = 0u64
+            while oi < ops.len() {
+                match ops[oi] {
+                    .Set { key, color } => {
+                        if op_kitty_color_target(key) is .Some(target) {
+                            sink.push_event(.PaletteChanged { target, color: .Some(color) })
+                        }
+                    },
+                    .Reset(key) => {
+                        if op_kitty_color_target(key) is .Some(target) {
+                            sink.push_event(.PaletteChanged { target, color: .None })
+                        }
+                    },
+                    .Query(_) => {},
+                }
+                oi += 1u64
+            }
+            match move reply_opt {
+                .Some(rep) => {
+                    if rep.len() > 0u64 {
+                        sink.push_event(.Reply(move rep))
+                    }
+                },
+                .None => {},
+            }
+            if remaining.len() > 0u64 {
+                sink.push_event(.OscExt(.KittyColor { ops: move remaining, term: kt }))
+            }
+        },
+        .ProgramStatus { status, term: pt } => {
+            match move status {
+                .Query => {
+                    let rep: std.bytes.Bytes = osc_ext_format_program_status_reply(pt)
+                    if rep.len() > 0u64 {
+                        sink.push_event(.Reply(move rep))
+                    }
+                },
+                .Report { state, fields } => {
+                    sink.push_event(.OscExt(.ProgramStatus { status: .Report { state, fields: move fields }, term: pt }))
+                },
+            }
+        },
+        .TextSizing(ts) => { sink.push_event(.OscExt(.TextSizing(move ts))) },
+        .KittyNotification { notification, term: nt } => {
+            sink.push_event(.OscExt(.KittyNotification { notification: move notification, term: nt }))
+        },
+        .Iterm2(ic) => {
+            match move ic {
+                .CurrentDir(dir) => {
+                    sink.cwd_str = dir.clone()
+                    sink.push_event(.OscExt(.Iterm2(.CurrentDir(dir))))
+                },
+                other => { sink.push_event(.OscExt(.Iterm2(move other))) },
+            }
+        },
+        .ContextSignal(cs) => { sink.push_event(.OscExt(.ContextSignal(move cs))) },
+        .KittyClipboard { clipboard, term: ct } => {
+            sink.push_event(.OscExt(.KittyClipboard { clipboard: move clipboard, term: ct }))
+        },
+        .SelectionColor { op, term: st } => {
+            sink.push_event(.OscExt(.SelectionColor { op, term: st }))
+        },
+        .Font { op, term: ft } => {
+            sink.push_event(.OscExt(.Font { op: move op, term: ft }))
+        },
+        .Clipboard { selection, data, term: ct } => {
+            sink.push_event(.OscExt(.Clipboard { selection, data: move data, term: ct }))
+        },
+        .Progress { state, progress } => {
+            sink.push_event(.OscExt(.Progress { state, progress }))
+        },
+        .Notification { title, body } => {
+            sink.push_event(.OscExt(.Notification { title, body }))
+        },
+        .PointerShape(name) => {
+            sink.push_event(.OscExt(.PointerShape(name)))
+        },
+    }
+}
+
+/// How `screen_resize_with_scroll` updates `s.scroll_offset` before materializing cold pages.
+@derive(Copy, Eq)
+priv enum ResizeScrollPolicy {
+    /// Keep `s.scroll_offset` unchanged, clamping it to the new scrollback length.
+    ClampOffset,
+    /// When scrolled back on a scrollback-enabled screen, keep the old top visible row pinned at
+    /// the top of the viewport after accounting for cropped oldest rows.
+    AnchorTop,
+}
+
+/// Result of `screen_resize_with_scroll` bundling the cursor/mark mapping with the retained row count.
+@derive(Copy, Eq)
+priv struct ResizeResult {
+    priv map: ResizeMap,
+    priv kept_rows: u64,
+}
+
+/// Resize `s` to `(new_rows, new_cols)` preserving recent rows (crop/pad; soft-wrap reflow lives
+/// in `screen_reflow_resize`). Same-width resizes adjust `s.pages` in place when `max_pages` is
+/// unchanged, screens with `!has_scrollback` keep `head_skip == 0`, and appended rows fit without
+/// changing eviction, keeping older cold pages compressed.
+pub fn screen_resize(mut s: Screen, new_rows_in: u64, new_cols_in: u64, modes: Modes) -> ResizeMap {
+    screen_resize_with_scroll(mut s, new_rows_in, new_cols_in, modes, .ClampOffset).map
+}
+
+/// Internal entry point shared by `screen_resize` and `rf_height_only_resize`.
+/// Computes the trimmed end once and installs the final `s.scroll_offset` before materializing any
+/// newly exposed protected cold pages.
+priv fn screen_resize_with_scroll(
+    mut s: Screen,
+    new_rows_in: u64,
+    new_cols_in: u64,
+    modes: Modes,
+    scroll_policy: ResizeScrollPolicy,
+) -> ResizeResult {
+    if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    let new_rows: u64 = clamp_dim(new_rows_in, MIN_DIM, MAX_ROWS)
+    let new_cols: u64 = clamp_dim(new_cols_in, MIN_DIM, MAX_COLS)
+    let old_rows: u64 = s.rows
+    let old_cols: u64 = s.cols
+    let old_total: u64 = s.pages.total_rows
+    let old_sb_len: u64 = if old_total > old_rows { old_total - old_rows } else { 0u64 }
+    let old_scroll_offset: u64 = s.scroll_offset
+    let old_top_abs: u64 = if old_scroll_offset >= old_sb_len { 0u64 } else { old_sb_len - old_scroll_offset }
+    if new_rows == old_rows && new_cols == old_cols {
+        return ResizeResult {
+            map: ResizeMap { old_sb: old_sb_len, src_start: 0u64, new_sb: old_sb_len, old_cols },
+            kept_rows: old_total,
+        }
+    }
+    let copy_cols: u64 = if new_cols < old_cols { new_cols } else { old_cols }
+    let width_changed: bool = new_cols != old_cols
+    let old_cur_row: u64 = if s.cursor.row >= old_rows { old_rows - 1u64 } else { s.cursor.row }
+    let copy_end: u64 = old_total
+    if new_rows < old_rows {
+        let min_keep_rows: u64 = old_sb_len + new_rows
+        let min_keep_cursor: u64 = old_sb_len + old_cur_row + 1u64
+        while copy_end > min_keep_rows && copy_end > min_keep_cursor {
+            page_list_ensure_row_live(mut s.pages, copy_end - 1u64)
+            if !page_list_row_has_no_text(s.pages, copy_end - 1, copy_cols) { break }
+            copy_end -= 1u64
+        }
+    }
+    let (new_rows_cap, new_max_pages, new_max_total_rows) =
+        page_list_limits(new_rows, new_cols, s.max_bytes, s.has_scrollback)
+    let pad_bottom: u64 = if s.has_scrollback && new_rows > old_rows && old_sb_len > 0u64 && s.cursor.row + 1u64 < old_rows {
+        new_rows - old_rows
+    } else {
+        0u64
+    }
+    let keep_total: u64 = if s.has_scrollback {
+        let phys_cap: u64 = new_max_pages * new_rows_cap
+        let cap_rows: u64 = if new_max_total_rows > 0u64 && new_max_total_rows < phys_cap {
+            new_max_total_rows
+        } else {
+            phys_cap
+        }
+        let max_keep: u64 = if cap_rows > pad_bottom { cap_rows - pad_bottom } else { 0u64 }
+        if copy_end > max_keep { max_keep } else { copy_end }
+    } else {
+        if copy_end < new_rows { copy_end } else { new_rows }
+    }
+    let target_total: u64 = keep_total + pad_bottom
+    let final_total: u64 = if target_total > new_rows { target_total } else { new_rows }
+    let append_n: u64 = final_total - keep_total
+    let src_start: u64 = copy_end - keep_total
+    let head_skip_after: u64 = (s.pages.head_skip + src_start) % s.pages.rows_cap
+    // Screens with `!has_scrollback` rely on `head_skip == 0` for the deferred-scroll fast path.
+    let keeps_zero_head_skip: bool = src_start == 0u64 || s.has_scrollback
+    let can_in_place: bool = !width_changed
+        && new_max_pages == s.pages.max_pages
+        && keeps_zero_head_skip
+        && (append_n == 0u64 || head_skip_after + final_total <= new_max_pages * new_rows_cap)
+    if can_in_place {
+        page_list_drop_newest(mut s.pages, copy_end)
+        s.pages.drop_oldest(keep_total)
+        page_list_refresh_permuted(mut s.pages)
+        s.pages.max_total_rows = new_max_total_rows
+        let k: u64 = 0u64
+        while k < append_n {
+            let _ = s.pages.append_blank_row(0u64)
+            k += 1u64
+        }
+    } else {
+        if s.pages.cold_count > 0u64 {
+            s.pages.materialize_all()
+        }
+        let next_id: u64 = s.pages.next_row_id
+        let fresh: PageList = PageList.new(
+            new_rows,
+            new_cols,
+            s.max_bytes,
+            s.has_scrollback,
+            next_id,
+        )
+        if s.has_scrollback && target_total > new_rows {
+            let extra: u64 = target_total - new_rows
+            let k: u64 = 0u64
+            while k < extra {
+                let _ = fresh.append_blank_row(0u64)
+                k += 1u64
+            }
+        }
+        let i: u64 = 0u64
+        while i < keep_total {
+            copy_row_between(mut fresh, i, s.pages, src_start + i, copy_cols, 0u64, width_changed)
+            if width_changed && copy_cols > 0u64 {
+                let dloc: RowLoc = fresh.locate(i)
+                let dpid: u64 = dloc.page_id.to_u64()
+                let edge_off: u64 = dloc.cell_off + copy_cols - 1u64
+                let edge_raw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, edge_off)
+                let edge_wb: u64 = Cell.from_raw(edge_raw).width_bits()
+                let clear_edge: bool = edge_wb == WIDE_HEAD || (copy_cols < old_cols && edge_wb == WIDE_PRIMARY)
+                let cleared_any: bool = false
+                if clear_edge {
+                    let repl = if edge_wb == WIDE_HEAD { demote_wide_head_raw(edge_raw) } else { 0 }
+                    write_unlinked_cell(mut fresh.pages[dpid], edge_off, edge_raw, repl)
+                    cleared_any = true
+                }
+                let drip: u64 = dloc.row_in_page.to_u64()
+                let dm: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
+                let clear_wrap: bool = new_cols > old_cols
+                if cleared_any || copy_cols < old_cols || (clear_wrap && (dm.flags & ROW_WRAP) != 0u16) {
+                    let uc: u64 = dm.used_cols.to_u64()
+                    if cleared_any || copy_cols < old_cols {
+                        while uc > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc - 1u64) == 0u64 {
+                            uc -= 1u64
+                        }
+                    }
+                    std.buf.set<RowMeta>(mut fresh.pages[dpid].meta, drip, RowMeta {
+                        id: dm.id,
+                        gen: dm.gen,
+                        flags: if clear_wrap { dm.flags & ~ROW_WRAP } else { dm.flags },
+                        used_cols: uc.to_u16(),
+                    })
+                }
+                if s.has_double_width {
+                    let dm2: RowMeta = std.buf.get<RowMeta>(fresh.pages[dpid].meta, drip)
+                    if dm2.is_double_width() {
+                        let eff: u64 = line_size_effective_cols(new_cols, dm2.line_size())
+                        if eff < new_cols {
+                            if (dm2.flags & ROW_HAS_WIDE) != 0u16 {
+                                let eraw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + eff)
+                                if Cell.from_raw(eraw).width_bits() == WIDE_TAIL {
+                                    let poff: u64 = dloc.cell_off + eff - 1u64
+                                    let praw: u64 = std.buf.get<u64>(fresh.pages[dpid].cells, poff)
+                                    if (praw & CELL_HYPERLINK_BIT) != 0u64 {
+                                        fresh.pages[dpid].links.unbind(poff.to_u32())
+                                    }
+                                    std.buf.set<u64>(mut fresh.pages[dpid].cells, poff, 0u64)
+                                }
+                            }
+                            if (dm2.flags & ROW_HAS_HYPERLINK) != 0u16 {
+                                fresh.pages[dpid].links.unbind_range((dloc.cell_off + eff).to_u32(), (dloc.cell_off + new_cols).to_u32())
+                            }
+                            fill_u64_range(mut fresh.pages[dpid].cells, dloc.cell_off + eff, new_cols - eff, 0u64)
+                        }
+                        let old_eff: u64 = line_size_effective_cols(old_cols, dm2.line_size())
+                        let edge_eff: u64 = std.num.min(old_eff, eff)
+                        if edge_eff > 0u64 && (dm2.flags & ROW_HAS_WIDE) != 0u16 {
+                            demote_wide_head_at(mut fresh.pages[dpid], dloc.cell_off + edge_eff - 1)
+                        }
+                        let uc2: u64 = dm2.used_cols.to_u64()
+                        if uc2 > eff { uc2 = eff }
+                        while uc2 > 0u64 && std.buf.get<u64>(fresh.pages[dpid].cells, dloc.cell_off + uc2 - 1u64) == 0u64 {
+                            uc2 -= 1u64
+                        }
+                        std.buf.set<RowMeta>(mut fresh.pages[dpid].meta, drip, RowMeta {
+                            id: dm2.id,
+                            gen: dm2.gen,
+                            flags: dm2.flags & ~ROW_WRAP,
+                            used_cols: uc2.to_u16(),
+                        })
+                    }
+                }
+            }
+            i += 1u64
+        }
+        fresh.decode_failures = s.pages.decode_failures
+        s.pages = move fresh
+    }
+    // If height shrunk, the final retained row may end with a WideHead whose continuation was dropped.
+    page_list_ensure_row_live(mut s.pages, keep_total - 1u64)
+    let last_loc: RowLoc = s.pages.locate(keep_total - 1u64)
+    let lpid: u64 = last_loc.page_id.to_u64()
+    let loff: u64 = last_loc.cell_off + new_cols - 1u64
+    let lraw: u64 = std.buf.get<u64>(s.pages.pages[lpid].cells, loff)
+    let lrip: u64 = last_loc.row_in_page.to_u64()
+    let lm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[lpid].meta, lrip)
+    let is_wh: bool = Cell.from_raw(lraw).width_bits() == WIDE_HEAD
+    if is_wh || (lm.flags & ROW_WRAP) != 0u16 {
+        let luc: u64 = lm.used_cols.to_u64()
+        if is_wh {
+            luc = exit_trailing_wide_head(mut s.pages.pages[lpid], last_loc.cell_off, new_cols, luc, .Demote)
+        }
+        std.buf.set<RowMeta>(mut s.pages.pages[lpid].meta, lrip, RowMeta {
+            id: lm.id,
+            gen: wrap_add_u32(lm.gen, 1u32),
+            flags: lm.flags & ~ROW_WRAP,
+            used_cols: luc.to_u16(),
+        })
+    }
+    if width_changed {
+        s.reflow_gen = wrap_add_u64(s.reflow_gen, 1u64)
+    }
+    if src_start > 0u64 {
+        s.evicted_rows = wrap_add_u64(s.evicted_rows, src_start)
+    }
+    s.rows = new_rows
+    s.cols = new_cols
+    s.scroll_top = 0u64
+    s.scroll_bottom = new_rows - 1u64
+    s.scroll_left = 0u64
+    s.scroll_right = new_cols - 1u64
+    let sb: u64 = s.scrollback_len()
+    match scroll_policy {
+        .ClampOffset => {
+            if s.scroll_offset > sb { s.scroll_offset = sb }
+        },
+        .AnchorTop => {
+            if old_scroll_offset > 0u64 && s.has_scrollback {
+                if old_top_abs < src_start {
+                    s.scroll_offset = sb
+                } else {
+                    let mapped_top: u64 = old_top_abs - src_start
+                    s.scroll_offset = if mapped_top >= sb { 0u64 } else { sb - mapped_top }
+                }
+            } else if s.scroll_offset > sb {
+                s.scroll_offset = sb
+            }
+        },
+    }
+    if s.pages.cold_count > 0u64 {
+        s.materialize_viewport()
+    }
+    let rmap: ResizeMap = ResizeMap { old_sb: old_sb_len, src_start, new_sb: sb, old_cols }
+    let mapped_cur = remap_row(s.cursor.row, new_rows, rmap)
+    s.cursor.row = mapped_cur ?? 0
+    let cur_sz: LineSize = if s.has_double_width { screen_row_line_size(s, s.cursor.row) } else { .Single }
+    let cur_eff = line_size_effective_cols(new_cols, cur_sz)
+    if mapped_cur is .None {
+        let clamped = rf_clamp_top_cursor(s.cursor.pending_wrap, cur_eff)
+        s.cursor.col = clamped.col
+        s.cursor.pending_wrap = clamped.pending_wrap
+    } else if cur_sz.is_double_width() {
+        remap_col_pw_dw(mut s.cursor.col, mut s.cursor.pending_wrap, cur_eff)
+    } else {
+        remap_col_pw(mut s.cursor.col, mut s.cursor.pending_wrap, old_cols, new_cols)
+    }
+    if s.saved is .Some(sc) {
+        s.saved = .Some(remap_saved_on_screen(s, sc, rmap))
+    }
+    if width_changed {
+        let new_words: u64 = (new_cols + 63u64) / 64u64
+        let new_tabs: Vec<u64> = Vec.filled<u64>(new_words, 0u64)
+        let keep_c: u64 = copy_cols
+        let c: u64 = 0u64
+        while c < keep_c {
+            if s.has_tab(c) {
+                new_tabs[c >> 6u64] = new_tabs[c >> 6u64] | (1u64 << (c & 63u64))
+            }
+            c += 1u64
+        }
+        let c2: u64 = keep_c
+        while c2 < new_cols {
+            if c2 > 0u64 && (c2 & 7u64) == 0u64 {
+                new_tabs[c2 >> 6u64] = new_tabs[c2 >> 6u64] | (1u64 << (c2 & 63u64))
+            }
+            c2 += 1u64
+        }
+        s.tabs = move new_tabs
+    }
+    let dirty_words: u64 = (new_rows + 63u64) / 64u64
+    s.dirty = Vec.filled<u64>(dirty_words, 0u64)
+    s.invalidate_row_cache()
+    s.invalidate_style_cache()
+    s.all_dirty = false
+    s.mark_all_dirty()
+    let _ = modes.autowrap
+    ResizeResult { map: rmap, kept_rows: keep_total }
+}
+
+/// Erase every row of `s` with its current BCE background and clear `pending_wrap` (matching `libghostty-vt` 1.1.0).
+priv fn clear_screen_bce(mut s: Screen) {
+    let saved_erase: u64 = s.cached_erase_raw
+    s.cached_erase_raw = s.style.erase_cell_raw()
+    let r: u64 = 0u64
+    while r < s.rows {
+        screen_erase_row_reset_size(mut s, r, 0u64, s.cols)
+        r += 1u64
+    }
+    s.has_double_width = false
+    s.cursor.pending_wrap = false
+    s.cached_erase_raw = saved_erase
+}
+
+priv fn copy_screen_pen(mut dst: Screen, src: Screen) {
+    dst.cursor = src.cursor
+    if dst.has_double_width {
+        dst.cursor.col = screen_clamp_col_dw(dst, dst.cursor.row, dst.cursor.col)
+    }
+    dst.style = src.style
+    dst.protected = src.protected
+    dst.g0 = src.g0
+    dst.g1 = src.g1
+    dst.g2 = src.g2
+    dst.g3 = src.g3
+    dst.active_charset = src.active_charset
+    dst.single_shift = src.single_shift
+}
+
+priv fn copy_scroll_margins(mut dst: Screen, src: Screen) {
+    dst.scroll_top = src.scroll_top
+    dst.scroll_bottom = src.scroll_bottom
+    dst.scroll_left = src.scroll_left
+    dst.scroll_right = src.scroll_right
+}
+
+/// Apply a pending `ScreenAction` (alt-screen swap or `RIS` hard reset) on `Terminal`.
+priv fn term_apply_action(mut t: Terminal) {
+    let act: ScreenAction = t.sink.action
+    t.sink.action = .None
+    if !(act is .None) && !(act is .HardReset) {
+        term_prune_kitty_evicted(mut t)
+    }
+    match act {
+        .None => {},
+        .EnterAlt { save_cursor, clear_alt } => {
+            if t.primary.pages.deferred_scroll > 0u64 { t.primary.flush_sb0_ring() }
+            if t.alt.pages.deferred_scroll > 0u64 { t.alt.flush_sb0_ring() }
+            if t.modes.screen is .Alternate {
+                if clear_alt {
+                    clear_screen_bce(mut t.alt)
+                    t.sink.kitty.clear_screen(true)
+                    t.alt.selection = .None
+                    t.alt.marks.clear()
+                    t.alt.semantic = .None
+                    t.alt.invalidate_style_cache()
+                }
+                t.alt.all_dirty = false
+                t.alt.mark_all_dirty()
+                t.generation = wrap_add_u64(t.generation, 1u64)
+                return
+            }
+            if save_cursor {
+                t.primary.saved = .Some(save_cursor_into(t.primary, t.modes))
+            }
+            t.alt.invalidate_row_cache()
+            if clear_alt {
+                // Clear with the alternate screen's own prior BCE color before inheriting `primary.style`.
+                clear_screen_bce(mut t.alt)
+                t.sink.kitty.clear_screen(true)
+                t.alt.marks.clear()
+                t.alt.semantic = .None
+            }
+            copy_screen_pen(mut t.alt, t.primary)
+            t.alt.last_cp = t.primary.last_cp
+            t.primary.active_link = .None
+            t.primary.invalidate_style_cache()
+            t.alt.active_link = .None
+            // Scroll margins are shared across primary and alternate screens in `libghostty-vt` 1.1.0.
+            copy_scroll_margins(mut t.alt, t.primary)
+            t.alt.selection = .None
+            t.alt.invalidate_row_cache()
+            t.alt.invalidate_style_cache()
+            t.alt.all_dirty = false
+            t.alt.mark_all_dirty()
+            t.alt.cursor.visible = t.modes.cursor_visible
+            t.alt.cursor.blink = t.modes.cursor_blink
+            t.modes.screen = .Alternate
+            t.generation = wrap_add_u64(t.generation, 1u64)
+        },
+        .LeaveAlt { restore_cursor, clear_alt } => {
+            if t.alt.pages.deferred_scroll > 0u64 { t.alt.flush_sb0_ring() }
+            if t.primary.pages.deferred_scroll > 0u64 { t.primary.flush_sb0_ring() }
+            if clear_alt {
+                clear_screen_bce(mut t.alt)
+                t.sink.kitty.clear_screen(true)
+            }
+            t.modes.screen = .Primary
+            copy_scroll_margins(mut t.primary, t.alt)
+            t.primary.last_cp = t.alt.last_cp
+            let alt_shape: CursorShape = t.alt.cursor.shape
+            if restore_cursor {
+                restore_cursor_from(mut t.primary, mut t.modes, t.primary.saved)
+            } else {
+                copy_screen_pen(mut t.primary, t.alt)
+            }
+            t.primary.cursor.shape = alt_shape
+            t.primary.cursor.visible = t.modes.cursor_visible
+            t.primary.cursor.blink = t.modes.cursor_blink
+            t.primary.invalidate_row_cache()
+            t.primary.invalidate_style_cache()
+            t.primary.all_dirty = false
+            t.primary.mark_all_dirty()
+            t.generation = wrap_add_u64(t.generation, 1u64)
+        },
+        .HardReset => {
+            term_hard_reset(mut t)
+        },
+        .ResetInactiveMargins { include_vertical } => {
+            t.primary.scroll_left = 0u64
+            t.primary.scroll_right = t.primary.cols - 1u64
+            t.alt.scroll_left = 0u64
+            t.alt.scroll_right = t.alt.cols - 1u64
+            if include_vertical {
+                t.primary.scroll_top = 0u64
+                t.primary.scroll_bottom = t.primary.rows - 1u64
+                t.alt.scroll_top = 0u64
+                t.alt.scroll_bottom = t.alt.rows - 1u64
+            }
+        },
+        .PauseForKittyTransfer => {},
+    }
+}
+
+/// Apply the pending `ScreenAction` and drain any trailing DEC private modes from a
+/// compound `CSI ? ... h/l` sequence against the newly active screen.
+priv fn term_flush_action(mut t: Terminal) {
+    term_apply_action(mut t)
+    while t.sink.pending_dec_len > 0u8 {
+        let on: bool = t.sink.pending_dec_on
+        let len: u64 = t.sink.pending_dec_len.to_u64()
+        let mode: u64 = t.sink.pending_dec[0u64].to_u64()
+        let k: u64 = 1u64
+        while k < len {
+            t.sink.pending_dec[k - 1u64] = t.sink.pending_dec[k]
+            k += 1u64
+        }
+        t.sink.pending_dec_len -= 1u8
+        match t.modes.screen {
+            .Alternate => { set_dec_mode(mut t.alt, mut t.modes, mut t.sink, t.pixel_size, mode, on) },
+            .Primary => { set_dec_mode(mut t.primary, mut t.modes, mut t.sink, t.pixel_size, mode, on) },
+        }
+        if !(t.sink.action is .None) {
+            term_apply_action(mut t)
+        }
+    }
+}
+
+priv fn term_hard_reset(mut t: Terminal) {
+    let r: u64 = t.primary.rows
+    let c: u64 = t.primary.cols
+    let mb: u64 = t.scrollback_bytes
+    let next_pri_id: u64 = t.primary.pages.next_row_id
+    let next_alt_id: u64 = t.alt.pages.next_row_id
+    let next_pri_rg: u64 = wrap_add_u64(t.primary.reflow_gen, 1u64)
+    let next_alt_rg: u64 = wrap_add_u64(t.alt.reflow_gen, 1u64)
+    let prev_pri_df: u64 = t.primary.pages.decode_failures
+    t.primary = Screen.new(r, c, mb, mb > 0u64, next_pri_id)
+    t.alt = Screen.new(r, c, 0u64, false, next_alt_id)
+    t.primary.reflow_gen = next_pri_rg
+    t.alt.reflow_gen = next_alt_rg
+    t.primary.pages.decode_failures = prev_pri_df
+    let scheme: ColorScheme = t.modes.color_scheme
+    t.modes = Modes { color_scheme: scheme, ..Modes.default() }
+    if t.palette.fg_override is .Some(_) {
+        t.sink.push_event(.PaletteChanged { target: .Foreground, color: .None })
+    }
+    if t.palette.bg_override is .Some(_) {
+        t.sink.push_event(.PaletteChanged { target: .Background, color: .None })
+    }
+    if t.palette.cursor_override is .Some(_) {
+        t.sink.push_event(.PaletteChanged { target: .Cursor, color: .None })
+    }
+    // Queue progress and pointer-shape resets before the up-to-256 indexed palette burst so a
+    // crowded queue does not starve them. TermSink.push_event clears these two flags only when
+    // queued, so a full queue retries them on a later RIS (palette resets follow OSC 104/110-112).
+    if t.sink.has_progress {
+        t.sink.push_event(.OscExt(.Progress { state: .Hidden, progress: .None }))
+    }
+    if t.sink.has_pointer_shape {
+        t.sink.push_event(.OscExt(.PointerShape(.None)))
+    }
+    op_dispatch_osc104(mut t.sink, mut t.palette, false, b"")
+    t.palette.reset_all()
+    t.parser.reset()
+    t.sink.title_str = ""
+    t.sink.icon_str = ""
+    t.sink.cwd_str = ""
+    t.sink.action = .None
+    t.sink.pending_dec_len = 0u8
+    term_clear_kitty_pending(mut t.sink)
+    t.sink.kitty.clear_all()
+    t.sink.kitty_last_pruned = 0u64
+    t.sink.glyphs.clear_all()
+    t.generation = wrap_add_u64(t.generation, 1u64)
+}

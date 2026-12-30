@@ -1,0 +1,1500 @@
+/// `ui.canvas` proved on an app widget that has nothing to do with presentations: a live audio
+/// monitor drawing a 120 Hz VU arc, a 64-sample waveform and a DSP node wire.
+namespace ui.canvas_tests
+
+@budget(max_heap_allocs: 0)
+priv fn check_canvas_paint_120_zero_alloc(s: ui.canvas_tests.MonitorState) needs { std.r#test.Asserts } {
+    for f in 0..120u64 {
+        let out = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 360.0, 72.0), f * 8333333u64)
+        ui.canvas_tests.paint(s, mut out)
+        assert out.n == 67u64
+    }
+}
+
+/// What the monitor shows: the level, the last 64 PCM envelope samples, the last speech trigger and
+/// the DSP nodes the signal runs through.
+pub struct MonitorState {
+    rms: f32
+    waveform: [f32; 64]
+    fired_ns: u64
+    nodes: [str; 3]
+}
+
+pub fn MonitorState.live() -> ui.canvas_tests.MonitorState {
+    let w: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 {
+        let phase: f32 = i.to_f32() / 64.0 * 6.2831855
+        w[i] = std.f32.sin(phase) * 0.5 + 0.5
+    }
+    ui.canvas_tests.MonitorState { rms: 0.42, waveform: w, fired_ns: 8333333u64, nodes: ["mic", "vad", "whisper"] }
+}
+
+/// The VU arc, the 63-run 64-sample waveform, the DSP node wire and its speech-trigger pulse, all
+/// from `s`: 2 + 63 + 1 + 1 = 67 strokes, allocating nothing.
+@budget(max_heap_allocs: 0)
+pub fn paint(s: ui.canvas_tests.MonitorState, mut c: ui.canvas.Ctx) {
+    let center = ui.canvas.Pt.new(32.0, 36.0)
+    let track = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(90u8, 90u8, 96u8, 1.0) }
+    let gold = ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.srgb(232u8, 184u8, 64u8, 1.0), caps: ui.CAP_ROUND }
+    ui.canvas.Ctx.ring(mut c, center, 22.0, -2.356, 2.356, 1.0, track)
+    ui.canvas.Ctx.ring(mut c, center, 22.0, -2.356, 2.356, s.rms, gold)
+
+    let wave = ui.canvas.StrokeStyle { width: 1.25, ink: ui.Color.srgb(224u8, 224u8, 228u8, 1.0) }
+    let prev = ui.canvas.Pt.new(74.0, 36.0 - s.waveform[0u64] * 24.0)
+    for i in 1..64u64 {
+        let at = ui.canvas.Pt.new(74.0 + i.to_f32() * 2.4, 36.0 - s.waveform[i] * 24.0)
+        ui.canvas.Ctx.line(mut c, prev, at, wave)
+        prev = at
+    }
+
+    let p_vad = ui.canvas.Pt.new(240.0, 36.0)
+    let p_asr = ui.canvas.Pt.new(344.0, 36.0)
+    let ctrl = ui.canvas.Pt.new(292.0, 14.0)
+    let wire = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(64u8, 66u8, 74u8, 1.0) }
+    ui.canvas.Ctx.quad_bezier(mut c, p_vad, ctrl, p_asr, wire)
+    if s.fired_ns > 0u64 {
+        ui.canvas.Ctx.pulse(mut c, p_vad, ctrl, p_asr, 0.0, 0.3, 18.0, ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(232u8, 184u8, 64u8, 1.0) })
+    }
+}
+
+/// One audio monitor window: the frame is a stack holding the meter canvas.
+@derive(Eq, Show, Copy)
+pub enum MeterMsg { Tick }
+
+pub struct MeterApp { state: ui.canvas_tests.MonitorState }
+
+priv fn meter_draw(s: MeterApp, mut v: ui.View<MeterMsg>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        v.canvas("hex:meter", ui.Size { w: 360.0, h: 72.0 }, |mut c, _| { ui.canvas_tests.paint(s.state, mut c) })
+    })
+}
+
+priv fn kind_of(st: ui.engine.StrokeInst) -> u32 { std.simd.u32x4.to_array(st.meta)[3u64] }
+
+test "a live audio meter paints its VU arc, its 64-sample waveform and its node wire as exact strokes" {
+    let s = ui.canvas_tests.MonitorState.live()
+    let out = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 360.0, 72.0), 8333333u64)
+    ui.canvas_tests.paint(s, mut out)
+    assert out.n == 67u64 && out.dropped == 0u64
+    let track_c = std.simd.f32x4.to_array(out.strokes[0u64].ctrl)
+    let track_e = std.simd.f32x4.to_array(out.strokes[0u64].end_w)
+    let track_a = std.simd.f16x4.to_array(out.strokes[0u64].arc)
+    assert kind_of(out.strokes[0u64]) == ui.engine.STROKE_ARC
+    assert track_c[0u64] == 32.0 && track_c[1u64] == 36.0
+    assert (track_c[2u64] + 2.356).abs() < 0.001 && (track_c[3u64] - 2.356).abs() < 0.001
+    assert track_e[0u64] == 22.0 && track_e[2u64] == 1.5 && track_e[3u64] > 100.0
+    assert track_a[0u64].to_f32() == 0.0 && track_a[1u64].to_f32() == 1.0
+    let lit_a = std.simd.f16x4.to_array(out.strokes[1u64].arc)
+    assert lit_a[0u64].to_f32() == 0.0 && (lit_a[1u64].to_f32() - 0.42).abs() < 0.001
+    assert std.simd.u32x4.to_array(out.strokes[1u64].meta)[2u64] == ui.CAP_ROUND
+    assert kind_of(out.strokes[2u64]) == ui.engine.STROKE_LINE
+    let first = std.simd.f32x4.to_array(out.strokes[2u64].ctrl)
+    assert first[0u64] == 74.0 && (first[1u64] - (36.0 - s.waveform[0u64] * 24.0)).abs() < 0.001
+    assert (first[2u64] - 75.2).abs() < 0.001
+    let last = std.simd.f32x4.to_array(out.strokes[64u64].end_w)
+    assert (last[0u64] - (74.0 + 63.0 * 2.4)).abs() < 0.001
+    assert kind_of(out.strokes[65u64]) == ui.engine.STROKE_BEZIER
+    let wire_a = std.simd.f16x4.to_array(out.strokes[65u64].arc)
+    assert wire_a[0u64].to_f32() == 0.0 && wire_a[1u64].to_f32() == 1.0
+    let pulse_a = std.simd.f16x4.to_array(out.strokes[66u64].arc)
+    assert (pulse_a[1u64].to_f32() - 0.3).abs() < 0.001 && pulse_a[2u64].to_f32() == 18.0
+}
+
+test "a warm meter frame emits its 67 strokes with 0 heap allocations, 120 frames running" {
+    let s = ui.canvas_tests.MonitorState.live()
+    let warm = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 360.0, 72.0), 0u64)
+    ui.canvas_tests.paint(s, mut warm)
+    ui.canvas.Ctx.begin(mut warm)
+    ui.canvas_tests.paint(s, mut warm)
+    check_canvas_paint_120_zero_alloc(s)
+}
+
+test "a canvas box in a slab frame paints its strokes and moves them to where layout put the box" {
+    let app = ui.canvas_tests.MeterApp { state: ui.canvas_tests.MonitorState.live() }
+    let w = ui.Scene.open<ui.canvas_tests.MeterMsg>(64, 400.0, 200.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, meter_draw)
+    assert w.slab.v.decl.canvases.len() == 1u64
+    assert w.slab.v.decl.strokes.len() == 67u64
+    let node = (w.slab.v.decl.find(ui.key("root").child("hex:meter")) ?? 0u32).to_u64()
+    let at = w.slab.shown.presented[node]
+    assert at.w == 360.0 && at.h == 72.0
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.strokes.len() == 67u64
+    let ctrl = std.simd.f32x4.to_array(fb.strokes[0u64].ctrl)
+    assert ctrl[0u64] == at.x + 32.0 && ctrl[1u64] == at.y + 36.0
+    let first = std.simd.f32x4.to_array(fb.strokes[2u64].ctrl)
+    assert first[0u64] == at.x + 74.0
+}
+
+/// A status canvas whose strokes move with time: a pulse running down a wire, a spinning arc, a
+/// ring that fills, and a breathing dot, plus a line whose length is the declaring frame's time
+/// in milliseconds, so a test can see which time the painter was handed.
+@budget(max_heap_allocs: 0)
+pub fn status_paint(s: u64, mut c: ui.canvas.Ctx) {
+    let gold = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+    let wire = ui.canvas.StrokeStyle { width: 2.0, ink: gold, s0: 0.0, s1: 0.25, tail_feather_px: 12.0, drift: ui.canvas.Drift.Slide { period_ns: 1000000000u64 } }
+    ui.canvas.Ctx.quad_bezier(mut c, ui.canvas.Pt.new(10.0, 40.0), ui.canvas.Pt.new(60.0, 0.0), ui.canvas.Pt.new(110.0, 40.0), wire)
+    let spin = ui.canvas.StrokeStyle { width: 3.0, ink: gold, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Spin { rad_per_s: 3.1415927 } }
+    ui.canvas.Ctx.arc(mut c, ui.canvas.Pt.new(140.0, 30.0), 16.0, 0.0, 1.5707964, spin)
+    let fill = ui.canvas.StrokeStyle { width: 3.0, ink: gold, drift: ui.canvas.Drift.Fill { period_ns: 2000000000u64 } }
+    ui.canvas.Ctx.ring(mut c, ui.canvas.Pt.new(190.0, 30.0), 16.0, -2.356, 2.356, 1.0, fill)
+    let dot = ui.canvas.StrokeStyle { width: 6.0, ink: gold, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Breathe { period_ns: 1000000000u64, low: 0.2 } }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(230.0, 30.0), ui.canvas.Pt.new(230.5, 30.0), dot)
+    let ms: f32 = (c.t_ns / 1000000u64).to_f32()
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, 60.0), ui.canvas.Pt.new(ms, 60.0), ui.canvas.StrokeStyle.plain(gold))
+}
+
+@derive(Copy)
+pub struct StatusApp { seen: u64 = 0 }
+
+priv fn status_draw(s: StatusApp, mut v: ui.View<ui.canvas_tests.MeterMsg>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        v.canvas("status", ui.Size { w: 260.0, h: 72.0 }, |mut c, _| { ui.canvas_tests.status_paint(s.seen, mut c) })
+    })
+}
+
+priv fn status_on(mut s: StatusApp, move _msg: ui.canvas_tests.MeterMsg, move cmds: ui.Cmds<ui.canvas_tests.MeterMsg>) -> ui.Cmds<ui.canvas_tests.MeterMsg> {
+    s.seen = s.seen + 1
+    cmds
+}
+
+priv fn arc_of(st: ui.engine.StrokeInst) -> [f16; 4] { std.simd.f16x4.to_array(st.arc) }
+
+test "each drift moves its stroke as a function of the absolute time" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 260.0, 72.0), 0u64)
+    ui.canvas_tests.status_paint(0u64, mut c)
+    let wire = c.strokes[0u64]
+    let at0 = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Slide { period_ns: 1000000000u64 }, 0u64))
+    let half = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Slide { period_ns: 1000000000u64 }, 500000000u64))
+    let again = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Slide { period_ns: 1000000000u64 }, 1500000000u64))
+    let at100 = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Slide { period_ns: 1000000000u64 }, 100000000u64))
+    let at900 = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Slide { period_ns: 1000000000u64 }, 900000000u64))
+    assert at0[0u64].to_f32() == 0.0 && at0[1u64].to_f32() == 0.0
+    assert at100[0u64].to_f32() == 0.0 && (at100[1u64].to_f32() - 0.125).abs() < 0.002
+    assert (at900[0u64].to_f32() - 0.875).abs() < 0.002 && at900[1u64].to_f32() == 1.0
+    assert (half[0u64].to_f32() - 0.375).abs() < 0.002 && (half[1u64].to_f32() - 0.625).abs() < 0.002
+    assert half[0u64] == again[0u64] && half[1u64] == again[1u64]
+    assert (half[2u64].to_f32() - 12.0).abs() < 0.01
+    let arc = c.strokes[1u64]
+    let turned = std.simd.f32x4.to_array(ui.canvas.drifted(arc, ui.canvas.Drift.Spin { rad_per_s: 3.1415927 }, 250000000u64).ctrl)
+    let still = std.simd.f32x4.to_array(arc.ctrl)
+    assert (turned[2u64] - still[2u64] - 0.7853982).abs() < 0.001 && (turned[3u64] - still[3u64] - 0.7853982).abs() < 0.001
+    assert turned[0u64] == still[0u64] && turned[1u64] == still[1u64]
+    let line_spun = ui.canvas.drifted(wire, ui.canvas.Drift.Spin { rad_per_s: 1.0 }, 250000000u64)
+    assert std.simd.f32x4.to_array(line_spun.ctrl)[2u64] == std.simd.f32x4.to_array(wire.ctrl)[2u64]
+    let ring = arc_of(ui.canvas.drifted(c.strokes[2u64], ui.canvas.Drift.Fill { period_ns: 2000000000u64 }, 500000000u64))
+    assert ring[0u64].to_f32() == 0.0 && (ring[1u64].to_f32() - 0.25).abs() < 0.002
+    let ink = std.simd.f16x4.to_array(c.strokes[3u64].ink)
+    let dim = std.simd.f16x4.to_array(ui.canvas.drifted(c.strokes[3u64], ui.canvas.Drift.Breathe { period_ns: 1000000000u64, low: 0.2 }, 500000000u64).ink)
+    let full = std.simd.f16x4.to_array(ui.canvas.drifted(c.strokes[3u64], ui.canvas.Drift.Breathe { period_ns: 1000000000u64, low: 0.2 }, 0u64).ink)
+    assert (dim[3u64].to_f32() - 0.2 * ink[3u64].to_f32()).abs() < 0.01
+    assert (full[3u64].to_f32() - ink[3u64].to_f32()).abs() < 0.01
+    let same = arc_of(ui.canvas.drifted(wire, ui.canvas.Drift.Still, 123u64))
+    assert same[0u64] == arc_of(wire)[0u64] && same[1u64] == arc_of(wire)[1u64]
+}
+
+test "a painter sees the declaring frame's real time and a drifting box is marked live" {
+    let app = StatusApp {}
+    let w = ui.Scene.open<ui.canvas_tests.MeterMsg>(64, 400.0, 200.0)
+    let shell = ui.FakeShell {}
+    w.input_with(mut app, ui.Input.Tick { now_ns: 16666667u64 }, status_draw, status_on)
+    assert w.step_with(app, mut shell, ui.OutlineText {}, status_draw) is ui.engine.FrameKind.Rebuild { cause: _ }
+    assert w.slab.v.decl.canvases.len() == 1u64 && w.slab.v.decl.canvases[0u64].live
+    assert w.slab.v.decl.strokes.len() == 5u64 && w.slab.v.decl.drift.len() == 5u64
+    assert std.simd.f32x4.to_array(w.slab.v.decl.strokes[4u64].end_w)[0u64] == 16.0
+    assert w.slab.shown.lives.len() == 1u64 && w.slab.shown.live.len() == 5u64
+    assert shell.strokes == 10u64
+    assert w.wants_frame()
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.strokes.len() == 5u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_status(mut w: ui.Scene<ui.canvas_tests.MeterMsg>, mut app: StatusApp, mut shell: ui.FakeShell, mut fb: ui.engine.FrameBuffers, from: u64) -> u64 {
+    let paints: u64 = 0
+    for f in from..(from + 120u64) {
+        w.input_with(mut app, ui.Input.Tick { now_ns: f * 8333333u64 }, status_draw, status_on)
+        let kind = w.step_with(app, mut shell, ui.OutlineText {}, status_draw)
+        if kind is ui.engine.FrameKind.Paint { paints = paints + 1u64 }
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    }
+    paints
+}
+
+test "drifting strokes repaint on 120 Hz Paint frames at each frame's time, with no draw and 0 heap allocations" {
+    let app = StatusApp {}
+    let w = ui.Scene.open<ui.canvas_tests.MeterMsg>(64, 400.0, 200.0)
+    let shell = ui.FakeShell {}
+    let fb = ui.engine.FrameBuffers.new()
+    w.input_with(mut app, ui.Input.Tick { now_ns: 8333333u64 }, status_draw, status_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, status_draw)
+    assert warm_status(mut w, mut app, mut shell, mut fb, 2u64) == 120u64
+    let a = arc_of(w.slab.shown.live[0u64])
+    w.input_with(mut app, ui.Input.Tick { now_ns: 122u64 * 8333333u64 + 250000000u64 }, status_draw, status_on)
+    assert w.step_with(app, mut shell, ui.OutlineText {}, status_draw) is ui.engine.FrameKind.Paint
+    let b = arc_of(w.slab.shown.live[0u64])
+    assert a[0u64] != b[0u64]
+    assert w.frames == 122u64 && app.seen == 0u64 && shell.presented == 122u64
+    let a0: u64 = std.perf.heap_allocs()
+    let paints = warm_status(mut w, mut app, mut shell, mut fb, 200u64)
+    assert std.perf.heap_allocs() == a0
+    assert paints == 120u64 && fb.strokes.len() == 5u64
+    let node = (w.slab.v.decl.find(ui.key("root").child("status")) ?? 0u32).to_u64()
+    let at = w.slab.shown.presented[node]
+    let moved = std.simd.f32x4.to_array(fb.strokes[1u64].ctrl)
+    assert moved[0u64] == at.x + 140.0 && moved[1u64] == at.y + 30.0
+}
+
+test "canvas clamps NaN duty, ring level, negative radius and degenerate spin speed" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    let st = ui.canvas.StrokeStyle { ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0), dash_duty: nan }
+    c.ring(ui.canvas.Pt.new(50.0, 50.0), -10.0, 0.0, 3.14, nan, st)
+    assert c.n == 1u64
+    let s = c.strokes[0u64]
+    assert std.simd.u32x4.to_array(s.meta)[1u64] == 0u32
+    assert std.simd.f16x4.to_array(s.arc)[1u64].to_f32() == 0.0
+    assert std.simd.f32x4.to_array(s.end_w)[3u64] == 0.0
+    let d_nan = ui.canvas.drifted(s, ui.canvas.Drift.Spin { rad_per_s: nan }, 1_000_000_000u64)
+    let d_tiny = ui.canvas.drifted(s, ui.canvas.Drift.Spin { rad_per_s: 1.0e-20 }, 1_000_000_000u64)
+    assert std.simd.f32x4.to_array(d_nan.ctrl)[2u64] == 0.0 && std.simd.f32x4.to_array(d_tiny.ctrl)[2u64] == 0.0
+}
+
+priv fn ink_alpha(st: ui.engine.StrokeInst) -> f32 {
+    std.simd.f16x4.to_array(st.ink)[3u64].to_f32()
+}
+
+priv fn ink_red(st: ui.engine.StrokeInst) -> f32 {
+    std.simd.f16x4.to_array(st.ink)[0u64].to_f32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_alpha_overlay_paint(mode: u64, mut c: ui.canvas.Ctx) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink: white, caps: ui.CAP_ROUND }
+    if mode == 0u64 {
+        // One line near top (y=10) and one line far below (y=120) inside a 100x140 canvas.
+        c.line(ui.canvas.Pt.new(4.0, 10.0), ui.canvas.Pt.new(80.0, 10.0), st)
+        c.line(ui.canvas.Pt.new(4.0, 120.0), ui.canvas.Pt.new(80.0, 120.0), st)
+    } else if mode == 1u64 {
+        // Drifting line to verify alpha + clip + overlay compose cleanly across Paint frames.
+        let dr = ui.canvas.StrokeStyle {
+            width: 3.0
+            ink: white
+            s0: 0.0
+            s1: 0.5
+            caps: ui.CAP_ROUND
+            drift: ui.canvas.Drift.Slide { period_ns: 1_000_000_000u64 }
+        }
+        c.line(ui.canvas.Pt.new(4.0, 12.0), ui.canvas.Pt.new(80.0, 12.0), dr)
+    } else if mode == 2u64 {
+        // Mixed base and overlay stroke painted via Ctx.set_overlay inside one box.
+        c.line(ui.canvas.Pt.new(2.0, 8.0), ui.canvas.Pt.new(30.0, 8.0), st)
+        c.set_overlay(true)
+        c.set_alpha(0.5)
+        c.line(ui.canvas.Pt.new(2.0, 16.0), ui.canvas.Pt.new(30.0, 16.0), st)
+    } else {
+        // Overflow CTX_STROKES (256) by 4 strokes to verify Rec.dropped records dropped strokes.
+        for i in 0..260u64 {
+            let y: f32 = (i % 40u64).to_f32()
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(20.0, y), st)
+        }
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ClipCanvasMsg { ToggleFade, DropOverlay }
+
+@derive(Copy)
+pub struct ClipCanvasApp {
+    show_fade: bool = false
+    direct_overlay: bool = true
+    own_clip: bool = false
+    zero_clip: bool = false
+}
+
+priv fn clip_canvas_draw(s: ClipCanvasApp, mut v: ui.View<ClipCanvasMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        // Overlay canvas declared FIRST — must still emit AFTER base canvases in shown.lives and fb.strokes!
+        let modal_st = v.style(ui.Style { overlay: true })
+        v.col("modal", ui.Box { style: modal_st, w: ui.Sizing.Fixed { pt: 100.0 }, h: ui.Sizing.Fixed { pt: 30.0 } }, |mut v| {
+            v.canvas("ov_child", ui.Size { w: 100.0, h: 30.0 }, |mut c, _| { clip_alpha_overlay_paint(1u64, mut c) })
+        })
+
+        // Direct overlay style passed upfront to v.canvas_styled (toggled off when !direct_overlay).
+        let ov_st = v.style(ui.Style { overlay: s.direct_overlay })
+        v.canvas_styled("ov_direct", ui.Size { w: 100.0, h: 24.0 }, ov_st, |mut c, _| { clip_alpha_overlay_paint(0u64, mut c) })
+
+        // Clipped container (50 pt tall, or 0 pt empty clip) holding a 140 pt tall canvas.
+        let ch: f32 = if s.zero_clip { 0.0 } else { 50.0 }
+        let clip_st = v.style(ui.Style { clip_children: true })
+        v.col("clipbox", ui.Box { style: clip_st, w: ui.Sizing.Fixed { pt: 100.0 }, h: ui.Sizing.Fixed { pt: ch } }, |mut v| {
+            v.canvas("clipped", ui.Size { w: 100.0, h: 140.0 }, |mut c, _| { clip_alpha_overlay_paint(0u64, mut c) })
+        })
+
+        // Canvas clipping itself via Style.clip_children (height 30 < second line y=120).
+        if s.own_clip {
+            v.canvas_styled("self_clip", ui.Size { w: 100.0, h: 30.0 }, clip_st, |mut c, _| { clip_alpha_overlay_paint(0u64, mut c) })
+        }
+
+        // Dynamically added fading canvas (enters from alpha 0 -> 1 on Msg).
+        if s.show_fade {
+            let fade_st = v.style(ui.Style { fade_enter: true })
+            v.canvas_styled("fading", ui.Size { w: 100.0, h: 30.0 }, fade_st, |mut c, _| { clip_alpha_overlay_paint(1u64, mut c) })
+        }
+    })
+}
+
+priv fn clip_canvas_on(mut s: ClipCanvasApp, move msg: ClipCanvasMsg, move cmds: ui.Cmds<ClipCanvasMsg>) -> ui.Cmds<ClipCanvasMsg> {
+    match msg {
+        ClipCanvasMsg.ToggleFade => { s.show_fade = !s.show_fade }
+        ClipCanvasMsg.DropOverlay => { s.direct_overlay = !s.direct_overlay }
+    }
+    cmds
+}
+
+test "P0-UI-4: Ctx records a local clip, culls, and carries alpha, overlay, nonneg width, and Rec.dropped" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    c.set_clip(ui.Rect.new(0.0, 0.0, 50.0, 50.0))
+    c.set_alpha(0.5)
+    c.set_overlay(true)
+    // Inside local clip: kept with its local rect, alpha=0.5, STROKE_OVERLAY, width clamped to 0.
+    c.line(ui.canvas.Pt.new(5.0, 10.0), ui.canvas.Pt.new(40.0, 10.0), ui.canvas.StrokeStyle { width: -4.0, ink: white, caps: ui.CAP_ROUND })
+    // Completely outside local clip (x=80..95 vs clip x=0..50): culled without incrementing n or dropped.
+    c.line(ui.canvas.Pt.new(80.0, 10.0), ui.canvas.Pt.new(95.0, 10.0), ui.canvas.StrokeStyle { width: 2.0, ink: white })
+    assert c.n == 1u64 && c.dropped == 0u64
+    let s0 = c.strokes[0u64]
+    assert c.clips[0u64] == ui.Rect.new(0.0, 0.0, 50.0, 50.0)
+    assert ui.canvas.stroke_clip_ix(s0) == ui.engine.NO_CLIP
+    assert ui.canvas.stroke_is_overlay(s0)
+    assert (std.simd.u32x4.to_array(s0.meta)[2u64] & ui.CAP_ROUND) == ui.CAP_ROUND
+    assert std.simd.f32x4.to_array(s0.end_w)[2u64] == 0.0
+    assert (ink_alpha(s0) - 0.5).abs() < 0.01 && (ink_red(s0) - 0.5).abs() < 0.01
+
+    // Zero alpha skips stroke emission completely.
+    c.set_alpha(0.0)
+    c.line(ui.canvas.Pt.new(5.0, 10.0), ui.canvas.Pt.new(20.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 1u64
+
+    // Empty clip (non-zero origin, zero area) hides everything.
+    c.set_alpha(1.0)
+    c.set_clip(ui.engine.empty_clip())
+    c.line(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(10.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 1u64
+
+    // Ctx.begin resets clip, alpha, and overlay back to defaults.
+    c.begin()
+    assert ui.engine.is_no_clip(c.clip) && c.alpha == 1.0 && !c.overlay
+
+    // Overflowing CTX_STROKES records exact dropped count on Rec.dropped inside View.canvas.
+    let v = ui.View.new<MeterMsg>(16, 200.0, 200.0)
+    v.stack("root", ui.Box {}, |mut v| {
+        v.canvas("many", ui.Size { w: 100.0, h: 100.0 }, |mut c, _| { clip_alpha_overlay_paint(3u64, mut c) })
+    })
+    assert v.decl.canvases.len() == 1u64 && v.decl.canvases[0u64].dropped == 4u32
+    assert v.decl.strokes.len() == ui.canvas.CTX_STROKES
+
+    // Overflowing CTX_TRIS counts only unculled, visible triangles in Rec.dropped and sums with strokes.
+    let tri_ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let ct = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    let p0 = ui.canvas.Pt.new(0.0, 0.0)
+    let p1 = ui.canvas.Pt.new(50.0, 0.0)
+    let p2 = ui.canvas.Pt.new(20.0, 50.0)
+    for _ in 0..ui.canvas.CTX_TRIS { ct.tri_solid(p0, p1, p2, tri_ink, 0u32) }
+    assert ct.tri_len() == ui.canvas.CTX_TRIS && ct.dropped == 0u64
+    // Culled (outside clip) and transparent triangles past CTX_TRIS do not increment dropped.
+    ct.set_clip(ui.Rect.new(0.0, 0.0, 50.0, 50.0))
+    ct.tri_solid(ui.canvas.Pt.new(80.0, 80.0), ui.canvas.Pt.new(90.0, 80.0), ui.canvas.Pt.new(85.0, 90.0), tri_ink, 0u32)
+    ct.clear_clip()
+    ct.set_alpha(0.0)
+    ct.tri_solid(p0, p1, p2, tri_ink, 0u32)
+    ct.set_alpha(1.0)
+    assert ct.dropped == 0u64
+    // 124 extra triangles plus 4 extra strokes (after 256) yield dropped == 128.
+    for _ in 0..124u64 { ct.tri_solid(p0, p1, p2, tri_ink, 0u32) }
+    assert ct.tri_len() == ui.canvas.CTX_TRIS && ct.dropped == 124u64
+    for _ in 0..(ui.canvas.CTX_STROKES + 4u64) { ct.line(p0, p1, ui.canvas.StrokeStyle.plain(tri_ink)) }
+    assert ct.len() == ui.canvas.CTX_STROKES && ct.dropped == 128u64
+    let vt = ui.View.new<MeterMsg>(16, 200.0, 200.0)
+    vt.stack("root", ui.Box {}, |mut v| {
+        let (node, from) = ui.canvas_begin(mut v, "tri_ovf", ui.Size { w: 100.0, h: 100.0 })
+        ui.canvas_finish(mut v.decl, node, from, ct)
+    })
+    assert vt.decl.tris.len() == ui.canvas.CTX_TRIS && vt.decl.canvases.len() == 1u64 && vt.decl.canvases[0u64].dropped == 128u32
+    ct.begin()
+    assert ct.tri_len() == 0u64 && ct.dropped == 0u64
+}
+
+test "P0-UI-4: slab Canvas propagates clip_ix, culling, empty clip, own clip_children, alpha fade, and overlay order into fb.strokes" {
+    let app = ClipCanvasApp { show_fade: false, direct_overlay: true, own_clip: true, zero_clip: false }
+    let w = ui.Scene.open<ClipCanvasMsg>(64, 400.0, 400.0)
+    let sh = ui.FakeShell {}
+    let fb = ui.engine.FrameBuffers.new()
+    w.input_with(mut app, ui.Input.Tick { now_ns: 250_000_000u64 }, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+    // Base canvases (clipped: 1 visible stroke, self_clip: 1 visible stroke) come strictly BEFORE
+    // overlay canvases (ov_child: 1 stroke, ov_direct: 2 strokes) even though overlays were declared first!
+    assert w.slab.shown.lives.len() == 4u64
+    assert !w.slab.shown.lives[0u64].overlay && !w.slab.shown.lives[1u64].overlay
+    assert w.slab.shown.lives[2u64].overlay && w.slab.shown.lives[3u64].overlay
+    assert w.slab.shown.lives[0u64].to - w.slab.shown.lives[0u64].from == 1u32
+    assert w.slab.shown.lives[1u64].to - w.slab.shown.lives[1u64].from == 1u32
+    assert w.slab.shown.lives[0u64].clip_ix != ui.engine.NO_CLIP
+    assert w.slab.shown.lives[1u64].clip_ix != ui.engine.NO_CLIP
+    assert w.slab.shown.clips.len() == 2u64
+    assert fb.strokes.len() == 5u64
+    assert !ui.canvas.stroke_is_overlay(fb.strokes[0u64])
+    assert ui.canvas.stroke_clip_ix(fb.strokes[0u64]) == w.slab.shown.lives[0u64].clip_ix
+    assert !ui.canvas.stroke_is_overlay(fb.strokes[1u64])
+    assert ui.canvas.stroke_clip_ix(fb.strokes[1u64]) == w.slab.shown.lives[1u64].clip_ix
+    assert ui.canvas.stroke_is_overlay(fb.strokes[2u64])
+    assert ui.canvas.stroke_is_overlay(fb.strokes[3u64])
+    assert ui.canvas.stroke_is_overlay(fb.strokes[4u64])
+    // fb.clips carries shown.clips to the host as its clip slots 0..n: each stroke's meta[0] names its slot.
+    assert fb.clips.len() == w.slab.shown.clips.len()
+    for ci in 0..fb.clips.len() {
+        let want = w.slab.shown.clips[ci]
+        let got = std.simd.f32x4.to_array(fb.clips[ci].rect)
+        assert got[0u64] == want.x && got[1u64] == want.y && got[2u64] == want.w && got[3u64] == want.h
+    }
+    assert ui.canvas.stroke_clip_ix(fb.strokes[0u64]).to_u64() < fb.clips.len()
+    assert ui.canvas.stroke_clip_ix(fb.strokes[1u64]).to_u64() < fb.clips.len()
+
+    // Toggling direct overlay OFF via subsequent v.style(overlay: false) must clear overlay cleanly.
+    ui.dispatch_with(mut w, mut app, ClipCanvasMsg.DropOverlay, clip_canvas_draw, clip_canvas_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 266_666_667u64 }, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    let ov_count: u64 = loop (k: u64 = 0u64, n: u64 = 0u64) {
+        if k >= w.slab.shown.lives.len() { break n }
+        else { continue(k + 1u64, if w.slab.shown.lives[k].overlay { n + 1u64 } else { n }) }
+    }
+    assert ov_count == 1u64
+
+    // Entering fading canvas starts at alpha=0 (0 emitted strokes), mid-fade scales ink without
+    // double-multiplying across Paint frames, and settles back to full alpha=1.
+    ui.dispatch_with(mut w, mut app, ClipCanvasMsg.ToggleFade, clip_canvas_draw, clip_canvas_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_000u64 }, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    let .Some(fade_node) = w.slab.v.decl.find(ui.key("root").child("fading")) else { assert false; return }
+    let found_zero = false
+    for rec in w.slab.shown.lives {
+        if rec.node == fade_node {
+            assert rec.alpha == 0.0 && rec.from == rec.to
+            found_zero = true
+        }
+    }
+    assert found_zero
+
+    w.input_with(mut app, ui.Input.Tick { now_ns: 350_000_000u64 }, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    let mid_a = w.slab.shown.alpha[fade_node.to_u64()]
+    assert mid_a > 0.05 && mid_a < 0.95
+    for rec in w.slab.shown.lives {
+        if rec.node == fade_node {
+            assert rec.to - rec.from == 1u32
+            let sa = ink_alpha(w.slab.shown.live[rec.from.to_u64()])
+            assert (sa - mid_a).abs() < 0.02
+        }
+    }
+
+    // Repainting near-settled alpha must not compound prior Paint frames' attenuation.
+    w.input_with(mut app, ui.Input.Tick { now_ns: 2_000_000_000u64 }, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    for rec in w.slab.shown.lives {
+        if rec.node == fade_node {
+            assert rec.alpha == 1.0 && rec.to - rec.from == 1u32
+            assert (ink_alpha(w.slab.shown.live[rec.from.to_u64()]) - 1.0).abs() < 0.01
+        }
+    }
+
+    // Empty clip (height 0 container) hides every stroke of the clipped canvas.
+    let zapp = ClipCanvasApp { zero_clip: true }
+    let zw = ui.Scene.open<ClipCanvasMsg>(64, 400.0, 400.0)
+    let _ = zw.step_with(zapp, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    let .Some(cnode) = zw.slab.v.decl.find(ui.key("root").child("clipbox").child("clipped")) else { assert false; return }
+    let saw_cnode = false
+    for rec in zw.slab.shown.lives {
+        if rec.node == cnode {
+            assert rec.from == rec.to
+            saw_cnode = true
+        }
+    }
+    assert saw_cnode
+}
+
+@derive(Copy)
+pub enum LocalClipMsg { None }
+
+@derive(Copy)
+pub struct LocalClipApp {}
+
+priv fn local_clip_draw(s: LocalClipApp, mut v: ui.View<LocalClipMsg>) {
+    let _ = s
+    v.stack("root", ui.Box {}, |mut v| {
+        let box_st = v.style(ui.Style { clip_children: true })
+        v.col("box", ui.Box { style: box_st, w: ui.Sizing.Fixed { pt: 200.0 }, h: ui.Sizing.Fixed { pt: 200.0 } }, |mut v| {
+            v.canvas("sub", ui.Size { w: 100.0, h: 100.0 }, |mut c, _| { local_clip_paint(mut c) })
+        })
+    })
+}
+
+/// One line straddling a 50x50 local sub-clip inside the box.
+@budget(max_heap_allocs: 0)
+priv fn local_clip_paint(mut c: ui.canvas.Ctx) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    c.set_clip(ui.Rect.new(0.0, 0.0, 50.0, 50.0))
+    c.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(90.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+}
+
+test "P0-3: a canvas local sub-clip inside a clipped parent keeps the intersected rect" {
+    let app = LocalClipApp {}
+    let w = ui.Scene.open<LocalClipMsg>(16, 400.0, 400.0)
+    let sh = ui.FakeShell {}
+    let fb = ui.engine.FrameBuffers.new()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, local_clip_draw)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    let node = w.slab.v.decl.find(ui.key("root").child("box").child("sub")) ?? 999u32
+    assert node != 999u32
+    let at = w.slab.shown.presented[node.to_u64()]
+    let rec_ix = ui.engine.NO_CLIP
+    for rec in w.slab.shown.lives { if rec.node == node { rec_ix = rec.clip_ix } }
+    // The node's own inherited clip is the 200x200 parent; the stroke must not reuse it.
+    assert rec_ix != ui.engine.NO_CLIP
+    assert fb.strokes.len() == 1u64
+    let ix = ui.canvas.stroke_clip_ix(fb.strokes[0u64])
+    assert ix != ui.engine.NO_CLIP && ix != rec_ix
+    assert ix.to_u64() < fb.clips.len()
+    let got = std.simd.f32x4.to_array(fb.clips[ix.to_u64()].rect)
+    assert got[0u64] == at.x && got[1u64] == at.y && got[2u64] == 50.0 && got[3u64] == 50.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_clip_overlay(mut w: ui.Scene<ClipCanvasMsg>, mut app: ClipCanvasApp, mut sh: ui.FakeShell, mut fb: ui.engine.FrameBuffers, start_ns: u64) {
+    for f in 0..60u64 {
+        w.input_with(mut app, ui.Input.Tick { now_ns: start_ns + f * 8_333_333u64 }, clip_canvas_draw, clip_canvas_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    }
+}
+
+test "P0-UI-4: static canvas does not force 120 Hz repaints; clipped/overlay/fading canvases stay zero-alloc warm" {
+    let meter = ui.canvas_tests.MeterApp { state: ui.canvas_tests.MonitorState.live() }
+    let mw = ui.Scene.open<ui.canvas_tests.MeterMsg>(64, 400.0, 200.0)
+    let sh = ui.FakeShell {}
+    let _ = mw.step_with(meter, mut sh, ui.OutlineText {}, meter_draw)
+    assert !mw.slab.v.decl.drifting() && !mw.wants_frame()
+
+    let app = ClipCanvasApp { show_fade: true, direct_overlay: true, own_clip: true }
+    let w = ui.Scene.open<ClipCanvasMsg>(64, 400.0, 400.0)
+    let fb = ui.engine.FrameBuffers.new()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    ui.dispatch_with(mut w, mut app, ClipCanvasMsg.ToggleFade, clip_canvas_draw, clip_canvas_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_canvas_draw)
+    ui.dispatch_with(mut w, mut app, ClipCanvasMsg.ToggleFade, clip_canvas_draw, clip_canvas_on)
+    warm_clip_overlay(mut w, mut app, mut sh, mut fb, 16_666_667u64)
+}
+
+test "Drift.Slide clamps window to [0, 1] and Drift.Spin handles extreme speeds without freezing" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    c.line(ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(100.0, 0.0), ui.canvas.StrokeStyle { ink: white, s0: 0.7, s1: 0.2 })
+    let inv = arc_of(ui.canvas.drifted(c.strokes[0u64], ui.canvas.Drift.Slide { period_ns: 1_000_000_000u64 }, 500_000_000u64))
+    assert inv[0u64].to_f32() >= 0.0 && inv[1u64].to_f32() <= 1.0 && inv[0u64].to_f32() <= inv[1u64].to_f32()
+
+    c.arc(ui.canvas.Pt.new(50.0, 50.0), 20.0, 0.0, 1.0, ui.canvas.StrokeStyle { ink: white })
+    let arc = c.strokes[1u64]
+    let fast = std.simd.f32x4.to_array(ui.canvas.drifted(arc, ui.canvas.Drift.Spin { rad_per_s: 1.0e11 }, 7u64).ctrl)
+    assert std.f32.is_finite(fast[2u64]) && std.f32.is_finite(fast[3u64])
+    let slow = std.simd.f32x4.to_array(ui.canvas.drifted(arc, ui.canvas.Drift.Spin { rad_per_s: 1.0e-7 }, 1_000_000_000_000u64).ctrl)
+    assert std.f32.is_finite(slow[2u64]) && slow[2u64] > 0.0
+}
+
+test "P2-2: Ctx.set_clip(Rect.new(0, 0, 0, 0)) maps to empty_clip instead of unclipped no-clip" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    c.set_clip(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
+    assert !ui.engine.is_no_clip(c.clip)
+    c.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(90.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 0u64
+    c.set_clip(ui.Rect.new(0.0, 0.0, 0.0, 50.0))
+    assert !ui.engine.is_no_clip(c.clip)
+    c.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(90.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 0u64
+    c.clear_clip()
+    assert ui.engine.is_no_clip(c.clip)
+    c.line(ui.canvas.Pt.new(10.0, 10.0), ui.canvas.Pt.new(90.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 1u64
+}
+
+@derive(Eq, Show, Copy)
+pub enum ClipRebuildMsg { Step }
+
+@derive(Copy)
+pub struct ClipRebuildApp { step: u64 = 0u64 }
+
+@budget(max_heap_allocs: 0)
+priv fn rebuild_clip_paint(step: u64, mut c: ui.canvas.Ctx) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let x0: f32 = if (step & 1u64) == 0u64 { 0.0 } else { 40.0 }
+    c.set_clip(ui.Rect.new(x0, 0.0, 50.0, 50.0))
+    c.line(ui.canvas.Pt.new(5.0, 10.0), ui.canvas.Pt.new(95.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+    c.line(ui.canvas.Pt.new(5.0, 30.0), ui.canvas.Pt.new(95.0, 30.0), ui.canvas.StrokeStyle.plain(white))
+}
+
+priv fn clip_rebuild_draw(s: ClipRebuildApp, mut v: ui.View<ClipRebuildMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.canvas("c", ui.Size { w: 100.0, h: 60.0 }, |mut c, _| { rebuild_clip_paint(s.step, mut c) })
+    })
+}
+
+priv fn clip_rebuild_on(mut s: ClipRebuildApp, move _msg: ClipRebuildMsg, move cmds: ui.Cmds<ClipRebuildMsg>) -> ui.Cmds<ClipRebuildMsg> {
+    s.step = s.step + 1u64
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_canvas_clip_rebuilds(
+    mut w: ui.Scene<ClipRebuildMsg>,
+    mut app: ClipRebuildApp,
+    mut sh: ui.FakeShell,
+) {
+    for k in 1..150u64 {
+        ui.dispatch_with(mut w, mut app, ClipRebuildMsg.Step, clip_rebuild_draw, clip_rebuild_on)
+        w.input_with(mut app, ui.Input.Tick { now_ns: k * 16_666_667u64 }, clip_rebuild_draw, clip_rebuild_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_rebuild_draw)
+    }
+}
+
+test "Decl.clear resets canvas_clip across warm canvas rebuilds with 0 allocs and updated local clips" {
+    let app = ClipRebuildApp {}
+    let w = ui.Scene.open<ClipRebuildMsg>(16u64, 160.0, 100.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, clip_rebuild_draw)
+    assert w.slab.v.decl.strokes.len() == 2u64 && w.slab.v.decl.canvas_clip.len() == 2u64
+    assert w.slab.shown.clips.len() == 1u64 && w.slab.shown.clips[0u64].x == 0.0
+
+    let a0 = std.perf.heap_allocs()
+    warm_canvas_clip_rebuilds(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == a0
+    assert w.slab.v.decl.strokes.len() == 2u64 && w.slab.v.decl.canvas_clip.len() == 2u64
+    // After 149 steps (odd), the updated local clip starts at x = 40.0, not stale frame 0's 0.0.
+    assert w.slab.shown.clips.len() == 1u64 && w.slab.shown.clips[0u64].x == 40.0
+
+    // Inverted and NaN local clips map to empty_clip and cull strokes.
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    c.set_clip(ui.Rect.new(10.0, 10.0, -20.0, 30.0))
+    assert !ui.engine.is_no_clip(c.clip) && c.clip == ui.engine.empty_clip()
+    c.line(ui.canvas.Pt.new(0.0, 20.0), ui.canvas.Pt.new(50.0, 20.0), ui.canvas.StrokeStyle.plain(white))
+    c.set_clip(ui.Rect.new(nan, 0.0, 50.0, 50.0))
+    assert !ui.engine.is_no_clip(c.clip) && c.clip == ui.engine.empty_clip()
+    c.line(ui.canvas.Pt.new(0.0, 20.0), ui.canvas.Pt.new(50.0, 20.0), ui.canvas.StrokeStyle.plain(white))
+    assert c.n == 0u64
+}
+
+priv fn pt_near(a: ui.canvas.Pt, b: ui.canvas.Pt, eps: f32) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps
+}
+
+priv fn stroke_p0(st: ui.engine.StrokeInst) -> ui.canvas.Pt {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    ui.canvas.Pt.new(c[0u64], c[1u64])
+}
+
+priv fn stroke_pc(st: ui.engine.StrokeInst) -> ui.canvas.Pt {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    ui.canvas.Pt.new(c[2u64], c[3u64])
+}
+
+priv fn stroke_p1(st: ui.engine.StrokeInst) -> ui.canvas.Pt {
+    let e = std.simd.f32x4.to_array(st.end_w)
+    ui.canvas.Pt.new(e[0u64], e[1u64])
+}
+
+priv fn stroke_finite(st: ui.engine.StrokeInst) -> bool {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let a = std.simd.f16x4.to_array(st.arc)
+    let k = std.simd.f16x4.to_array(st.ink)
+    std.f32.is_finite(c[0u64]) && std.f32.is_finite(c[1u64]) && std.f32.is_finite(c[2u64]) && std.f32.is_finite(c[3u64])
+        && std.f32.is_finite(e[0u64]) && std.f32.is_finite(e[1u64]) && std.f32.is_finite(e[2u64]) && std.f32.is_finite(e[3u64])
+        && std.f32.is_finite(a[0u64].to_f32()) && std.f32.is_finite(a[1u64].to_f32()) && std.f32.is_finite(a[2u64].to_f32()) && std.f32.is_finite(a[3u64].to_f32())
+        && std.f32.is_finite(k[0u64].to_f32()) && std.f32.is_finite(k[1u64].to_f32()) && std.f32.is_finite(k[2u64].to_f32()) && std.f32.is_finite(k[3u64].to_f32())
+}
+
+priv fn cubic_at(p0: ui.canvas.Pt, c1: ui.canvas.Pt, c2: ui.canvas.Pt, p1: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let u: f32 = 1.0 - t
+    let b0: f32 = u * u * u
+    let b1: f32 = 3.0 * u * u * t
+    let b2: f32 = 3.0 * u * t * t
+    let b3: f32 = t * t * t
+    ui.canvas.Pt.new(
+        b0 * p0.x + b1 * c1.x + b2 * c2.x + b3 * p1.x,
+        b0 * p0.y + b1 * c1.y + b2 * c2.y + b3 * p1.y,
+    )
+}
+
+test "Pt.translate, Pt.rotate, and Pt.scale transform around arbitrary centers" {
+    let p = ui.canvas.Pt.new(13.0, 5.0)
+    let center = ui.canvas.Pt.new(10.0, 5.0)
+    assert pt_near(p.translate(-3.0, 4.0), ui.canvas.Pt.new(10.0, 9.0), 1.0e-6)
+    assert pt_near(p.scale(center, 2.0, -3.0), ui.canvas.Pt.new(16.0, 5.0), 1.0e-6)
+    assert pt_near(ui.canvas.Pt.new(12.0, 7.0).scale(center, 0.5, -2.0), ui.canvas.Pt.new(11.0, 1.0), 1.0e-6)
+    assert pt_near(p.scale(center, 0.0, 0.0), center, 1.0e-6)
+
+    let pi: f32 = 3.1415927
+    let half_pi: f32 = 1.5707964
+    let tau: f32 = motion.TAU
+    assert pt_near(p.rotate(center, 0.0), p, 1.0e-5)
+    assert pt_near(p.rotate(center, half_pi), ui.canvas.Pt.new(10.0, 8.0), 1.0e-5)
+    assert pt_near(p.rotate(center, pi), ui.canvas.Pt.new(7.0, 5.0), 1.0e-5)
+    assert pt_near(p.rotate(center, tau), p, 1.0e-5)
+    assert pt_near(p.rotate(center, 0.0 - half_pi), ui.canvas.Pt.new(10.0, 2.0), 1.0e-5)
+}
+
+test "Ctx.cubic_bezier preserves endpoints, C1 midpoint joins, trim mapping, degenerate inputs, and overflow" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle.plain(white)
+    let bounds = ui.Rect.new(0.0, 0.0, 400.0, 400.0)
+
+    // 1. Degree-elevated quadratic collapses to a single exact STROKE_BEZIER.
+    let qa = ui.canvas.Pt.new(10.0, 20.0)
+    let qm = ui.canvas.Pt.new(70.0, 110.0)
+    let qb = ui.canvas.Pt.new(130.0, 20.0)
+    let ec1 = ui.canvas.Pt.new(qa.x + (qm.x - qa.x) * (2.0 / 3.0), qa.y + (qm.y - qa.y) * (2.0 / 3.0))
+    let ec2 = ui.canvas.Pt.new(qb.x + (qm.x - qb.x) * (2.0 / 3.0), qb.y + (qm.y - qb.y) * (2.0 / 3.0))
+    let c_quad = ui.canvas.Ctx.new(bounds, 0u64)
+    c_quad.cubic_bezier(qa, ec1, ec2, qb, st)
+    assert c_quad.n == 1u64
+    assert kind_of(c_quad.strokes[0u64]) == ui.engine.STROKE_BEZIER
+    assert pt_near(stroke_p0(c_quad.strokes[0u64]), qa, 1.0e-4)
+    assert pt_near(stroke_pc(c_quad.strokes[0u64]), qm, 1.0e-3)
+    assert pt_near(stroke_p1(c_quad.strokes[0u64]), qb, 1.0e-4)
+
+    // 2. Symmetric arch (err = 200 -> 8 C1-continuous quads): exact ends and C(0.5) = (50, 75).
+    let a0 = ui.canvas.Pt.new(0.0, 0.0)
+    let ac1 = ui.canvas.Pt.new(0.0, 100.0)
+    let ac2 = ui.canvas.Pt.new(100.0, 100.0)
+    let a1 = ui.canvas.Pt.new(100.0, 0.0)
+    let c_arch = ui.canvas.Ctx.new(bounds, 0u64)
+    c_arch.cubic_bezier(a0, ac1, ac2, a1, st)
+    assert c_arch.n == 8u64 && c_arch.dropped == 0u64
+    assert pt_near(stroke_p0(c_arch.strokes[0u64]), a0, 1.0e-4)
+    assert pt_near(stroke_p1(c_arch.strokes[7u64]), a1, 1.0e-4)
+    assert pt_near(stroke_p1(c_arch.strokes[3u64]), cubic_at(a0, ac1, ac2, a1, 0.5), 1.0e-3)
+    for i in 0..7u64 {
+        let left_end = stroke_p1(c_arch.strokes[i])
+        let right_start = stroke_p0(c_arch.strokes[i + 1u64])
+        assert pt_near(left_end, right_start, 1.0e-4)
+        let lc = stroke_pc(c_arch.strokes[i])
+        let rc = stroke_pc(c_arch.strokes[i + 1u64])
+        assert ((left_end.x - lc.x) - (rc.x - right_start.x)).abs() < 1.0e-3
+        assert ((left_end.y - lc.y) - (rc.y - right_start.y)).abs() < 1.0e-3
+    }
+
+    // 3. S-curve stays within 16 segments and matches endpoints and inflection midpoint.
+    let s0p = ui.canvas.Pt.new(0.0, 50.0)
+    let sc1 = ui.canvas.Pt.new(0.0, 150.0)
+    let sc2 = ui.canvas.Pt.new(100.0, -50.0)
+    let s1p = ui.canvas.Pt.new(100.0, 50.0)
+    let c_s = ui.canvas.Ctx.new(bounds, 0u64)
+    c_s.cubic_bezier(s0p, sc1, sc2, s1p, st)
+    assert c_s.n == 8u64
+    assert pt_near(stroke_p0(c_s.strokes[0u64]), s0p, 1.0e-4)
+    assert pt_near(stroke_p1(c_s.strokes[3u64]), cubic_at(s0p, sc1, sc2, s1p, 0.5), 1.0e-3)
+    assert pt_near(stroke_p1(c_s.strokes[7u64]), s1p, 1.0e-4)
+
+    // 4. Trim mapping skips non-intersecting segments and clamps boundary s0/s1.
+    let c_trim = ui.canvas.Ctx.new(bounds, 0u64)
+    c_trim.cubic_bezier(a0, ac1, ac2, a1, ui.canvas.StrokeStyle.sliced(st, 0.5, 1.0))
+    assert c_trim.n == 4u64
+    assert pt_near(stroke_p0(c_trim.strokes[0u64]), cubic_at(a0, ac1, ac2, a1, 0.5), 1.0e-3)
+    assert arc_of(c_trim.strokes[0u64])[0u64].to_f32() < 0.01
+    assert arc_of(c_trim.strokes[3u64])[1u64].to_f32() == 1.0
+
+    // Partial interior window produces fractional local s0 on first kept segment and s1 on last.
+    let c_mid = ui.canvas.Ctx.new(bounds, 0u64)
+    c_mid.cubic_bezier(a0, ac1, ac2, a1, ui.canvas.StrokeStyle.sliced(st, 0.2, 0.8))
+    assert c_mid.n >= 2u64 && c_mid.n < 8u64
+    let first_arc = arc_of(c_mid.strokes[0u64])
+    let last_arc = arc_of(c_mid.strokes[c_mid.n - 1u64])
+    assert first_arc[0u64].to_f32() > 0.0 && first_arc[0u64].to_f32() < 1.0
+    assert first_arc[1u64].to_f32() == 1.0
+    assert last_arc[0u64].to_f32() == 0.0
+    assert last_arc[1u64].to_f32() > 0.0 && last_arc[1u64].to_f32() < 1.0
+
+    // Empty, inverted, NaN, and zero-alpha emit nothing.
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let c_empty = ui.canvas.Ctx.new(bounds, 0u64)
+    c_empty.cubic_bezier(a0, ac1, ac2, a1, ui.canvas.StrokeStyle.sliced(st, 0.5, 0.5))
+    c_empty.cubic_bezier(a0, ac1, ac2, a1, ui.canvas.StrokeStyle.sliced(st, 0.8, 0.2))
+    c_empty.cubic_bezier(a0, ac1, ac2, a1, ui.canvas.StrokeStyle.sliced(st, 0.0, nan))
+    c_empty.set_alpha(0.0)
+    c_empty.cubic_bezier(a0, ac1, ac2, a1, st)
+    assert c_empty.n == 0u64
+
+    // 5. Degenerate point emits 1 finite stroke; non-finite points emit nothing unclipped;
+    // huge finite coordinates never emit a non-finite stroke.
+    let dot = ui.canvas.Pt.new(25.0, 25.0)
+    let c_deg = ui.canvas.Ctx.new(bounds, 0u64)
+    c_deg.cubic_bezier(dot, dot, dot, dot, st)
+    assert c_deg.n == 1u64 && stroke_finite(c_deg.strokes[0u64])
+
+    let inf: f32 = 1.0 / zero
+    let c_bad = ui.canvas.Ctx.new(bounds, 0u64)
+    c_bad.cubic_bezier(a0, ui.canvas.Pt.new(nan, 0.0), ac2, a1, st)
+    c_bad.cubic_bezier(a0, ac1, ui.canvas.Pt.new(inf, 0.0), a1, st)
+    c_bad.cubic_bezier(ui.canvas.Pt.new(0.0 - inf, 0.0), ac1, ac2, a1, st)
+    c_bad.cubic_bezier(a0, ac1, ac2, ui.canvas.Pt.new(0.0, nan), st)
+    assert c_bad.n == 0u64 && c_bad.dropped == 0u64
+
+    // Case 1 (!is_finite(err)): f64-safe midpoint fallback (3e38 + 3e38 overflows f32).
+    let h3 = ui.canvas.Pt.new(3.0e38, 3.0e38)
+    let c_inf = ui.canvas.Ctx.new(bounds, 0u64)
+    c_inf.cubic_bezier(h3, h3, h3, h3, st)
+    assert c_inf.n == 1u64 && c_inf.dropped == 0u64 && stroke_finite(c_inf.strokes[0u64])
+    c_inf.cubic_bezier(a0, h3, h3, a1, st)
+    assert c_inf.n == 2u64 && c_inf.dropped == 0u64 && stroke_finite(c_inf.strokes[1u64])
+    c_inf.cubic_bezier(a0, a0, ui.canvas.Pt.new(1.0e38, 0.0), a1, st)
+    assert c_inf.n == 3u64 && c_inf.dropped == 0u64 && stroke_finite(c_inf.strokes[2u64])
+
+    // Exact 2^126 in f32 so 3*h2 stays finite and h2 - 3*h2 + 3*h2 - h2 cancels identically to 0.
+    let h2: f32 = 8.507059173023462e37
+    assert h2.to_bits() == 0x7e80_0000u32 && h2 - 3.0 * h2 + 3.0 * h2 - h2 == 0.0
+    let h2_pt = ui.canvas.Pt.new(h2, 0.0)
+    // Case 2 (err == 0): 3*(c1 + c2) overflows f32; put_finite_quad rejects the quad.
+    let c_zero_ovf = ui.canvas.Ctx.new(bounds, 0u64)
+    c_zero_ovf.cubic_bezier(h2_pt, h2_pt, h2_pt, h2_pt, st)
+    assert c_zero_ovf.n == 0u64 && c_zero_ovf.dropped == 0u64
+    // Case 3 (err == 300 > 5): subdivided quadratic control points overflow f32 and are skipped.
+    let c_sub_ovf = ui.canvas.Ctx.new(bounds, 0u64)
+    c_sub_ovf.cubic_bezier(h2_pt, ui.canvas.Pt.new(h2, 100.0), h2_pt, h2_pt, st)
+    assert c_sub_ovf.n == 0u64 && c_sub_ovf.dropped == 0u64
+
+    // Style f16 sanitization: huge tail_feather_px/dash_period clamp to PAINT_HALF_MAX;
+    // non-finite, non-positive-alpha, and f16-overflowing premultiplied inks emit nothing.
+    let c_style = ui.canvas.Ctx.new(bounds, 0u64)
+    let st_big = ui.canvas.StrokeStyle { ink: white, tail_feather_px: 100_000.0, dash_period: 100_000.0 }
+    c_style.cubic_bezier(qa, ec1, ec2, qb, st_big)
+    assert c_style.n == 1u64 && c_style.dropped == 0u64 && stroke_finite(c_style.strokes[0u64])
+    let big_arc = arc_of(c_style.strokes[0u64])
+    assert big_arc[2u64].to_f32() == ui.PAINT_HALF_MAX && big_arc[3u64].to_f32() == ui.PAINT_HALF_MAX
+    let st_edge = ui.canvas.StrokeStyle { ink: white, tail_feather_px: 65_520.0, dash_period: nan }
+    c_style.cubic_bezier(qa, ec1, ec2, qb, st_edge)
+    assert c_style.n == 2u64 && c_style.dropped == 0u64 && stroke_finite(c_style.strokes[1u64])
+    let edge_arc = arc_of(c_style.strokes[1u64])
+    assert edge_arc[2u64].to_f32() == ui.PAINT_HALF_MAX && edge_arc[3u64].to_f32() == 0.0
+
+    let c_bad_ink = ui.canvas.Ctx.new(bounds, 0u64)
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: nan, g: 1.0, b: 1.0, a: 1.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: nan }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: inf, b: 1.0, a: 1.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 0.0 - inf, a: 1.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0e30, g: 0.0, b: 0.0, a: 1.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: -1.0e30, g: 0.0, b: 0.0, a: 1.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 100_000.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }))
+    c_bad_ink.cubic_bezier(qa, ec1, ec2, qb, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: -0.5 }))
+    assert c_bad_ink.n == 0u64 && c_bad_ink.dropped == 0u64
+
+    // 6. Overflow past CTX_STROKES (256) counts dropped segments instead of overflowing.
+    let c_full = ui.canvas.Ctx.new(bounds, 0u64)
+    for i in 0..254u64 {
+        c_full.line(ui.canvas.Pt.new(0.0, i.to_f32()), ui.canvas.Pt.new(10.0, i.to_f32()), st)
+    }
+    c_full.cubic_bezier(a0, ac1, ac2, a1, st)
+    assert c_full.n == 256u64 && c_full.dropped == 6u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_anim_helpers(mut c: ui.canvas.Ctx) -> f32 {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle.plain(white)
+    let center = ui.canvas.Pt.new(100.0, 100.0)
+    let sum: f32 = 0.0
+    for f in 0..60u64 {
+        c.begin()
+        let t = ui.Time.from_ns(f * 16_666_667u64)
+        let u = t.cycle_ns(1_000_000_000u64)
+        let p = t.cycle_ns(500_000_000u64)
+        let p0 = ui.canvas.Pt.new(20.0, 100.0).rotate(center, u * motion.TAU).translate(1.0, -1.0)
+        let c1 = ui.canvas.Pt.new(40.0, 20.0).scale(center, 1.0 + 0.1 * u, 1.0)
+        let c2 = ui.canvas.Pt.new(160.0, 20.0)
+        let p1 = ui.canvas.Pt.new(180.0, 100.0)
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle.sliced(st, 0.0, std.num.max<f32>(0.05, p)))
+        sum += u + t.seconds().to_f32()
+    }
+    sum
+}
+
+test "ui.Time, Pt transforms, and Ctx.cubic_bezier allocate zero heap bytes" {
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 200.0, 200.0), 0u64)
+    let _ = warm_anim_helpers(mut c)
+    let total = warm_anim_helpers(mut c)
+    assert total > 0.0 && c.n > 0u64
+}
+
+test "canvas put sanitizes points, ink, half-range attrs, and trims; arc rejects zero/non-finite sweep" {
+    let zero: f32 = 0.0
+    let neg_zero: f32 = 0.0 - zero
+    let nan: f32 = zero / zero
+    let inf: f32 = 1.0 / zero
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle.plain(white)
+    let a = ui.canvas.Pt.new(10.0, 10.0)
+    let b = ui.canvas.Pt.new(40.0, 10.0)
+    let huge = ui.canvas.Pt.new(3.0e38, 0.0)
+
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    // Non-finite points and midpoint overflow are skipped.
+    c.line(ui.canvas.Pt.new(nan, 0.0), b, st)
+    c.line(a, ui.canvas.Pt.new(inf, 0.0), st)
+    c.line(huge, huge, st)
+    c.quad_bezier(a, ui.canvas.Pt.new(0.0, 0.0 - inf), b, st)
+    c.pulse(a, b, ui.canvas.Pt.new(nan, nan), 0.0, 0.5, 4.0, st)
+    // Non-finite, non-positive-alpha, and f16-overflowing inks are skipped.
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color { r: nan, g: 1.0, b: 1.0, a: 1.0 }))
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: inf, b: 1.0, a: 1.0 }))
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color.clear()))
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: -0.25 }))
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0e30, g: 0.0, b: 0.0, a: 1.0 }))
+    c.line(a, b, ui.canvas.StrokeStyle.plain(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 100_000.0 }))
+    // Non-finite trims are skipped.
+    c.line(a, b, ui.canvas.StrokeStyle { ink: white, s0: nan, s1: 1.0 })
+    c.line(a, b, ui.canvas.StrokeStyle { ink: white, s0: 0.0, s1: nan })
+    c.line(a, b, ui.canvas.StrokeStyle { ink: white, s0: 0.0 - inf, s1: 1.0 })
+    c.line(a, b, ui.canvas.StrokeStyle { ink: white, s0: 0.0, s1: inf })
+    // Zero-sweep, non-finite, and overflowing-span arcs are skipped.
+    let center = ui.canvas.Pt.new(50.0, 50.0)
+    c.arc(center, 20.0, 0.0, 0.0, st)
+    c.arc(center, 20.0, 1.25, 1.25, st)
+    c.arc(center, 20.0, neg_zero, 0.0, st)
+    c.arc(center, 20.0, nan, 1.0, st)
+    c.arc(center, 20.0, 0.0, inf, st)
+    c.arc(center, 20.0, 0.0 - inf, 1.0, st)
+    c.arc(center, 20.0, -3.0e38, 3.0e38, st)
+    assert c.len() == 0u64 && c.dropped == 0u64
+
+    // Out-of-range finite trims clamp to [0, 1] and huge feather/dash clamp to PAINT_HALF_MAX.
+    c.line(a, b, ui.canvas.StrokeStyle {
+        ink: white
+        s0: -0.5
+        s1: 1.5
+        tail_feather_px: 100_000.0
+        dash_period: 100_000.0
+    })
+    assert c.len() == 1u64
+    let a0 = arc_of(c.strokes[0u64])
+    assert a0[0u64].to_f32() == 0.0 && a0[1u64].to_f32() == 1.0
+    assert a0[2u64].to_f32() == ui.PAINT_HALF_MAX && a0[3u64].to_f32() == ui.PAINT_HALF_MAX
+
+    // Non-finite/negative feather and dash clamp to 0; negative finite arc sweep is accepted.
+    c.arc(center, 20.0, 1.5, 0.0, ui.canvas.StrokeStyle {
+        ink: white
+        tail_feather_px: nan
+        dash_period: -5.0
+    })
+    assert c.len() == 2u64
+    let a1 = arc_of(c.strokes[1u64])
+    assert a1[2u64].to_f32() == 0.0 && a1[3u64].to_f32() == 0.0
+}
+
+@derive(Copy)
+priv struct MixedCanvasApp {
+    count: u64 = 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_mixed_pair(base_x: f32, ov_x: f32, mut c: ui.canvas.Ctx) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle.plain(white)
+    c.line(ui.canvas.Pt.new(base_x, 2.0), ui.canvas.Pt.new(base_x + 4.0, 2.0), st)
+    c.set_overlay(true)
+    c.line(ui.canvas.Pt.new(ov_x, 2.0), ui.canvas.Pt.new(ov_x + 4.0, 2.0), st)
+}
+
+priv fn mixed_canvas_draw(s: MixedCanvasApp, mut v: ui.View<u64>) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let st = ui.canvas.StrokeStyle.plain(white)
+    let sz = ui.Size { w: 40.0, h: 10.0 }
+    v.col("root", ui.Box {}, |mut v| {
+        if s.count == 0u64 {
+            v.canvas("a", sz, |mut c, _| {
+                c.line(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(5.0, 2.0), st)
+                c.set_overlay(true)
+                c.line(ui.canvas.Pt.new(2.0, 2.0), ui.canvas.Pt.new(6.0, 2.0), st)
+                c.set_overlay(false)
+                c.line(ui.canvas.Pt.new(3.0, 2.0), ui.canvas.Pt.new(7.0, 2.0), st)
+            })
+            v.canvas("b", sz, |mut c, _| {
+                c.line(ui.canvas.Pt.new(4.0, 2.0), ui.canvas.Pt.new(8.0, 2.0), st)
+            })
+            v.canvas("c", sz, |mut c, _| {
+                paint_mixed_pair(5.0, 6.0, mut c)
+            })
+            v.canvas("d", sz, |mut c, _| {
+                c.line(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(11.0, 2.0), st)
+                c.set_overlay(true)
+            })
+        } else {
+            for i in 0u64..s.count {
+                v.row_ix(i, ui.Box {}, |mut v| {
+                    let bx = (i + 1u64).to_f32()
+                    v.canvas("m", sz, |mut c, _| { paint_mixed_pair(bx, bx + 100.0, mut c) })
+                })
+            }
+        }
+    })
+}
+
+priv fn mixed_canvas_on(mut _s: MixedCanvasApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "mixed base and overlay canvas strokes preserve base-before-overlay declaration z-order and 0-alloc reserve" {
+    let app = MixedCanvasApp { count: 0u64 }
+    let w = ui.Scene.open<u64>(32u64, 200.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let fb = ui.engine.FrameBuffers.new()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, mixed_canvas_draw)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+
+    assert fb.strokes.len() == 7u64
+    let want_x: [f32; 7] = [1.0, 3.0, 4.0, 5.0, 7.0, 2.0, 6.0]
+    let want_ov: [bool; 7] = [false, false, false, false, false, true, true]
+    for i in 0u64..7u64 {
+        let got_x = std.simd.f32x4.to_array(fb.strokes[i].ctrl)[0u64]
+        assert got_x == want_x[i] && ui.canvas.stroke_is_overlay(fb.strokes[i]) == want_ov[i]
+    }
+
+    // 20 mixed canvases (> CANVAS_FLOOR=16, producing 40 Recs) reserve 1:1 with Shown.lives and stay 0-alloc warm.
+    let dense = MixedCanvasApp { count: 20u64 }
+    let dw = ui.Scene.open<u64>(64u64, 200.0, 400.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(dense, mut sh, ui.OutlineText {}, mixed_canvas_draw)
+    assert dw.slab.v.decl.canvases.len() == 40u64 && dw.slab.shown.lives.len() == 40u64
+    dw.input_with(mut dense, ui.Input.Resize { width: 201.0, height: 400.0 }, mixed_canvas_draw, mixed_canvas_on)
+    let _ = dw.step_with(dense, mut sh, ui.OutlineText {}, mixed_canvas_draw)
+    let a0 = std.perf.heap_allocs()
+    dw.input_with(mut dense, ui.Input.Resize { width: 202.0, height: 400.0 }, mixed_canvas_draw, mixed_canvas_on)
+    let _ = dw.step_with(dense, mut sh, ui.OutlineText {}, mixed_canvas_draw)
+    assert std.perf.heap_allocs() == a0
+}
+
+namespace ui.canvas
+
+test "canvas_finish guards node/from bounds and clamps oversized Ctx counters" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let c = Ctx.new(ui.Rect.new(0.0, 0.0, 100.0, 100.0), 0u64)
+    c.line(Pt.new(1.0, 1.0), Pt.new(10.0, 1.0), StrokeStyle.plain(white))
+    c.tri_solid(Pt.new(0.0, 0.0), Pt.new(5.0, 0.0), Pt.new(2.0, 5.0), white, 0u32)
+
+    // Out-of-bounds node returns early without mutating Decl.
+    let empty_d = ui.engine.Decl.new(4u64)
+    ui.canvas_finish(mut empty_d, 0u32, 0u32, c)
+    assert empty_d.strokes.len() == 0u64 && empty_d.tris.len() == 0u64 && empty_d.canvases.len() == 0u64
+
+    // Valid node with from > d.strokes.len() returns early without mutating Decl.
+    let v = ui.View.empty<u64>(100.0, 100.0)
+    v.label("n0")
+    ui.canvas_finish(mut v.decl, 0u32, 99u32, c)
+    assert v.decl.strokes.len() == 0u64 && v.decl.tris.len() == 0u64 && v.decl.canvases.len() == 0u64
+
+    // Oversized counters set within ui.canvas clamp cleanly to CTX_STROKES / CTX_TRIS.
+    c.n = 999u64
+    c.tri_n = 999u64
+    ui.canvas_finish(mut v.decl, 0u32, 0u32, c)
+    assert v.decl.strokes.len() == CTX_STROKES
+    assert v.decl.tris.len() == CTX_TRIS
+    assert v.decl.canvases.len() == 1u64
+    assert v.decl.canvases[0u64].from == 0u32 && v.decl.canvases[0u64].to == CTX_STROKES.to_u32()
+    v.finish_build()
+}
+
+@derive(Copy)
+priv struct ScaledCanvasApp {
+    priv scale: f32
+}
+
+priv fn scaled_canvas_draw(s: ScaledCanvasApp, mut v: ui.View<u64>) {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let full = StrokeStyle {
+        width: 4.0
+        ink: white
+        s0: 0.0
+        s1: 1.0
+        tail_feather_px: 6.0
+        dash_period: 8.0
+        dash_duty: 0.5
+        caps: ui.CAP_DASH
+    }
+    let partial = StrokeStyle { s0: 0.25, s1: 0.75, ..full }
+    v.col("group", ui.Box { style: v.style(ui.Style { scale: s.scale }) }, { mut v =>
+        v.canvas("c", ui.Size { w: 40.0, h: 40.0 }, { mut c, _ =>
+            c.line(Pt.new(2.0, 4.0), Pt.new(10.0, 4.0), full)
+            c.arc(Pt.new(12.0, 16.0), 8.0, 0.5, 1.5, partial)
+        })
+    })
+}
+
+test "scale_stroke keeps normalized stroke trim window and scales dash period" {
+    let scales: [f32; 2] = [0.5, 2.0]
+    for k in scales {
+        let app = ScaledCanvasApp { scale: k }
+        let w = ui.Scene.open<u64>(16, 200.0, 200.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let fb = ui.engine.FrameBuffers.new()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, scaled_canvas_draw)
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+        assert fb.strokes.len() == 2
+
+        // Full-window line: arc.xy stays [0, 1], feather stays 6 px, dash period and length scale.
+        let line_arc = std.simd.f16x4.to_array(fb.strokes[0].arc)
+        let line_end = std.simd.f32x4.to_array(fb.strokes[0].end_w)
+        assert line_arc[0].to_f32() == 0.0 && line_arc[1].to_f32() == 1.0
+        assert line_arc[2].to_f32() == 6.0 && line_arc[3].to_f32() == 8.0 * k
+        assert line_end[2] == 2.0 * k && line_end[3] == 8.0 * k
+
+        // Partial-window arc: trim and sweep angles stay unscaled; radius, length, dash scale.
+        let arc_ctrl = std.simd.f32x4.to_array(fb.strokes[1].ctrl)
+        let arc_end = std.simd.f32x4.to_array(fb.strokes[1].end_w)
+        let arc_win = std.simd.f16x4.to_array(fb.strokes[1].arc)
+        assert arc_ctrl[2] == 0.5 && arc_ctrl[3] == 1.5
+        assert arc_end[0] == 8.0 * k && arc_end[3] == 8.0 * k
+        assert arc_win[0].to_f32() == 0.25 && arc_win[1].to_f32() == 0.75
+        assert arc_win[2].to_f32() == 6.0 && arc_win[3].to_f32() == 8.0 * k
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_math_and_time_zero_alloc() {
+    let start = Pt.new(1.0, 2.0)
+    let finish = Pt.new(4.0, 6.0)
+    assert Pt.mid(start, Pt.new(5.0, 6.0)) == Pt.new(3.0, 4.0)
+    assert Pt.dist(start, finish) == 5.0
+    assert start.translate(3.0, -5.0) == Pt.new(4.0, -3.0)
+    let rotated = Pt.new(10.0, 0.0).rotate(Pt.new(0.0, 0.0), std.f32.PI * 0.5)
+    assert rotated.x.abs() < 1.0e-4
+    assert (rotated.y - 10.0).abs() < 1.0e-4
+    assert finish.scale(Pt.new(2.0, 2.0), 2.0, 0.5) == Pt.new(6.0, 4.0)
+
+    assert cycle(250, 0) == 0.0
+    assert cycle(250, 1_000) == 0.25
+    assert cycle(1_750, 1_000) == 0.75
+
+    let frame_time = ui.Time.from_ns(1_500_000_000)
+    assert frame_time.seconds() == 1.5
+    assert frame_time.millis() == 1500.0
+    assert frame_time.cycle_ns(0) == 0.0
+    assert frame_time.cycle_ns(1_000_000_000) == 0.5
+    assert ui.Time.from_ns(999_999_999).cycle_ns(1_000_000_000) < 1.0
+    assert frame_time.cycle_ms(0) == 0.0
+    assert frame_time.cycle_ms(1_000) == 0.5
+    let saturated_phase = frame_time.cycle_ms(std.u64.MAX)
+    assert saturated_phase > 0.0
+    assert saturated_phase < 1.0
+}
+
+test "canvas point and time helpers perform zero heap allocations" {
+    exercise_canvas_math_and_time_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_draw_zero_alloc() {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let red = ui.Color.srgb(255, 0, 0, 1.0)
+    let blue = ui.Color.srgb(0, 0, 255, 1.0)
+    let plain_style = StrokeStyle.plain(white)
+    let trimmed_style = StrokeStyle.sliced(plain_style, 0.25, 0.75)
+    assert trimmed_style.s0 == 0.25
+    assert trimmed_style.s1 == 0.75
+
+    assert duty_q8(-0.5) == 0
+    assert duty_q8(0.5) == 128
+    assert duty_q8(1.5) == 255
+    assert duty_q8(std.f32.NAN) == 0
+    assert pt_finite(Pt.new(1.0, -2.0))
+    assert !pt_finite(Pt.new(std.f32.NAN, 0.0))
+    assert !pt_finite(Pt.new(0.0, std.f32.INFINITY))
+    assert half_nonneg(-1.0) == 0.0
+    assert half_nonneg(std.f32.NAN) == 0.0
+    assert half_nonneg(12.5) == 12.5
+    assert half_nonneg(100_000.0) == ui.PAINT_HALF_MAX
+    assert ink_finite_half(white, 1.0)
+    assert !ink_finite_half(ui.Color.clear(), 1.0)
+    assert !ink_finite_half(ui.Color { r: 100_000.0, g: 0.0, b: 0.0, a: 1.0 }, 1.0)
+    assert !ink_finite_half(ui.Color { r: std.f32.NAN, g: 0.0, b: 0.0, a: 1.0 }, 1.0)
+    assert quad_len(Pt.new(0.0, 0.0), Pt.new(4.0, 0.0), Pt.new(8.0, 0.0)) == 8.0
+
+    let canvas = Ctx.new(ui.Rect.new(0.0, 0.0, 200.0, 200.0), 1_000)
+    assert canvas.len() == 0
+    assert canvas.tri_len() == 0
+
+    canvas.set_clip(ui.Rect.zero())
+    assert canvas.clip == ui.engine.empty_clip()
+    canvas.line(Pt.new(10.0, 10.0), Pt.new(40.0, 10.0), plain_style)
+    assert canvas.len() == 0
+
+    canvas.set_clip(ui.Rect.new(0.0, 0.0, 120.0, 120.0))
+    canvas.set_alpha(0.5)
+    canvas.set_overlay(true)
+    canvas.line(Pt.new(10.0, 10.0), Pt.new(40.0, 10.0), plain_style)
+    assert canvas.len() == 1
+    assert stroke_is_overlay(canvas.strokes[0])
+    assert std.simd.f16x4.to_array(canvas.strokes[0].ink)[3].to_f32() == 0.5
+
+    canvas.clear_clip()
+    assert canvas.clip == ui.Rect.zero()
+    canvas.set_alpha(1.5)
+    assert canvas.alpha == 1.0
+    canvas.set_overlay(false)
+
+    put(
+        mut canvas,
+        Pt.new(0.0, 0.0),
+        Pt.new(5.0, 0.0),
+        Pt.new(10.0, 0.0),
+        10.0,
+        ui.engine.STROKE_LINE,
+        plain_style,
+    )
+    put_finite_quad(
+        mut canvas,
+        Pt.new(0.0, 0.0),
+        Pt.new(5.0, 10.0),
+        Pt.new(10.0, 0.0),
+        14.0,
+        plain_style,
+    )
+    put_finite_quad(
+        mut canvas,
+        Pt.new(std.f32.NAN, 0.0),
+        Pt.new(5.0, 10.0),
+        Pt.new(10.0, 0.0),
+        14.0,
+        plain_style,
+    )
+    assert canvas.len() == 3
+    assert !stroke_is_overlay(canvas.strokes[1])
+
+    canvas.quad_bezier(Pt.new(0.0, 20.0), Pt.new(20.0, 0.0), Pt.new(40.0, 20.0), plain_style)
+    canvas.pulse(
+        Pt.new(0.0, 30.0), Pt.new(20.0, 10.0), Pt.new(40.0, 30.0), 0.2, 0.6, 4.0, plain_style
+    )
+    canvas.arc(Pt.new(50.0, 50.0), 20.0, 0.0, std.f32.PI, plain_style)
+    canvas.arc(Pt.new(50.0, 50.0), 20.0, 1.0, 1.0, plain_style)
+    canvas.ring(Pt.new(50.0, 50.0), 24.0, 0.0, std.f32.PI, 0.5, plain_style)
+    assert canvas.len() == 7
+
+    // Single-quad, full multi-segment, trimmed multi-segment, and inverted-trim cubics.
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(20.0, 0.0), Pt.new(30.0, 0.0), plain_style
+    )
+    assert canvas.len() == 8
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), plain_style
+    )
+    assert canvas.len() == 16
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), trimmed_style
+    )
+    let after_trimmed = canvas.len()
+    assert after_trimmed > 16
+    assert after_trimmed < 24
+    let inverted_style = StrokeStyle.sliced(plain_style, 0.8, 0.2)
+    canvas.cubic_bezier(
+        Pt.new(0.0, 0.0), Pt.new(0.0, 80.0), Pt.new(100.0, 0.0), Pt.new(100.0, 80.0), inverted_style
+    )
+    assert canvas.len() == after_trimmed
+
+    canvas.tri(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(5.0, 10.0), red, white, blue, 0)
+    canvas.tri_solid(Pt.new(20.0, 0.0), Pt.new(30.0, 0.0), Pt.new(25.0, 10.0), white, 0)
+    assert canvas.tri_len() == 2
+
+    canvas.n = CTX_STROKES
+    canvas.tri_n = CTX_TRIS
+    canvas.line(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), plain_style)
+    canvas.tri_solid(Pt.new(0.0, 0.0), Pt.new(10.0, 0.0), Pt.new(5.0, 10.0), white, 0)
+    assert canvas.dropped == 2
+
+    canvas.set_alpha(0.5)
+    canvas.set_overlay(true)
+    canvas.set_clip(ui.Rect { x: 1.0, y: 2.0, w: 30.0, h: 40.0 })
+    canvas.begin()
+    assert canvas.len() == 0
+    assert canvas.tri_len() == 0
+    assert canvas.dropped == 0
+    assert canvas.alpha == 1.0
+    assert !canvas.overlay
+    assert canvas.clip == ui.Rect.zero()
+}
+
+test "canvas drawing and context helpers perform zero heap allocations" {
+    exercise_canvas_draw_zero_alloc()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_canvas_instances_zero_alloc(
+    line: ui.engine.StrokeInst,
+    arc_stroke: ui.engine.StrokeInst,
+    triangle: ui.engine.TriInst,
+) {
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 1.0))[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 0.5))[3].to_f32() == 0.5
+    assert std.simd.f16x4.to_array(scale_half4(triangle.ink_a, 0.0))[3].to_f32() == 0.0
+
+    assert !tri_is_overlay(triangle)
+    assert std.simd.f16x4.to_array(tri_scale_alpha(triangle, 1.0).ink_a)[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(tri_scale_alpha(triangle, 0.5).ink_b)[3].to_f32() == 0.5
+    let unchanged_triangle = tri_styled(triangle, ui.engine.NO_CLIP, 1.0, false)
+    assert !tri_is_overlay(unchanged_triangle)
+    let styled_triangle = tri_styled(triangle, 3, 0.5, true)
+    assert tri_is_overlay(styled_triangle)
+    assert std.simd.u32x4.to_array(styled_triangle.meta)[0] == 3
+    assert std.simd.f16x4.to_array(styled_triangle.ink_c)[3].to_f32() == 0.5
+
+    let moved_triangle = tri_shifted(triangle, 5.0, -2.0)
+    assert std.simd.f32x2.to_array(moved_triangle.a)[0] == 7.0
+    assert std.simd.f32x2.to_array(moved_triangle.c)[1] == 10.0
+    assert tri_in_clip(triangle, 0.0, 0.0, ui.Rect.zero())
+    assert tri_in_clip(triangle, 0.0, 0.0, ui.Rect.new(0.0, 0.0, 20.0, 20.0))
+    assert !tri_in_clip(triangle, 50.0, 0.0, ui.Rect.new(0.0, 0.0, 20.0, 20.0))
+    assert !tri_in_clip(triangle, 0.0, 0.0, ui.engine.empty_clip())
+    assert !tri_in_clip(triangle, std.f32.NAN, 0.0, ui.Rect.zero())
+
+    assert stroke_clip_ix(line) == ui.engine.NO_CLIP
+    assert !stroke_is_overlay(line)
+    assert std.simd.f16x4.to_array(scale_alpha(line, 1.0).ink)[3].to_f32() == 1.0
+    assert std.simd.f16x4.to_array(scale_alpha(line, 0.5).ink)[3].to_f32() == 0.5
+    let unchanged_line = styled(line, ui.engine.NO_CLIP, 1.0, false)
+    assert !stroke_is_overlay(unchanged_line)
+    let styled_line = styled(line, 7, 0.5, true)
+    assert stroke_clip_ix(styled_line) == 7
+    assert stroke_is_overlay(styled_line)
+    assert std.simd.f16x4.to_array(styled_line.ink)[3].to_f32() == 0.5
+
+    let (line_min_x, line_min_y, line_max_x, line_max_y) = stroke_bounds(line, 5.0, -10.0)
+    assert line_min_x == 11.0
+    assert line_min_y == 6.0
+    assert line_max_x == 59.0
+    assert line_max_y == 14.0
+    let (arc_min_x, arc_min_y, arc_max_x, arc_max_y) = stroke_bounds(arc_stroke, 10.0, -20.0)
+    assert arc_min_x == 36.0
+    assert arc_min_y == 16.0
+    assert arc_max_x == 84.0
+    assert arc_max_y == 64.0
+
+    assert in_clip(line, 0.0, 0.0, ui.Rect.zero())
+    assert in_clip(line, 0.0, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+    assert !in_clip(line, 100.0, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+    assert !in_clip(line, 0.0, 0.0, ui.engine.empty_clip())
+    assert !in_clip(line, std.f32.NAN, 0.0, ui.Rect.new(0.0, 0.0, 60.0, 60.0))
+    assert !in_clip(line, std.f32.NAN, 0.0, ui.Rect.zero())
+
+    let windowed = std.simd.f16x4.to_array(with_window(line, 0.25, 0.75).arc)
+    assert windowed[0].to_f32() == 0.25
+    assert windowed[1].to_f32() == 0.75
+    assert windowed[2].to_f32() == 4.0
+    assert windowed[3].to_f32() == 8.0
+
+    let still_arc = std.simd.f16x4.to_array(drifted(line, .Still, 500).arc)
+    assert still_arc[1].to_f32() == 0.25
+    let slid_arc = std.simd.f16x4.to_array(drifted(line, .Slide(1_000), 500).arc)
+    assert slid_arc[0].to_f32() == 0.375
+    assert slid_arc[1].to_f32() == 0.625
+    let filled_arc = std.simd.f16x4.to_array(drifted(line, .Fill(1_000), 500).arc)
+    assert filled_arc[0].to_f32() == 0.0
+    assert filled_arc[1].to_f32() == 0.125
+    assert std.simd.f32x4.to_array(drifted(line, .Spin(2.0), 500).ctrl)[2] == 30.0
+    let breathed = drifted(line, .Breathe { period_ns: 1_000, low: 0.25 }, 500)
+    assert (std.simd.f16x4.to_array(breathed.ink)[3].to_f32() - 0.25).abs() < 0.002
+
+    let forward_spin = drifted(arc_stroke, .Spin(std.f32.PI), 500_000_000)
+    let spun_forward = std.simd.f32x4.to_array(forward_spin.ctrl)
+    assert spun_forward[2] > 1.5
+    assert spun_forward[2] < 1.6
+    let reverse_spin = drifted(arc_stroke, .Spin(-std.f32.PI), 500_000_000)
+    let spun_back = std.simd.f32x4.to_array(reverse_spin.ctrl)
+    assert spun_back[2] < -1.5
+    assert spun_back[2] > -1.6
+    let spun_fast = std.simd.f32x4.to_array(drifted(arc_stroke, .Spin(1.0e12), 1_000).ctrl)
+    assert std.f32.is_finite(spun_fast[2])
+    assert std.simd.f32x4.to_array(drifted(arc_stroke, .Spin(0.0), 1_000).ctrl)[2] == 0.0
+
+    let moved_line = shifted(line, 5.0, -10.0)
+    assert std.simd.f32x4.to_array(moved_line.ctrl)[0] == 15.0
+    assert std.simd.f32x4.to_array(moved_line.end_w)[0] == 55.0
+    assert std.simd.f32x4.to_array(moved_line.end_w)[1] == 10.0
+    let moved_arc = std.simd.f32x4.to_array(shifted(arc_stroke, 5.0, -10.0).ctrl)
+    assert moved_arc[0] == 55.0
+    assert moved_arc[1] == 50.0
+    assert moved_arc[2] == 0.0
+    assert moved_arc[3] == 1.0
+}
+
+test "canvas stroke and triangle instance helpers perform zero heap allocations" {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let line = ui.engine.stroke_inst(
+        10.0, 20.0, 30.0, 20.0, 50.0, 20.0,
+        2.0, 40.0, 0.0, 0.25, 4.0, 8.0,
+        128, ui.engine.STROKE_LINE, ui.CAP_ROUND | ui.CAP_DASH, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let arc_stroke = ui.engine.stroke_inst(
+        50.0, 60.0, 0.0, 1.0, 20.0, 0.0,
+        2.0, 20.0, 0.0, 1.0, 0.0, 0.0,
+        255, ui.engine.STROKE_ARC, ui.CAP_ROUND, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let triangle = ui.engine.tri_inst(
+        2.0, 4.0, 10.0, 4.0, 6.0, 12.0, white, white, white, 1.0, ui.engine.NO_CLIP, 0,
+    )
+    exercise_canvas_instances_zero_alloc(line, arc_stroke, triangle)
+}
+
+test "Ctx.dropped counts strokes and triangles past their caps and resets on begin" {
+    let bounds = ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    let context = ui.canvas.Ctx.new(bounds, 0u64)
+    let ink = ui.Color.srgb(255, 255, 255, 1.0)
+    let first = ui.canvas.Pt { x: 2.0, y: 2.0 }
+    let second = ui.canvas.Pt { x: 20.0, y: 2.0 }
+    let third = ui.canvas.Pt { x: 10.0, y: 20.0 }
+    let style = ui.canvas.StrokeStyle.plain(ink)
+    assert context.dropped() == 0u64
+
+    for _index in 0u64..ui.canvas.CTX_STROKES {
+        context.line(first, second, style)
+    }
+    assert context.len() == ui.canvas.CTX_STROKES
+    assert context.dropped() == 0u64
+
+    for _index in 0u64..3u64 {
+        context.line(first, second, style)
+    }
+    assert context.dropped() == 3u64
+
+    for _index in 0u64..ui.canvas.CTX_TRIS {
+        context.tri_solid(first, second, third, ink, 0u32)
+    }
+    assert context.tri_len() == ui.canvas.CTX_TRIS
+    assert context.dropped() == 3u64
+
+    for _index in 0u64..2u64 {
+        context.tri_solid(first, second, third, ink, 0u32)
+    }
+    assert context.dropped() == 5u64
+
+    context.begin()
+    assert context.dropped() == 0u64
+}

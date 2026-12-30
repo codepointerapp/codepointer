@@ -1,0 +1,1120 @@
+/// Exhaustive pure-Blood BFS model check of the `SystemTasks` P-token + `clotmon` protocol
+/// (plus the Tokio-style packed-head steal-half commit invariant) using `pkg/verify`.
+///
+/// Mirrors all 8 canonical small-bound scenarios (`S1`-`S8`), the 4 larger-bound scenarios
+/// (`S2`, `S5`, `S6`, `S7`) that fit exhaustive BFS, and all 7 fail-first mutants (5 required +
+/// 2 BFS-caught lost-wake regression mutants: `carrier_release_no_wake` and `eagain_no_rewake`)
+/// with zero Python or TLA+ dependencies. Pure (`needs {}`), kept under `pkg/verify/` to avoid
+/// a circular dependency from `std/`.
+namespace verify.sched_ptoken_spec
+
+priv const NONE_U8: u8 = 15
+priv const MAX_GEN: u16 = 1023
+
+// P-slot states (2 bits).
+priv const PS_IDLE: u8 = 0
+priv const PS_RUN: u8 = 1
+priv const PS_BLOCKED: u8 = 2
+priv const PS_RESERVED: u8 = 3
+
+// Task states (4 bits).
+priv const TS_UNBORN: u8 = 0
+priv const TS_QUEUED: u8 = 1
+priv const TS_QUEUED_BUF: u8 = 2
+priv const TS_SPAWNING: u8 = 3
+priv const TS_RUN: u8 = 4
+priv const TS_EXT: u8 = 5
+priv const TS_BLK_HELD: u8 = 6
+priv const TS_BLK_REL: u8 = 7
+priv const TS_WAIT: u8 = 8
+priv const TS_SPARE: u8 = 9
+priv const TS_HOST: u8 = 10
+priv const TS_DONE: u8 = 11
+
+// Start modes.
+priv const SM_UNBORN: u8 = 0
+priv const SM_RUN: u8 = 1
+priv const SM_QUEUED: u8 = 2
+priv const SM_EXT: u8 = 3
+
+// Program opcodes.
+priv const OP_NONE: u8 = 0
+priv const OP_FORK: u8 = 1
+priv const OP_JOIN: u8 = 2
+priv const OP_BLOCK: u8 = 3
+priv const OP_LOCK: u8 = 4
+priv const OP_UNLOCK: u8 = 5
+priv const OP_SEND: u8 = 6
+priv const OP_SET: u8 = 7
+priv const OP_RECV: u8 = 8
+priv const OP_PARK: u8 = 9
+
+// Action kinds.
+priv const AK_STEP: u8 = 0
+priv const AK_HELP_INLINE: u8 = 1
+priv const AK_FLUSH_BLK: u8 = 2
+priv const AK_BLK_STEP: u8 = 3
+priv const AK_FLUSH_PUSH: u8 = 4
+priv const AK_WAKE: u8 = 5
+priv const AK_SPARE_IDLE: u8 = 6
+priv const AK_SPARE_RETAKE: u8 = 7
+priv const AK_CLAIM_IDLE: u8 = 8
+priv const AK_CLAIM_RETAKE: u8 = 9
+priv const AK_SPAWN_OK: u8 = 10
+priv const AK_SPAWN_EAGAIN: u8 = 11
+priv const AK_CLOTMON_SLEEP: u8 = 12
+priv const AK_STUTTER: u8 = 13
+
+// State bit flags.
+priv const BIT_CLOTMON: u8 = 1
+priv const BIT_TRAP: u8 = 2
+
+@derive(Eq, Hash, Copy)
+pub enum PtScen {
+    S1Aba,
+    S2StoreLoad,
+    S3MutexKeepP,
+    S4JoinSibling,
+    S5ServerWidth1,
+    S6WriterLastWidth1,
+    S7NestedSoftCap,
+    S8EagainRollback,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum PtFault {
+    None,
+    NoGenTag,
+    RelaxedWake,
+    MutexKeepP,
+    JoinHelpsSibling,
+    ParkNestedAtCap,
+    CarrierReleaseNoWake,
+    EagainNoRewake,
+}
+
+@derive(Copy)
+pub struct PtSpec {
+    pub scen: PtScen,
+    /// Larger-bound 2-P/extra-task config; honored only by `S2`, `S5`, `S6`, and `S7`.
+    pub big: bool,
+    pub fault: PtFault,
+}
+
+/// Compact 48-byte `Copy` snapshot of the scheduler state (47 B fields + 1 B tail pad, fits in one cache line).
+@derive(Eq, Copy)
+pub struct PtState {
+    pub p: [u16; 2],
+    pub t: [u32; 9],
+    pub flags: u16,
+    pub lock_owner: u8,
+    pub carriers: u8,
+    pub reserved: u8,
+    pub eagain_left: u8,
+    pub bits: u8,
+}
+
+impl std.Hash for PtState {
+    @overflow(wrap)
+    fn hash(v: PtState) -> u64 {
+        let h: u64 = std.hash.FNV_BASIS
+        h = (h ^ (v.p[0].to_u64() | (v.p[1].to_u64() << 16))) * std.hash.FNV_PRIME
+        for i in 0..9 {
+            h = (h ^ v.t[i].to_u64()) * std.hash.FNV_PRIME
+        }
+        let tail = v.flags.to_u64()
+            | (v.lock_owner.to_u64() << 16)
+            | (v.carriers.to_u64() << 24)
+            | (v.reserved.to_u64() << 32)
+            | (v.eagain_left.to_u64() << 40)
+            | (v.bits.to_u64() << 48)
+        h = (h ^ tail) * std.hash.FNV_PRIME
+        h ^ (h >> 33)
+    }
+}
+
+/// Compact 3-byte action key; `i` is the primary task (or `0` for monitor sleep/stutter),
+/// `arg` is the P-slot or inline-helped task index.
+@derive(Eq, Hash, Copy)
+pub struct PtAct {
+    pub kind: u8,
+    pub i: u8,
+    pub arg: u8,
+}
+
+@derive(Copy)
+priv struct PtMeta {
+    priv n_p: u8,
+    priv n_t: u8,
+    priv cap: u16,
+    priv fuse: u16,
+    priv maxc: u8,
+    priv eagain: u8,
+}
+
+@derive(Copy)
+priv struct PtTaskDef {
+    priv start: u8,
+    priv daemon: bool,
+    priv depth: u8,
+    priv parent: u8,
+    priv len: u8,
+}
+
+@derive(Copy)
+priv struct PtOp {
+    priv kind: u8,
+    priv arg: u8,
+}
+
+// Packing helpers.
+priv fn pack_p(st: u8, own: u8, gen: u16) -> u16 {
+    (st.to_u16() & 3) | ((own.to_u16() & 15) << 2) | ((gen & MAX_GEN) << 6)
+}
+priv fn p_st(w: u16) -> u8 { (w & 3).to_u8() }
+priv fn p_own(w: u16) -> u8 { ((w >> 2) & 15).to_u8() }
+priv fn p_gen(w: u16) -> u16 { (w >> 6) & MAX_GEN }
+priv fn inc_gen(g: u16) -> u16 {
+    assert g < MAX_GEN
+    g + 1
+}
+
+priv fn pack_t(st: u8, pc: u8, ph: u8, a: u8, th: u8, buf: bool, b: u16) -> u32 {
+    let bf: u32 = if buf { 1 } else { 0 }
+    (st.to_u32() & 15)
+        | ((pc.to_u32() & 15) << 4)
+        | ((ph.to_u32() & 3) << 8)
+        | ((a.to_u32() & 15) << 10)
+        | ((th.to_u32() & 15) << 14)
+        | (bf << 18)
+        | ((b.to_u32() & 1023) << 19)
+}
+priv fn t_st(w: u32) -> u8 { (w & 15).to_u8() }
+priv fn t_pc(w: u32) -> u8 { ((w >> 4) & 15).to_u8() }
+priv fn t_ph(w: u32) -> u8 { ((w >> 8) & 3).to_u8() }
+priv fn t_a(w: u32) -> u8 { ((w >> 10) & 15).to_u8() }
+priv fn t_th(w: u32) -> u8 { ((w >> 14) & 15).to_u8() }
+priv fn t_buf(w: u32) -> bool { ((w >> 18) & 1) != 0 }
+priv fn t_b(w: u32) -> u16 { ((w >> 19) & 1023).to_u16() }
+
+priv fn flag_get(flags: u16, idx: u8) -> u8 {
+    assert idx < 4
+    ((flags >> (idx.to_u16() * 4)) & 15).to_u8()
+}
+priv fn flag_set(flags: u16, idx: u8, val: u8) -> u16 {
+    assert idx < 4
+    assert val < 16
+    let sh = idx.to_u16() * 4
+    let mask: u16 = (15 << sh) ^ 0xFFFF
+    (flags & mask) | (val.to_u16() << sh)
+}
+priv fn has_clotmon(s: PtState) -> bool { (s.bits & BIT_CLOTMON) != 0 }
+priv fn set_clotmon(bits: u8, on: bool) -> u8 {
+    if on { bits | BIT_CLOTMON } else { bits & (BIT_CLOTMON ^ 0xFF) }
+}
+
+// Scenario tables (exact port of S1-S8). Flag 0 is always `never`.
+priv fn pt_meta(m: PtSpec) -> PtMeta {
+    match m.scen {
+        PtScen.S1Aba => { assert !m.big; PtMeta { n_p: 1, n_t: 3, cap: 4096, fuse: 8192, maxc: 4, eagain: 0 } }
+        PtScen.S2StoreLoad => if m.big { PtMeta { n_p: 2, n_t: 5, cap: 4096, fuse: 8192, maxc: 6, eagain: 0 } }
+                              else { PtMeta { n_p: 1, n_t: 3, cap: 4096, fuse: 8192, maxc: 3, eagain: 0 } }
+        PtScen.S3MutexKeepP => { assert !m.big; PtMeta { n_p: 1, n_t: 2, cap: 4096, fuse: 8192, maxc: 3, eagain: 0 } }
+        PtScen.S4JoinSibling => { assert !m.big; PtMeta { n_p: 1, n_t: 3, cap: 4096, fuse: 8192, maxc: 3, eagain: 0 } }
+        PtScen.S5ServerWidth1 => if m.big { PtMeta { n_p: 2, n_t: 5, cap: 4096, fuse: 8192, maxc: 8, eagain: 0 } }
+                                 else { PtMeta { n_p: 1, n_t: 4, cap: 4096, fuse: 8192, maxc: 4, eagain: 0 } }
+        PtScen.S6WriterLastWidth1 => if m.big { PtMeta { n_p: 2, n_t: 5, cap: 4096, fuse: 8192, maxc: 6, eagain: 0 } }
+                                     else { PtMeta { n_p: 1, n_t: 3, cap: 4096, fuse: 8192, maxc: 3, eagain: 0 } }
+        PtScen.S7NestedSoftCap => PtMeta { n_p: 1, n_t: if m.big { 9 } else { 8 }, cap: 2, fuse: 9, maxc: 2, eagain: 0 }
+        PtScen.S8EagainRollback => { assert !m.big; PtMeta { n_p: 2, n_t: 4, cap: 4096, fuse: 8192, maxc: 3, eagain: 1 } }
+    }
+}
+
+priv fn td(start: u8, daemon: bool, depth: u8, parent: u8, len: u8) -> PtTaskDef {
+    PtTaskDef { start, daemon, depth, parent, len }
+}
+priv fn op(kind: u8, arg: u8) -> PtOp { PtOp { kind, arg } }
+priv fn op_none() -> PtOp { PtOp { kind: OP_NONE, arg: 0 } }
+
+priv fn pt_task_def(m: PtSpec, i: u8) -> PtTaskDef {
+    match m.scen {
+        PtScen.S1Aba => match i {
+            0 => td(SM_RUN, false, 0, NONE_U8, 1),    // A
+            1 => td(SM_EXT, false, 0, NONE_U8, 1),    // X
+            _ => td(SM_UNBORN, false, 1, 1, 1),       // B
+        }
+        PtScen.S2StoreLoad => if !m.big {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 1),    // A
+                1 => td(SM_EXT, false, 0, NONE_U8, 1),    // X
+                _ => td(SM_UNBORN, false, 1, 1, 1),       // C
+            }
+        } else {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 1),    // A
+                1 => td(SM_RUN, false, 0, NONE_U8, 1),    // A2
+                2 => td(SM_EXT, false, 0, NONE_U8, 2),    // X
+                3 => td(SM_UNBORN, false, 1, 2, 1),       // C
+                _ => td(SM_UNBORN, false, 1, 2, 1),       // D
+            }
+        }
+        PtScen.S3MutexKeepP => match i {
+            0 => td(SM_RUN, false, 0, NONE_U8, 3),    // T1
+            _ => td(SM_QUEUED, false, 0, NONE_U8, 2), // T2
+        }
+        PtScen.S4JoinSibling => match i {
+            0 => td(SM_RUN, false, 0, NONE_U8, 3),    // R
+            1 => td(SM_UNBORN, false, 1, 0, 0),       // r
+            _ => td(SM_UNBORN, true, 1, 0, 1),        // s (daemon)
+        }
+        PtScen.S5ServerWidth1 => if !m.big {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 3),    // SUP
+                1 | 2 => td(SM_UNBORN, true, 1, 0, 1),    // sh1, sh2 (daemons)
+                _ => td(SM_EXT, false, 0, NONE_U8, 1),    // Z
+            }
+        } else {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 4),    // SUP
+                1 | 2 | 3 => td(SM_UNBORN, true, 1, 0, 1), // sh1..sh3 (daemons)
+                _ => td(SM_EXT, false, 0, NONE_U8, 1),    // Z
+            }
+        }
+        PtScen.S6WriterLastWidth1 => if !m.big {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 4),    // prod
+                _ => td(SM_UNBORN, false, 1, 0, 1),       // cons, writer
+            }
+        } else {
+            match i {
+                0 => td(SM_RUN, false, 0, NONE_U8, 8),    // prod
+                _ => td(SM_UNBORN, false, 1, 0, 1),       // c1, c2, w1, w2
+            }
+        }
+        PtScen.S7NestedSoftCap => match i {
+            0 => td(SM_RUN, false, 0, NONE_U8, 6),                            // R
+            1 => td(SM_UNBORN, false, 1, 0, if m.big { 6 } else { 4 }),       // A
+            2 => td(SM_UNBORN, false, 1, 0, 4),                               // B
+            3 => td(SM_UNBORN, false, 1, 0, 0),                               // C
+            4 | 5 => td(SM_UNBORN, false, 1, 1, 0),                           // L1, L2
+            6 | 7 => td(SM_UNBORN, false, 1, 2, 0),                           // M1, M2
+            _ => td(SM_UNBORN, false, 1, 1, 1),                               // L3 (big only)
+        }
+        PtScen.S8EagainRollback => match i {
+            0 => td(SM_RUN, false, 0, NONE_U8, 6),    // R
+            1 | 2 => td(SM_UNBORN, false, 1, 0, 1),   // A, B
+            _ => td(SM_UNBORN, false, 1, 0, 0),       // C
+        }
+    }
+}
+
+priv fn pt_op(m: PtSpec, i: u8, pc: u8) -> PtOp {
+    match m.scen {
+        PtScen.S1Aba => match (i, pc) { (0, 0) => op(OP_BLOCK, NONE_U8), (1, 0) => op(OP_FORK, 2), (2, 0) => op(OP_BLOCK, NONE_U8), _ => op_none() }
+        PtScen.S2StoreLoad => if !m.big {
+            match (i, pc) { (0, 0) => op(OP_BLOCK, 1), (1, 0) => op(OP_FORK, 2), (2, 0) => op(OP_SET, 1), _ => op_none() }
+        } else {
+            match (i, pc) {
+                (0, 0) => op(OP_BLOCK, 1), (1, 0) => op(OP_BLOCK, 2),
+                (2, 0) => op(OP_FORK, 3), (2, 1) => op(OP_FORK, 4),
+                (3, 0) => op(OP_SET, 1), (4, 0) => op(OP_SET, 2),
+                _ => op_none(),
+            }
+        }
+        PtScen.S3MutexKeepP => match (i, pc) {
+            (0, 0) => op(OP_LOCK, 0), (0, 1) => op(OP_BLOCK, NONE_U8), (0, 2) => op(OP_UNLOCK, 0),
+            (1, 0) => op(OP_LOCK, 0), (1, 1) => op(OP_UNLOCK, 0),
+            _ => op_none(),
+        }
+        PtScen.S4JoinSibling => match (i, pc) {
+            (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_JOIN, 1),
+            (2, 0) => op(OP_PARK, 0),
+            _ => op_none(),
+        }
+        PtScen.S5ServerWidth1 => if !m.big {
+            match (i, pc) {
+                (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_PARK, 1),
+                (1, 0) | (2, 0) => op(OP_BLOCK, 0),
+                (3, 0) => op(OP_SET, 1),
+                _ => op_none(),
+            }
+        } else {
+            match (i, pc) {
+                (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_FORK, 3), (0, 3) => op(OP_PARK, 1),
+                (1, 0) | (2, 0) | (3, 0) => op(OP_BLOCK, 0),
+                (4, 0) => op(OP_SET, 1),
+                _ => op_none(),
+            }
+        }
+        PtScen.S6WriterLastWidth1 => if !m.big {
+            match (i, pc) {
+                (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_JOIN, 1), (0, 3) => op(OP_JOIN, 2),
+                (1, 0) => op(OP_RECV, 1), (2, 0) => op(OP_SEND, 1),
+                _ => op_none(),
+            }
+        } else {
+            match (i, pc) {
+                (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_FORK, 3), (0, 3) => op(OP_FORK, 4),
+                (0, 4) => op(OP_JOIN, 1), (0, 5) => op(OP_JOIN, 2), (0, 6) => op(OP_JOIN, 3), (0, 7) => op(OP_JOIN, 4),
+                (1, 0) | (2, 0) => op(OP_RECV, 1),
+                (3, 0) | (4, 0) => op(OP_SEND, 1),
+                _ => op_none(),
+            }
+        }
+        PtScen.S7NestedSoftCap => match (i, pc) {
+            (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_FORK, 3),
+            (0, 3) => op(OP_JOIN, 1), (0, 4) => op(OP_JOIN, 2), (0, 5) => op(OP_JOIN, 3),
+            (1, 0) => op(OP_FORK, 4), (1, 1) => op(OP_FORK, 5),
+            (1, 2) => if m.big { op(OP_FORK, 8) } else { op(OP_JOIN, 4) },
+            (1, 3) => if m.big { op(OP_JOIN, 4) } else { op(OP_JOIN, 5) },
+            (1, 4) => op(OP_JOIN, 5), (1, 5) => op(OP_JOIN, 8),
+            (2, 0) => op(OP_FORK, 6), (2, 1) => op(OP_FORK, 7), (2, 2) => op(OP_JOIN, 6), (2, 3) => op(OP_JOIN, 7),
+            (8, 0) => op(OP_BLOCK, NONE_U8),
+            _ => op_none(),
+        }
+        PtScen.S8EagainRollback => match (i, pc) {
+            (0, 0) => op(OP_FORK, 1), (0, 1) => op(OP_FORK, 2), (0, 2) => op(OP_FORK, 3),
+            (0, 3) => op(OP_JOIN, 1), (0, 4) => op(OP_JOIN, 2), (0, 5) => op(OP_JOIN, 3),
+            (1, 0) | (2, 0) => op(OP_BLOCK, NONE_U8),
+            _ => op_none(),
+        }
+    }
+}
+
+priv fn pt_is_desc(m: PtSpec, u: u8, c: u8) -> bool {
+    let cur = u
+    loop {
+        if cur == NONE_U8 { return false }
+        if cur == c { return true }
+        cur = pt_task_def(m, cur).parent
+    }
+}
+
+priv fn pt_retakable(m: PtSpec, lock_owner: u8, th: u8) -> bool {
+    (m.fault is PtFault.MutexKeepP) || lock_owner != th
+}
+
+priv fn pt_counts(s: PtState, n_t: u8) -> (u16, bool) {
+    let qlen: u16 = 0
+    let has_spare = false
+    for i in 0..n_t {
+        let st = t_st(s.t[i.to_u64()])
+        if st == TS_QUEUED { qlen = qlen + 1 }
+        else if st == TS_SPARE { has_spare = true }
+    }
+    (qlen, has_spare)
+}
+
+priv fn pt_any_idle(s: PtState, n_p: u8) -> bool {
+    for p in 0..n_p { if p_st(s.p[p.to_u64()]) == PS_IDLE { return true } }
+    false
+}
+
+priv fn pt_any_blocked(s: PtState, n_p: u8) -> bool {
+    for p in 0..n_p { if p_st(s.p[p.to_u64()]) == PS_BLOCKED { return true } }
+    false
+}
+
+priv fn pt_any_retakable(m: PtSpec, s: PtState, n_p: u8) -> bool {
+    for p in 0..n_p {
+        let pw = s.p[p.to_u64()]
+        if p_st(pw) == PS_BLOCKED && pt_retakable(m, s.lock_owner, p_own(pw)) { return true }
+    }
+    false
+}
+
+priv fn pt_spare_wake(m: PtSpec, s: PtState, n_p: u8) -> u8 {
+    if !pt_any_idle(s, n_p) && pt_any_retakable(m, s, n_p) { set_clotmon(s.bits, true) } else { s.bits }
+}
+
+priv fn pt_all_non_daemon_done(m: PtSpec, s: PtState, n_t: u8) -> bool {
+    for i in 0..n_t {
+        if !pt_task_def(m, i).daemon && t_st(s.t[i.to_u64()]) != TS_DONE { return false }
+    }
+    true
+}
+
+priv fn pt_park(s: PtState, i: u8, tw: u32) -> PtState {
+    let ns = s
+    if t_st(tw) == TS_RUN {
+        let p = t_a(tw).to_u64()
+        ns.p[p] = pack_p(PS_IDLE, NONE_U8, inc_gen(p_gen(s.p[p])))
+    }
+    ns.t[i.to_u64()] = pack_t(TS_WAIT, t_pc(tw), 0, NONE_U8, t_th(tw), false, 0)
+    ns
+}
+
+priv fn pt_can_wake(m: PtSpec, s: PtState, i: u8, pc: u8, qlen: u16, cap: u16) -> bool {
+    let o = pt_op(m, i, pc)
+    match o.kind {
+        OP_JOIN => t_st(s.t[o.arg.to_u64()]) == TS_DONE,
+        OP_FORK => qlen < cap,
+        OP_LOCK => s.lock_owner == NONE_U8,
+        _ => flag_get(s.flags, o.arg) > 0,
+    }
+}
+
+priv fn pt_emit_actions(m: PtSpec, s: PtState, mut out: Vec<PtAct>) {
+    let meta = pt_meta(m)
+    let (qlen, has_spare) = pt_counts(s, meta.n_t)
+    let carav = s.carriers + s.reserved < meta.maxc
+    let sm = has_clotmon(s)
+    let keep_p = m.fault is PtFault.MutexKeepP
+    let sibling = m.fault is PtFault.JoinHelpsSibling
+    let before = out.len()
+
+    for i in 0..meta.n_t {
+        let tw = s.t[i.to_u64()]
+        let st = t_st(tw)
+        if st == TS_RUN || st == TS_EXT {
+            let def = pt_task_def(m, i)
+            let pc = t_pc(tw)
+            if pc == def.len {
+                out.push(PtAct { kind: AK_STEP, i, arg: 0 })
+            } else {
+                let o = pt_op(m, i, pc)
+                if o.kind == OP_JOIN && t_st(s.t[o.arg.to_u64()]) != TS_DONE {
+                    let any_cand = false
+                    let c_par = pt_task_def(m, o.arg).parent
+                    for u in 0..meta.n_t {
+                        if t_st(s.t[u.to_u64()]) == TS_QUEUED
+                            && (pt_is_desc(m, u, o.arg) || (sibling && pt_task_def(m, u).parent == c_par))
+                        {
+                            out.push(PtAct { kind: AK_HELP_INLINE, i, arg: u })
+                            any_cand = true
+                        }
+                    }
+                    if !any_cand { out.push(PtAct { kind: AK_STEP, i, arg: 0 }) }
+                } else if !(o.kind == OP_BLOCK && st != TS_RUN)
+                    && !(o.kind == OP_LOCK && s.lock_owner != NONE_U8 && keep_p)
+                {
+                    out.push(PtAct { kind: AK_STEP, i, arg: 0 })
+                }
+            }
+        } else if st == TS_BLK_HELD || st == TS_BLK_REL {
+            let ph = t_ph(tw)
+            let buf = t_buf(tw)
+            if st == TS_BLK_HELD && buf {
+                out.push(PtAct { kind: AK_FLUSH_BLK, i, arg: 0 })
+            }
+            if st == TS_BLK_HELD && ph == 2 {
+                out.push(PtAct { kind: AK_BLK_STEP, i, arg: 0 })
+            } else if ph == 3 && !buf {
+                let o = pt_op(m, i, t_pc(tw))
+                if o.arg == NONE_U8 || flag_get(s.flags, o.arg) > 0 {
+                    out.push(PtAct { kind: AK_BLK_STEP, i, arg: 0 })
+                }
+            }
+        } else if st == TS_QUEUED_BUF {
+            out.push(PtAct { kind: AK_FLUSH_PUSH, i, arg: 0 })
+        } else if st == TS_WAIT {
+            if pt_can_wake(m, s, i, t_pc(tw), qlen, meta.cap) {
+                out.push(PtAct { kind: AK_WAKE, i, arg: 0 })
+            }
+        } else if st == TS_SPARE {
+            for p in 0..meta.n_p {
+                let pw = s.p[p.to_u64()]
+                if p_st(pw) == PS_IDLE { out.push(PtAct { kind: AK_SPARE_IDLE, i, arg: p }) }
+                else if sm && p_st(pw) == PS_BLOCKED && pt_retakable(m, s.lock_owner, p_own(pw)) {
+                    out.push(PtAct { kind: AK_SPARE_RETAKE, i, arg: p })
+                }
+            }
+        } else if st == TS_QUEUED && carav {
+            for p in 0..meta.n_p {
+                let pw = s.p[p.to_u64()]
+                if p_st(pw) == PS_IDLE { out.push(PtAct { kind: AK_CLAIM_IDLE, i, arg: p }) }
+                else if sm && p_st(pw) == PS_BLOCKED && pt_retakable(m, s.lock_owner, p_own(pw)) {
+                    out.push(PtAct { kind: AK_CLAIM_RETAKE, i, arg: p })
+                }
+            }
+        } else if st == TS_SPAWNING {
+            out.push(PtAct { kind: AK_SPAWN_OK, i, arg: 0 })
+            if s.eagain_left > 0 { out.push(PtAct { kind: AK_SPAWN_EAGAIN, i, arg: 0 }) }
+        }
+    }
+
+    if sm && !(pt_any_retakable(m, s, meta.n_p) && ((qlen > 0 && carav) || has_spare)) {
+        out.push(PtAct { kind: AK_CLOTMON_SLEEP, i: 0, arg: 0 })
+    }
+    // Terminal success self-loop once no other action is enabled and all non-daemons finished cleanly.
+    if out.len() == before && pt_all_non_daemon_done(m, s, meta.n_t) && s.reserved == 0 {
+        let any_res = false
+        for p in 0..meta.n_p { if p_st(s.p[p.to_u64()]) == PS_RESERVED { any_res = true } }
+        if !any_res { out.push(PtAct { kind: AK_STUTTER, i: 0, arg: 0 }) }
+    }
+}
+
+priv fn pt_apply(m: PtSpec, s: PtState, a: PtAct) -> Option<PtState> {
+    let meta = pt_meta(m)
+    let (qlen, has_spare) = pt_counts(s, meta.n_t)
+    let carav = s.carriers + s.reserved < meta.maxc
+    if a.kind == AK_STUTTER {
+        if !pt_all_non_daemon_done(m, s, meta.n_t) || s.reserved != 0 { return Option.None }
+        for p in 0..meta.n_p { if p_st(s.p[p.to_u64()]) == PS_RESERVED { return Option.None } }
+        let probe: Vec<PtAct> = []
+        pt_emit_actions(m, s, mut probe)
+        if probe.len() != 1 || probe[0].kind != AK_STUTTER { return Option.None }
+        return Option.Some { value: s }
+    }
+    if a.kind == AK_CLOTMON_SLEEP {
+        if !has_clotmon(s) || (pt_any_retakable(m, s, meta.n_p) && ((qlen > 0 && carav) || has_spare)) {
+            return Option.None
+        }
+        let ns = s
+        ns.bits = set_clotmon(s.bits, false)
+        return Option.Some { value: ns }
+    }
+    if a.i >= meta.n_t { return Option.None }
+    let i = a.i
+    let iu = i.to_u64()
+    let tw = s.t[iu]
+    let st = t_st(tw)
+    let pc = t_pc(tw)
+    let ph = t_ph(tw)
+    let ta = t_a(tw)
+    let th = t_th(tw)
+    let tb = t_b(tw)
+    let work = qlen > 0 || has_spare
+    let relaxed = m.fault is PtFault.RelaxedWake
+    let keep_p = m.fault is PtFault.MutexKeepP
+
+    match a.kind {
+        AK_STEP => {
+            if st != TS_RUN && st != TS_EXT { return Option.None }
+            let def = pt_task_def(m, i)
+            if pc == def.len {
+                let ns = s
+                ns.t[iu] = pack_t(TS_DONE, pc, 0, NONE_U8, th, false, 0)
+                if th == i {
+                    if st == TS_RUN {
+                        let pu = ta.to_u64()
+                        ns.p[pu] = pack_p(PS_IDLE, NONE_U8, inc_gen(p_gen(s.p[pu])))
+                        ns.carriers = s.carriers - 1
+                        if !(m.fault is PtFault.CarrierReleaseNoWake) && qlen > 0 && pt_any_retakable(m, ns, meta.n_p) {
+                            ns.bits = set_clotmon(ns.bits, true)
+                        }
+                    }
+                    return Option.Some { value: ns }
+                }
+                for j in 0..meta.n_t {
+                    let hw = s.t[j.to_u64()]
+                    if t_st(hw) == TS_HOST && t_a(hw) == i {
+                        ns.t[j.to_u64()] = pack_t(st, t_pc(hw), 0, ta, th, t_buf(tw), tb)
+                        return Option.Some { value: ns }
+                    }
+                }
+                return Option.None
+            }
+            let o = pt_op(m, i, pc)
+            let nxt = pack_t(st, pc + 1, 0, ta, th, t_buf(tw), tb)
+            match o.kind {
+                OP_FORK => if ph == 0 {
+                    if qlen >= meta.cap && (def.depth == 0 || (m.fault is PtFault.ParkNestedAtCap)) {
+                        Option.Some { value: pt_park(s, i, tw) }
+                    } else if qlen >= meta.fuse {
+                        let ns = s
+                        ns.t[iu] = nxt
+                        ns.bits = ns.bits | BIT_TRAP
+                        Option.Some { value: ns }
+                    } else {
+                        let ns = s
+                        ns.t[o.arg.to_u64()] = pack_t(if relaxed { TS_QUEUED_BUF } else { TS_QUEUED }, 0, 0, NONE_U8, NONE_U8, false, 0)
+                        ns.t[iu] = pack_t(st, pc, 1, ta, th, t_buf(tw), tb)
+                        Option.Some { value: ns }
+                    }
+                } else {
+                    let ns = s
+                    ns.t[iu] = nxt
+                    if pt_any_blocked(s, meta.n_p) { ns.bits = set_clotmon(ns.bits, true) }
+                    Option.Some { value: ns }
+                }
+                OP_JOIN => if t_st(s.t[o.arg.to_u64()]) == TS_DONE {
+                    let ns = s; ns.t[iu] = nxt; Option.Some { value: ns }
+                } else {
+                    let sibling = m.fault is PtFault.JoinHelpsSibling
+                    let c_par = pt_task_def(m, o.arg).parent
+                    for u in 0..meta.n_t {
+                        if t_st(s.t[u.to_u64()]) == TS_QUEUED
+                            && (pt_is_desc(m, u, o.arg) || (sibling && pt_task_def(m, u).parent == c_par))
+                        {
+                            return Option.None
+                        }
+                    }
+                    Option.Some { value: pt_park(s, i, tw) }
+                }
+                OP_BLOCK => {
+                    if st != TS_RUN { return Option.None }
+                    let pu = ta.to_u64()
+                    if ph == 0 {
+                        let pinned = !keep_p && s.lock_owner == th
+                        let ns = s
+                        if !pinned && work {
+                            ns.p[pu] = pack_p(PS_IDLE, NONE_U8, inc_gen(p_gen(s.p[pu])))
+                            ns.t[iu] = pack_t(TS_BLK_REL, pc, 3, NONE_U8, th, false, 0)
+                        } else {
+                            ns.t[iu] = pack_t(st, pc, 1, ta, th, t_buf(tw), tb)
+                        }
+                        Option.Some { value: ns }
+                    } else {
+                        let g = p_gen(s.p[pu])
+                        let ns = s
+                        if relaxed {
+                            ns.t[iu] = pack_t(TS_BLK_HELD, pc, 2, ta, th, true, g)
+                        } else {
+                            ns.p[pu] = pack_p(PS_BLOCKED, th, g)
+                            ns.t[iu] = pack_t(TS_BLK_HELD, pc, 2, ta, th, false, g)
+                        }
+                        Option.Some { value: ns }
+                    }
+                }
+                OP_LOCK => if s.lock_owner == NONE_U8 {
+                    let ns = s; ns.t[iu] = nxt; ns.lock_owner = th; Option.Some { value: ns }
+                } else if !keep_p {
+                    Option.Some { value: pt_park(s, i, tw) }
+                } else { Option.None }
+                OP_UNLOCK => { let ns = s; ns.t[iu] = nxt; ns.lock_owner = NONE_U8; Option.Some { value: ns } }
+                OP_SEND => { let ns = s; ns.t[iu] = nxt; ns.flags = flag_set(s.flags, o.arg, flag_get(s.flags, o.arg) + 1); Option.Some { value: ns } }
+                OP_SET => { let ns = s; ns.t[iu] = nxt; ns.flags = flag_set(s.flags, o.arg, 1); Option.Some { value: ns } }
+                OP_RECV => {
+                    let fv = flag_get(s.flags, o.arg)
+                    if fv > 0 { let ns = s; ns.t[iu] = nxt; ns.flags = flag_set(s.flags, o.arg, fv - 1); Option.Some { value: ns } }
+                    else { Option.Some { value: pt_park(s, i, tw) } }
+                }
+                OP_PARK => if flag_get(s.flags, o.arg) > 0 {
+                    let ns = s; ns.t[iu] = nxt; Option.Some { value: ns }
+                } else { Option.Some { value: pt_park(s, i, tw) } }
+                _ => Option.None,
+            }
+        }
+        AK_HELP_INLINE => {
+            let u = a.arg
+            if (st != TS_RUN && st != TS_EXT) || pc >= pt_task_def(m, i).len || u >= meta.n_t { return Option.None }
+            let o = pt_op(m, i, pc)
+            if o.kind != OP_JOIN || t_st(s.t[o.arg.to_u64()]) == TS_DONE || t_st(s.t[u.to_u64()]) != TS_QUEUED {
+                return Option.None
+            }
+            let sibling = m.fault is PtFault.JoinHelpsSibling
+            if !pt_is_desc(m, u, o.arg) && !(sibling && pt_task_def(m, u).parent == pt_task_def(m, o.arg).parent) {
+                return Option.None
+            }
+            let ns = s
+            ns.t[iu] = pack_t(TS_HOST, pc, 0, u, th, false, 0)
+            ns.t[u.to_u64()] = pack_t(st, 0, 0, ta, th, t_buf(tw), tb)
+            Option.Some { value: ns }
+        }
+        AK_FLUSH_BLK => {
+            if st != TS_BLK_HELD || !t_buf(tw) { return Option.None }
+            let ns = s
+            ns.p[ta.to_u64()] = pack_p(PS_BLOCKED, th, tb)
+            ns.t[iu] = pack_t(TS_BLK_HELD, pc, ph, ta, th, false, tb)
+            Option.Some { value: ns }
+        }
+        AK_BLK_STEP => {
+            if st == TS_BLK_HELD && ph == 2 {
+                let ns = s
+                ns.t[iu] = pack_t(TS_BLK_HELD, pc, 3, ta, th, t_buf(tw), tb)
+                if work { ns.bits = set_clotmon(ns.bits, true) }
+                return Option.Some { value: ns }
+            }
+            if (st == TS_BLK_HELD || st == TS_BLK_REL) && ph == 3 && !t_buf(tw) {
+                let o = pt_op(m, i, pc)
+                if o.arg != NONE_U8 && flag_get(s.flags, o.arg) == 0 { return Option.None }
+                let ns = s
+                if st == TS_BLK_HELD {
+                    let pu = ta.to_u64()
+                    let pw = s.p[pu]
+                    if p_st(pw) == PS_BLOCKED && ((m.fault is PtFault.NoGenTag) || p_gen(pw) == tb) {
+                        ns.p[pu] = pack_p(PS_RUN, th, p_gen(pw))
+                        ns.t[iu] = pack_t(TS_RUN, pc + 1, 0, ta, th, false, 0)
+                        return Option.Some { value: ns }
+                    }
+                }
+                ns.t[iu] = pack_t(TS_SPARE, pc + 1, 0, NONE_U8, th, false, 0)
+                ns.bits = pt_spare_wake(m, ns, meta.n_p)
+                return Option.Some { value: ns }
+            }
+            Option.None
+        }
+        AK_FLUSH_PUSH => {
+            if st != TS_QUEUED_BUF { return Option.None }
+            let ns = s
+            ns.t[iu] = pack_t(TS_QUEUED, 0, 0, NONE_U8, NONE_U8, false, 0)
+            Option.Some { value: ns }
+        }
+        AK_WAKE => {
+            if st != TS_WAIT || !pt_can_wake(m, s, i, pc, qlen, meta.cap) { return Option.None }
+            let ns = s
+            if pt_task_def(m, th).start == SM_EXT {
+                ns.t[iu] = pack_t(TS_EXT, pc, 0, NONE_U8, th, false, 0)
+            } else {
+                ns.t[iu] = pack_t(TS_SPARE, pc, 0, NONE_U8, th, false, 0)
+                ns.bits = pt_spare_wake(m, ns, meta.n_p)
+            }
+            Option.Some { value: ns }
+        }
+        AK_SPARE_IDLE | AK_SPARE_RETAKE => {
+            if st != TS_SPARE || a.arg >= meta.n_p { return Option.None }
+            let pu = a.arg.to_u64()
+            let pw = s.p[pu]
+            let ok = if a.kind == AK_SPARE_IDLE {
+                p_st(pw) == PS_IDLE
+            } else {
+                has_clotmon(s) && p_st(pw) == PS_BLOCKED && pt_retakable(m, s.lock_owner, p_own(pw))
+            }
+            if !ok { return Option.None }
+            let ns = s
+            ns.p[pu] = pack_p(PS_RUN, th, inc_gen(p_gen(pw)))
+            ns.t[iu] = pack_t(TS_RUN, pc, 0, a.arg, th, false, 0)
+            Option.Some { value: ns }
+        }
+        AK_CLAIM_IDLE | AK_CLAIM_RETAKE => {
+            if st != TS_QUEUED || !carav || a.arg >= meta.n_p { return Option.None }
+            let pu = a.arg.to_u64()
+            let pw = s.p[pu]
+            let ok = if a.kind == AK_CLAIM_IDLE {
+                p_st(pw) == PS_IDLE
+            } else {
+                has_clotmon(s) && p_st(pw) == PS_BLOCKED && pt_retakable(m, s.lock_owner, p_own(pw))
+            }
+            if !ok { return Option.None }
+            let ns = s
+            ns.p[pu] = pack_p(PS_RESERVED, i, inc_gen(p_gen(pw)))
+            ns.t[iu] = pack_t(TS_SPAWNING, 0, 0, a.arg, NONE_U8, false, 0)
+            ns.reserved = s.reserved + 1
+            Option.Some { value: ns }
+        }
+        AK_SPAWN_OK => {
+            if st != TS_SPAWNING { return Option.None }
+            let pu = ta.to_u64()
+            let ns = s
+            ns.p[pu] = pack_p(PS_RUN, i, p_gen(s.p[pu]))
+            ns.t[iu] = pack_t(TS_RUN, 0, 0, ta, i, false, 0)
+            ns.reserved = s.reserved - 1
+            ns.carriers = s.carriers + 1
+            Option.Some { value: ns }
+        }
+        AK_SPAWN_EAGAIN => {
+            if st != TS_SPAWNING || s.eagain_left == 0 { return Option.None }
+            let pu = ta.to_u64()
+            let ns = s
+            ns.p[pu] = pack_p(PS_IDLE, NONE_U8, inc_gen(p_gen(s.p[pu])))
+            ns.t[iu] = pack_t(TS_QUEUED, 0, 0, NONE_U8, NONE_U8, false, 0)
+            ns.reserved = s.reserved - 1
+            ns.eagain_left = s.eagain_left - 1
+            if !(m.fault is PtFault.EagainNoRewake) && pt_any_blocked(s, meta.n_p) {
+                ns.bits = set_clotmon(ns.bits, true)
+            }
+            Option.Some { value: ns }
+        }
+        _ => Option.None,
+    }
+}
+
+priv fn pt_check_invariants(m: PtSpec, s: PtState, mut broken: Vec<verify.FailureId>) {
+    let meta = pt_meta(m)
+    let cl: [u8; 2] = [0, 0]
+    let bad_p = false
+    let n_spawn: u8 = 0
+    let n_res_p: u8 = 0
+    let thr: u8 = 0
+    let qlen: u16 = 0
+    let pend = false
+    let has_spare = false
+    let lock_inv = false
+    let bad_help = false
+
+    for i in 0..meta.n_t {
+        let tw = s.t[i.to_u64()]
+        let st = t_st(tw)
+        let pc = t_pc(tw)
+        let ph = t_ph(tw)
+        let ta = t_a(tw)
+        let th = t_th(tw)
+        let def = pt_task_def(m, i)
+        if st == TS_RUN {
+            let pu = ta.to_u64()
+            cl[pu] = cl[pu] + 1
+            let pw = s.p[pu]
+            if p_st(pw) != PS_RUN || p_own(pw) != th { bad_p = true }
+            if pc < def.len && pt_op(m, i, pc).kind == OP_FORK && ph == 1 { pend = true }
+        } else if st == TS_EXT {
+            if pc < def.len && pt_op(m, i, pc).kind == OP_FORK && ph == 1 { pend = true }
+        } else if st == TS_BLK_HELD {
+            let pu = ta.to_u64()
+            let pw = s.p[pu]
+            if t_buf(tw) {
+                pend = true
+                cl[pu] = cl[pu] + 1
+                if p_st(pw) != PS_RUN || p_own(pw) != th { bad_p = true }
+            } else if p_gen(pw) == t_b(tw) {
+                cl[pu] = cl[pu] + 1
+                if p_st(pw) != PS_BLOCKED || p_own(pw) != th { bad_p = true }
+            }
+            if ph == 2 { pend = true }
+        } else if st == TS_SPAWNING {
+            n_spawn = n_spawn + 1
+            let pw = s.p[ta.to_u64()]
+            if p_st(pw) != PS_RESERVED || p_own(pw) != i { bad_p = true }
+        } else if st == TS_QUEUED_BUF {
+            pend = true
+        } else if st == TS_QUEUED {
+            qlen = qlen + 1
+        } else if st == TS_SPARE {
+            has_spare = true
+        } else if st == TS_BLK_REL && s.lock_owner != NONE_U8 && th == s.lock_owner {
+            lock_inv = true
+        } else if st == TS_HOST {
+            let o = pt_op(m, i, pc)
+            if o.kind != OP_JOIN || !pt_is_desc(m, ta, o.arg) { bad_help = true }
+        }
+        if (st == TS_RUN || st == TS_BLK_HELD || st == TS_BLK_REL || st == TS_WAIT || st == TS_SPARE || st == TS_HOST)
+            && th == i && def.start != SM_EXT
+        {
+            thr = thr + 1
+        }
+    }
+
+    for p in 0..meta.n_p {
+        let pu = p.to_u64()
+        let ps = p_st(s.p[pu])
+        if ps == PS_RESERVED { n_res_p = n_res_p + 1 }
+        if ((ps == PS_RUN || ps == PS_BLOCKED) && cl[pu] != 1)
+            || ((ps == PS_IDLE || ps == PS_RESERVED) && cl[pu] != 0)
+            || cl[pu] > 1
+        {
+            bad_p = true
+        }
+    }
+
+    if bad_p { broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("no_double_owned_p"))) }
+    if s.carriers + s.reserved > meta.maxc || s.carriers != thr {
+        broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("bounded_carriers")))
+    }
+    if s.reserved != n_spawn || s.reserved != n_res_p {
+        broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("no_reservation_leak")))
+    }
+    if (s.bits & BIT_TRAP) != 0 {
+        broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("bounded_queue")))
+    }
+    if (qlen > 0 || has_spare) && !has_clotmon(s) && !pend && !pt_any_idle(s, meta.n_p)
+        && pt_any_retakable(m, s, meta.n_p) && (has_spare || s.carriers + s.reserved < meta.maxc)
+    {
+        broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("no_lost_wake")))
+    }
+    if !lock_inv && s.lock_owner != NONE_U8 {
+        let nop = false
+        let spin = false
+        for j in 0..meta.n_t {
+            let tw = s.t[j.to_u64()]
+            let st = t_st(tw)
+            if t_th(tw) == s.lock_owner && (st == TS_BLK_REL || st == TS_SPARE) { nop = true }
+            let def = pt_task_def(m, j)
+            if st == TS_RUN && t_pc(tw) < def.len && pt_op(m, j, t_pc(tw)).kind == OP_LOCK { spin = true }
+        }
+        if nop && spin { lock_inv = true }
+    }
+    if lock_inv { broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("no_held_lock_p_inversion"))) }
+    if bad_help { broken.push(verify.FailureId.invariant("sched", verify.FailureKind.Custom("join_helps_only_descendants"))) }
+}
+
+impl verify.Model<PtState, PtAct> for PtSpec {
+    fn init(m: PtSpec, mut out: Vec<PtState>) {
+        let meta = pt_meta(m)
+        let s = PtState {
+            p: [pack_p(PS_IDLE, NONE_U8, 0); 2],
+            t: [pack_t(TS_UNBORN, 0, 0, NONE_U8, NONE_U8, false, 0); 9],
+            flags: 0,
+            lock_owner: NONE_U8,
+            carriers: 0,
+            reserved: 0,
+            eagain_left: meta.eagain,
+            bits: 0,
+        }
+        let k: u8 = 0
+        for i in 0..meta.n_t {
+            let sm = pt_task_def(m, i).start
+            if sm == SM_RUN {
+                s.p[k.to_u64()] = pack_p(PS_RUN, i, 0)
+                s.t[i.to_u64()] = pack_t(TS_RUN, 0, 0, k, i, false, 0)
+                k = k + 1
+                s.carriers = s.carriers + 1
+            } else if sm == SM_QUEUED {
+                s.t[i.to_u64()] = pack_t(TS_QUEUED, 0, 0, NONE_U8, NONE_U8, false, 0)
+            } else if sm == SM_EXT {
+                s.t[i.to_u64()] = pack_t(TS_EXT, 0, 0, NONE_U8, i, false, 0)
+            }
+        }
+        out.push(s)
+    }
+    fn actions(m: PtSpec, s: PtState, mut out: Vec<PtAct>) { pt_emit_actions(m, s, mut out) }
+    fn step(m: PtSpec, s: PtState, a: PtAct) -> Option<PtState> { pt_apply(m, s, a) }
+    fn check(m: PtSpec, s: PtState, mut broken: Vec<verify.FailureId>) { pt_check_invariants(m, s, mut broken) }
+}
+
+impl verify.Named<PtAct> for PtSpec {
+    fn action_name(_m: PtSpec, a: PtAct) -> str {
+        match a.kind {
+            AK_STEP => "t${a.i}_step",
+            AK_HELP_INLINE => "t${a.i}_help(t${a.arg})",
+            AK_FLUSH_BLK => "t${a.i}_flush_blk",
+            AK_BLK_STEP => "t${a.i}_blk_step",
+            AK_FLUSH_PUSH => "t${a.i}_flush_push",
+            AK_WAKE => "t${a.i}_wake",
+            AK_SPARE_IDLE => "t${a.i}_spare_p${a.arg}",
+            AK_SPARE_RETAKE => "clotmon_retake_p${a.arg}_for_t${a.i}",
+            AK_CLAIM_IDLE => "claim_p${a.arg}_for_t${a.i}",
+            AK_CLAIM_RETAKE => "clotmon_retake_p${a.arg}_spawn_t${a.i}",
+            AK_SPAWN_OK => "spawn_ok_t${a.i}",
+            AK_SPAWN_EAGAIN => "spawn_eagain_t${a.i}",
+            AK_CLOTMON_SLEEP => "clotmon_sleep",
+            AK_STUTTER => "done_stutter",
+            _ => "unknown",
+        }
+    }
+}
+
+priv fn bfs_opts(name: str, cap: Option<u64>) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: cap, deadlock: true }
+}
+
+// ---------------------------------------------------------------------------
+// Compact packed-head steal-half commit model (catches `steal = r + k` wedge).
+// ---------------------------------------------------------------------------
+@derive(Copy)
+priv struct RingSpec { priv cap: u8, priv bug_commit_r_plus_k: bool }
+
+@derive(Eq, Hash, Copy)
+priv struct RingState { priv steal: u8, priv real: u8, priv tail: u8, priv thief_r: u8, priv thief_k: u8, priv active: bool, priv to_push: u8, priv done: u8 }
+
+@derive(Eq, Hash, Copy)
+priv enum RingAct { Push, OwnerPop, ThiefReserve, ThiefCommit, Stutter }
+
+impl verify.Model<RingState, RingAct> for RingSpec {
+    fn init(_m: RingSpec, mut out: Vec<RingState>) {
+        out.push(RingState { steal: 0, real: 0, tail: 0, thief_r: 0, thief_k: 0, active: false, to_push: 6, done: 0 })
+    }
+    fn actions(m: RingSpec, s: RingState, mut out: Vec<RingAct>) {
+        if s.done == 6 && !s.active { out.push(RingAct.Stutter); return }
+        if s.to_push > 0 && (s.tail - s.steal) < m.cap { out.push(RingAct.Push) }
+        if s.real < s.tail { out.push(RingAct.OwnerPop) }
+        if !s.active && s.steal == s.real && s.real < s.tail { out.push(RingAct.ThiefReserve) }
+        if s.active { out.push(RingAct.ThiefCommit) }
+    }
+    fn step(m: RingSpec, s: RingState, a: RingAct) -> Option<RingState> {
+        let ns = s
+        match a {
+            RingAct.Stutter => if s.done == 6 && !s.active { Option.Some { value: ns } } else { Option.None }
+            RingAct.Push => if s.to_push > 0 && (s.tail - s.steal) < m.cap {
+                ns.tail = s.tail + 1; ns.to_push = s.to_push - 1; Option.Some { value: ns }
+            } else { Option.None }
+            RingAct.OwnerPop => if s.real < s.tail {
+                let nr = s.real + 1
+                ns.steal = if s.steal == s.real { nr } else { s.steal }
+                ns.real = nr
+                ns.done = s.done + 1
+                Option.Some { value: ns }
+            } else { Option.None }
+            RingAct.ThiefReserve => if !s.active && s.steal == s.real && s.real < s.tail {
+                let avail = s.tail - s.real
+                let k = (avail + 1) / 2
+                ns.real = s.real + k
+                ns.thief_r = s.real
+                ns.thief_k = k
+                ns.active = true
+                Option.Some { value: ns }
+            } else { Option.None }
+            RingAct.ThiefCommit => if s.active {
+                ns.steal = if m.bug_commit_r_plus_k { s.thief_r + s.thief_k } else { s.real }
+                ns.done = s.done + s.thief_k
+                ns.active = false
+                Option.Some { value: ns }
+            } else { Option.None }
+        }
+    }
+    fn check(_m: RingSpec, s: RingState, mut broken: Vec<verify.FailureId>) {
+        if s.steal > s.real || s.real > s.tail || s.done > 6 {
+            broken.push(verify.FailureId.invariant("ring", verify.FailureKind.Custom("order_or_double_run")))
+        }
+    }
+}
+
+test "SystemTasks P-token protocol: S1-S7 exhaustive BFS prove clean with exact state counts" {
+    let cases: [(PtScen, u64); 7] = [
+        (PtScen.S1Aba, 463),
+        (PtScen.S2StoreLoad, 110),
+        (PtScen.S3MutexKeepP, 22),
+        (PtScen.S4JoinSibling, 12),
+        (PtScen.S5ServerWidth1, 242),
+        (PtScen.S6WriterLastWidth1, 19),
+        (PtScen.S7NestedSoftCap, 159),
+    ]
+    for entry in cases {
+        let (scen, want_states) = entry
+        let found = verify.spec<PtSpec, PtState, PtAct>(
+            PtSpec { scen, big: false, fault: PtFault.None },
+        ).try_explore(bfs_opts("ptoken", Option.Some(50_000)))
+        assert match found.verdict {
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == want_states,
+            _ => false,
+        }
+    }
+}
+
+test "SystemTasks P-token fail-first gate: all 5 core mutants are caught by BFS" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("no_gen_tag", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S1Aba, big: false, fault: PtFault.NoGenTag }).try_explore(bfs_opts("s1", Option.Some(50_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("no_double_owned_p"))),
+        verify.breaks("relaxed_wake", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S2StoreLoad, big: false, fault: PtFault.RelaxedWake }).try_explore(bfs_opts("s2", Option.Some(50_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+        verify.breaks("mutex_keep_p", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S3MutexKeepP, big: false, fault: PtFault.MutexKeepP }).try_explore(bfs_opts("s3", Option.Some(50_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("no_held_lock_p_inversion"))),
+        // Spec.try_explore halts on the earlier safety violation before reaching the downstream deadlock.
+        verify.breaks("join_helps_sibling", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S4JoinSibling, big: false, fault: PtFault.JoinHelpsSibling }).try_explore(bfs_opts("s4", Option.Some(50_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("join_helps_only_descendants"))),
+        verify.breaks("park_nested_at_cap", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S7NestedSoftCap, big: false, fault: PtFault.ParkNestedAtCap }).try_explore(bfs_opts("s7", Option.Some(50_000))).verdict, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+    ]
+    assert verify.all_break(checks) == Result.Ok(5)
+}
+
+test "SystemTasks P-token S8 EAGAIN rollback proves clean and catches both lost-wake mutants" {
+    let found = verify.spec<PtSpec, PtState, PtAct>(
+        PtSpec { scen: PtScen.S8EagainRollback, big: false, fault: PtFault.None },
+    ).try_explore(bfs_opts("s8", Option.Some(200_000)))
+    assert match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == 39_648,
+        _ => false,
+    }
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("carrier_release_no_wake", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S8EagainRollback, big: false, fault: PtFault.CarrierReleaseNoWake }).try_explore(bfs_opts("s8_cw", Option.Some(200_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+        verify.breaks("eagain_no_rewake", verify.spec<PtSpec, PtState, PtAct>(PtSpec { scen: PtScen.S8EagainRollback, big: false, fault: PtFault.EagainNoRewake }).try_explore(bfs_opts("s8_eg", Option.Some(200_000))).verdict, op: Option.Some("sched"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(2)
+}
+
+test "SystemTasks P-token protocol: larger-bound S2/S5/S6/S7 exhaustive BFS prove clean" {
+    let cases: [(PtScen, u64); 4] = [
+        (PtScen.S2StoreLoad, 14_101),
+        (PtScen.S5ServerWidth1, 19_566),
+        (PtScen.S6WriterLastWidth1, 15_270),
+        (PtScen.S7NestedSoftCap, 449),
+    ]
+    for entry in cases {
+        let (scen, want_states) = entry
+        let found = verify.spec<PtSpec, PtState, PtAct>(
+            PtSpec { scen, big: true, fault: PtFault.None },
+        ).try_explore(bfs_opts("ptoken_big", Option.Some(50_000)))
+        assert match found.verdict {
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == want_states,
+            _ => false,
+        }
+    }
+}
+
+test "packed-head steal-half ring proves clean and catches steal = r + k wedge mutant" {
+    let ok = verify.spec<RingSpec, RingState, RingAct>(
+        RingSpec { cap: 2, bug_commit_r_plus_k: false },
+    ).try_explore(bfs_opts("ring", Option.Some(20_000)))
+    assert match ok.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states == 80,
+        _ => false,
+    }
+    verify.breaks("steal_commit_uses_r_plus_k", verify.spec<RingSpec, RingState, RingAct>(
+            RingSpec { cap: 2, bug_commit_r_plus_k: true },
+        ).try_explore(bfs_opts("ring_bug", Option.Some(20_000))).verdict, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)).assert_caught()
+}

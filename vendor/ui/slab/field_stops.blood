@@ -1,0 +1,387 @@
+/// Retained `GlyphStop` cache for unshaped editable single-line fields so chrome paint and pointer
+/// hit-testing share one measured caret map without re-probing or allocating on unchanged frames.
+namespace ui
+
+/// Frame phase driving `sync_field_stops`: `Rebuild` resets the caller-stop boundary; `Relayout`
+/// keeps it while refreshing generic `TextSystem` stops; `Paint` reuses retained stops for both.
+@derive(Copy)
+priv enum FieldStopPhase { Rebuild, Relayout, Paint }
+
+/// Measurement backend identity in `FieldStopKey` so host, fontset, or fallback changes invalidate.
+@derive(Copy, Eq)
+priv enum FieldStopSource {
+    Pure
+    Host { handle: u64, fontset_rev: u64, fallback_adv_bits: u32 }
+}
+
+/// Capacity above which shrunk stop-cache buffers release backing storage (`want < cap / 4`).
+priv const FIELD_STOP_SHRINK_MIN: u64 = 256
+/// Maximum auto-populated `GlyphStop`s retained beyond `caller_stops_len` (enforced per field),
+/// and cap on eager rotating-slot stop reservation (one full `BIDI_MAX_TEXT` line).
+priv const FIELD_STOP_MAX_ROUTED: u64 = BIDI_MAX_TEXT + 1
+
+priv fn auto_stop_budget(caller_stops_len: u64) -> u64 {
+    let max_u32 = std.u32.MAX.to_u64()
+    if caller_stops_len >= max_u32 { return 0 }
+    std.num.min<u64>(FIELD_STOP_MAX_ROUTED, max_u32 - caller_stops_len)
+}
+
+priv fn host_stop_source(text: ui.engine.HostText) -> FieldStopSource {
+    .Host {
+        handle: text.handle, fontset_rev: text.fontset_rev,
+        fallback_adv_bits: text.fallback_adv.to_bits(),
+    }
+}
+
+/// Internal host caret-map hook wired by `step_finish` and `step_finish_host` without widening
+/// `ui.engine.HostTextOps`. Returns `.None` when no live host is bound, or `.Some(n)` once the
+/// host attempted measurement (so rejected widths are not masked by fallback advances).
+priv service FieldStopHost {
+    fn source() -> FieldStopSource
+    fn offsets(font: ui.Font, buf: Vec<u8>, bytes: Vec<u64>, mut out: Vec<f32>) -> Option<u64>
+}
+
+priv struct FieldStopKey {
+    priv id: ui.Id
+    priv source: FieldStopSource
+    priv font: ui.Font
+    priv line_w_bits: u32
+}
+
+priv struct FieldStopEntry {
+    priv key: FieldStopKey
+    priv text: Vec<u8> = []
+    priv stops: Vec<ui.authority.GlyphStop> = []
+}
+
+/// Retained `GlyphStop`s for unshaped editable single-line fields across frames.
+priv struct FieldStopCache {
+    priv entries: Vec<FieldStopEntry> = []
+    priv scratch_bytes: Vec<u64> = []
+    priv scratch_x: Vec<f32> = []
+    priv scratch_bidi: BidiScratch = BidiScratch {}
+    priv caller_stops_len: u64 = 0
+    priv applied_stops_len: u64 = 0
+    priv applied_fields_len: u64 = 0
+    priv last_source: FieldStopSource = .Pure
+    priv applied: bool = false
+}
+
+/// Drops retained stop entries and scratch buffers while preserving `caller_stops_len` so a later
+/// non-rebuild frame still strips previously appended auto stops before recomputing.
+priv fn clear_field_stop_cache(mut cache: FieldStopCache) {
+    cache.entries = []
+    cache.scratch_bytes = []
+    cache.scratch_x = []
+    cache.scratch_bidi = BidiScratch {}
+}
+
+/// Shrinks oversized entry and scratch buffers while keeping active entries in order and (for
+/// `.Pure`) enough scratch capacity for an immediate warm `Paint` or `Relayout`.
+priv fn trim_field_stop_cache(mut cache: FieldStopCache) {
+    shrink_field_stop_entries(mut cache.entries)
+    let want: u64 = 0
+    if cache.last_source is .Pure {
+        for e in cache.entries { want = std.num.max<u64>(want, e.text.len() + 1) }
+    }
+    shrink_field_stop_scratch(mut cache, want, want)
+}
+
+priv fn shrink_field_stop_entries(mut entries: Vec<FieldStopEntry>) {
+    let cap = entries.cap()
+    let len = entries.len()
+    if cap <= FIELD_STOP_SHRINK_MIN || len >= cap / 4 { return }
+    if len == 0 {
+        entries = []
+        return
+    }
+    let old = std.mem.replace(mut entries, Vec.with_capacity<FieldStopEntry>(len))
+    while (try old.pop()) is .Ok(entry) { entries.push(move entry) }
+    entries.reverse()
+}
+
+priv fn shrink_field_stop_scratch(mut cache: FieldStopCache, want: u64, bidi_want: u64) {
+    clear_or_shrink(mut cache.scratch_bytes, want)
+    clear_or_shrink(mut cache.scratch_x, want)
+    clear_or_shrink(mut cache.scratch_bidi.lvl, bidi_want)
+    clear_or_shrink(mut cache.scratch_bidi.runs, bidi_want)
+}
+
+/// Marks the caller-stop boundary stale after `step_abort_draw` resets `View`.
+priv fn reset_field_stop_boundary(mut cache: FieldStopCache) { cache.applied = false }
+
+/// True when the latest field stop sync ran against a different `HostText` source than `text`,
+/// so synchronous live resize defers to a normal step instead of reusing stale stops.
+priv fn field_stops_host_changed(cache: FieldStopCache, text: ui.engine.HostText) -> bool {
+    cache.applied && cache.applied_fields_len > 0 && cache.last_source != host_stop_source(text)
+}
+
+priv fn clear_or_shrink<T>(mut v: Vec<T>, want: u64) {
+    let cap = v.cap()
+    if cap > FIELD_STOP_SHRINK_MIN && want < cap / 4 {
+        v = if want == 0 { [] } else { Vec.with_capacity<T>(want) }
+    } else {
+        v.clear()
+    }
+}
+
+/// Bitwise `ui.Font` comparison so `NaN` float fields stay cache-stable (unlike IEEE `Eq`).
+priv fn same_font_bits(a: ui.Font, b: ui.Font) -> bool {
+    a.scale.to_bits() == b.scale.to_bits() && a.face == b.face
+        && a.size_pt.to_bits() == b.size_pt.to_bits() && a.align == b.align
+        && a.explicit_face == b.explicit_face && a.line_height.to_bits() == b.line_height.to_bits()
+        && a.trim_line_height == b.trim_line_height && a.tabular_digits == b.tabular_digits
+        && a.letter_spacing.to_bits() == b.letter_spacing.to_bits()
+}
+
+priv fn field_stop_entry_matches(entry: FieldStopEntry, key: FieldStopKey, span: [u8]) -> bool {
+    entry.key.id == key.id && entry.key.source == key.source
+        && entry.key.line_w_bits == key.line_w_bits && same_font_bits(entry.key.font, key.font)
+        && std.bytes.eq(entry.text.view_of(), span)
+}
+
+priv fn is_caller_stopped(f: ui.engine.FieldBinding, caller_stops_len: u64) -> bool {
+    let first = f.first_stop.to_u64()
+    let count = f.stop_count.to_u64()
+    count > 0 && first <= caller_stops_len && count <= caller_stops_len - first
+}
+
+priv fn next_cluster_pos(raw: [u8], pos: u64, len: u64) -> u64 {
+    let next = ui.next_utf8_cluster(raw, pos, len)
+    if next > pos && next <= len { next } else { pos + 1 }
+}
+
+/// True when non-empty `span`'s grapheme-stop count (`clusters + 1`) exceeds `limit`.
+/// Checks the byte-length upper bound in O(1), then walks without allocating and stops early.
+priv fn cluster_stops_exceed(span: [u8], limit: u64) -> bool {
+    if limit < 2 { return true }
+    let len = span.len()
+    if len <= limit - 1 { return false }
+    let count: u64 = 1
+    let pos: u64 = 0
+    while pos < len {
+        if count >= limit { return true }
+        pos = next_cluster_pos(span, pos, len)
+        count += 1
+    }
+    false
+}
+
+priv fn auto_field_span(
+    decl: ui.engine.Decl, laid: ui.engine.Laid, f: ui.engine.FieldBinding,
+    mut used_bytes: u64, remaining: u64,
+) -> Option<(u64, u64, ui.Font, u32)> {
+    if remaining < 2 || !(f.kind is .SingleLine) || f.read_only || f.value_len == 0 {
+        return .None
+    }
+    let i = f.node.to_u64()
+    if i >= decl.len() || i >= decl.text_at.len() || i >= decl.font.len()
+        || i >= decl.style.len() || i >= laid.line.len()
+        || decl.style[i].to_u64() >= decl.styles.len() { return .None }
+    let line_w = laid.line[i]
+    if !(line_w > 0.0) || !std.f32.is_finite(line_w) { return .None }
+    let text_at = decl.text_at[i]
+    let all_bytes: [u8] = decl.bytes.view_of()
+    let avail = field_stop_avail(all_bytes, text_at, f.value_len).to_u64()
+    if avail == 0 || avail > BIDI_MAX_TEXT || used_bytes > BIDI_MAX_TEXT - avail { return .None }
+    // Charge bytes before the cluster-budget check so skipped over-budget fields stay bounded by
+    // BIDI_MAX_TEXT of scanning per frame and both passes agree on which fields are eligible.
+    used_bytes += avail
+    let base = text_at.to_u64()
+    if cluster_stops_exceed(all_bytes[base..base + avail], remaining) { return .None }
+    .Some((base, avail, field_stop_font(decl, i), line_w.to_bits()))
+}
+
+priv fn stops_are_usable(xs: [f32], count: u64) -> bool {
+    if count == 0 || xs.len() < count || !std.f32.is_finite(xs[0]) { return false }
+    let lo = xs[0]
+    let hi = xs[0]
+    for k in 1..count {
+        let x = xs[k]
+        if !std.f32.is_finite(x) { return false }
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    let span = hi - lo
+    span > 0.0 && std.f32.is_finite(span)
+}
+
+priv fn field_stops_unchanged(
+    cache: FieldStopCache, decl: ui.engine.Decl, laid: ui.engine.Laid,
+    source: FieldStopSource, fields: [ui.engine.FieldBinding], stops_len: u64,
+) -> bool {
+    let all_bytes: [u8] = decl.bytes.view_of()
+    let matched: u64 = 0
+    let used_bytes: u64 = 0
+    let cursor = cache.caller_stops_len
+    let remaining = auto_stop_budget(cache.caller_stops_len)
+    for f in fields {
+        if is_caller_stopped(f, cache.caller_stops_len) { continue }
+        let .Some((base, len, font, line_w_bits)) =
+            auto_field_span(decl, laid, f, mut used_bytes, remaining)
+            else {
+                if f.stop_count != 0 { return false }
+                continue
+            }
+        if matched >= cache.entries.len() { return false }
+        let key = FieldStopKey { id: f.id, source, font, line_w_bits }
+        if !field_stop_entry_matches(cache.entries[matched], key, all_bytes[base..base + len]) {
+            return false
+        }
+        let count = cache.entries[matched].stops.len()
+        let want = if count <= remaining { count } else { 0 }
+        if f.stop_count.to_u64() != want { return false }
+        if want > 0 && f.first_stop.to_u64() != cursor { return false }
+        cursor += want
+        remaining -= want
+        matched += 1
+    }
+    matched == cache.entries.len() && cursor == stops_len
+}
+
+priv fn fill_field_stop_entry<T: ui.engine.TextSystem>(
+    mut entry: FieldStopEntry, mut scratch_bytes: Vec<u64>, mut scratch_x: Vec<f32>,
+    mut scratch_bidi: BidiScratch, text_sys: T, move key: FieldStopKey, span: [u8],
+) needs { ui.engine.HostTextOps, FieldStopHost } {
+    let font = key.font
+    entry.key = move key
+    clear_or_shrink(mut entry.text, span.len())
+    entry.text.push_bytes(span)
+    let len = entry.text.len()
+    scratch_bytes.clear()
+    scratch_bytes.push(0)
+    {
+        let raw: [u8] = entry.text.view_of()
+        let pos: u64 = 0
+        while pos < len {
+            pos = next_cluster_pos(raw, pos, len)
+            scratch_bytes.push(pos)
+        }
+    }
+    let count = scratch_bytes.len()
+    let got = match FieldStopHost.offsets(font, entry.text, scratch_bytes, mut scratch_x) {
+        .Some(n) => n
+        .None => bidi_offsets_text(
+            text_sys, font, entry.text, scratch_bytes, mut scratch_x, mut scratch_bidi,
+        )
+    }
+    if got != count || !stops_are_usable(scratch_x.view_of(), count) {
+        clear_or_shrink(mut entry.stops, 0)
+        return
+    }
+    clear_or_shrink(mut entry.stops, count)
+    entry.stops.reserve(count)
+    for k in 0..count {
+        entry.stops.push(ui.authority.GlyphStop { byte: scratch_bytes[k], x: scratch_x[k] })
+    }
+}
+
+/// Populates and retains `GlyphStop`s for unshaped editable single-line fields before
+/// `refresh_field_chrome_with` and `Routing.prepare_at`. Caller-supplied stops stay untouched;
+/// unmeasured, empty, or over-cap fields keep `stop_count == 0` for a shared uniform fallback.
+/// Returns `true` when the applied stop map was refreshed or cleared (so cached poses invalidate).
+priv fn sync_field_stops<T: ui.engine.TextSystem>(
+    mut cache: FieldStopCache, decl: ui.engine.Decl, laid: ui.engine.Laid, text_sys: T,
+    phase: FieldStopPhase, mut fields: Vec<ui.engine.FieldBinding>,
+    mut stops: Vec<ui.authority.GlyphStop>,
+) -> bool needs { ui.engine.HostTextOps, FieldStopHost } {
+    if fields.is_empty() {
+        let changed = !cache.applied || cache.applied_fields_len != 0
+            || cache.applied_stops_len != stops.len()
+        clear_field_stop_cache(mut cache)
+        cache.caller_stops_len = stops.len()
+        cache.applied_stops_len = stops.len()
+        cache.applied_fields_len = 0
+        cache.applied = true
+        return changed
+    }
+    let source = FieldStopHost.source()
+    // Generic TextSystems carry no cross-frame identity (matching HostMemo), so only Host entries
+    // survive Rebuild/Relayout; Paint frames reuse the retained stops of the current layout.
+    let can_reuse = !(source is .Pure) || phase is .Paint
+    let fresh = phase is .Rebuild || !cache.applied
+        || stops.len() < cache.caller_stops_len || fields.len() != cache.applied_fields_len
+    if fresh {
+        cache.caller_stops_len = stops.len()
+    } else if can_reuse && stops.len() == cache.applied_stops_len
+        && field_stops_unchanged(cache, decl, laid, source, fields.view_of(), stops.len())
+    {
+        cache.last_source = source
+        return false
+    }
+    strip_auto_field_stops(cache.caller_stops_len, mut fields, mut stops)
+    let all_bytes: [u8] = decl.bytes.view_of()
+    let out_ix: u64 = 0
+    let used_bytes: u64 = 0
+    let max_need: u64 = 0
+    let remaining = auto_stop_budget(cache.caller_stops_len)
+    for fi in 0..fields.len() {
+        if remaining < 2 { break }
+        let f = fields[fi]
+        if is_caller_stopped(f, cache.caller_stops_len) { continue }
+        let .Some((base, len, font, line_w_bits)) =
+            auto_field_span(decl, laid, f, mut used_bytes, remaining) else { continue }
+        max_need = std.num.max<u64>(max_need, len + 1)
+        let key = FieldStopKey { id: f.id, source, font, line_w_bits }
+        let span = all_bytes[base..base + len]
+        let found = Option<u64>.None
+        for k in out_ix..cache.entries.len() {
+            if cache.entries[k].key.id == f.id {
+                found = .Some(k)
+                break
+            }
+        }
+        let needs_fill = match found {
+            .Some(k) => {
+                if k != out_ix { cache.entries.swap(out_ix, k) }
+                !can_reuse || !field_stop_entry_matches(cache.entries[out_ix], key, span)
+            }
+            .None => {
+                let last = cache.entries.len()
+                cache.entries.push(FieldStopEntry { key: key.clone() })
+                if last != out_ix { cache.entries.swap(out_ix, last) }
+                true
+            }
+        }
+        if needs_fill {
+            fill_field_stop_entry(
+                mut cache.entries[out_ix], mut cache.scratch_bytes, mut cache.scratch_x,
+                mut cache.scratch_bidi, text_sys, move key, span,
+            )
+        }
+        let count = cache.entries[out_ix].stops.len()
+        if count > 0 && count <= remaining {
+            let first = stops.len()
+            stops.append_copy(cache.entries[out_ix].stops)
+            fields[fi].first_stop = first.to_u32()
+            fields[fi].stop_count = count.to_u32()
+            remaining -= count
+        }
+        out_ix += 1
+    }
+    if out_ix == 0 {
+        clear_field_stop_cache(mut cache)
+    } else {
+        cache.entries.truncate(out_ix)
+        let bidi_want = if source is .Host { handle, .. } && handle != 0 { 0 } else { max_need }
+        shrink_field_stop_scratch(mut cache, max_need, bidi_want)
+    }
+    cache.applied_stops_len = stops.len()
+    cache.applied_fields_len = fields.len()
+    cache.last_source = source
+    cache.applied = true
+    true
+}
+
+priv fn strip_auto_field_stops(
+    caller_stops_len: u64, mut fields: Vec<ui.engine.FieldBinding>,
+    mut stops: Vec<ui.authority.GlyphStop>,
+) {
+    for fi in 0..fields.len() {
+        if !is_caller_stopped(fields[fi], caller_stops_len) {
+            fields[fi].first_stop = 0
+            fields[fi].stop_count = 0
+        }
+    }
+    stops.truncate(caller_stops_len)
+}

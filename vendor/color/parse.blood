@@ -1,0 +1,407 @@
+/// Composable, zero-allocation CSS/SVG/OKLCH text color parsers over borrowed byte slices
+/// (`caps: []`, zero `unsafe`). All packed parsers return gamma-encoded sRGB `0xRRGGBBAA`
+/// (matching [[from_rgba_u32]] and [[to_rgba_u32]]) and do not trim surrounding whitespace or
+/// attach keyword policies such as `transparent` or `none`, so each caller composes only the
+/// forms its grammar permits.
+namespace color
+
+priv const DEG_TO_RAD: f64 = 0.017453292519943295
+
+/// Reduce a finite hue angle in degrees modulo 360 into `[0, TAU)` radians.
+@inline
+priv fn hue_deg_to_rad(deg: f64) -> f64 {
+    let r = std.f64.rem_euclid(deg, 360.0)
+    if r == 0.0 || r == 360.0 { 0.0 } else { r * DEG_TO_RAD }
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool {
+    b <= ' ' && (b == ' ' || b == '\t' || b == '\n' || b == '\r')
+}
+
+@inline
+priv fn skip_ws(bytes: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && is_ws(bytes[i]) { i += 1 }
+    i
+}
+
+@inline
+priv fn scan_oklch_tok(bytes: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && !is_ws(bytes[i]) && bytes[i] != ',' && bytes[i] != '/' { i += 1 }
+    i
+}
+
+@inline
+priv fn skip_ws_comma(bytes: [u8], pos: u64, end: u64) -> u64 {
+    let i = skip_ws(bytes, pos, end)
+    if i < end && bytes[i] == ',' {
+        return skip_ws(bytes, i + 1, end)
+    }
+    i
+}
+
+@inline
+priv fn clamp_range(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+priv fn starts_with_ascii_lower(bytes: [u8], prefix: str) -> bool {
+    let n = prefix.len()
+    bytes.len() >= n && std.bytes.eq_ignore_ascii_case(bytes, 0, n, prefix)
+}
+
+priv fn cmp_ascii_lower(bytes: [u8], lower: str) -> i32 {
+    let n1 = bytes.len()
+    let n2 = lower.len()
+    let m = if n1 < n2 { n1 } else { n2 }
+    for i in 0..m {
+        let c = bytes[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        let rc = lower.byte(i)
+        if lc < rc { return -1 }
+        if lc > rc { return 1 }
+    }
+    if n1 < n2 { -1 } else if n1 > n2 { 1 } else { 0 }
+}
+
+priv fn strip_rgb_func(bytes: [u8]) -> Option<(bool, u64, u64)> {
+    let n = bytes.len()
+    let (is_rgba, open): (bool, u64) = if starts_with_ascii_lower(bytes, "rgba(") {
+        (true, 4)
+    } else if starts_with_ascii_lower(bytes, "rgb(") {
+        (false, 3)
+    } else {
+        return .None
+    }
+    let close = std.bytes.find_byte(bytes, open + 1, n, ')')
+    if close >= n || close + 1 != n { return .None }
+    .Some((is_rgba, open + 1, close))
+}
+
+/// Scan a CSS Syntax Level 3 sign and significand, consuming `.` only when a digit follows.
+priv fn scan_decimal_end(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let i = start
+    if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+    let int_start = i
+    while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    let has_digits = i > int_start
+    if end - i >= 2 && bytes[i] == '.' && std.text.is_ascii_digit(bytes[i + 1]) {
+        i += 2
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+        has_digits = true
+    }
+    if has_digits { .Some(i) } else { .None }
+}
+
+priv fn scan_float_prefix(bytes: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    let i = scan_decimal_end(bytes, start, end)?
+    if i < end && (bytes[i] == 'e' || bytes[i] == 'E') {
+        let save = i
+        i += 1
+        if i < end && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+        let e_start = i
+        while i < end && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+        if i == e_start { i = save }
+    }
+    let v = std.num.parse_f64_bytes(bytes[start..i]) ?? return .None
+    if !std.f64.is_finite(v) { return .None }
+    .Some((v, i))
+}
+
+/// Parse an entire slice as a finite CSS Syntax Level 3 number.
+priv fn parse_css_number(bytes: [u8]) -> Option<f64> {
+    let .Some((v, end)) = scan_float_prefix(bytes, 0, bytes.len()) else { return .None }
+    if end != bytes.len() { return .None }
+    .Some(v)
+}
+
+priv fn parse_rgb_channel(bytes: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
+    let i = skip_ws(bytes, pos, end)
+    let .Some((v, j)) = scan_float_prefix(bytes, i, end) else { return .None }
+    if j < end && bytes[j] == '%' {
+        let p = clamp_range(v, 0.0, 100.0)
+        return .Some(((p * 255.0 / 100.0 + 0.5).to_u8(), j + 1))
+    }
+    .Some(((clamp_range(v, 0.0, 255.0) + 0.5).to_u8(), j))
+}
+
+priv fn parse_u8_strict(bytes: [u8], start: u64, end: u64) -> Option<u8> {
+    let a = skip_ws(bytes, start, end)
+    let b = end
+    while b > a && is_ws(bytes[b - 1]) { b -= 1 }
+    let len = b - a
+    if len == 0 || len > 3 { return .None }
+    let acc: u32 = 0
+    for i in a..b {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_u32()
+    }
+    if acc > 255 { .None } else { .Some(acc.to_u8()) }
+}
+
+priv fn parse_plain_decimal(bytes: [u8], start: u64, end: u64) -> Option<f64> {
+    let a = skip_ws(bytes, start, end)
+    let b = end
+    while b > a && is_ws(bytes[b - 1]) { b -= 1 }
+    let scanned = scan_decimal_end(bytes, a, b)?
+    if scanned != b { return .None }
+    let v = std.num.parse_f64_bytes(bytes[a..b]) ?? return .None
+    .Some(v)
+}
+
+priv fn parse_css_pct(bytes: [u8], pct: f64) -> Option<f64> {
+    let n = bytes.len()
+    if n > 0 && bytes[n - 1] == '%' {
+        let x = parse_css_number(bytes[0..(n - 1)])?
+        let v = x * pct / 100.0
+        return if std.f64.is_finite(v) { .Some(v) } else { .None }
+    }
+    parse_css_number(bytes)
+}
+
+priv fn parse_css_deg(bytes: [u8]) -> Option<f64> {
+    let n = bytes.len()
+    let end = if n >= 3 && std.bytes.eq_ignore_ascii_case(bytes, n - 3, n, "deg") { n - 3 } else { n }
+    parse_css_number(bytes[0..end])
+}
+
+/// Parse a CSS/SVG hex color (`#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa`) into packed
+/// gamma-encoded sRGB `0xRRGGBBAA`. Rejects surrounding whitespace and any other length.
+pub fn parse_hex(bytes: [u8]) -> Option<u32> {
+    let len = bytes.len()
+    if len == 0 || bytes[0] != '#' { return .None }
+    let n = len - 1
+    if n == 3 || n == 4 {
+        let r = std.enc.HEX_VALUES[bytes[1].to_u64()]
+        let g = std.enc.HEX_VALUES[bytes[2].to_u64()]
+        let b = std.enc.HEX_VALUES[bytes[3].to_u64()]
+        let a: u8 = if n == 4 { std.enc.HEX_VALUES[bytes[4].to_u64()] } else { 15 }
+        if (r | g | b | a) > 15 { return .None }
+        let ru = r.to_u32() * 17
+        let gu = g.to_u32() * 17
+        let bu = b.to_u32() * 17
+        let au = a.to_u32() * 17
+        return .Some((ru << 24) | (gu << 16) | (bu << 8) | au)
+    }
+    if n == 6 || n == 8 {
+        let r0 = std.enc.HEX_VALUES[bytes[1].to_u64()]
+        let r1 = std.enc.HEX_VALUES[bytes[2].to_u64()]
+        let g0 = std.enc.HEX_VALUES[bytes[3].to_u64()]
+        let g1 = std.enc.HEX_VALUES[bytes[4].to_u64()]
+        let b0 = std.enc.HEX_VALUES[bytes[5].to_u64()]
+        let b1 = std.enc.HEX_VALUES[bytes[6].to_u64()]
+        let a0: u8 = if n == 8 { std.enc.HEX_VALUES[bytes[7].to_u64()] } else { 15 }
+        let a1: u8 = if n == 8 { std.enc.HEX_VALUES[bytes[8].to_u64()] } else { 15 }
+        if (r0 | r1 | g0 | g1 | b0 | b1 | a0 | a1) > 15 { return .None }
+        let ru = ((r0 << 4) | r1).to_u32()
+        let gu = ((g0 << 4) | g1).to_u32()
+        let bu = ((b0 << 4) | b1).to_u32()
+        let au = ((a0 << 4) | a1).to_u32()
+        return .Some((ru << 24) | (gu << 16) | (bu << 8) | au)
+    }
+    .None
+}
+
+/// Parse a CSS `rgb(...)` or `rgba(...)` function (ASCII case-insensitive) into packed
+/// gamma-encoded sRGB `0xRRGGBBAA`. Accepts either legacy comma-separated channels (with an
+/// optional fourth alpha channel after `,`) or modern ASCII-whitespace-separated (` `, `\t`,
+/// `\n`, `\r`) channels (with an optional fourth alpha channel after `/`), rejecting mixed
+/// separators. RGB channels are finite numbers or percentages (clamped to `0..=255`); alpha is
+/// a finite number or percentage (clamped to `0..=1`), rounding each non-negative channel in
+/// `f64` (`+ 0.5`). Rejects surrounding whitespace.
+pub fn parse_rgb(bytes: [u8]) -> Option<u32> {
+    let .Some((_, start, close)) = strip_rgb_func(bytes) else { return .None }
+    let .Some((r, i1)) = parse_rgb_channel(bytes, start, close) else { return .None }
+    let w1 = skip_ws(bytes, i1, close)
+    let legacy = w1 < close && bytes[w1] == ','
+    let s1 = if legacy { w1 + 1 } else if w1 > i1 { w1 } else { return .None }
+    let .Some((g, i2)) = parse_rgb_channel(bytes, s1, close) else { return .None }
+    let w2 = skip_ws(bytes, i2, close)
+    let s2 = if legacy {
+        if w2 >= close || bytes[w2] != ',' { return .None }
+        w2 + 1
+    } else if w2 > i2 {
+        w2
+    } else {
+        return .None
+    }
+    let .Some((b, i3)) = parse_rgb_channel(bytes, s2, close) else { return .None }
+    let i = skip_ws(bytes, i3, close)
+    let a: u8 = 255
+    if i < close {
+        let alpha_sep: u8 = if legacy { ',' } else { '/' }
+        if bytes[i] != alpha_sep { return .None }
+        let .Some((av, j0)) = scan_float_prefix(bytes, skip_ws(bytes, i + 1, close), close) else { return .None }
+        let j = j0
+        let scaled = if j < close && bytes[j] == '%' {
+            j += 1
+            clamp_range(av, 0.0, 100.0) * 0.01
+        } else {
+            clamp_range(av, 0.0, 1.0)
+        }
+        if skip_ws(bytes, j, close) != close { return .None }
+        a = (scaled * 255.0 + 0.5).to_u8()
+    }
+    .Some((r.to_u32() << 24) | (g.to_u32() << 16) | (b.to_u32() << 8) | a.to_u32())
+}
+
+/// Parse strict legacy `rgb(r, g, b)` or `rgba(r, g, b, a)` (ASCII case-insensitive) into
+/// straight linear sRGB [[Rgba]], preserving unquantized `f32` alpha. Requires exactly three
+/// comma-separated unsigned decimal integers in `0..=255` (1–3 digits, no signs or percentages),
+/// plus a fourth comma-separated plain decimal alpha (clamped to `0.0..=1.0`, no exponents or
+/// percentages) when and only when written `rgba(...)`. Rejects surrounding whitespace.
+pub fn parse_rgb_strict(bytes: [u8]) -> Option<Rgba> {
+    let .Some((has_alpha, start, close)) = strip_rgb_func(bytes) else { return .None }
+    let c1 = std.bytes.find_byte(bytes, start, close, ',')
+    if c1 >= close { return .None }
+    let c2 = std.bytes.find_byte(bytes, c1 + 1, close, ',')
+    if c2 >= close { return .None }
+    let r = parse_u8_strict(bytes, start, c1)?
+    let g = parse_u8_strict(bytes, c1 + 1, c2)?
+    if !has_alpha {
+        let b = parse_u8_strict(bytes, c2 + 1, close)?
+        return .Some(Rgba.new(from_srgb_u8(r), from_srgb_u8(g), from_srgb_u8(b), 1.0))
+    }
+    let c3 = std.bytes.find_byte(bytes, c2 + 1, close, ',')
+    if c3 >= close { return .None }
+    let b = parse_u8_strict(bytes, c2 + 1, c3)?
+    let av = parse_plain_decimal(bytes, c3 + 1, close)?
+    let a: f32 = if std.f64.is_finite(av) {
+        if av <= 0.0 { 0.0 } else if av >= 1.0 { 1.0 } else { av.to_f32() }
+    } else if av < 0.0 {
+        0.0
+    } else {
+        1.0
+    }
+    .Some(Rgba.new(from_srgb_u8(r), from_srgb_u8(g), from_srgb_u8(b), a))
+}
+
+/// Encode a linear `f64` channel to an sRGB `0..=255` byte via [[Transfer.Srgb]], clamping
+/// finite values to `[0.0, 1.0]` and mapping non-finite values (`NaN`, `±inf`) to `0`.
+///
+/// Kept beside [[to_srgb_u8]] (`f32`) to preserve `f64` rounding precision for OKLCH and
+/// shader output instead of narrowing linear channels to `f32` before encoding.
+@inline
+pub fn to_srgb_u8_f64(linear: f64) -> u8 {
+    if !std.f64.is_finite(linear) || !(linear > 0.0) { return 0 }
+    if linear >= 1.0 { return 255 }
+    let e = Transfer.Srgb.encode(linear)
+    if !std.f64.is_finite(e) || !(e > 0.0) { return 0 }
+    if e >= 1.0 { return 255 }
+    std.f64.round(e * 255.0).to_u8()
+}
+
+/// Parse CSS `oklch(L C H [/ A])` (ASCII case-insensitive) into packed gamma-encoded sRGB
+/// `0xRRGGBBAA`. Accepts `L` in `0..1` or `%` (clamped to `0..1`),
+/// `C` as a number or `%` of `0.4` (negative chroma
+/// clamped to `0`), `H` in finite degrees with optional `deg` suffix, and optional `/ A` in
+/// `0..1` or `%` (clamped to `0..1`), with `L`, `C`, and `H` separated by ASCII whitespace
+/// (` `, `\t`, `\n`, `\r`) or a single optional comma. Intermediate Oklab-to-linear channels stay in
+/// `f64` and encode via
+/// [[to_srgb_u8_f64]] to preserve rounding precision; out-of-gamut finite channels clamp to
+/// `[0, 255]` and non-finite intermediate channels map to `0`. Rejects surrounding whitespace.
+pub fn parse_oklch(bytes: [u8]) -> Option<u32> {
+    let n = bytes.len()
+    if n < 7 || !starts_with_ascii_lower(bytes, "oklch(") || bytes[n - 1] != ')' { return .None }
+    let end = n - 1
+    let l0 = skip_ws(bytes, 6, end)
+    let l1 = scan_oklch_tok(bytes, l0, end)
+    if l1 == l0 { return .None }
+    let c0 = skip_ws_comma(bytes, l1, end)
+    if c0 == l1 { return .None }
+    let c1 = scan_oklch_tok(bytes, c0, end)
+    if c1 == c0 { return .None }
+    let h0 = skip_ws_comma(bytes, c1, end)
+    if h0 == c1 { return .None }
+    let h1 = scan_oklch_tok(bytes, h0, end)
+    if h1 == h0 { return .None }
+    let after_h = skip_ws(bytes, h1, end)
+    let alpha = 1.0
+    if after_h < end {
+        if bytes[after_h] != '/' { return .None }
+        let a0 = skip_ws(bytes, after_h + 1, end)
+        let a1 = scan_oklch_tok(bytes, a0, end)
+        if a1 == a0 || skip_ws(bytes, a1, end) != end { return .None }
+        alpha = parse_css_pct(bytes[a0..a1], 1.0)?
+    }
+    let l = clamp_range(parse_css_pct(bytes[l0..l1], 1.0)?, 0.0, 1.0)
+    let c_raw = parse_css_pct(bytes[c0..c1], 0.4)?
+    let c = if c_raw < 0.0 { 0.0 } else { c_raw }
+    let h = hue_deg_to_rad(parse_css_deg(bytes[h0..h1])?)
+    let (rf, gf, bf) = oklab_to_linear_srgb_f64(l, c * std.f64.cos(h), c * std.f64.sin(h))
+    let r = to_srgb_u8_f64(rf).to_u32()
+    let g = to_srgb_u8_f64(gf).to_u32()
+    let b = to_srgb_u8_f64(bf).to_u32()
+    let al = clamp_range(alpha, 0.0, 1.0)
+    .Some((r << 24) | (g << 16) | (b << 8) | std.f64.round(al * 255.0).to_u32())
+}
+
+/// Look up one of the 148 standard SVG 1.1 / CSS Color 4 named colors (ASCII case-insensitive,
+/// excluding `transparent`) and return packed opaque `0xRRGGBBFF`. Does not trim whitespace.
+pub fn lookup_named(bytes: [u8]) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = NAMED_NAMES.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let cmp = cmp_ascii_lower(bytes, NAMED_NAMES[mid])
+        if cmp == 0 {
+            return .Some((NAMED_RGB[mid] << 8) | 0xFF)
+        } else if cmp < 0 {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    .None
+}
+
+/// All 148 standard SVG 1.1 / CSS Color 4 named colors in strictly ascending ASCII lowercase
+/// order (excluding `transparent`).
+pub const NAMED_NAMES: [str; 148] = [
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black",
+    "blanchedalmond", "blue", "blueviolet", "brown", "burlywood", "cadetblue", "chartreuse", "chocolate",
+    "coral", "cornflowerblue", "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod",
+    "darkgray", "darkgreen", "darkgrey", "darkkhaki", "darkmagenta", "darkolivegreen", "darkorange", "darkorchid",
+    "darkred", "darksalmon", "darkseagreen", "darkslateblue", "darkslategray", "darkslategrey", "darkturquoise", "darkviolet",
+    "deeppink", "deepskyblue", "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen",
+    "fuchsia", "gainsboro", "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow",
+    "grey", "honeydew", "hotpink", "indianred", "indigo", "ivory", "khaki", "lavender",
+    "lavenderblush", "lawngreen", "lemonchiffon", "lightblue", "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray",
+    "lightgreen", "lightgrey", "lightpink", "lightsalmon", "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey",
+    "lightsteelblue", "lightyellow", "lime", "limegreen", "linen", "magenta", "maroon", "mediumaquamarine",
+    "mediumblue", "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise", "mediumvioletred",
+    "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace", "olive",
+    "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise", "palevioletred",
+    "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen", "seashell",
+    "sienna", "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow", "springgreen",
+    "steelblue", "tan", "teal", "thistle", "tomato", "turquoise", "violet", "wheat",
+    "white", "whitesmoke", "yellow", "yellowgreen",
+]
+
+priv const NAMED_RGB: [u32; 148] = [
+    0xF0F8FF, 0xFAEBD7, 0x00FFFF, 0x7FFFD4, 0xF0FFFF, 0xF5F5DC, 0xFFE4C4, 0x000000,
+    0xFFEBCD, 0x0000FF, 0x8A2BE2, 0xA52A2A, 0xDEB887, 0x5F9EA0, 0x7FFF00, 0xD2691E,
+    0xFF7F50, 0x6495ED, 0xFFF8DC, 0xDC143C, 0x00FFFF, 0x00008B, 0x008B8B, 0xB8860B,
+    0xA9A9A9, 0x006400, 0xA9A9A9, 0xBDB76B, 0x8B008B, 0x556B2F, 0xFF8C00, 0x9932CC,
+    0x8B0000, 0xE9967A, 0x8FBC8F, 0x483D8B, 0x2F4F4F, 0x2F4F4F, 0x00CED1, 0x9400D3,
+    0xFF1493, 0x00BFFF, 0x696969, 0x696969, 0x1E90FF, 0xB22222, 0xFFFAF0, 0x228B22,
+    0xFF00FF, 0xDCDCDC, 0xF8F8FF, 0xFFD700, 0xDAA520, 0x808080, 0x008000, 0xADFF2F,
+    0x808080, 0xF0FFF0, 0xFF69B4, 0xCD5C5C, 0x4B0082, 0xFFFFF0, 0xF0E68C, 0xE6E6FA,
+    0xFFF0F5, 0x7CFC00, 0xFFFACD, 0xADD8E6, 0xF08080, 0xE0FFFF, 0xFAFAD2, 0xD3D3D3,
+    0x90EE90, 0xD3D3D3, 0xFFB6C1, 0xFFA07A, 0x20B2AA, 0x87CEFA, 0x778899, 0x778899,
+    0xB0C4DE, 0xFFFFE0, 0x00FF00, 0x32CD32, 0xFAF0E6, 0xFF00FF, 0x800000, 0x66CDAA,
+    0x0000CD, 0xBA55D3, 0x9370DB, 0x3CB371, 0x7B68EE, 0x00FA9A, 0x48D1CC, 0xC71585,
+    0x191970, 0xF5FFFA, 0xFFE4E1, 0xFFE4B5, 0xFFDEAD, 0x000080, 0xFDF5E6, 0x808000,
+    0x6B8E23, 0xFFA500, 0xFF4500, 0xDA70D6, 0xEEE8AA, 0x98FB98, 0xAFEEEE, 0xDB7093,
+    0xFFEFD5, 0xFFDAB9, 0xCD853F, 0xFFC0CB, 0xDDA0DD, 0xB0E0E6, 0x800080, 0x663399,
+    0xFF0000, 0xBC8F8F, 0x4169E1, 0x8B4513, 0xFA8072, 0xF4A460, 0x2E8B57, 0xFFF5EE,
+    0xA0522D, 0xC0C0C0, 0x87CEEB, 0x6A5ACD, 0x708090, 0x708090, 0xFFFAFA, 0x00FF7F,
+    0x4682B4, 0xD2B48C, 0x008080, 0xD8BFD8, 0xFF6347, 0x40E0D0, 0xEE82EE, 0xF5DEB3,
+    0xFFFFFF, 0xF5F5F5, 0xFFFF00, 0x9ACD32,
+]

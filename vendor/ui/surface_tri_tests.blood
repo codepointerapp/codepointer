@@ -1,0 +1,1439 @@
+/// Unit and headless integration tests for `ui` escape hatches and upstream fixes:
+/// - `View.surface` (`Kind.Surface`), `SurfacePlacement` layout/radii/clip/visibility/overlay,
+///   `Window.surface`, `Window.surfaces`, `Window.surfaces_changed`, zero warm-frame heap allocs,
+///   and automatic `PRESENT_SYNC_TX` in `Window.present`
+/// - `Window.run_app` closed-shell return and `EV_QUIT` termination
+/// - `TriInst` submission inside `ui` via `View.tri`, `View.tris`, and `canvas.Ctx.tri` /
+///   `Ctx.tri_solid` (translation, clip slot interning, opacity scaling, overlay, culling,
+///   `encode_gpu` emission, zero warm-frame heap allocs)
+/// - `Window.release_stale` modal-backdrop occlusion focus clearing (while preserving offscreen
+///   scroll focus, partial-backdrop non-covered focus, and in-modal focus)
+/// - `Role.Dialog` (10) & `Role.Embed` (11), `View.describe_dialog`, and `View.surface` a11y
+/// - Custom material constant parity (`QUAD_MATERIAL_BASE`, `MAX_MATERIALS`)
+namespace ui.wave_b2_tests
+
+@derive(Eq, Copy)
+enum SurfaceMsg { Noop }
+
+@derive(Copy)
+struct SurfaceApp {
+    show: bool = true
+    pad_left: f32 = 16.0
+    pad_top: f32 = 12.0
+    w: f32 = 240.0
+    h: f32 = 160.0
+    clip_parent: bool = false
+    clip_h: f32 = 80.0
+    scroll_y: f32 = 0.0
+    alpha: f32 = 1.0
+    overlay: bool = false
+    radius: f32 = 10.0
+}
+
+priv fn surface_app_draw(s: SurfaceApp, mut v: ui.View<SurfaceMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        if s.clip_parent {
+            let clip_st = v.style(ui.Style { clip_children: true, opacity: s.alpha, overlay: s.overlay })
+            v.col("clip", ui.Box { w: .Fixed(300.0), h: .Fixed(s.clip_h), style: clip_st }, |mut v| {
+                if s.show {
+                    let surf_st = v.style(ui.Style { radius: s.radius })
+                    v.spacer("off", .Fixed(1.0), .Fixed(s.pad_top))
+                    v.surface_styled("web", 7u32, .Fixed(s.w), .Fixed(s.h), surf_st)
+                }
+            })
+        } else {
+            let wrap_st = v.style(ui.Style {
+                pad: ui.Insets { left: s.pad_left, top: s.pad_top, right: 0.0, bottom: 0.0 }
+                opacity: s.alpha
+                overlay: s.overlay
+            })
+            v.col("wrap", ui.Box { style: wrap_st }, |mut v| {
+                if s.show {
+                    let surf_st = v.style(ui.Style {
+                        radii: Option.Some(ui.CornerRadii.new(s.radius, 0.0, 6.0, 2.0))
+                    })
+                    v.surface_styled("web", 7u32, .Fixed(s.w), .Fixed(s.h), surf_st)
+                }
+            })
+        }
+    })
+}
+
+priv fn surface_app_on(mut s: SurfaceApp, move msg: SurfaceMsg, move cmds: ui.Cmds<SurfaceMsg>) -> ui.Cmds<SurfaceMsg> {
+    let _ = s
+    let _ = msg
+    cmds
+}
+
+priv fn approx(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+priv fn approx_tri_a(t: ui.engine.TriInst, x: f32, y: f32) -> bool {
+    let p = std.simd.f32x2.to_array(t.a)
+    approx(p[0u64], x) && approx(p[1u64], y)
+}
+
+priv fn assert_tris_a(tris: [ui.engine.TriInst], want: [(f32, f32)]) needs { std.test.Asserts } {
+    std.test.assert_msg(tris.len() == want.len(), "tris len ${tris.len()} != ${want.len()}")
+    for i in 0u64..want.len() {
+        let (x, y) = want[i]
+        std.test.assert_msg(approx_tri_a(tris[i], x, y), "tri[${i}].a != (${x}, ${y})")
+    }
+}
+
+priv fn step_headless<A>(
+    app: A,
+    height: f32,
+    draw: (A, mut ui.View<SurfaceMsg>) -> (),
+) -> (ui.Scene<SurfaceMsg>, ui.Window) {
+    let w = ui.Scene.open<SurfaceMsg>(64, 300.0, height)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw)
+    (w, sh)
+}
+
+test "View.surface resolves placement, clip, visibility, overlay, a11y Role.Embed, and surfaces_changed" {
+    let app = SurfaceApp {}
+    let w = ui.Scene.open<SurfaceMsg>(64, 400.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    // Initial appear: prev is empty, curr has slot 7 -> surfaces_changed == true.
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert w.surfaces().len == 1u64
+    assert w.surfaces_changed()
+    assert w.surface(99u32) is .None
+    let .Some(p0) = w.surface(7u32) else { assert false; return }
+    assert p0.slot_id == 7u32 && p0.visible && !p0.overlay
+    assert approx(p0.rect.x, 16.0) && approx(p0.rect.y, 12.0) && approx(p0.rect.w, 240.0) && approx(p0.rect.h, 160.0)
+    assert approx(p0.radii.tl, 10.0) && approx(p0.radii.tr, 0.0) && approx(p0.radii.br, 6.0) && approx(p0.radii.bl, 2.0)
+    assert ui.engine.is_no_clip(p0.clip)
+
+    // Surface is emitted as Role.Embed in accessibility and produces no GPU quad.
+    let web_id = ui.key("root").child("wrap").child("web")
+    let .Some(sem) = w.a11y.node(web_id) else { assert false; return }
+    assert sem.role == ui.engine.Role.Embed && sem.role.raw() == 11u8
+    assert sh.core.fb.quads.len() == 0u64
+
+    // Static re-paint: unchanged -> surfaces_changed == false, and zero warm heap allocs.
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert !w.surfaces_changed()
+    let a0 = std.perf.heap_allocs()
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert !w.surfaces_changed() && std.perf.heap_allocs() == a0
+
+    // Sub-threshold delta (<= 0.001 pt) does not trigger sync tx.
+    app.pad_left = 16.0004
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert !w.surfaces_changed()
+
+    // Move > 0.001 pt triggers sync tx.
+    app.pad_left = 20.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert w.surfaces_changed()
+    let .Some(p1) = w.surface(7u32) else { assert false; return }
+    assert approx(p1.rect.x, 20.0)
+
+    // Clipped parent + overlay propagation + off-clip invisibility.
+    app.clip_parent = true
+    app.clip_h = 50.0
+    app.pad_top = 10.0
+    app.overlay = true
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert w.surfaces_changed()
+    let .Some(p2) = w.surface(7u32) else { assert false; return }
+    assert p2.visible && p2.overlay && approx(p2.clip.h, 50.0)
+
+    app.pad_top = 120.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    let .Some(p3) = w.surface(7u32) else { assert false; return }
+    assert !p3.visible
+
+    // Zero alpha marks invisible even when inside clip.
+    app.pad_top = 10.0
+    app.alpha = 0.0
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    let .Some(p4) = w.surface(7u32) else { assert false; return }
+    assert !p4.visible
+
+    // Vanish triggers sync tx once, then stays async.
+    app.show = false
+    w.pending = .Rebuild(.Msg)
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert w.surfaces().len == 0u64 && w.surfaces_changed()
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, surface_app_draw)
+    assert !w.surfaces_changed()
+}
+
+test "Window.present automatically sets PRESENT_SYNC_TX only when surfaces change, and run_app handles EV_QUIT" {
+    provide { ui.WindowHost } {
+        let closed = ui.Window.headless(.Dark)
+        let cw = ui.Scene.open<SurfaceMsg>(32, 200.0, 120.0)
+        let capp = SurfaceApp {}
+        closed.run_with(mut cw, mut capp, 0u64, surface_app_draw, surface_app_on)
+
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(320.0, 200.0, "b2-present", .Dark, .Headless)
+        assert sh.is_open()
+        defer sh.close()
+
+        let app = SurfaceApp { pad_left: 10.0 }
+        let w = ui.Scene.open<SurfaceMsg>(64, 320.0, 200.0)
+        w.prefer(.Instant)
+        w.reserve(128)
+
+        let k0 = w.step_host_with(app, mut sh, surface_app_draw)
+        let _ = sh.present(mut w, k0, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        w.pending = .Paint
+        let k1 = w.step_host_with(app, mut sh, surface_app_draw)
+        let _ = sh.present(mut w, k1, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+
+        app.pad_left = 42.0
+        w.pending = .Rebuild(.Msg)
+        let k2 = w.step_host_with(app, mut sh, surface_app_draw)
+        let _ = sh.present(mut w, k2, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        assert sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
+        let before = w.frames
+        sh.run_with(mut w, mut app, 0u64, surface_app_draw, surface_app_on)
+        assert w.frames >= before + 1u64
+    }
+}
+
+@derive(Copy)
+struct TriState { color: ui.Color, clipped_out: bool }
+
+fn paint_canvas_tri(st: TriState, mut c: ui.canvas.Ctx) {
+    if st.clipped_out {
+        c.set_clip(ui.Rect.new(0.0, 0.0, 5.0, 5.0))
+        c.tri_solid(ui.canvas.Pt.new(80.0, 80.0), ui.canvas.Pt.new(90.0, 80.0), ui.canvas.Pt.new(85.0, 90.0), st.color, 0u32)
+        c.clear_clip()
+    }
+    c.tri_solid(ui.canvas.Pt.new(2.0, 4.0), ui.canvas.Pt.new(22.0, 4.0), ui.canvas.Pt.new(12.0, 24.0), st.color, ui.engine.TRI_SHARP_AB)
+}
+
+@derive(Copy)
+struct TriApp { alpha: f32 = 0.5, overlay: bool = false }
+
+priv fn tri_app_draw(s: TriApp, mut v: ui.View<SurfaceMsg>) {
+    let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+    let blue = ui.Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { style: root_st }, |mut v| {
+        // Direct View.tri + View.tris inside a clipped overlay container at half opacity.
+        let mesh_st = v.style(ui.Style { clip_children: true, radius: 8.0, opacity: s.alpha, overlay: s.overlay })
+        v.col("mesh", ui.Box { w: .Fixed(100.0), h: .Fixed(100.0), style: mesh_st }, |mut v| {
+            v.tri(ui.engine.tri_solid(0.0, 0.0, 20.0, 0.0, 10.0, 20.0, red, 1.0, ui.engine.NO_CLIP, 0u32))
+            let batch: [ui.engine.TriInst; 2] = [
+                ui.engine.tri_solid(5.0, 5.0, 15.0, 5.0, 10.0, 15.0, blue, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_BC),
+                // Outside the 100x100 clip -> culled in resolve_tris.
+                ui.engine.tri_solid(300.0, 300.0, 320.0, 300.0, 310.0, 320.0, red, 1.0, ui.engine.NO_CLIP, 0u32),
+            ]
+            v.tris(batch)
+        })
+
+        // Canvas Ctx.tri_solid (with one locally culled triangle).
+        v.canvas("cv", ui.Size { w: 100.0, h: 100.0 }, |mut c, _| { paint_canvas_tri(TriState { color: red, clipped_out: true }, mut c) })
+    })
+}
+
+test "TriInst submits through View.tri, View.tris, and canvas.Ctx with clip, alpha, overlay, and zero warm allocs" {
+    let app = TriApp { alpha: 0.5, overlay: true }
+    let (w, sh) = step_headless(app, 300.0, tri_app_draw)
+    let text = ui.OutlineText {}
+    // 1 base canvas tri + 2 overlay mesh tris (1 mesh tri culled by 100x100 clip, 1 canvas tri culled by 5x5 local clip).
+    assert w.slab.shown.tris.len() == 3u64
+    assert sh.core.fb.tris.len() == 3u64
+
+    // Base canvas tri comes first (node at x=20, y=120 -> a=(22, 124)).
+    let t0 = sh.core.fb.tris[0u64]
+    let t0_m = std.simd.u32x4.to_array(t0.meta)
+    assert approx_tri_a(t0, 22.0, 124.0)
+    assert t0_m[0u64] == ui.engine.NO_CLIP && (t0_m[1u64] & ui.engine.QUAD_OVERLAY) == 0u32
+    assert (t0_m[1u64] & ui.engine.TRI_SHARP_AB) != 0u32
+
+    // Overlay mesh tris come after base (node at x=20, y=20, clipped rounded slot, alpha scaled to 0.5).
+    let t1 = sh.core.fb.tris[1u64]
+    let t1_m = std.simd.u32x4.to_array(t1.meta)
+    let t1_ink = std.simd.f16x4.to_array(t1.ink_a)
+    assert approx_tri_a(t1, 20.0, 20.0)
+    assert t1_m[0u64] != ui.engine.NO_CLIP && t1_m[0u64].to_u64() < sh.core.fb.clips.len()
+    assert (t1_m[1u64] & ui.engine.QUAD_OVERLAY) != 0u32
+    assert approx(t1_ink[3u64].to_f32(), 0.5)
+
+    // Warm paint frame makes zero heap allocations.
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, tri_app_draw)
+    let a0 = std.perf.heap_allocs()
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, tri_app_draw)
+    assert std.perf.heap_allocs() == a0
+}
+
+@derive(Eq, Copy)
+enum ModalMsg { Open, Partial, Close, Hit }
+
+@derive(Copy)
+struct ModalApp {
+    modal: u8 = 0u8
+    hits: u64 = 0u64
+}
+
+priv fn modal_app_draw(s: ModalApp, mut v: ui.View<ModalMsg>) {
+    v.stack("root", ui.Box {}, |mut v| {
+        v.col("bg", ui.Box { gap: 8.0 }, |mut v| {
+            v.button_box("a", "Alpha", .Fixed(100.0), .Fixed(30.0), ui.StyleId.none(), .Hit)
+            v.button_box("b", "Beta", .Fixed(100.0), .Fixed(30.0), ui.StyleId.none(), .Hit)
+        })
+        if s.modal == 1u8 {
+            let dlg_st = v.style(ui.Style { overlay: true })
+            v.col("dlg", ui.Box.with_style(ui.Box.fill(), dlg_st), |mut v| {
+                v.describe_dialog()
+                v.button_box("ok", "OK", .Fixed(80.0), .Fixed(30.0), ui.StyleId.none(), .Close)
+            })
+        } else if s.modal == 2u8 {
+            // Partial overlay covering only the top 30 pt (covers "a", leaves "b" uncovered).
+            let strip_st = v.style(ui.Style { overlay: true })
+            v.col("strip", ui.Box { w: .Fixed(100.0), h: .Fixed(30.0), style: strip_st }, |mut _v| {})
+        }
+    })
+}
+
+priv fn modal_app_on(mut s: ModalApp, move msg: ModalMsg, move cmds: ui.Cmds<ModalMsg>) -> ui.Cmds<ModalMsg> {
+    match msg {
+        .Open => s.modal = 1u8
+        .Partial => s.modal = 2u8
+        .Close => s.modal = 0u8
+        .Hit => s.hits += 1u64
+    }
+    cmds
+}
+
+test "release_stale clears focus occluded by active modal backdrop and Role.Dialog maps cleanly" {
+    assert ui.engine.Role.Dialog.raw() == 10u8 && ui.engine.Role.Embed.raw() == 11u8
+    assert ui.engine.QUAD_MATERIAL_BASE == 64u32 && ui.engine.MAX_MATERIALS == 8u32
+
+    let app = ModalApp {}
+    let w = ui.Scene.open<ModalMsg>(64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    let id_a = ui.key("root").child("bg").child("a")
+    let id_b = ui.key("root").child("bg").child("b")
+    let id_dlg = ui.key("root").child("dlg")
+    let id_ok = id_dlg.child("ok")
+
+    // Focus "a", open partial overlay covering only "a": "a" is cleared.
+    w.input_with(mut app, .Focus(id_a), modal_app_draw, modal_app_on)
+    assert w.eph.focus == id_a
+    ui.dispatch_with(mut w, mut app, .Partial, modal_app_draw, modal_app_on)
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    assert w.eph.focus.is_none()
+    // Focus "b" (uncovered by partial strip): "b" stays focused.
+    w.input_with(mut app, .Focus(id_b), modal_app_draw, modal_app_on)
+    assert w.eph.focus == id_b
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    assert w.eph.focus == id_b
+
+    // Open full modal covering both "a" and "b": focus is cleared and a11y agrees.
+    ui.dispatch_with(mut w, mut app, .Open, modal_app_draw, modal_app_on)
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    assert w.eph.focus.is_none() && w.a11y.focus.is_none()
+
+    // Dialog container carries Role.Dialog in a11y.
+    let .Some(dlg_sem) = w.a11y.node(id_dlg) else { assert false; return }
+    assert dlg_sem.role == ui.engine.Role.Dialog && dlg_sem.role.raw() == 10u8
+
+    // Tab enters the modal's "ok" button, and subsequent steps keep focus on "ok".
+    w.input_with(mut app, .Key { key: .Tab }, modal_app_draw, modal_app_on)
+    assert w.eph.focus == id_ok
+    w.pending = .Paint
+    let _ = w.step_with(app, mut sh, text, modal_app_draw)
+    assert w.eph.focus == id_ok
+}
+
+test "surfaces_changed resets on FrameKind.Idle and poll_window bypasses live_relayout_cb when surfaces exist" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(320.0, 200.0, "b2-idle-resize", .Dark, .Headless)
+        assert sh.is_open()
+        defer sh.close()
+
+        let app = SurfaceApp { pad_left: 10.0 }
+        let w = ui.Scene.open<SurfaceMsg>(64, 320.0, 200.0)
+        w.prefer(.Instant)
+        w.reserve(128)
+        let text = ui.OutlineText {}
+
+        // Initial frame sets surfaces_changed = true; subsequent Idle step resets it to false.
+        let k0 = w.step_host_with(app, mut sh, surface_app_draw)
+        assert !(k0 is ui.engine.FrameKind.Idle) && w.surfaces_changed()
+        let _ = sh.present(mut w, k0, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+
+        let k_idle = w.step_host_with(app, mut sh, surface_app_draw)
+        assert k_idle is ui.engine.FrameKind.Idle && !w.surfaces_changed()
+        let _ = sh.present(mut w, k_idle, false)
+        assert (sh.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+
+        // Posting EV_RESIZE must NOT be swallowed by live_relayout_cb while View.surface is present.
+        assert sh.post_event(ui.engine.EV_RESIZE, 0u32, 480 * 16, 320 * 16)
+        let empty = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let ev: [ui.engine.HostEvent; 8] = [empty, empty, empty, empty, empty, empty, empty, empty]
+        let n = sh.poll_window(0u64, mut ev, mut w, text)
+        assert n == 1u64 && ev[0u64].kind == ui.engine.EV_RESIZE
+        assert ev[0u64].a == 480 * 16 && ev[0u64].b == 320 * 16
+        assert w.pending is ui.engine.FrameKind.Idle
+    }
+}
+
+fn draw_memo_b2(mut v: ui.View<u64>, stamp: u64) -> bool {
+    if v.begin_memo("b2_cached", stamp) is .Some(m) {
+        let dlg = v.open_col("dlg", ui.Box {})
+        v.describe_dialog()
+        v.surface("slot", 42u32, .Fixed(120.0), .Fixed(80.0))
+        let green = ui.Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }
+        v.tri(ui.engine.tri_solid(0.0, 0.0, 10.0, 0.0, 5.0, 10.0, green, 1.0, ui.engine.NO_CLIP, 0u32))
+        v.end(move dlg)
+        v.end_memo(move m)
+        return true
+    }
+    false
+}
+
+test "memo replay preserves surfaces, tris, and is_dialog on a cached subtree hit" {
+    let v = ui.View.new<u64>(32, 300.0, 200.0)
+    v.col("root", ui.Box {}, |mut v| {
+        assert draw_memo_b2(mut v, 1u64)
+    })
+    v.finish_build()
+    assert v.decl.surfaces.len() == 1u64 && v.decl.surfaces[0u64].slot_id == 42u32
+    assert v.decl.surfaces[0u64].node.to_u64() == 2u64
+    assert v.decl.tris.len() == 1u64 && v.decl.tris[0u64].node.to_u64() == 1u64
+    assert v.decl.marks.len() == 1u64 && v.decl.marks[0u64].is_dialog && v.decl.marks[0u64].node.to_u64() == 1u64
+
+    // Shift the cached subtree by inserting a leading sibling node on replay.
+    v.begin()
+    v.col("root", ui.Box {}, |mut v| {
+        v.spacer("lead", .Fixed(4.0), .Fixed(4.0))
+        assert !draw_memo_b2(mut v, 1u64)
+    })
+    v.finish_build()
+    assert v.decl.surfaces.len() == 1u64 && v.decl.surfaces[0u64].slot_id == 42u32
+    assert v.decl.surfaces[0u64].node.to_u64() == 3u64
+    assert v.decl.tris.len() == 1u64 && v.decl.tris[0u64].node.to_u64() == 2u64
+    assert v.decl.marks.len() == 1u64 && v.decl.marks[0u64].is_dialog && v.decl.marks[0u64].node.to_u64() == 2u64
+}
+
+@derive(Copy)
+struct StrokeApp {}
+
+fn paint_canvas_line(mut c: ui.canvas.Ctx) {
+    let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    c.line(ui.canvas.Pt.new(5.0, 10.0), ui.canvas.Pt.new(45.0, 10.0), ui.canvas.StrokeStyle.plain(white))
+}
+
+priv fn stroke_app_draw(s: StrokeApp, mut v: ui.View<SurfaceMsg>) {
+    let _ = s
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.col("root", ui.Box { style: root_st }, |mut v| {
+        v.canvas("stroked", ui.Size { w: 100.0, h: 40.0 }, |mut c, _| { paint_canvas_line(mut c) })
+    })
+}
+
+test "shown.tris stays node-local and tracks post-projection presented shifts on re-encode" {
+    let (w, sh) = step_headless(TriApp { alpha: 0.5, overlay: true }, 300.0, tri_app_draw)
+
+    let mesh_ix = (w.slab.v.decl.find(ui.key("root").child("mesh")) ?? 0u32).to_u64()
+    let cv_ix = (w.slab.v.decl.find(ui.key("root").child("cv")) ?? 0u32).to_u64()
+    assert w.slab.shown.tris.len() == 3u64 && w.slab.shown.tri_nodes.len() == 3u64
+    assert w.slab.shown.tri_nodes[0u64] == cv_ix.to_u32()
+    assert w.slab.shown.tri_nodes[1u64] == mesh_ix.to_u32() && w.slab.shown.tri_nodes[2u64] == mesh_ix.to_u32()
+
+    // Stored triangles stay node-local; fb.tris carries window-space coordinates (no double shift).
+    let local_a: [(f32, f32); 3] = [(2.0, 4.0), (0.0, 0.0), (5.0, 5.0)]
+    assert_tris_a(w.slab.shown.tris.view_of(), local_a)
+    assert_tris_a(sh.core.fb.tris.view_of(), [(22.0, 124.0), (20.0, 20.0), (25.0, 25.0)])
+
+    // Shift presented after projection; laid stays put, so this checks a non-zero laid/presented delta too.
+    let laid_cv = w.slab.shown.laid[cv_ix]
+    let cv_at = w.slab.shown.presented[cv_ix]
+    w.slab.shown.presented[cv_ix] = ui.Rect.new(cv_at.x + 35.0, cv_at.y - 14.0, cv_at.w, cv_at.h)
+    let mesh_at = w.slab.shown.presented[mesh_ix]
+    w.slab.shown.presented[mesh_ix] = ui.Rect.new(mesh_at.x + 15.0, mesh_at.y + 10.0, mesh_at.w, mesh_at.h)
+    assert w.slab.shown.laid[cv_ix].x == laid_cv.x && w.slab.shown.laid[cv_ix].y == laid_cv.y
+    let cv_dx = w.slab.shown.presented[cv_ix].x - laid_cv.x
+    let cv_dy = w.slab.shown.presented[cv_ix].y - laid_cv.y
+    assert !(cv_dx.abs() < 0.01 && cv_dy.abs() < 0.01)
+    sh.encode(w, .Paint)
+    assert_tris_a(sh.core.fb.tris.view_of(), [(57.0, 110.0), (35.0, 30.0), (40.0, 35.0)])
+    assert_tris_a(w.slab.shown.tris.view_of(), local_a)
+
+    // A second shift only moves fb.tris; it never compounds against shown.tris.
+    let mesh_at2 = w.slab.shown.presented[mesh_ix]
+    w.slab.shown.presented[mesh_ix] = ui.Rect.new(mesh_at2.x, mesh_at2.y + 5.0, mesh_at2.w, mesh_at2.h)
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 3u64
+    assert approx_tri_a(sh.core.fb.tris[1u64], 35.0, 35.0)
+    assert approx_tri_a(sh.core.fb.tris[2u64], 40.0, 40.0)
+    assert approx_tri_a(w.slab.shown.tris[2u64], 5.0, 5.0)
+    let inside_at = w.slab.shown.presented[mesh_ix]
+
+    // Moving the clipped mesh far outside its interned clip culls both mesh tris; cv remains.
+    let mesh_at3 = w.slab.shown.presented[mesh_ix]
+    w.slab.shown.presented[mesh_ix] = ui.Rect.new(mesh_at3.x + 500.0, mesh_at3.y, mesh_at3.w, mesh_at3.h)
+    sh.encode(w, .Paint)
+    assert_tris_a(sh.core.fb.tris.view_of(), [(57.0, 110.0)])
+
+    // Non-finite presented coordinates are culled instead of emitting NaN vertices.
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let mesh_at4 = w.slab.shown.presented[mesh_ix]
+    w.slab.shown.presented[mesh_ix] = ui.Rect.new(nan, mesh_at4.y, mesh_at4.w, mesh_at4.h)
+    sh.encode(w, .Paint)
+    assert_tris_a(sh.core.fb.tris.view_of(), [(57.0, 110.0)])
+
+    // A missing tri_nodes entry (out-of-range owner) is skipped cleanly, not emitted unshifted.
+    w.slab.shown.presented[mesh_ix] = inside_at
+    let saved_node = w.slab.shown.tri_nodes[2u64]
+    w.slab.shown.tri_nodes.truncate(2u64)
+    sh.encode(w, .Paint)
+    assert_tris_a(sh.core.fb.tris.view_of(), [(57.0, 110.0), (35.0, 35.0)])
+    w.slab.shown.tri_nodes.push(saved_node)
+
+    // Warm re-encode allocates no heap memory.
+    sh.encode(w, .Paint)
+    let a0 = std.perf.heap_allocs()
+    sh.encode(w, .Paint)
+    assert std.perf.heap_allocs() == a0
+
+    // Canvas strokes also shift by presented on re-encode, staying node-local in shown.live.
+    let sw = ui.Scene.open<SurfaceMsg>(32, 300.0, 200.0)
+    sw.prefer(.Instant)
+    let ssh = ui.Window.headless(.Dark)
+    let _ = sw.step_with(StrokeApp {}, mut ssh, ui.OutlineText {}, stroke_app_draw)
+    let stroke_ix = (sw.slab.v.decl.find(ui.key("root").child("stroked")) ?? 0u32).to_u64()
+    assert sw.slab.shown.lives.len() == 1u64 && ssh.core.fb.strokes.len() == 1u64
+    let live_ctrl = std.simd.f32x4.to_array(sw.slab.shown.live[0u64].ctrl)
+    assert approx(live_ctrl[0u64], 5.0) && approx(live_ctrl[1u64], 10.0)
+    let base_ctrl = std.simd.f32x4.to_array(ssh.core.fb.strokes[0u64].ctrl)
+    assert approx(base_ctrl[0u64], 25.0) && approx(base_ctrl[1u64], 30.0)
+    let s_at = sw.slab.shown.presented[stroke_ix]
+    sw.slab.shown.presented[stroke_ix] = ui.Rect.new(s_at.x + 10.0, s_at.y + 5.0, s_at.w, s_at.h)
+    let s_lay = sw.slab.shown.laid[stroke_ix]
+    let s_dx = sw.slab.shown.presented[stroke_ix].x - s_lay.x
+    let s_dy = sw.slab.shown.presented[stroke_ix].y - s_lay.y
+    assert approx(s_dx, 10.0) && approx(s_dy, 5.0)
+    ssh.encode(sw, .Paint)
+    assert ssh.core.fb.strokes.len() == 1u64
+    let moved_ctrl = std.simd.f32x4.to_array(ssh.core.fb.strokes[0u64].ctrl)
+    assert approx(moved_ctrl[0u64], 35.0) && approx(moved_ctrl[1u64], 35.0)
+    let still_ctrl = std.simd.f32x4.to_array(sw.slab.shown.live[0u64].ctrl)
+    assert approx(still_ctrl[0u64], 5.0) && approx(still_ctrl[1u64], 10.0)
+}
+
+test "NO_CLIP triangles cull against shown.clip[node] and resolve_band_clip keeps unclipped bounds" {
+    let (w, sh) = step_headless(TriApp { alpha: 0.5, overlay: true }, 300.0, tri_app_draw)
+
+    let cv_ix = (w.slab.v.decl.find(ui.key("root").child("cv")) ?? 0u32).to_u64()
+    assert w.slab.shown.tris.len() == 3u64 && w.slab.shown.tri_nodes[0u64] == cv_ix.to_u32()
+    let cv_meta = std.simd.u32x4.to_array(w.slab.shown.tris[0u64].meta)
+    assert cv_meta[0u64] == ui.engine.NO_CLIP
+    assert sh.core.fb.tris.len() == 3u64
+
+    // resolve_clip_slot: NO_CLIP falls back to shown.clip[node] (Rect.zero() is unclipped).
+    let zero_clip = w.slab.shown.clip[cv_ix]
+    assert ui.engine.is_no_clip(zero_clip)
+    let r0 = ui.engine.resolve_clip_slot(w.slab.shown, cv_ix, ui.engine.NO_CLIP)
+    assert r0.x == zero_clip.x && r0.y == zero_clip.y && r0.w == zero_clip.w && r0.h == zero_clip.h
+
+    // A valid explicit slot resolves to shown.clips[ix] (the clipped mesh interned at least one).
+    assert w.slab.shown.clips.len() >= 1u64
+    let rs = ui.engine.resolve_clip_slot(w.slab.shown, cv_ix, 0u32)
+    let slot0 = w.slab.shown.clips[0u64]
+    assert approx(rs.x, slot0.x) && approx(rs.y, slot0.y) && approx(rs.w, slot0.w) && approx(rs.h, slot0.h)
+
+    // node >= shown.clip.len() resolves to empty_clip() (fail closed) instead of panicking.
+    let roob = ui.engine.resolve_clip_slot(w.slab.shown, w.slab.shown.clip.len(), ui.engine.NO_CLIP)
+    assert roob == ui.engine.empty_clip()
+
+    // resolve_band_clip keeps conservative unclipped bounds for NO_CLIP and passes slots through.
+    let sample_r = ui.Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert ui.engine.resolve_band_clip(ui.engine.NO_CLIP, sample_r) == ui.Rect.zero()
+    assert ui.engine.resolve_band_clip(0u32, sample_r) == sample_r
+
+    // Non-finite shown.clip[node] resolves to empty_clip() and culls the triangle (fail closed).
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    w.slab.shown.clip[cv_ix] = ui.Rect.new(nan, 0.0, 300.0, 300.0)
+    let rnan = ui.engine.resolve_clip_slot(w.slab.shown, cv_ix, ui.engine.NO_CLIP)
+    assert rnan.x == -1.0 && rnan.y == -1.0 && rnan.w == 0.0 && rnan.h == 0.0
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 2u64
+
+    // A covering shown.clip[node] emits the NO_CLIP triangle; shown.tris keeps NO_CLIP untouched.
+    w.slab.shown.clip[cv_ix] = ui.Rect.new(0.0, 0.0, 300.0, 300.0)
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 3u64
+    assert approx_tri_a(sh.core.fb.tris[0u64], 22.0, 124.0)
+    assert w.slab.shown.tris.len() == 3u64
+    assert std.simd.u32x4.to_array(w.slab.shown.tris[0u64].meta)[0u64] == ui.engine.NO_CLIP
+
+    // Narrowing shown.clip[node] post-projection culls the shifted NO_CLIP triangle.
+    w.slab.shown.clip[cv_ix] = ui.Rect.new(0.0, 0.0, 2.0, 2.0)
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 2u64
+    assert std.simd.u32x4.to_array(w.slab.shown.tris[0u64].meta)[0u64] == ui.engine.NO_CLIP
+
+    // Out-of-range explicit clip slot (shown.clips.len() < 9999 < MAX_CLIPS) falls back to shown.clip[node].
+    let orig_tri = w.slab.shown.tris[0u64]
+    w.slab.shown.tris[0u64] = ui.engine.TriInst {
+        meta: std.simd.u32x4.from_array([9999u32, cv_meta[1u64], cv_meta[2u64], cv_meta[3u64]])
+        ..orig_tri
+    }
+    assert 9999u64 < ui.engine.MAX_CLIPS && w.slab.shown.clips.len() < 9999u64
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 2u64
+    w.slab.shown.clip[cv_ix] = ui.Rect.new(0.0, 0.0, 300.0, 300.0)
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 3u64
+    assert std.simd.u32x4.to_array(sh.core.fb.tris[0u64].meta)[0u64] == 9999u32
+
+    // Restore the original NO_CLIP triangle and shown.clip[node].
+    w.slab.shown.tris[0u64] = orig_tri
+    w.slab.shown.clip[cv_ix] = zero_clip
+    sh.encode(w, .Paint)
+    assert sh.core.fb.tris.len() == 3u64
+}
+
+@derive(Eq, Copy)
+priv enum BandKind { Tri, Stroke, StrokeClip }
+
+priv fn draw_wide_stroke(mut v: ui.View<SurfaceMsg>) {
+    let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let stroke_host = v.open_stack("stroke_host", ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) })
+    v.canvas("stroked", ui.Size { w: 300.0, h: 200.0 }) { mut c, _ =>
+        let line_st = ui.canvas.StrokeStyle { width: 160.0, ink: white }
+        c.line(ui.canvas.Pt.new(0.0, 50.0), ui.canvas.Pt.new(300.0, 50.0), line_st)
+    }
+    v.end(move stroke_host)
+}
+
+priv fn band_app_draw(kind: BandKind, mut v: ui.View<SurfaceMsg>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)) })
+    let text_st = v.style(ui.Style { color: .Some(ui.Color.srgb(30u8, 30u8, 30u8, 1.0)) })
+    let text_pad = v.style(ui.Style {
+        pad: ui.Insets { left: 160.0, top: 40.0, right: 0.0, bottom: 0.0 }
+    })
+    let full = ui.Box { w: .Fixed(300.0), h: .Fixed(200.0) }
+    v.stack("root", ui.Box { style: root_st, ..full }) { mut v =>
+        if kind == .Tri {
+            let white = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+            let tri_host = v.open_stack("tri_host", full)
+            v.tri(ui.engine.tri_solid(
+                0.0, 0.0, 280.0, 0.0, 0.0, 180.0, white, 1.0, ui.engine.NO_CLIP, 0u32,
+            ))
+            v.end(move tri_host)
+        } else if kind == .Stroke {
+            draw_wide_stroke(mut v)
+        }
+        let text_pos = v.open_stack("text_pos", ui.Box { style: text_pad, ..full })
+        v.text_box("low", "Hi", .Fixed(40.0), .Fixed(20.0), text_st)
+        v.end(move text_pos)
+        if kind == .StrokeClip {
+            draw_wide_stroke(mut v)
+        } else {
+            let red_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(200u8, 50u8, 50u8, 1.0)) })
+            let quad_pad = v.style(ui.Style {
+                pad: ui.Insets { left: 160.0, top: 120.0, right: 0.0, bottom: 0.0 }
+            })
+            let quad_pos = v.open_stack("quad_pos", ui.Box { style: quad_pad, ..full })
+            v.rect("trailing", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), style: red_st })
+            v.end(move quad_pos)
+        }
+    }
+}
+
+priv fn low_contrast_count(w: ui.Scene<SurfaceMsg>) -> u64 {
+    let fs: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig { theme: .Dark }, mut fs)
+    let n: u64 = 0u64
+    for f in fs {
+        if f.rule == ui.LayoutRule.LowContrast { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn assert_band_narrowing(
+    mut w: ui.Scene<SurfaceMsg>,
+    mut sh: ui.Window,
+    node: u64,
+    kind: BandKind,
+) needs { std.test.Asserts } {
+    // Unclipped and partial clips keep the NO_CLIP primitive in band 0 (trailing quad in band 1,
+    // 0 LowContrast); a disjoint clip culls it (quad drops to band 0, 1 LowContrast).
+    let cases: [(str, Option<ui.Rect>, u64, u32, u64); 3] = [
+        ("unclipped", .None, 1u64, 1u32, 0u64),
+        ("partial", .Some(ui.Rect.new(0.0, 0.0, 80.0, 80.0)), 1u64, 1u32, 0u64),
+        ("narrowed", .Some(ui.Rect.new(290.0, 190.0, 2.0, 2.0)), 0u64, 0u32, 1u64),
+    ]
+    for (label, clip, want_n, want_band, want_lc) in cases {
+        if clip is .Some(r) { w.slab.shown.clip[node] = r }
+        sh.encode(w, .Paint)
+        if kind == .Tri {
+            std.test.assert_msg(sh.core.fb.tris.len() == want_n, "${label}: tris len")
+            if want_n == 1u64 {
+                let c = std.simd.u32x4.to_array(sh.core.fb.tris[0u64].meta)[0u64]
+                std.test.assert_msg(c == ui.engine.NO_CLIP, "${label}: tri clip")
+            }
+        } else {
+            std.test.assert_msg(sh.core.fb.strokes.len() == want_n, "${label}: strokes len")
+            if want_n == 1u64 {
+                let c = ui.canvas.stroke_clip_ix(sh.core.fb.strokes[0u64])
+                std.test.assert_msg(c == ui.engine.NO_CLIP, "${label}: stroke clip")
+            }
+        }
+        std.test.assert_msg(sh.core.fb.quads.len() == 2u64, "${label}: quads len")
+        let flags = sh.core.fb.quads[1u64].flags
+        let band = (flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
+        std.test.assert_msg(band == want_band, "${label}: band ${band} != ${want_band}")
+        let lc = low_contrast_count(w)
+        std.test.assert_msg(lc == want_lc, "${label}: low_contrast ${lc} != ${want_lc}")
+    }
+}
+
+test "NO_CLIP triangles keep conservative draw bands matching lint_contrast across post-projection clip narrowing" {
+    let (w, sh) = step_headless(BandKind.Tri, 200.0, band_app_draw)
+
+    let tri_host = (w.slab.v.decl.find(ui.key("root").child("tri_host")) ?? 0u32).to_u64()
+    assert w.slab.shown.tris.len() == 1u64
+    assert w.slab.shown.tri_nodes[0u64] == tri_host.to_u32()
+    assert std.simd.u32x4.to_array(w.slab.shown.tris[0u64].meta)[0u64] == ui.engine.NO_CLIP
+    assert ui.engine.is_no_clip(w.slab.shown.clip[tri_host])
+    assert_band_narrowing(mut w, mut sh, tri_host, .Tri)
+}
+
+test "NO_CLIP canvas strokes keep conservative draw bands matching lint_contrast across post-projection clip narrowing" {
+    let (w, sh) = step_headless(BandKind.Stroke, 200.0, band_app_draw)
+
+    let stroke_ix = (w.slab.v.decl.find(ui.key("root").child("stroke_host").child("stroked")) ?? 0u32).to_u64()
+    assert w.slab.shown.lives.len() == 1u64 && w.slab.shown.live.len() == 1u64
+    assert w.slab.shown.lives[0u64].node.to_u64() == stroke_ix
+    assert ui.canvas.stroke_clip_ix(w.slab.shown.live[0u64]) == ui.engine.NO_CLIP
+    assert ui.engine.is_no_clip(w.slab.shown.clip[stroke_ix])
+    assert_band_narrowing(mut w, mut sh, stroke_ix, .Stroke)
+}
+
+test "ll_resolve_stroke_rec matches push_shifted_strokes when shown.clip is truncated" {
+    let (w, sh) = step_headless(BandKind.StrokeClip, 200.0, band_app_draw)
+
+    assert w.slab.shown.lives.len() == 1u64 && w.slab.shown.live.len() == 1u64
+    let rec_node = w.slab.shown.lives[0u64].node.to_u64()
+    assert rec_node < w.slab.shown.presented.len() && w.slab.shown.clip.len() > rec_node
+    let orig_stroke = w.slab.shown.live[0u64]
+    assert ui.canvas.stroke_clip_ix(orig_stroke) == ui.engine.NO_CLIP
+
+    // Case 1: an explicit in-range clip slot resolves through shown.clips even when shown.clip is
+    // truncated at rec_node, so both encode and lint_contrast include the stroke.
+    let slot = w.slab.shown.push_clip(ui.Rect.new(0.0, 0.0, 300.0, 200.0))
+    assert slot != ui.engine.NO_CLIP && slot.to_u64() < w.slab.shown.clips.len()
+    w.slab.shown.live[0u64] = ui.canvas.styled(orig_stroke, slot, 1.0, false)
+    w.slab.shown.clip.truncate(rec_node)
+    assert rec_node < w.slab.shown.presented.len() && w.slab.shown.clip.len() <= rec_node
+    sh.encode(w, .Paint)
+    assert sh.core.fb.strokes.len() == 1u64
+    assert low_contrast_count(w) == 0u64
+
+    // Case 2: a NO_CLIP stroke with shown.clip truncated at rec_node fails closed to empty_clip(),
+    // so both encode and lint_contrast skip the stroke and the text falls back to low contrast.
+    w.slab.shown.live[0u64] = orig_stroke
+    assert ui.engine.resolve_clip_slot(w.slab.shown, rec_node, ui.engine.NO_CLIP) == ui.engine.empty_clip()
+    sh.encode(w, .Paint)
+    assert sh.core.fb.strokes.len() == 0u64
+    assert low_contrast_count(w) == 1u64
+}
+
+namespace ui.engine
+
+priv fn push_surface_node(
+    mut shown: Shown,
+    rect: ui.Rect,
+    style: ui.Style,
+    clip: ui.Rect,
+    alpha: f32,
+) {
+    shown.presented.push(rect)
+    shown.style.push(style)
+    shown.clip.push(clip)
+    shown.alpha.push(alpha)
+}
+
+priv fn push_triangle_node(
+    mut declaration: Decl,
+    mut shown: Shown,
+    rect: ui.Rect,
+    shown_style: ui.Style,
+    declared_style: u32,
+    alpha: f32,
+    scale_x: f32,
+    scale_y: f32,
+) {
+    declaration.style.push(declared_style)
+    push_surface_node(mut shown, rect, shown_style, ui.Rect.zero(), alpha)
+    shown.scales.push(scale_x)
+    shown.scales_y.push(scale_y)
+}
+
+priv fn assert_triangle_pair_tags(triangles: [TriInst], nodes: [u32], expected: [u32]) {
+    assert triangles.len() == expected.len()
+    assert nodes.len() == expected.len()
+    for index in 0..expected.len() {
+        assert nodes[index] == expected[index]
+        assert surface_triangle_x(triangles[index]) == expected[index].to_f32()
+    }
+}
+
+priv fn surface_test_triangle(tag_x: f32, flags: u32) -> TriInst {
+    let ink = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+    tri_solid(tag_x, 2.0, tag_x + 8.0, 2.0, tag_x + 4.0, 10.0, ink, 1.0, NO_CLIP, flags)
+}
+
+priv fn surface_triangle_x(triangle: TriInst) -> f32 {
+    std.simd.f32x2.to_array(triangle.a)[0]
+}
+
+priv fn surface_triangle_clip(triangle: TriInst) -> u32 {
+    std.simd.u32x4.to_array(triangle.meta)[0]
+}
+
+priv fn assert_initial_surface_placements(scene: ui.Scene<u32>) {
+    let collected = scene.surfaces()
+    assert collected.len() == 7
+    assert collected[0] == SurfacePlacement {
+        slot_id: 10
+        rect: ui.Rect.new(10.0, 20.0, 100.0, 80.0)
+        radii: ui.CornerRadii.zero()
+        clip: ui.Rect.zero()
+        visible: true
+        overlay: false
+    }
+    assert collected[1] == SurfacePlacement {
+        slot_id: 11
+        rect: ui.Rect.new(0.0, 0.0, 100.0, 80.0)
+        radii: ui.CornerRadii.new(8.0, 4.0, 2.0, 6.0)
+        clip: ui.Rect.new(10.0, 10.0, 50.0, 40.0)
+        visible: true
+        overlay: true
+    }
+    assert collected[2].slot_id == 12
+    assert !collected[2].visible
+    assert collected[3].slot_id == 13
+    assert !collected[3].visible
+    assert collected[4].slot_id == 14
+    assert collected[4].clip == empty_clip()
+    assert !collected[4].visible
+    assert collected[5].slot_id == 15
+    assert collected[5].rect == ui.Rect.zero()
+    assert !collected[5].visible
+    assert collected[6].slot_id == 16
+    assert !collected[6].visible
+    assert scene.surface(10) == .Some(collected[0])
+    assert scene.surface(16) == .Some(collected[6])
+    assert scene.surface(99) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_surface_placement_zero_alloc(empty_declaration: Decl, mut scene: ui.Scene<u32>) {
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+
+    // f32_close: non-finite pairs, exact threshold, sub/super-threshold, and difference overflow.
+    assert f32_close(std.f32.NAN, std.f32.NAN)
+    assert !f32_close(std.f32.NAN, 0.0)
+    assert !f32_close(0.0, std.f32.NAN)
+    assert f32_close(std.f32.INFINITY, std.f32.INFINITY)
+    assert f32_close(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    assert !f32_close(std.f32.INFINITY, std.f32.NEG_INFINITY)
+    assert !f32_close(std.f32.INFINITY, 1.0)
+    assert !f32_close(1.0, std.f32.NEG_INFINITY)
+    assert !f32_close(std.f32.NAN, std.f32.INFINITY)
+    assert f32_close(0.0, negative_zero)
+    assert f32_close(10.0, 10.0)
+    assert f32_close(0.0, SURFACE_DELTA_EPS)
+    assert f32_close(SURFACE_DELTA_EPS, 0.0)
+    assert !f32_close(0.0, SURFACE_DELTA_EPS + 0.0001)
+    assert f32_close(10.0, 10.0005)
+    assert !f32_close(10.0, 10.002)
+    assert !f32_close(std.f32.MAX, std.f32.MIN)
+
+    // rect_close: all four fields within tolerance and each field failing independently.
+    let base_rect = ui.Rect.new(10.0, 20.0, 30.0, 40.0)
+    let close_rect = ui.Rect.new(10.0005, 20.0005, 30.0005, 40.0005)
+    assert rect_close(base_rect, close_rect)
+    assert !rect_close(base_rect, ui.Rect { x: 10.01, ..base_rect })
+    assert !rect_close(base_rect, ui.Rect { y: 20.01, ..base_rect })
+    assert !rect_close(base_rect, ui.Rect { w: 30.01, ..base_rect })
+    assert !rect_close(base_rect, ui.Rect { h: 40.01, ..base_rect })
+    let nan_rect = ui.Rect { y: std.f32.NAN, ..base_rect }
+    assert rect_close(nan_rect, nan_rect)
+    assert !rect_close(base_rect, nan_rect)
+
+    // radii_close: all four corners within tolerance and each corner failing independently.
+    let base_radii = ui.CornerRadii.new(1.0, 2.0, 3.0, 4.0)
+    let close_radii = ui.CornerRadii.new(1.0005, 2.0005, 3.0005, 4.0005)
+    assert radii_close(base_radii, close_radii)
+    assert !radii_close(base_radii, ui.CornerRadii { tl: 1.01, ..base_radii })
+    assert !radii_close(base_radii, ui.CornerRadii { tr: 2.01, ..base_radii })
+    assert !radii_close(base_radii, ui.CornerRadii { br: 3.01, ..base_radii })
+    assert !radii_close(base_radii, ui.CornerRadii { bl: 4.01, ..base_radii })
+    let nan_radii = ui.CornerRadii { br: std.f32.NAN, ..base_radii }
+    assert radii_close(nan_radii, nan_radii)
+    assert !radii_close(base_radii, nan_radii)
+
+    // same_placement: matching, sub-threshold, and each field differing independently.
+    let base_clip = ui.Rect.new(0.0, 0.0, 100.0, 80.0)
+    let close_clip = ui.Rect.new(0.0005, 0.0, 100.0, 80.0)
+    let first = SurfacePlacement {
+        slot_id: 1
+        rect: base_rect
+        radii: base_radii
+        clip: base_clip
+        visible: true
+        overlay: false
+    }
+    let first_close = SurfacePlacement {
+        rect: close_rect
+        radii: close_radii
+        clip: close_clip
+        ..first
+    }
+    let first_moved = SurfacePlacement { rect: ui.Rect { x: 12.0, ..base_rect }, ..first }
+    let second = SurfacePlacement { slot_id: 2, ..first }
+    let third = SurfacePlacement { slot_id: 3, ..first }
+    assert same_placement(first, first)
+    assert same_placement(first, first_close)
+    assert !same_placement(first, second)
+    assert !same_placement(first, SurfacePlacement { visible: false, ..first })
+    assert !same_placement(first, SurfacePlacement { overlay: true, ..first })
+    assert !same_placement(first, first_moved)
+    assert !same_placement(
+        first,
+        SurfacePlacement { radii: ui.CornerRadii { tl: 9.0, ..base_radii }, ..first },
+    )
+    assert !same_placement(
+        first,
+        SurfacePlacement { clip: ui.Rect { w: 90.0, ..base_clip }, ..first },
+    )
+
+    // surfaces_differ: empty, length mismatch, in-order, reordered, and both mismatch passes.
+    let single = [first]
+    let single_close = [first_close]
+    let pair = [first, second]
+    let pair_close = [first_close, second]
+    let reversed = [second, first_close]
+    let replaced = [first, third]
+    let moved_pair = [second, first_moved]
+    let duplicated = [first, first]
+    assert !surfaces_differ([], [])
+    assert surfaces_differ([], single)
+    assert surfaces_differ(single, pair)
+    assert !surfaces_differ(single, single_close)
+    assert !surfaces_differ(pair, pair_close)
+    assert !surfaces_differ(pair, reversed)
+    assert surfaces_differ(pair, replaced)
+    assert surfaces_differ(pair, moved_pair)
+    assert surfaces_differ(duplicated, pair)
+    assert surfaces_differ(pair, duplicated)
+
+    // Scene.surface, Scene.surfaces, and Scene.surfaces_changed on an empty scene.
+    assert scene.surfaces().is_empty()
+    assert scene.surface(10) is .None
+    assert !scene.surfaces_changed()
+    scene.surfaces_dirty = true
+    assert scene.surfaces_changed()
+    scene.surfaces_dirty = false
+    assert !scene.surfaces_changed()
+
+    // collect_surfaces: empty declaration returns early; populated collects in order and skips OOB.
+    collect_surfaces(empty_declaration, mut scene.slab.shown)
+    assert scene.surfaces().is_empty()
+
+    collect_surfaces(scene.slab.v.decl, mut scene.slab.shown)
+    collect_surfaces(empty_declaration, mut scene.slab.shown)
+    assert_initial_surface_placements(scene)
+
+    // Remaining visibility guards: zero, NaN, infinite, and negative alpha, plus zero height.
+    scene.slab.shown.surfaces.clear()
+    scene.slab.shown.alpha[0] = 0.0
+    scene.slab.shown.alpha[1] = std.f32.NAN
+    scene.slab.shown.clip[2] = ui.Rect.zero()
+    scene.slab.shown.alpha[2] = std.f32.INFINITY
+    scene.slab.shown.clip[3] = ui.Rect.zero()
+    scene.slab.shown.alpha[3] = -0.5
+    scene.slab.shown.presented[6] = ui.Rect.new(0.0, 0.0, 50.0, 0.0)
+    collect_surfaces(scene.slab.v.decl, mut scene.slab.shown)
+    let updated = scene.surfaces()
+    assert updated.len() == 7
+    assert !updated[0].visible
+    assert !updated[1].visible
+    assert !updated[2].visible
+    assert !updated[3].visible
+    assert updated[6].rect == ui.Rect.new(0.0, 0.0, 50.0, 0.0)
+    assert !updated[6].visible
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_surface_triangles_zero_alloc(
+    mut declaration: Decl,
+    mut shown: Shown,
+    mut sort_triangles: Vec<TriInst>,
+    mut sort_nodes: Vec<u32>,
+    mut builder: ui.View<u32>,
+) {
+    let zero_rect = ui.Rect.zero()
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+    let visible_triangle = surface_test_triangle(2.0, 0)
+    let far_triangle = surface_test_triangle(400.0, 0)
+    let cache = TriClipCache {
+        valid: false
+        has_slot: false
+        node: ui.NO_NODE
+        local: zero_rect
+        eff: zero_rect
+        eff_r: [0.0, 0.0, 0.0, 0.0]
+        clip_ix: NO_CLIP
+    }
+
+    // emit_tri_at: OOB node, non-positive/NaN alpha, and invalid non-zero local clips.
+    emit_tri_at(
+        declaration,
+        TriAt { node: 99, tri: visible_triangle, clip: zero_rect },
+        mut cache,
+        mut shown,
+    )
+    assert !cache.valid
+    assert shown.tris.is_empty()
+
+    for bad_alpha in [std.f32.NAN, 0.0, -0.5] {
+        shown.alpha[4] = bad_alpha
+        let item = TriAt { node: 4, tri: visible_triangle, clip: zero_rect }
+        emit_tri_at(declaration, item, mut cache, mut shown)
+        assert !cache.valid
+        assert shown.tris.is_empty()
+    }
+
+    let invalid_clips = [
+        ui.Rect.new(std.f32.NAN, 0.0, 10.0, 10.0),
+        ui.Rect.new(0.0, std.f32.INFINITY, 10.0, 10.0),
+        ui.Rect.new(1.0, 0.0, 0.0, 10.0),
+        ui.Rect.new(1.0, 0.0, 10.0, 0.0),
+        ui.Rect.new(0.0, 0.0, -2.0, 10.0),
+        ui.Rect.new(0.0, 0.0, 10.0, -2.0),
+        empty_clip(),
+    ]
+    for bad_clip in invalid_clips {
+        emit_tri_at(
+            declaration,
+            TriAt { node: 0, tri: visible_triangle, clip: bad_clip },
+            mut cache,
+            mut shown,
+        )
+        assert !cache.valid
+        assert shown.tris.is_empty()
+    }
+
+    // Unclipped cache miss populates cache with NO_CLIP; an invalid clip leaves it intact.
+    emit_tri_at(
+        declaration,
+        TriAt { node: 0, tri: visible_triangle, clip: zero_rect },
+        mut cache,
+        mut shown,
+    )
+    assert cache.valid
+    assert cache.has_slot
+    assert cache.node == 0
+    assert cache.clip_ix == NO_CLIP
+    assert shown.clips.is_empty()
+    assert shown.tris.len() == 1
+    assert shown.tri_nodes[0] == 0
+    assert surface_triangle_clip(shown.tris[0]) == NO_CLIP
+
+    emit_tri_at(
+        declaration,
+        TriAt { node: 0, tri: visible_triangle, clip: invalid_clips[0] },
+        mut cache,
+        mut shown,
+    )
+    assert cache.valid
+    assert cache.has_slot
+    assert cache.node == 0
+    assert shown.tris.len() == 1
+
+    // Node 1 (st.clip_children, radius 8, alpha 0.5): culled miss, lazy slot hit, and cached hit.
+    // The defensive else { NO_CLIP } arm is unreachable because ui.canvas.tri_in_clip already
+    // rejects every clip that is neither is_no_clip nor strictly positive in both width and height.
+    emit_tri_at(
+        declaration, TriAt { node: 1, tri: far_triangle, clip: zero_rect }, mut cache, mut shown,
+    )
+    assert cache.valid
+    assert !cache.has_slot
+    assert cache.node == 1
+    assert cache.eff == ui.Rect.new(0.0, 0.0, 100.0, 100.0)
+    for corner in cache.eff_r {
+        assert corner == 8.0
+    }
+    assert shown.clips.is_empty()
+    assert shown.tris.len() == 1
+
+    emit_tri_at(
+        declaration,
+        TriAt { node: 1, tri: visible_triangle, clip: zero_rect },
+        mut cache,
+        mut shown,
+    )
+    assert cache.has_slot
+    assert cache.clip_ix == 0
+    assert shown.clips.len() == 1
+    assert shown.tris.len() == 2
+    assert shown.tri_nodes[1] == 1
+    assert surface_triangle_clip(shown.tris[1]) == 0
+    let half_ink = std.simd.f16x4.to_array(shown.tris[1].ink_a)
+    assert half_ink[0].to_f32() == 0.5
+    assert half_ink[1].to_f32() == 0.0
+    assert half_ink[2].to_f32() == 0.0
+    assert half_ink[3].to_f32() == 0.5
+
+    emit_tri_at(
+        declaration,
+        TriAt { node: 1, tri: visible_triangle, clip: zero_rect },
+        mut cache,
+        mut shown,
+    )
+    assert shown.clips.len() == 1
+    assert shown.tris.len() == 3
+    assert surface_triangle_clip(shown.tris[2]) == 0
+
+    // Signed-zero local clip misses same_rect_bits while remaining is_no_clip and reusing slot 0.
+    let negative_zero_clip = ui.Rect.new(negative_zero, 0.0, 0.0, 0.0)
+    emit_tri_at(
+        declaration,
+        TriAt { node: 1, tri: visible_triangle, clip: negative_zero_clip },
+        mut cache,
+        mut shown,
+    )
+    assert cache.local.x.to_bits() == std.f32.SIGN
+    assert cache.has_slot
+    assert cache.clip_ix == 0
+    assert shown.clips.len() == 1
+    assert shown.tris.len() == 4
+
+    // Node 2 (decl.clips_children only, scale 2.0 x 0.5, alpha 2.0 clamped to 1.0) with local clip.
+    let local_clip = ui.Rect.new(0.0, 0.0, 30.0, 40.0)
+    emit_tri_at(
+        declaration,
+        TriAt { node: 2, tri: visible_triangle, clip: local_clip },
+        mut cache,
+        mut shown,
+    )
+    assert cache.eff == ui.Rect.new(0.0, 0.0, 60.0, 20.0)
+    assert shown.clips.len() == 2
+    assert shown.tris.len() == 5
+    assert surface_triangle_clip(shown.tris[4]) == 1
+    let scaled_a = std.simd.f32x2.to_array(shown.tris[4].a)
+    assert scaled_a[0] == 4.0
+    assert scaled_a[1] == 1.0
+    let full_ink = std.simd.f16x4.to_array(shown.tris[4].ink_a)
+    assert full_ink[0].to_f32() == 1.0
+    assert full_ink[1].to_f32() == 0.0
+    assert full_ink[2].to_f32() == 0.0
+    assert full_ink[3].to_f32() == 1.0
+    assert !ui.canvas.tri_is_overlay(shown.tris[4])
+
+    // Unclipped local rect on node 2 still uses decl.clips_children (60 * 2 = 120 > 80).
+    let outside_scaled = TriAt { node: 2, tri: surface_test_triangle(60.0, 0), clip: zero_rect }
+    emit_tri_at(declaration, outside_scaled, mut cache, mut shown)
+    assert cache.eff == ui.Rect.new(0.0, 0.0, 80.0, 80.0)
+    assert shown.tris.len() == 5
+
+    // Node 3 stamps overlay from shown.style.
+    emit_tri_at(
+        declaration,
+        TriAt { node: 3, tri: visible_triangle, clip: zero_rect },
+        mut cache,
+        mut shown,
+    )
+    assert shown.tris.len() == 6
+    assert ui.canvas.tri_is_overlay(shown.tris[5])
+
+    // reverse_tri_pair: no-op bounds, even subrange, and odd subrange with untouched guards.
+    let initial_tags: [u32; 6] = [10, 20, 30, 40, 50, 60]
+    for tag in initial_tags {
+        sort_triangles.push(surface_test_triangle(tag.to_f32(), 0))
+        sort_nodes.push(tag)
+    }
+    reverse_tri_pair(mut sort_triangles, mut sort_nodes, 2, 2)
+    reverse_tri_pair(mut sort_triangles, mut sort_nodes, 2, 3)
+    reverse_tri_pair(mut sort_triangles, mut sort_nodes, 4, 2)
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), initial_tags)
+
+    reverse_tri_pair(mut sort_triangles, mut sort_nodes, 1, 5)
+    let after_even: [u32; 6] = [10, 50, 40, 30, 20, 60]
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), after_even)
+
+    reverse_tri_pair(mut sort_triangles, mut sort_nodes, 1, 4)
+    let after_odd: [u32; 6] = [10, 30, 40, 50, 20, 60]
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), after_odd)
+
+    // rotate_tri_pair: no-op guards and interior rotation.
+    rotate_tri_pair(mut sort_triangles, mut sort_nodes, 1, 1, 5)
+    rotate_tri_pair(mut sort_triangles, mut sort_nodes, 3, 1, 5)
+    rotate_tri_pair(mut sort_triangles, mut sort_nodes, 1, 5, 5)
+    rotate_tri_pair(mut sort_triangles, mut sort_nodes, 1, 5, 3)
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), after_odd)
+
+    rotate_tri_pair(mut sort_triangles, mut sort_nodes, 1, 3, 5)
+    let after_rotate: [u32; 6] = [10, 50, 20, 30, 40, 60]
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), after_rotate)
+
+    // stable_sort_tris_by_node: trivial ranges, already-sorted power-of-two, and unsorted subrange.
+    stable_sort_tris_by_node(mut sort_triangles, mut sort_nodes, 0, 0)
+    stable_sort_tris_by_node(mut sort_triangles, mut sort_nodes, 1, 2)
+    stable_sort_tris_by_node(mut sort_triangles, mut sort_nodes, 3, 1)
+    assert_triangle_pair_tags(sort_triangles.view_of(), sort_nodes.view_of(), after_rotate)
+
+    sort_triangles.clear()
+    sort_nodes.clear()
+    let sorted_input: [(f32, u32); 4] = [(1.0, 1), (2.0, 1), (3.0, 2), (4.0, 3)]
+    for (tag, node) in sorted_input {
+        sort_triangles.push(surface_test_triangle(tag, 0))
+        sort_nodes.push(node)
+    }
+    stable_sort_tris_by_node(mut sort_triangles, mut sort_nodes, 0, 4)
+    for index in 0..sort_nodes.len() {
+        let (expected_tag, expected_node) = sorted_input[index]
+        assert sort_nodes[index] == expected_node
+        assert surface_triangle_x(sort_triangles[index]) == expected_tag
+    }
+
+    sort_triangles.clear()
+    sort_nodes.clear()
+    let unsorted_input: [(f32, u32); 8] = [
+        (99.0, 99),
+        (1.0, 3), (2.0, 3), (3.0, 1), (4.0, 1), (5.0, 2), (6.0, 0),
+        (88.0, 0),
+    ]
+    for (tag, node) in unsorted_input {
+        sort_triangles.push(surface_test_triangle(tag, 0))
+        sort_nodes.push(node)
+    }
+    stable_sort_tris_by_node(mut sort_triangles, mut sort_nodes, 1, 7)
+    let expected_sorted: [(f32, u32); 8] = [
+        (99.0, 99),
+        (6.0, 0), (3.0, 1), (4.0, 1), (5.0, 2), (1.0, 3), (2.0, 3),
+        (88.0, 0),
+    ]
+    for index in 0..sort_nodes.len() {
+        let (expected_tag, expected_node) = expected_sorted[index]
+        assert sort_nodes[index] == expected_node
+        assert surface_triangle_x(sort_triangles[index]) == expected_tag
+    }
+
+    // resolve_tris: empty early return and sorted base-only pass (with OOB and culled entries).
+    shown.tris.clear()
+    shown.tri_nodes.clear()
+    shown.clips.clear()
+    shown.clip_slot_radii.clear()
+    resolve_tris(declaration, mut shown)
+    assert shown.tris.is_empty()
+
+    declaration.tris.push(TriAt { node: 0, tri: surface_test_triangle(1.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 99, tri: surface_test_triangle(2.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 2, tri: surface_test_triangle(3.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 1, tri: far_triangle, clip: zero_rect })
+    resolve_tris(declaration, mut shown)
+    assert shown.tris.len() == 2
+    assert shown.tri_nodes.len() == 2
+    assert shown.tri_nodes[0] == 0
+    assert shown.tri_nodes[1] == 2
+    assert surface_triangle_x(shown.tris[0]) == 1.0
+    assert surface_triangle_x(shown.tris[1]) == 6.0
+
+    // resolve_tris: unsorted base and overlay layers after a pre-existing sentinel, keeping order.
+    shown.tris.clear()
+    shown.tri_nodes.clear()
+    declaration.tris.clear()
+    shown.tris.push(surface_test_triangle(77.0, 0))
+    shown.tri_nodes.push(4)
+    declaration.tris.push(TriAt { node: 99, tri: surface_test_triangle(1.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 3, tri: surface_test_triangle(11.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 1, tri: surface_test_triangle(12.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 1, tri: far_triangle, clip: zero_rect })
+    declaration.tris.push(TriAt { node: 0, tri: surface_test_triangle(13.0, 0), clip: zero_rect })
+    declaration.tris.push(TriAt { node: 0, tri: surface_test_triangle(14.0, 0), clip: zero_rect })
+    let culled_overlay = surface_test_triangle(400.0, QUAD_OVERLAY)
+    declaration.tris.push(TriAt { node: 1, tri: culled_overlay, clip: zero_rect })
+    declaration.tris.push(
+        TriAt { node: 0, tri: surface_test_triangle(15.0, QUAD_OVERLAY), clip: zero_rect },
+    )
+    declaration.tris.push(
+        TriAt { node: 0, tri: surface_test_triangle(16.0, QUAD_OVERLAY), clip: zero_rect },
+    )
+    resolve_tris(declaration, mut shown)
+    assert shown.tris.len() == 7
+    assert shown.tri_nodes.len() == 7
+    let expected_resolved: [(f32, u32); 7] = [
+        (77.0, 4), (13.0, 0), (14.0, 0), (12.0, 1), (15.0, 0), (16.0, 0), (11.0, 3),
+    ]
+    for index in 0..shown.tris.len() {
+        let (expected_tag, expected_node) = expected_resolved[index]
+        assert shown.tri_nodes[index] == expected_node
+        assert surface_triangle_x(shown.tris[index]) == expected_tag
+    }
+    assert !ui.canvas.tri_is_overlay(shown.tris[1])
+    assert !ui.canvas.tri_is_overlay(shown.tris[2])
+    assert !ui.canvas.tri_is_overlay(shown.tris[3])
+    assert ui.canvas.tri_is_overlay(shown.tris[4])
+    assert ui.canvas.tri_is_overlay(shown.tris[5])
+    assert ui.canvas.tri_is_overlay(shown.tris[6])
+
+    // resolve_tris skips sorting when shown.tri_nodes.len() does not match shown.tris.len().
+    shown.tris.clear()
+    shown.tri_nodes.clear()
+    shown.tris.push(surface_test_triangle(77.0, 0))
+    resolve_tris(declaration, mut shown)
+    assert shown.tris.len() == 7
+    assert shown.tri_nodes.len() == 6
+    let expected_unsorted_tags: [f32; 7] = [77.0, 12.0, 13.0, 14.0, 11.0, 15.0, 16.0]
+    for index in 0..shown.tris.len() {
+        assert surface_triangle_x(shown.tris[index]) == expected_unsorted_tags[index]
+    }
+    let expected_unsorted_nodes: [u32; 6] = [1, 0, 0, 3, 0, 0]
+    for index in 0..shown.tri_nodes.len() {
+        assert shown.tri_nodes[index] == expected_unsorted_nodes[index]
+    }
+
+    // resolve_tris: already-sorted overlay-only pass.
+    shown.tris.clear()
+    shown.tri_nodes.clear()
+    declaration.tris.clear()
+    declaration.tris.push(
+        TriAt { node: 0, tri: surface_test_triangle(21.0, QUAD_OVERLAY), clip: zero_rect },
+    )
+    declaration.tris.push(TriAt { node: 3, tri: surface_test_triangle(22.0, 0), clip: zero_rect })
+    resolve_tris(declaration, mut shown)
+    assert shown.tris.len() == 2
+    assert shown.tri_nodes.len() == 2
+    assert shown.tri_nodes[0] == 0
+    assert shown.tri_nodes[1] == 3
+    assert surface_triangle_x(shown.tris[0]) == 21.0
+    assert surface_triangle_x(shown.tris[1]) == 22.0
+
+    // enclosing_node: empty view, nested open containers after leaves, and closed view fallback.
+    assert enclosing_node(builder) is .None
+    builder.col("root", ui.Box {}) { mut root_view =>
+        assert enclosing_node(root_view) == .Some(0)
+        root_view.spacer("leaf", .Fixed(4.0), .Fixed(4.0))
+        assert enclosing_node(root_view) == .Some(0)
+        root_view.col("inner", ui.Box {}) { mut inner_view =>
+            assert enclosing_node(inner_view) == .Some(2)
+            inner_view.spacer("deep", .Fixed(2.0), .Fixed(2.0))
+            assert enclosing_node(inner_view) == .Some(2)
+        }
+        assert enclosing_node(root_view) == .Some(0)
+    }
+    assert enclosing_node(builder) == .Some(3)
+    builder.finish_build()
+}
+
+test "surface placement comparison, collection, and scene queries perform zero heap allocations" {
+    let empty_declaration = Decl.new(0)
+    let scene = ui.Scene.open<u32>(8, 400.0, 300.0)
+    let plain = ui.Style {}
+    let overlay_style = ui.Style {
+        radii: .Some(ui.CornerRadii.new(8.0, 4.0, 2.0, 6.0))
+        overlay: true
+    }
+    let zero_rect = ui.Rect.zero()
+    let box_rect = ui.Rect.new(0.0, 0.0, 50.0, 50.0)
+
+    push_surface_node(
+        mut scene.slab.shown, ui.Rect.new(10.0, 20.0, 100.0, 80.0), plain, zero_rect, 1.0,
+    )
+    push_surface_node(
+        mut scene.slab.shown,
+        ui.Rect.new(0.0, 0.0, 100.0, 80.0),
+        overlay_style,
+        ui.Rect.new(10.0, 10.0, 50.0, 40.0),
+        0.5,
+    )
+    push_surface_node(
+        mut scene.slab.shown, box_rect, plain, ui.Rect.new(200.0, 0.0, 50.0, 50.0), 1.0,
+    )
+    push_surface_node(
+        mut scene.slab.shown, box_rect, plain, ui.Rect.new(0.0, 200.0, 50.0, 50.0), 1.0,
+    )
+    push_surface_node(
+        mut scene.slab.shown, box_rect, plain, ui.Rect.new(std.f32.INFINITY, 0.0, 10.0, 10.0), 1.0,
+    )
+    push_surface_node(
+        mut scene.slab.shown, ui.Rect.new(0.0, std.f32.NAN, 50.0, 50.0), plain, zero_rect, 1.0,
+    )
+    push_surface_node(
+        mut scene.slab.shown, ui.Rect.new(0.0, 0.0, 0.0, 50.0), plain, zero_rect, 1.0,
+    )
+    for index in 0..scene.slab.shown.presented.len() {
+        let node = index.to_u32()
+        scene.slab.v.decl.surfaces.push(SurfaceAt { node, slot_id: 10 + node })
+    }
+    scene.slab.v.decl.surfaces.push(SurfaceAt { node: 99, slot_id: 99 })
+
+    exercise_surface_placement_zero_alloc(empty_declaration, mut scene)
+}
+
+test "surface triangle helpers and enclosing_node perform zero heap allocations" {
+    let declaration = Decl.new(8)
+    declaration.styles.push(ui.Style { clip_children: true })
+    // Decl.new and Shown.new start tris/tri_nodes at zero capacity; clips already holds 64 slots.
+    declaration.tris.reserve(9)
+
+    let shown = Shown.new(8)
+    shown.tris.reserve(7)
+    shown.tri_nodes.reserve(7)
+
+    let plain = ui.Style {}
+    let clipped = ui.Style { clip_children: true, radius: 8.0 }
+    let overlay = ui.Style { overlay: true }
+    let unit_box = ui.Rect.new(0.0, 0.0, 100.0, 100.0)
+    push_triangle_node(
+        mut declaration, mut shown, ui.Rect.new(10.0, 20.0, 100.0, 100.0), plain, 0, 1.0, 1.0, 1.0,
+    )
+    push_triangle_node(mut declaration, mut shown, unit_box, clipped, 0, 0.5, 1.0, 1.0)
+    push_triangle_node(
+        mut declaration, mut shown, ui.Rect.new(0.0, 0.0, 80.0, 80.0), plain, 1, 2.0, 2.0, 0.5,
+    )
+    push_triangle_node(mut declaration, mut shown, unit_box, overlay, 0, 1.0, 1.0, 1.0)
+    push_triangle_node(mut declaration, mut shown, unit_box, plain, 0, 0.0, 1.0, 1.0)
+
+    let sort_triangles = Vec.with_capacity<TriInst>(8)
+    let sort_nodes = Vec.with_capacity<u32>(8)
+    let builder = ui.View.new<u32>(8, 200.0, 100.0)
+
+    exercise_surface_triangles_zero_alloc(
+        mut declaration, mut shown, mut sort_triangles, mut sort_nodes, mut builder,
+    )
+}

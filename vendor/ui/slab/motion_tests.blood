@@ -1,0 +1,183 @@
+/// Regression tests for skipping static nodes in `start_tracks`.
+namespace ui.engine
+
+test "start_tracks skips indexing static frames and keep_ghosts indexes lazily on exit" {
+    let count: u64 = 32
+    let decl = Decl.new(count)
+    let laid = Laid.new(count)
+    let prev = Shown.new(count + 1)
+    let root_id = ui.Id { bits: 1 }
+    let rect = ui.Rect.new(0.0, 0.0, 40.0, 20.0)
+    let moved = ui.Rect.new(25.0, 15.0, 40.0, 20.0)
+    let plain = ui.Style {}
+    let exit_st = ui.Style { fade_exit: true }
+    let root_end = count.to_u32()
+    push_motion_probe_decl_node(mut decl, mut laid, root_id, ui.NO_NODE, root_end, plain, rect)
+    push_motion_probe_shown_row(mut prev, root_id, .Stack, rect, 1.0, 1.0, plain)
+    for i in 1..count {
+        let id = ui.Id { bits: 100 + i }
+        let st = if i == 1 {
+            ui.Style { animate: true, transition: .Snap }
+        } else {
+            ui.Style { radius: 8.0, opacity: 0.5 }
+        }
+        push_motion_probe_decl_node(mut decl, mut laid, id, 0, (i + 1).to_u32(), st, moved)
+        let prev_st = if i == 2 { exit_st } else { plain }
+        if i < count - 1 {
+            push_motion_probe_shown_row(mut prev, id, .Stack, rect, 1.0, 1.0, prev_st)
+        }
+    }
+    let gone_id = ui.Id { bits: 999 }
+    push_motion_probe_shown_row(mut prev, gone_id, .Stack, rect, 1.0, 1.0, exit_st)
+    prev.exiting_from = prev.id.len().to_u32()
+
+    let tracks = Tracks.new(0)
+    tracks.dups.push(ui.Id { bits: 77 })
+    let allocs_before = std.perf.heap_allocs()
+    start_tracks(decl, laid, prev, mut tracks, 1_000)
+    assert std.perf.heap_allocs() == allocs_before
+    assert tracks.items.is_empty()
+    assert tracks.dups.is_empty()
+    assert tracks.was.slots.len() == 16
+    assert tracks.now.slots.len() == 16
+
+    // An unreferenced animated style still avoids filling `was` when no node uses it.
+    decl.styles.push(ui.Style { animate: true })
+    start_tracks(decl, laid, prev, mut tracks, 2_000)
+    assert tracks.items.is_empty()
+    assert tracks.was.slots.len() == 16
+
+    // Re-run the pure static path so `now` stays unindexed, then verify `keep_ghosts` fills it.
+    let _ = decl.styles.pop()?
+    let exit_tracks = Tracks.new(0)
+    start_tracks(decl, laid, prev, mut exit_tracks, 3_000)
+    let shown = Shown.new(count + 2)
+    for i in 0..count {
+        push_motion_probe_shown_row(mut shown, decl.id[i], .Stack, rect, 1.0, 1.0, plain)
+    }
+    keep_ghosts(decl, prev, mut exit_tracks, true, 3_000, mut shown)
+    assert shown.id.len() == count + 1
+    assert shown.id[count] == gone_id
+    assert !exit_tracks.has_track(ui.Id { bits: 102 }, .Alpha)
+    assert exit_tracks.has_track(gone_id, .Alpha)
+}
+
+test "start_tracks keeps parity for mixed static, opt-out, snap, ghost, and shared nodes" {
+    let rect = ui.Rect.new(0.0, 0.0, 40.0, 20.0)
+    let moved = ui.Rect.new(30.0, 10.0, 40.0, 20.0)
+    let plain = ui.Style {}
+    let anim = ui.Style { animate: true }
+    let snap = ui.Style { transition: .Snap }
+    let enter_st = ui.Style { fade_enter: true, enter_dy: 16.0 }
+    let root_id = ui.Id { bits: 1 }
+    let opt_out_id = ui.Id { bits: 2 }
+    let snap_id = ui.Id { bits: 3 }
+    let mover_id = ui.Id { bits: 4 }
+    let enter_id = ui.Id { bits: 5 }
+    let ghost_id = ui.Id { bits: 6 }
+    let shared_old = ui.Id { bits: 7 }
+    let shared_new = ui.Id { bits: 8 }
+    let dup_id = ui.Id { bits: 9 }
+    let tag = ui.Id { bits: 500 }
+
+    let decl = Decl.new(48)
+    let laid = Laid.new(48)
+    let prev = Shown.new(48)
+    push_motion_probe_decl_node(mut decl, mut laid, root_id, ui.NO_NODE, 41, plain, rect)
+    push_motion_probe_shown_row(mut prev, root_id, .Stack, rect, 1.0, 1.0, plain)
+    // Static padding nodes ahead of the active nodes exercise the lazy filter.
+    for k in 0..32 {
+        let sid = ui.Id { bits: 10_000 + k }
+        let end = (decl.len() + 1).to_u32()
+        push_motion_probe_decl_node(mut decl, mut laid, sid, 0, end, plain, moved)
+        push_motion_probe_shown_row(mut prev, sid, .Stack, rect, 1.0, 1.0, plain)
+    }
+    push_motion_probe_decl_node(mut decl, mut laid, opt_out_id, 0, 34, plain, moved)
+    push_motion_probe_decl_node(mut decl, mut laid, snap_id, 0, 35, snap, moved)
+    push_motion_probe_decl_node(mut decl, mut laid, mover_id, 0, 36, anim, moved)
+    push_motion_probe_decl_node(mut decl, mut laid, enter_id, 0, 37, enter_st, rect)
+    push_motion_probe_decl_node(mut decl, mut laid, ghost_id, 0, 38, plain, rect)
+    push_motion_probe_decl_node(mut decl, mut laid, shared_new, 0, 39, plain, moved)
+    push_motion_probe_decl_node(mut decl, mut laid, dup_id, 0, 40, plain, rect)
+    push_motion_probe_decl_node(mut decl, mut laid, dup_id, 0, 41, plain, rect)
+    decl.shares.push(Share { node: 38, tag })
+
+    for id in [opt_out_id, snap_id, mover_id] {
+        push_motion_probe_shown_row(mut prev, id, .Stack, rect, 1.0, 1.0, anim)
+    }
+    push_motion_probe_shown_row(mut prev, shared_old, .Stack, rect, 1.0, 1.0, plain)
+    prev.tags.push(Share { node: (prev.id.len() - 1).to_u32(), tag })
+    prev.exiting_from = prev.id.len().to_u32()
+    // Returning ghost with no live track in `tracks` must still re-enter via `style_change`.
+    let dim = ui.Style { opacity: 0.25 }
+    push_motion_probe_shown_row(mut prev, ghost_id, .Stack, rect, 0.25, 1.0, dim)
+
+    let tracks = Tracks.new(48)
+    tracks.to(opt_out_id, .X, motion.Pose { x: -10.0, v: 0.0 }, 0.0, 0)
+    tracks.to(opt_out_id, .Radius, motion.Pose { x: 2.0, v: 0.0 }, 8.0, 0)
+    tracks.animate(opt_out_id, .Y, motion.Pose { x: 5.0, v: 0.0 }, 5.0, 0, .Inherit)
+    tracks.to(snap_id, .Shared, motion.Pose { x: 0.2, v: 0.0 }, 1.0, 0)
+    tracks.handoffs.push(Handoff { id: snap_id, from: rect })
+    tracks.to(dup_id, .X, motion.Pose { x: 4.0, v: 0.0 }, 0.0, 0)
+
+    start_tracks(decl, laid, prev, mut tracks, 1_000)
+    assert !tracks.has_track(opt_out_id, .X)
+    assert !tracks.has_track(opt_out_id, .Radius)
+    assert tracks.is_pinned(opt_out_id, .Y)
+    assert !tracks.has_track(snap_id, .Shared)
+    assert !tracks.has_track(dup_id, .X)
+    assert tracks.dups.len() == 1
+    assert tracks.at(mover_id, .X, 1_000).x == -30.0
+    assert tracks.at(enter_id, .Alpha, 1_000).x == 0.0
+    assert tracks.at(enter_id, .Y, 1_000).x == 16.0
+    assert tracks.at(ghost_id, .Alpha, 1_000).x == 0.25
+    assert tracks.has_track(shared_new, .Shared)
+    assert tracks.handoffs.len() == 1
+    assert tracks.handoffs[0].id == shared_new
+    for k in 0..32 {
+        assert !tracks.has_track(ui.Id { bits: 10_000 + k }, .X)
+    }
+
+    // Reduced motion and empty previous frame still fade an entering root while snapping motion.
+    let d0 = Decl.new(2)
+    let l0 = Laid.new(2)
+    push_motion_probe_decl_node(mut d0, mut l0, root_id, ui.NO_NODE, 1, enter_st, rect)
+    let reduced = Tracks.new(4)
+    reduced.pref = .Reduced
+    start_tracks(d0, l0, Shown.new(0), mut reduced, 0)
+    assert reduced.items[slot(reduced, root_id, .Alpha)].s.busy(0)
+    assert !reduced.items[slot(reduced, root_id, .Y)].s.busy(0)
+}
+
+test "standalone t.now writers clear now_indexed" {
+    let rect = ui.Rect.new(0.0, 0.0, 40.0, 20.0)
+    let anim = ui.Style { animate: true }
+    let root_id = ui.Id { bits: 1 }
+    let child_id = ui.Id { bits: 2 }
+    let decl = Decl.new(2)
+    let laid = Laid.new(2)
+    push_motion_probe_decl_node(mut decl, mut laid, root_id, ui.NO_NODE, 2, anim, rect)
+    push_motion_probe_decl_node(mut decl, mut laid, child_id, 0, 2, anim, rect)
+    decl.sprung.push(1)
+    let prev = Shown.new(2)
+    push_motion_probe_shown_row(mut prev, root_id, .Stack, rect, 1.0, 1.0, anim)
+    prev.exiting_from = 0
+    let kind = FrameKind.Rebuild { cause: Cause.Msg }
+
+    let tracks = Tracks.new(2)
+    start_tracks(decl, laid, Shown.new(0), mut tracks, 0)
+    assert tracks.now_indexed
+    reserve_tracks(mut tracks, 64)
+    assert !tracks.now_indexed
+
+    start_tracks(decl, laid, Shown.new(0), mut tracks, 0)
+    assert tracks.now_indexed
+    ensure_track_capacity(mut tracks, decl, prev, kind)
+    assert !tracks.now_indexed
+
+    start_tracks(decl, laid, Shown.new(0), mut tracks, 0)
+    assert tracks.now_indexed
+    let sizes = SizeInputs.new(2)
+    tracks.start_sizes(decl, Shown.new(0), 0, kind, mut sizes)
+    assert !tracks.now_indexed
+}

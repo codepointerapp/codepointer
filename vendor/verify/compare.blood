@@ -1,0 +1,87 @@
+/// Differential testing on one `std.Tape`.
+///
+/// Draws one input per trial, evaluates `fast` and `full` (the reference oracle), and checks
+/// equality. The first disagreement shrinks on its choice tape through the same `PbtRunner` /
+/// `std.tape.ShrinkCursor` engine as `verify.check`, supporting the same `TrialOptions` (`seed`, `trials`,
+/// `shrink_replays`, `replay`, `regress`, `name`). Compare fallible pairs by returning
+/// `Result<T, E>` from both sides.
+namespace verify
+
+/// Pure differential-test driver returning `Proof<()>`.
+///
+/// Agreement returns `Proof.Sampled`; divergence returns `Proof.Violated` with
+/// `FailureKind.DiffDiverge`, `op == "compare"`, a compare-protocol tape witness, and
+/// `RenderedInput.Diff { input, fast, oracle }` captured from the accepted failing run without
+/// re-running `gen`, `fast`, or `full`. Replay/regress/vacuity semantics match `verify.check`.
+pub fn check_compare<I: std.Show, O: std.Eq + std.Show>(
+    options: TrialOptions,
+    gen: |mut std.Tape| -> I from {},
+    fast: |I| -> O from {},
+    full: |I| -> O from {},
+) -> Proof<()> {
+    let suite: str = resolve_trial_suite(options.name, "compare")
+    let resolved_seed: u64 = resolve_trial_seed(options.seed, suite)
+    let runner: PbtRunner = pbt_runner_new(resolved_seed, options.trials, options.shrink_replays, options.replay.len() > 0u64)
+    let observed: Option<(str, str, str)> = .None
+    loop {
+        let .Some(t) = pbt_runner_next(mut runner, options) else { break () }
+        let x: I = gen(mut t)
+        if pbt_runner_skip_judge(runner, t) {
+            let _ = pbt_runner_record(mut runner, t, true)
+        } else {
+            let a: O = fast(x)
+            let b: O = full(x)
+            if pbt_runner_record(mut runner, t, a == b) {
+                observed = .Some(("${x}", "${a}", "${b}"))
+            }
+        }
+    }
+    match pbt_runner_finish(move runner) {
+        PbtOutcome.Held { accepted, rejected } => Proof.Sampled { accepted, rejected, masked: 0u64 },
+        PbtOutcome.Failed { failure } => {
+            let .Some((input, a, b)) = move observed else {
+                return Proof.Unknown { reason: UnknownReason.Internal, detail: "compare: ${suite} lost its captured diverging witness" }
+            }
+            let draws_after: u64 = failure.draws.len()
+            let token: Option<str> = replay_token_opt(suite, failure.trial_seed, failure.draws)
+            let rej: str = if failure.rejected > 0u64 { " (${failure.rejected} rejected)" } else { "" }
+            let budget: str = if failure.stopped { " [shrink budget ran out: not proven minimal]" } else { "" }
+            let tail: str = format_seed_tail(resolved_seed, token)
+            let detail: str = "compare: ${suite} diverged at trial ${failure.trial + 1u64} of ${options.trials}${rej}: smallest diverging input found ${input}: fast ${a}, oracle ${b} (${draws_after} draws, ${failure.replays} shrink replays)${budget}${tail}"
+            let id: FailureId = FailureId.in_suite(suite, "compare", FailureKind.DiffDiverge)
+            let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
+            let witness: TapeWitness = pbt_failure_witness(
+                move failure, resolved_seed, move token, .Some(rendered), TapeProtocol.Compare,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.ReplayedFail { suite: rp_suite, seed: rp_seed, draws, index, from_regress } => {
+            let prefix: str = if rp_suite.len() == 0u64 { "" } else { "${rp_suite} " }
+            let .Some((input, a, b)) = move observed else {
+                return Proof.Unknown { reason: UnknownReason.Internal, detail: "compare: ${prefix}lost its captured diverging witness" }
+            }
+            let draws_len: u64 = draws.len()
+            let token: Option<str> = replay_token_opt(rp_suite, rp_seed, draws)
+            let label: str = if from_regress { "regress[${index}]" } else { "replay" }
+            let tail: str = format_seed_tail(rp_seed, token)
+            let detail: str = "compare: ${prefix}diverged on ${label}: input ${input}: fast ${a}, oracle ${b} (${draws_len} draws)${tail}"
+            let id: FailureId = FailureId.in_suite(rp_suite, "compare", FailureKind.DiffDiverge)
+            let rendered: RenderedInput = RenderedInput.Diff { input, fast: a, oracle: b }
+            let witness: TapeWitness = make_replay_tape_witness(
+                index, rp_seed, move draws, move token, .None, .Some(rendered), .Compare,
+            )
+            Proof.Violated { id, detail, witness: Witness.Tape { witness }, secondary: [] }
+        },
+        PbtOutcome.Undecided { reason, detail } => Proof.Unknown { reason, detail: "compare: ${detail}" },
+    }
+}
+
+/// Fail-by-default differential-test shell: calls `verify.check_compare(...).assert_ok()`.
+pub fn compare<I: std.Show, O: std.Eq + std.Show>(
+    options: TrialOptions,
+    gen: |mut std.Tape| -> I from {},
+    fast: |I| -> O from {},
+    full: |I| -> O from {},
+) needs { std.test.Asserts } {
+    check_compare<I, O>(options, gen, fast, full).assert_ok()
+}

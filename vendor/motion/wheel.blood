@@ -1,0 +1,558 @@
+/// Discrete mouse-wheel easing (Chromium 152 `kInverseDelta` parity, matching
+/// `cc/animation/scroll_offset_animation_curve.cc`) and the 0.5 s wheel-run delta-kind latch
+/// (`content/browser/renderer_host/input/mouse_wheel_phase_handler.cc`).
+///
+/// Each notch moves the target in `f64` logical points. A notch arriving mid-flight retargets from
+/// the current offset while preserving velocity (with a `2.5x` velocity-based duration bound and
+/// `±1000` initial-slope clamp, bypassing `EASE_SLOPE_MAX` so sharp reversals stay continuous).
+/// Offsets snap to whole device pixels via `on_grid_or_end` so text stays crisp (including Windows
+/// ClearType) on every frame.
+namespace motion
+
+/// 60 Hz frame bounds for a Bezier wheel ease (`kInverseDelta*`): 200 ms at or below 120 device px,
+/// ramping linearly down to 100 ms at or above 480 device px.
+priv const WHEEL_LONGEST: f64 = 12.0
+priv const WHEEL_SHORTEST: f64 = 6.0
+priv const WHEEL_RAMP_START: f64 = 120.0
+priv const WHEEL_RAMP_END: f64 = 480.0
+
+/// Closer than this (in device pixels, or seconds for a bounded segment) counts as arrived.
+priv const WHEEL_THERE: f64 = 0.01
+
+/// Displacement (points) within which a spring wheel ease lands (velocity under 40x that).
+priv const WHEEL_SPRING_LAND: f32 = 0.1
+
+/// Hard time cap (seconds) so a degenerate spring ease cannot spin forever.
+priv const WHEEL_SPRING_MAX_T: f64 = 120.0
+
+/// Slope bound for retargeted initial tangents and vertical Bezier tangents (intentionally wider
+/// than `EASE_SLOPE_MAX = 64.0` so sharp mid-flight reversals are not truncated).
+priv const WHEEL_SLOPE_MAX: f64 = 1000.0
+
+/// Seconds of inactivity after which `WheelDeltaKind` starts a new wheel run.
+pub const WHEEL_RUN_IDLE: f64 = 0.5
+
+/// How whole mouse-wheel notches ease toward their target.
+@derive(Eq, Show, Copy)
+pub enum WheelCurve {
+    /// Chromium's `kInverseDelta` ease-in-out (`cubic-bezier(0.42, 0, 0.58, 1)` over 100-200 ms,
+    /// shortening as distance grows in device pixels).
+    Chromium
+    /// Fast-starting critically damped spring (`Spring { duration: 0.24, bounce: 0.0 }`).
+    FastStart
+    /// Custom cubic Bezier timing function `cubic-bezier(x1, y1, x2, y2)` over Chromium's
+    /// distance-scaled duration (100-200 ms). `x1` and `x2` clamp to `[0, 1]`; non-finite
+    /// parameters fall back to `WheelCurve.Chromium`.
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+    /// Custom analytic spring. Retargeted notches preserve velocity without overshooting when sent
+    /// nearer; invalid parameters fall back to `WheelCurve.FastStart`.
+    Spring(Spring)
+}
+
+/// The critically damped spring backing `WheelCurve.FastStart`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelCurve.fast_start_spring() -> Spring {
+    Spring { duration: 0.24, bounce: 0.0 }
+}
+
+@derive(Eq, Show, Copy)
+priv struct WheelBezier {
+    x1: f32
+    y1: f32
+    x2: f32
+    y2: f32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn chromium_bezier() -> WheelBezier {
+    WheelBezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wheel_bezier_new(x1: f32, y1: f32, x2: f32, y2: f32) -> WheelBezier {
+    let cx1: f32 = if x1 < 0.0 { 0.0 } else if x1 > 1.0 { 1.0 } else { x1 }
+    let cx2: f32 = if x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 }
+    WheelBezier { x1: cx1, y1, x2: cx2, y2 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sanitize_wheel_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> WheelBezier {
+    if std.f32.is_finite(x1) && std.f32.is_finite(y1) && std.f32.is_finite(x2) && std.f32.is_finite(y2) {
+        wheel_bezier_new(x1, y1, x2, y2)
+    } else {
+        chromium_bezier()
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn sanitize_wheel_spring(s: Spring) -> Spring {
+    if std.f32.is_finite(s.duration)
+        && s.duration > 0.0
+        && s.duration < 1.0e4
+        && std.f32.is_finite(s.bounce)
+        && s.bounce > -1.0
+        && s.bounce < 1.0
+    {
+        s
+    } else {
+        WheelCurve.fast_start_spring()
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wheel_bezier_slope(b: WheelBezier, t: f64) -> f32 {
+    let dx = bezier_rate(t, b.x1.to_f64(), b.x2.to_f64())
+    let dy = bezier_rate(t, b.y1.to_f64(), b.y2.to_f64())
+    if dx.abs() < 1.0e-6 {
+        if dy == 0.0 { 0.0 } else if dy < 0.0 { -1000.0 } else { 1000.0 }
+    } else {
+        (dy / dx).to_f32()
+    }
+}
+
+/// Evaluates a unit cubic Bezier returning `(y, dy/dx)` without `EASE_SLOPE_MAX` truncation.
+@budget(max_heap_allocs: 0)
+priv fn wheel_bezier_eval(b: WheelBezier, x: f32) -> (f32, f32) {
+    if !(x > 0.0) {
+        return (0.0, wheel_bezier_slope(b, 0.0))
+    }
+    if x >= 1.0 {
+        return (1.0, wheel_bezier_slope(b, 1.0))
+    }
+    let t = bezier_solve(x.to_f64(), b.x1.to_f64(), b.x2.to_f64())
+    let y = bezier_coord(t, b.y1.to_f64(), b.y2.to_f64()).to_f32()
+    (y, wheel_bezier_slope(b, t))
+}
+
+/// Velocity a running spring glide at `offset` keeps when retargeted to `to`, capped so a
+/// critically damped spring sent nearer does not overshoot and bounce back.
+@inline
+@budget(max_heap_allocs: 0)
+priv fn wheel_retarget_v(s: Spring, offset: f64, v: f32, to: f64) -> f32 {
+    let d = (offset - to).to_f32()
+    let most = omega(s) * d.abs()
+    if v * d < 0.0 && v.abs() > most {
+        if d > 0.0 { 0.0 - most } else { most }
+    } else {
+        v
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum WheelCurveKind {
+    Bezier {
+        base: WheelBezier
+        ease: WheelBezier
+        duration: f64
+    }
+    Spring {
+        spring: Spring
+        v0: f64
+        landed: bool
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_kind_curve(kind: WheelCurveKind) -> WheelCurve {
+    match kind {
+        .Bezier { base, .. } => {
+            if base == chromium_bezier() {
+                WheelCurve.Chromium
+            } else {
+                WheelCurve.CubicBezier { x1: base.x1, y1: base.y1, x2: base.x2, y2: base.y2 }
+            }
+        }
+        .Spring { spring, .. } => WheelCurve.Spring(spring)
+    }
+}
+
+/// One notched wheel's ease from `from` to `to` (offsets in logical points), `t` seconds into its
+/// current segment.
+@derive(Eq, Show, Copy)
+pub struct WheelEase {
+    priv from: f64
+    priv to: f64
+    priv t: f64
+    priv kind: WheelCurveKind
+    /// True from when a notch starts from rest until its first non-catch-up frame anchors it.
+    priv fresh: bool
+    /// The offset last applied to the viewport, used by `follow` to absorb layout/anchor shifts.
+    priv last_applied: f64
+    /// True when the notch that set `to` aimed at the viewport's end (`max`).
+    priv to_end: bool
+}
+
+/// Starts an ease from `from` to `to` (`scale` device pixels per point) following `curve`.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.new(from: f64, to: f64, scale: f64, curve: WheelCurve) -> WheelEase {
+    let kind = match curve {
+        .Chromium => {
+            let b = chromium_bezier()
+            WheelCurveKind.Bezier { base: b, ease: b, duration: wheel_duration(to - from, scale) }
+        }
+        .CubicBezier { x1, y1, x2, y2 } => {
+            let b = sanitize_wheel_bezier(x1, y1, x2, y2)
+            WheelCurveKind.Bezier { base: b, ease: b, duration: wheel_duration(to - from, scale) }
+        }
+        .FastStart => WheelCurveKind.Spring {
+            spring: WheelCurve.fast_start_spring()
+            v0: 0.0
+            landed: false
+        }
+        .Spring(s) => WheelCurveKind.Spring {
+            spring: sanitize_wheel_spring(s)
+            v0: 0.0
+            landed: false
+        }
+    }
+    WheelEase { from, to, t: 0.0, kind, fresh: true, last_applied: from, to_end: false }
+}
+
+/// A finished ease at rest at `at`, used as the starting state when no ease is running.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.still(at: f64, curve: WheelCurve) -> WheelEase {
+    let kind = match curve {
+        .Chromium => {
+            let b = chromium_bezier()
+            WheelCurveKind.Bezier { base: b, ease: b, duration: 0.0 }
+        }
+        .CubicBezier { x1, y1, x2, y2 } => {
+            let b = sanitize_wheel_bezier(x1, y1, x2, y2)
+            WheelCurveKind.Bezier { base: b, ease: b, duration: 0.0 }
+        }
+        .FastStart => WheelCurveKind.Spring {
+            spring: WheelCurve.fast_start_spring()
+            v0: 0.0
+            landed: true
+        }
+        .Spring(s) => WheelCurveKind.Spring {
+            spring: sanitize_wheel_spring(s)
+            v0: 0.0
+            landed: true
+        }
+    }
+    WheelEase { from: at, to: at, t: 0.0, kind, fresh: false, last_applied: at, to_end: false }
+}
+
+/// Shifts the entire ease by any external viewport adjustment since `applied` was last recorded
+/// (Chromium's `ApplyAdjustment`), so content anchored under the reader does not jump back.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.follow(mut e: WheelEase, offset: f64) {
+    let moved = offset - e.last_applied
+    if moved != 0.0 {
+        e.from = e.from + moved
+        e.to = e.to + moved
+        e.last_applied = offset
+    }
+}
+
+/// Records the offset the ease last placed the viewport at.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.applied(mut e: WheelEase, offset: f64) {
+    e.last_applied = offset
+}
+
+/// The target offset (logical points).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.target(e: WheelEase) -> f64 { e.to }
+
+/// The active Bezier segment duration in seconds (`0.0` for spring curves or at rest).
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.duration(e: WheelEase) -> f64 {
+    match e.kind {
+        .Bezier { duration, .. } => duration
+        .Spring { .. } => 0.0
+    }
+}
+
+/// Whether the ease is still waiting for its first non-catch-up frame to anchor its start time.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.is_fresh(e: WheelEase) -> bool { e.fresh }
+
+/// Whether the notch that set the current target aimed at the viewport's end.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.ends_at_end(e: WheelEase) -> bool { e.to_end }
+
+/// Marks whether the current target is the viewport's end.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.aimed_at_end(mut e: WheelEase, at_end: bool) {
+    e.to_end = at_end
+}
+
+/// The current offset in logical points.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.value(e: WheelEase) -> f64 {
+    match e.kind {
+        .Bezier { ease, duration, .. } => {
+            if duration <= 0.0 || e.t >= duration { return e.to }
+            let (y, _) = wheel_bezier_eval(ease, (e.t / duration).to_f32())
+            e.from + (e.to - e.from) * y.to_f64()
+        }
+        .Spring { spring, v0, landed } => {
+            if landed { return e.to }
+            if e.t <= 0.0 { return e.from }
+            let p = sample(spring, (e.from - e.to).to_f32(), v0.to_f32(), 0.0, e.t.to_f32())
+            e.to + p.x.to_f64()
+        }
+    }
+}
+
+/// The current velocity in logical points per second.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.velocity(e: WheelEase) -> f64 {
+    match e.kind {
+        .Bezier { ease, duration, .. } => {
+            if duration <= 0.0 || e.t >= duration { return 0.0 }
+            let (_, slope) = wheel_bezier_eval(ease, (e.t / duration).to_f32())
+            slope.to_f64() * (e.to - e.from) / duration
+        }
+        .Spring { spring, v0, landed } => {
+            if landed { return 0.0 }
+            if e.t <= 0.0 { return v0 }
+            let p = sample(spring, (e.from - e.to).to_f32(), v0.to_f32(), 0.0, e.t.to_f32())
+            p.v.to_f64()
+        }
+    }
+}
+
+/// Whether the ease has reached its target.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.done(e: WheelEase) -> bool {
+    match e.kind {
+        .Bezier { duration, .. } => e.t >= duration
+        .Spring { landed, .. } => landed
+    }
+}
+
+/// Advances the ease by `dt` seconds. Pass `std.f64.INFINITY` to land immediately (reduced motion).
+/// When `catch_up` is true, a `fresh` ease ignores pre-notch catch-up time belonging to motion
+/// that was already running. A `fresh` Bezier ease anchors its start time on its first real frame
+/// (matching Chromium) and begins moving on the next frame; a `fresh` spring steps immediately on
+/// its first real frame.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.advance(mut e: WheelEase, dt: f64, catch_up: bool) {
+    if !std.f64.is_finite(dt) && dt == dt {
+        e.fresh = false
+        match e.kind {
+            .Bezier { duration, .. } => {
+                e.t = if duration > 0.0 { duration } else { 0.0 }
+            }
+            .Spring { spring, v0, .. } => {
+                e.kind = WheelCurveKind.Spring { spring, v0, landed: true }
+            }
+        }
+        return
+    }
+    if !(dt > 0.0) { return }
+    if e.fresh {
+        if catch_up { return }
+        e.fresh = false
+        if e.kind is .Bezier { .. } {
+            return
+        }
+    }
+    match e.kind {
+        .Bezier { duration, .. } => {
+            let cap = if duration > 0.0 { duration } else { 0.0 }
+            let next = e.t + dt
+            e.t = if next < cap { next } else { cap }
+        }
+        .Spring { spring, v0, landed } => {
+            if landed { return }
+            e.t = e.t + dt
+            let p = sample(spring, (e.from - e.to).to_f32(), v0.to_f32(), 0.0, e.t.to_f32())
+            if (p.x.abs() < WHEEL_SPRING_LAND && p.v.abs() < 40.0 * WHEEL_SPRING_LAND)
+                || e.t >= WHEEL_SPRING_MAX_T
+            {
+                e.kind = WheelCurveKind.Spring { spring, v0, landed: true }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_land_at(mut e: WheelEase, to: f64) {
+    e.from = to
+    e.to = to
+    e.t = 0.0
+    match e.kind {
+        .Bezier { base, ease, .. } => {
+            e.kind = WheelCurveKind.Bezier { base, ease, duration: 0.0 }
+        }
+        .Spring { spring, .. } => {
+            e.kind = WheelCurveKind.Spring { spring, v0: 0.0, landed: true }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wheel_send_to(mut e: WheelEase, to: f64, scale: f64, curve: WheelCurve) -> bool {
+    if ((e.to - to) * scale).abs() < WHEEL_THERE {
+        e.to = to
+        return !e.done()
+    }
+    let at = e.value()
+    let delta = to - at
+    if (delta * scale).abs() < WHEEL_THERE {
+        wheel_land_at(mut e, to)
+        return false
+    }
+    if e.done() {
+        e = WheelEase.new(at, to, scale, curve)
+        return true
+    }
+    match curve {
+        .Chromium | .CubicBezier { .. } => {
+            let base = match curve {
+                .CubicBezier { x1, y1, x2, y2 } => sanitize_wheel_bezier(x1, y1, x2, y2)
+                _ => chromium_bezier()
+            }
+            if e.fresh && e.t == 0.0 {
+                let dur = wheel_duration(delta, scale)
+                e.from = at
+                e.to = to
+                e.t = 0.0
+                e.kind = WheelCurveKind.Bezier { base, ease: base, duration: dur }
+                return true
+            }
+            let v = e.velocity()
+            // `VelocityBasedDurationBound`: keep a long segment after a fast one from
+            // rubber-banding; reversals have no bound.
+            let bound = if (v * scale).abs() < WHEEL_THERE {
+                std.f64.INFINITY
+            } else {
+                let b = delta / v * 2.5
+                if b < 0.0 { std.f64.INFINITY } else { b }
+            }
+            let base_dur = wheel_duration(delta, scale)
+            let dur = if bound < base_dur { bound } else { base_dur }
+            if dur < WHEEL_THERE {
+                wheel_land_at(mut e, to)
+                return false
+            }
+            // `EaseInOutWithInitialSlope`: preserve the incoming velocity at `t = 0`.
+            let slope = clamp_f64(v * dur / delta, 0.0 - WHEEL_SLOPE_MAX, WHEEL_SLOPE_MAX).to_f32()
+            let rx1: f32 = if base.x1 > 1.0e-3 { base.x1 } else { 0.1 }
+            let ry1: f32 = clamp_f64((rx1 * slope).to_f64(), 0.0 - WHEEL_SLOPE_MAX, WHEEL_SLOPE_MAX).to_f32()
+            let ease = wheel_bezier_new(rx1, ry1, base.x2, base.y2)
+            e.from = at
+            e.to = to
+            e.t = 0.0
+            e.kind = WheelCurveKind.Bezier { base, ease, duration: dur }
+            true
+        }
+        .FastStart | .Spring(_) => {
+            let spring = match curve {
+                .Spring(s) => sanitize_wheel_spring(s)
+                _ => WheelCurve.fast_start_spring()
+            }
+            let v = if e.fresh && e.t == 0.0 { 0.0 } else { e.velocity() }
+            let v0 = wheel_retarget_v(spring, at, v.to_f32(), to).to_f64()
+            e.from = at
+            e.to = to
+            e.t = 0.0
+            e.kind = WheelCurveKind.Spring { spring, v0, landed: false }
+            true
+        }
+    }
+}
+
+/// Retargets the ease to `to` from its current offset, keeping its curve kind and velocity.
+/// Returns `false` when already there with nothing left to move.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.retarget(mut e: WheelEase, to: f64, scale: f64) -> bool {
+    let curve = wheel_kind_curve(e.kind)
+    e.retarget_with(to, scale, curve)
+}
+
+/// Retargets the ease to `to` from its current offset on `curve`, keeping its velocity
+/// (Chromium's `UpdateTarget`). Returns `false` when already there with nothing left to move.
+@budget(max_heap_allocs: 0)
+pub fn WheelEase.retarget_with(mut e: WheelEase, to: f64, scale: f64, curve: WheelCurve) -> bool {
+    let prev_applied = e.last_applied
+    let moving = wheel_send_to(mut e, to, scale, curve)
+    e.last_applied = prev_applied
+    moving
+}
+
+/// Rounds `offset` (logical points) to the nearest whole device pixel at `scale` px/pt.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn device_pixel(offset: f64, scale: f64) -> f64 {
+    if scale > 0.0 { (offset * scale).round() / scale } else { offset }
+}
+
+/// Snaps `offset` to the nearest whole device pixel, except within 1 device pixel of `max` where
+/// `max` wins so a viewport eased to its end lands strictly at `max` rather than a fraction short.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn on_grid_or_end(offset: f64, max: f64, scale: f64) -> f64 {
+    let v = device_pixel(offset, scale)
+    if (max - v) * scale < 1.0 { max } else { clamp_f64(v, 0.0, max) }
+}
+
+/// Duration in seconds of a Bezier wheel ease spanning `delta` logical points at `scale` px/pt.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn wheel_duration(delta: f64, scale: f64) -> f64 {
+    let slope = (WHEEL_SHORTEST - WHEEL_LONGEST) / (WHEEL_RAMP_END - WHEEL_RAMP_START)
+    let raw = WHEEL_LONGEST - WHEEL_RAMP_START * slope + (delta * scale).abs() * slope
+    clamp_f64(raw, WHEEL_SHORTEST, WHEEL_LONGEST) / 60.0
+}
+
+/// Classifies an ongoing run of wheel deltas (within `WHEEL_RUN_IDLE` = 0.5 s) as discrete notches
+/// or precise/fractional input. Once a non-notch delta arrives, the run stays `Precise` until more
+/// than 0.5 s of idle time elapses, so a precision touchpad swipe that happens to emit an exact
+/// `WHEEL_DELTA` (120) mid-swipe does not start a spurious ease.
+@derive(Eq, Show, Copy)
+pub enum WheelDeltaKind {
+    Idle
+    Notched { at: f64 }
+    Precise { at: f64 }
+}
+
+/// Returns an idle `WheelDeltaKind`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelDeltaKind.new() -> WheelDeltaKind { WheelDeltaKind.Idle }
+
+/// Records a delta at timestamp `now` (seconds), where `whole` indicates a discrete notch, and
+/// returns whether the run should be treated as notched.
+@budget(max_heap_allocs: 0)
+pub fn WheelDeltaKind.step(mut k: WheelDeltaKind, now: f64, whole: bool) -> bool {
+    let notched = match k {
+        .Notched { at } if now - at > WHEEL_RUN_IDLE => whole
+        .Precise { at } if now - at > WHEEL_RUN_IDLE => whole
+        .Notched { .. } => whole
+        .Precise { .. } => false
+        .Idle => whole
+    }
+    k = if notched { WheelDeltaKind.Notched { at: now } } else { WheelDeltaKind.Precise { at: now } }
+    notched
+}
+
+/// Resets the latch back to `Idle`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn WheelDeltaKind.reset(mut k: WheelDeltaKind) {
+    k = WheelDeltaKind.Idle
+}

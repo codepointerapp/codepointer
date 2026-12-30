@@ -1,0 +1,1107 @@
+namespace verify.tests
+
+/// The linearizability tests: concurrent register, key-value, queue and counter histories that
+/// linearize are proved; a stale read, a FIFO break and a planted lost update are violated, the lost
+/// update shrunk to exactly its two calls with a token that replays it; a bound too small decides
+/// nothing; and a 50-call 4-client history decides in microseconds.
+/// A register's call: a write of `v`, or a read that answered `v`.
+@derive(Eq, Ord, Hash, Copy)
+pub enum RegOp { Write { v: u64 }, Read { v: u64 } }
+
+/// A register starting at 0.
+@derive(Copy)
+pub struct Reg {}
+
+impl verify.Model<u64, RegOp> for Reg {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, s: u64, mut out: Vec<RegOp>) {
+        out.push(RegOp.Write { v: s + 1 })
+        out.push(RegOp.Read { v: s })
+    }
+    fn step(_m: Self, s: u64, a: RegOp) -> Option<u64> {
+        match (a) {
+            RegOp.Write { v } => Option.Some { value: v },
+            RegOp.Read { v } => if v == s { Option.Some { value: s } } else { Option<u64>.None },
+        }
+    }
+}
+
+impl verify.Named<RegOp> for Reg {
+    fn action_name(_m: Self, a: RegOp) -> str {
+        match (a) {
+            RegOp.Write { v } => "write ${v}",
+            RegOp.Read { v } => "read ${v}",
+        }
+    }
+}
+
+/// A fetch-and-add counter's call, and the value it answered.
+@derive(Eq, Ord, Hash, Copy)
+pub struct Add { pub got: u64 }
+
+@derive(Copy)
+pub struct Ctr {}
+
+impl verify.Model<u64, Add> for Ctr {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, s: u64, mut out: Vec<Add>) { out.push(Add { got: s }) }
+    fn step(_m: Self, s: u64, a: Add) -> Option<u64> {
+        if a.got == s { Option.Some { value: s + 1 } } else { Option<u64>.None }
+    }
+}
+
+impl verify.Named<Add> for Ctr {
+    fn action_name(_m: Self, a: Add) -> str { "add -> ${a.got}" }
+}
+
+/// A queue's call: an enqueue of `v` in `1..15`, or a dequeue that answered `got` (0 for empty).
+@derive(Eq, Ord, Hash, Copy)
+pub enum QOp { Enq { v: u64 }, Deq { got: u64 } }
+
+/// A FIFO queue of up to 16 small values, packed four bits each with the head lowest.
+@derive(Copy)
+pub struct Fifo {}
+
+impl verify.Model<u64, QOp> for Fifo {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, s: u64, mut out: Vec<QOp>) { out.push(QOp.Deq { got: s & 15 }) }
+    fn step(_m: Self, s: u64, a: QOp) -> Option<u64> {
+        match (a) {
+            QOp.Enq { v } => {
+                let len: u64 = loop (i: u64 = 0) { if i >= 16 || ((s >> (4 * i)) & 15) == 0 { break i } else { continue(i + 1) } }
+                if len >= 16 { Option<u64>.None } else { Option.Some { value: s | (v << (4 * len)) } }
+            },
+            QOp.Deq { got } => if got == (s & 15) { Option.Some { value: s >> 4 } } else { Option<u64>.None },
+        }
+    }
+}
+
+impl verify.Named<QOp> for Fifo {
+    fn action_name(_m: Self, a: QOp) -> str {
+        match (a) {
+            QOp.Enq { v } => "enq ${v}",
+            QOp.Deq { got } => "deq -> ${got}",
+        }
+    }
+}
+
+pub fn call<A>(client: u16, inv: u64, ret: u64, key: u64, move op: A) -> verify.Call<A> {
+    verify.Call.completed<A>(client, inv, ret, key, move op)
+}
+
+priv fn reg_spec() -> verify.Spec<Reg, u64, RegOp, verify.Exact<Reg, u64>> { verify.spec<Reg, u64, RegOp>(Reg {}) }
+priv fn ctr_spec() -> verify.Spec<Ctr, u64, Add, verify.Exact<Ctr, u64>> { verify.spec<Ctr, u64, Add>(Ctr {}) }
+priv fn fifo_spec() -> verify.Spec<Fifo, u64, QOp, verify.Exact<Fifo, u64>> { verify.spec<Fifo, u64, QOp>(Fifo {}) }
+priv fn multi_init_spec() -> verify.Spec<MultiInitReg, u64, RegOp, verify.Exact<MultiInitReg, u64>> { verify.spec<MultiInitReg, u64, RegOp>(MultiInitReg {}) }
+
+/// Whether a check proved every key.
+pub fn lin_proved<A>(p: verify.Proof<verify.Call<A>>) -> bool { p is verify.Proof.Proved { .. } }
+
+/// The report a violation carries, when it is one.
+pub fn report_of<A>(p: verify.Proof<verify.Call<A>>) -> Option<verify.FailureReport> {
+    match (p) {
+        verify.Proof.Violated { id, detail, witness: verify.Witness.Tape { witness }, .. } => Option.Some { value: verify.FailureReport { id: id.clone(), detail: detail.clone(), witness: witness.clone() } },
+        _ => Option<verify.FailureReport>.None,
+    }
+}
+
+/// The calls a fetch-and-add history makes: call `i` invoked at `10i` and returning at `10i + 15`,
+/// so each overlaps its neighbours, from client `i % 4`, answering `i`. With `lost` the calls at
+/// `lost` and `lost + 1` both answer `lost` and every later call one less: one increment lost.
+pub fn adds(n: u64, lost: Option<u64>) -> Vec<verify.Call<Add>> {
+    let out: Vec<verify.Call<Add>> = []
+    for i: u64 in 0..n {
+        let got: u64 = match (lost) {
+            Option.Some { value } => if i > value { i - 1 } else { i },
+            Option.None => i,
+        }
+        out.push(call<Add>((i % 4).to_u16(), 10 * i, 10 * i + 15, 7, Add { got: got }))
+    }
+    out
+}
+
+/// A 50-call key-value history over 4 keys from 4 clients: call `i` takes effect at `10i + 5` inside
+/// `[10i, 10i + 25]`, so up to three calls are in flight at once. Every third call writes `i`; the
+/// others read what their key held at their point.
+pub fn kv50() -> Vec<verify.Call<RegOp>> {
+    let held: Vec<u64> = [0, 0, 0, 0]
+    let out: Vec<verify.Call<RegOp>> = []
+    for i: u64 in 0..50u64 {
+        let key: u64 = (i / 2) % 4
+        let op: RegOp = if i % 3 == 0 {
+            let _w: bool = try { held.set(key, i)?; true } catch { std.NotFound { .. } => false }
+            RegOp.Write { v: i }
+        } else {
+            RegOp.Read { v: held[key] }
+        }
+        out.push(call<RegOp>((i % 4).to_u16(), 10 * i, 10 * i + 25, key, op))
+    }
+    out
+}
+
+test "a concurrent register history linearizes, its reads ordered around the write they overlap" {
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 10, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 1, 3, 0, RegOp.Read { v: 0 }),
+        call<RegOp>(2, 2, 4, 0, RegOp.Read { v: 1 }),
+        call<RegOp>(3, 5, 6, 0, RegOp.Read { v: 1 }),
+    ]
+    let p: verify.Proof<verify.Call<RegOp>> = reg_spec().try_linearizable(h, name: "reg")
+    let assert .Proved { stats: .Linear { calls: n_calls, configs, keys } } = p
+    assert n_calls == 4 && keys == 1u32 && configs >= 4
+}
+
+test "a read that misses a write which returned before it began is violated in two calls" {
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 2, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 3, 4, 0, RegOp.Read { v: 0 }),
+    ]
+    let p: verify.Proof<verify.Call<RegOp>> = reg_spec().try_linearizable(h, name: "stale")
+    assert p is .Violated { id, .. } && id.suite_name() == .Some("stale")
+        && id.op == "history" && id.kind == .Linearizability
+    let assert .Some(value) = report_of<RegOp>(p)
+    let rp: std.tape.Replay = std.tape.decode_token(value.witness.token() ?? "")?
+    assert rp.suite == "stale" && rp.seed == 0 && rp.draws[0] == 2
+}
+
+test "a violation draws its calls as client lanes on event ticks, however far apart their times" {
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 1000000, 1000200, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 1000300, 1000400, 0, RegOp.Read { v: 0 }),
+    ]
+    let assert .Violated { detail, .. } = reg_spec().try_linearizable(h, name: "stale")
+    assert std.text.starts_with(detail, "stale key 0: no linearization by t=1000400; ")
+    assert std.text.ends_with(detail, "\nc0  |[== write 1 ==]\nc1  |${std.text.repeat(" ", 28)}[== read 0 ===]\nt   |0\n${std.text.repeat(" ", 47)}^ impossible at t=1000400\n")
+}
+
+test "keys decide apart: a clean 4-key history is proved, and a stale read on one key names that key" {
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(kv50(), name: "kv"))
+    let h: Vec<verify.Call<RegOp>> = kv50()
+    h.push(call<RegOp>(1, 600, 601, 3, RegOp.Write { v: 77 }))
+    h.push(call<RegOp>(2, 602, 603, 3, RegOp.Read { v: 0 }))
+    let assert .Some(value) = report_of<RegOp>(reg_spec().try_linearizable(h, name: "kv"))
+    assert value.witness.origin is .Trial { trial_seed: 3, steps: .Some(2u64), .. }
+}
+
+test "a FIFO queue's concurrent enqueues may take either order, but a later one cannot overtake" {
+    let ok: Vec<verify.Call<QOp>> = [
+        call<QOp>(0, 0, 4, 0, QOp.Enq { v: 1 }),
+        call<QOp>(1, 1, 5, 0, QOp.Enq { v: 2 }),
+        call<QOp>(2, 6, 7, 0, QOp.Deq { got: 2 }),
+        call<QOp>(3, 8, 9, 0, QOp.Deq { got: 1 }),
+        call<QOp>(2, 10, 11, 0, QOp.Deq { got: 0 }),
+    ]
+    assert lin_proved<QOp>(fifo_spec().try_linearizable(ok, name: "fifo"))
+    let bad: Vec<verify.Call<QOp>> = [
+        call<QOp>(0, 0, 1, 0, QOp.Enq { v: 1 }),
+        call<QOp>(1, 2, 3, 0, QOp.Enq { v: 2 }),
+        call<QOp>(2, 4, 5, 0, QOp.Deq { got: 2 }),
+    ]
+    assert report_of<QOp>(fifo_spec().try_linearizable(bad, name: "fifo")) is Option.Some
+}
+
+test "eight overlapping writes and a read of the first decide through the memo, not every order" {
+    let h: Vec<verify.Call<RegOp>> = []
+    for i: u64 in 0..8u64 { h.push(call<RegOp>(i.to_u16(), i, 100, 0, RegOp.Write { v: i + 1 })) }
+    h.push(call<RegOp>(9, 101, 102, 0, RegOp.Read { v: 1 }))
+    let p: verify.Proof<verify.Call<RegOp>> = reg_spec().try_linearizable(h, name: "wide")
+    assert p is .Proved { stats: .Linear { configs, .. } } && configs <= 9u64 * 256u64
+}
+
+test "a planted lost update in a 40-call 4-client counter history shrinks to its two calls and replays" {
+    assert lin_proved<Add>(ctr_spec().try_linearizable(adds(40, Option<u64>.None), name: "ctr"))
+    let h: Vec<verify.Call<Add>> = adds(40, Option.Some { value: 20 })
+    let p: verify.Proof<verify.Call<Add>> = ctr_spec().try_linearizable(h.clone(), name: "ctr")
+    let assert .Some(r) = report_of<Add>(p)
+    let assert .Trial { trial_seed, token: .Some(token), steps, .. } = r.witness.origin
+    assert steps == Option.Some(2u64) && trial_seed == 7 && r.witness.shrink.stopped == false
+    let rp: std.tape.Replay = std.tape.decode_token(token)?
+    assert rp.draws.len() == 3 && rp.draws[0] == 2
+    let a: u64 = rp.draws[1]
+    let b: u64 = rp.draws[2]
+    assert (a == 20 && b == 21) || (a == 21 && b == 20)
+    let replayed = ctr_spec().try_linearizable(h, replay: token)
+    assert replayed is verify.Proof.Violated { id, .. }
+        && id.suite_name() == Option.Some("ctr")
+        && id.op == "history"
+        && id.kind == verify.FailureKind.Linearizability
+}
+
+test "a bound too small for the search decides nothing rather than a proof" {
+    let tight: verify.LinearOptions = verify.LinearOptions { max_configs: 2, shrink_replays: 16, name: "ctr" }
+    let p: verify.Proof<verify.Call<Add>> = ctr_spec().try_linearizable(adds(6, Option<u64>.None), tight)
+    assert p is verify.Proof.Unknown { reason: verify.UnknownReason.BudgetExceeded, .. }
+    assert lin_proved<Add>(ctr_spec().try_linearizable(adds(6, Option<u64>.None), name: "ctr"))
+}
+
+test "a 50-call 4-client key-value history decides in under 200 microseconds natively" {
+    provide { std.sys.Host } {
+        let h: Vec<verify.Call<RegOp>> = kv50()
+        let start: u64 = std.sys.Clock.now()
+        let p: verify.Proof<verify.Call<RegOp>> = reg_spec().try_linearizable(h, name: "kv")
+        let ns: u64 = std.sys.Clock.now() - start
+        assert lin_proved<RegOp>(p)
+        std.sys.Stdio.eprintln("linear kv50: ${ns} ns")
+        let native: bool = match (std.sys.env_knob("TEST_VM")) { Option.Some { value } => value == "0", Option.None => false }
+        assert !native || ns < 200000u64
+    }
+}
+
+test "replaying on a key with zero matching calls passes without trapping and rejects extra draws" {
+    let empty_tok: str = std.tape.replay_token("empty", 99u64, [0u64])
+    assert ctr_spec().try_linearizable([], replay: empty_tok) is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+    let drift_tok: str = std.tape.replay_token("empty", 99u64, [1u64, 0u64])
+    assert ctr_spec().try_linearizable([], replay: drift_tok) is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+}
+
+test "same-client equal-timestamp [T, T] Write(1) -> Read(0) is violated, not Proved" {
+    let same_tied: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 42, 42, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(0, 42, 42, 0, RegOp.Read { v: 0 }),
+    ]
+    let assert .Some(r) = report_of<RegOp>(reg_spec().try_linearizable(same_tied, name: "tied"))
+    assert r.id.op == "history" && r.id.kind == .Linearizability
+    assert r.witness.origin is .Trial { steps: .Some(2u64), .. }
+
+    // Touching endpoints [10, 20] -> [20, 30] from the same client must also preserve program order.
+    let same_touch: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(3, 10, 20, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(3, 20, 30, 0, RegOp.Read { v: 0 }),
+    ]
+    assert report_of<RegOp>(reg_spec().try_linearizable(same_touch, name: "touch")) is Option.Some
+
+    // Different clients at [T, T] genuinely overlap within a coarse clock tick and may linearize either way.
+    let diff_tied: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 42, 42, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 42, 42, 0, RegOp.Read { v: 0 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(diff_tied, name: "diff_tied"))
+
+    // Optional dropped call (Write(1)) must NOT reorder after Write(2) during shrinking.
+    let three: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 7, 7, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(0, 7, 7, 0, RegOp.Write { v: 2 }),
+        call<RegOp>(0, 7, 7, 0, RegOp.Read { v: 1 }),
+    ]
+    let assert .Some(r3) = report_of<RegOp>(reg_spec().try_linearizable(three, name: "three_tied"))
+    assert r3.witness.origin is .Trial { steps: .Some(2u64), .. }
+}
+
+test "malformed history with return_t < invoke_t is rejected as Violated" {
+    let bad: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 100, 50, 0, RegOp.Write { v: 1 }),
+    ]
+    let assert .Violated { id, detail, .. } = reg_spec().try_linearizable(bad, name: "bad_time")
+    assert id.op == "history" && id.kind == .HistoryMalformed && detail.contains("return_t")
+}
+
+test "a client numbered far from zero costs one lane in linearizability swimlanes" {
+    let calls: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 10u64, 1u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(65535u16, 20u64, 30u64, 1u64, RegOp.Read { v: 7u64 }),
+    ]
+    let assert .Violated { detail, .. } = reg_spec().try_linearizable(calls, name: "reg")
+    // Exactly two lanes (no empty lanes between 0 and 65535), padded to the widest id.
+    assert detail.ends_with("\nc0     |[== write 1 ==]\nc65535 |${std.text.repeat(" ", 28)}[== read 7 ===]\nt      |0\n${std.text.repeat(" ", 50)}^ impossible at t=30\n")
+}
+
+test "swimlanes label each lane with its own client id, not its lane index" {
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(7, 0, 2, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(9, 3, 4, 0, RegOp.Read { v: 0 }),
+    ]
+    let assert .Violated { detail, .. } = reg_spec().try_linearizable(h, name: "sparse")
+    assert detail.starts_with("sparse key 0: no linearization by t=4; 2 calls conflict")
+    assert detail.ends_with("\nc7  |[== write 1 ==]\nc9  |${std.text.repeat(" ", 28)}[== read 0 ===]\nt   |0\n${std.text.repeat(" ", 47)}^ impossible at t=4\n")
+}
+
+test "a 3-digit client id widens every lane's prefix by one so the bars, axis and caret stay aligned" {
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(10, 0, 2, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(100, 3, 4, 0, RegOp.Read { v: 0 }),
+    ]
+    let assert .Violated { detail, .. } = reg_spec().try_linearizable(h, name: "wide_ids")
+    assert detail.ends_with("\nc10  |[== write 1 ==]\nc100 |${std.text.repeat(" ", 28)}[== read 0 ===]\nt    |0\n${std.text.repeat(" ", 48)}^ impossible at t=4\n")
+}
+
+test "Porcupine :info indeterminate op: valid when crashed write took effect, did not take effect, or landed late" {
+    // 1. Crashed write took effect before subsequent read
+    let took_effect: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(1, 10, 20, 0, RegOp.Read { v: 1 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(took_effect, name: "info_yes"))
+
+    // 2. Crashed write did NOT take effect (dropped on power loss)
+    let dropped: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(1, 10, 20, 0, RegOp.Read { v: 0 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(dropped, name: "info_no"))
+
+    // 3. Timed-out write stayed in flight and took effect BETWEEN two completed reads
+    let landed_late: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(1, 10, 15, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(2, 20, 25, 0, RegOp.Read { v: 1 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(landed_late, name: "info_late"))
+
+    // 4. Only indeterminate calls (return_t: .None) are valid, not malformed
+    let only_info: Vec<verify.Call<RegOp>> = [
+        verify.Call<RegOp> { client: 0, invoke_t: 50, return_t: Option.None, key: 0, op: RegOp.Write { v: 9 } },
+        verify.Call.indeterminate<RegOp>(1, 60, 0, RegOp.Write { v: 10 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(only_info, name: "info_only"))
+
+    // 5. FIFO queue with crashed/indeterminate Enq that took effect
+    let q_info: Vec<verify.Call<QOp>> = [
+        verify.Call.indeterminate<QOp>(0, 0, 0, QOp.Enq { v: 1 }),
+        verify.Call.completed<QOp>(1, 1, 5, 0, QOp.Enq { v: 2 }),
+        verify.Call.completed<QOp>(2, 6, 8, 0, QOp.Deq { got: 1 }),
+        verify.Call.completed<QOp>(3, 9, 10, 0, QOp.Deq { got: 2 }),
+    ]
+    assert lin_proved<QOp>(fifo_spec().try_linearizable(q_info, name: "info_fifo"))
+}
+
+test "Porcupine :info adversarial invalid histories: causal impossibility, split-brain write, double-apply & client order" {
+    // 1. Causal impossibility: read sees value 1 BEFORE indeterminate write was even invoked
+    let before_invoke: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 0, 5, 0, RegOp.Read { v: 1 }),
+        verify.Call.indeterminate<RegOp>(1, 10, 0, RegOp.Write { v: 1 }),
+    ]
+    assert report_of<RegOp>(reg_spec().try_linearizable(before_invoke, name: "info_causal")) is Option.Some
+
+    // 2. Split-brain "Schrodinger write": read sees 1 (forcing write to happen), later read sees 0!
+    //    Includes extra benign reads to verify HistoryJudge shrinks strictly to the 2 conflicting
+    //    completed reads while keeping the :info write optional.
+    let schrodinger: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(3, 1, 2, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(4, 3, 4, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(1, 10, 15, 0, RegOp.Read { v: 1 }),
+        verify.Call.completed<RegOp>(5, 16, 17, 0, RegOp.Read { v: 1 }),
+        verify.Call.completed<RegOp>(2, 20, 25, 0, RegOp.Read { v: 0 }),
+    ]
+    let p_sch = reg_spec().try_linearizable(schrodinger.clone(), name: "info_split")
+    let assert .Violated { detail, witness: .Tape { witness: report }, .. } = p_sch
+    assert detail.contains(":info")
+    let assert .Trial { token: .Some(token), steps, .. } = report.origin
+    assert steps == Option.Some(2u64)
+    assert reg_spec().try_linearizable(schrodinger, replay: token) is .Violated { .. }
+
+    // 3. Indeterminate op cannot linearize twice on a fetch-and-add counter
+    let double_apply: Vec<verify.Call<Add>> = [
+        verify.Call.indeterminate<Add>(0, 0, 7, Add { got: 0 }),
+        verify.Call.completed<Add>(1, 10, 15, 7, Add { got: 0 }),
+        verify.Call.completed<Add>(2, 20, 25, 7, Add { got: 2 }),
+    ]
+    assert report_of<Add>(ctr_spec().try_linearizable(double_apply, name: "info_dbl")) is Option.Some
+
+    // 4. Same-client program order: skipped :info write on client 0 cannot linearize AFTER client 0's own later Read(0)
+    let same_cli: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(0, 10, 15, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(1, 20, 25, 0, RegOp.Read { v: 1 }),
+    ]
+    assert report_of<RegOp>(reg_spec().try_linearizable(same_cli, name: "info_cli")) is Option.Some
+}
+/// Register with two initial states (0 and 10) for multi-init linearizability checks.
+@derive(Copy)
+pub struct MultiInitReg {}
+
+impl verify.Model<u64, RegOp> for MultiInitReg {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0); out.push(10) }
+    fn actions(_m: Self, s: u64, mut out: Vec<RegOp>) {
+        out.push(RegOp.Write { v: s + 1 })
+        out.push(RegOp.Read { v: s })
+    }
+    fn step(_m: Self, s: u64, a: RegOp) -> Option<u64> {
+        match (a) {
+            RegOp.Write { v } => Option.Some { value: v },
+            RegOp.Read { v } => if v == s { Option.Some { value: s } } else { Option<u64>.None },
+        }
+    }
+}
+
+impl verify.Named<RegOp> for MultiInitReg {
+    fn action_name(_m: Self, a: RegOp) -> str {
+        match (a) {
+            RegOp.Write { v } => "write ${v}",
+            RegOp.Read { v } => "read ${v}",
+        }
+    }
+}
+
+test "linearizable: empty history, all-:info history, multiple initial states, and zero shrink budget" {
+    // 1. Empty history proves cleanly with zero states/edges/depth
+    let empty: Vec<verify.Call<RegOp>> = []
+    assert reg_spec().try_linearizable(empty, name: "empty")
+        is .Proved { stats: .Linear { calls: 0, configs: 0, keys: 0u32 } }
+
+    // 2. All-:info history with impossible ops across multiple keys proves (every :info may not take effect)
+    let all_info: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0, 10, 0, RegOp.Read { v: 999 }),
+        verify.Call.indeterminate<RegOp>(1, 20, 0, RegOp.Write { v: 7 }),
+        verify.Call.indeterminate<RegOp>(2, 5, 1, RegOp.Read { v: 888 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(all_info, name: "all_info"))
+
+    // 3. Multiple initial states: Read(10) proves from init 10, while Read(0) then Read(10) is Violated
+    let from_ten: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 0, 10, 0, RegOp.Read { v: 10 }),
+    ]
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(from_ten, name: "multi_ok"))
+    let split_init: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 0, 10, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(1, 20, 30, 0, RegOp.Read { v: 10 }),
+    ]
+    assert report_of<RegOp>(multi_init_spec().try_linearizable(split_init, name: "multi_bad")) is Option.Some
+
+    // 4. Zero shrink budget still reports the unshrunk conflicting call count, never 0
+    let bad: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 2, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 3, 4, 0, RegOp.Read { v: 0 }),
+    ]
+    let assert .Violated { detail, witness: .Tape { witness: r }, .. } =
+        reg_spec().try_linearizable(bad, name: "no_shrink", max_configs: 10000, shrink_replays: 0)
+    assert r.origin is .Trial { steps: .Some(2u64), .. } && r.shrink.stopped
+    assert detail.contains("2 calls conflict")
+}
+
+test "linearizable: same-client calls logged in completion order or teardown :info obey invoke_t order" {
+    // 1. Same client logged in reverse/completion order: [20, 30] Read(1) precedes [0, 10] Write(1) in input Vec
+    let rev_cli: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 20, 30, 0, RegOp.Read { v: 1 }),
+        verify.Call.completed<RegOp>(0, 0, 10, 0, RegOp.Write { v: 1 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(rev_cli, name: "rev_cli"))
+
+    // 2. Same client :info write invoked at t=0 but appended at teardown after completed Read(1) at [10, 20]
+    let teardown_ok: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 10, 20, 0, RegOp.Read { v: 1 }),
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(teardown_ok, name: "teardown_ok"))
+
+    // 3. Negative control: teardown :info Write(1) at t=0 STILL precedes client 0's Read(0) at [10, 20],
+    //    so it cannot take effect after Read(0) to satisfy client 1's Read(1) at [25, 30].
+    let teardown_bad: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, 10, 20, 0, RegOp.Read { v: 0 }),
+        verify.Call.completed<RegOp>(1, 25, 30, 0, RegOp.Read { v: 1 }),
+        verify.Call.indeterminate<RegOp>(0, 0, 0, RegOp.Write { v: 1 }),
+    ]
+    assert report_of<RegOp>(reg_spec().try_linearizable(teardown_bad, name: "teardown_bad")) is Option.Some
+
+    // 4. Boundary timestamps at u64.MAX: different clients overlap (Proved), same client preserves input order (Violated)
+    let max_t: u64 = std.u64.MAX
+    let diff_max: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, max_t, max_t, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(1, max_t, max_t, 0, RegOp.Read { v: 0 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(diff_max, name: "diff_max"))
+    let same_max: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0, max_t, max_t, 0, RegOp.Write { v: 1 }),
+        verify.Call.completed<RegOp>(0, max_t, max_t, 0, RegOp.Read { v: 0 }),
+    ]
+    assert report_of<RegOp>(reg_spec().try_linearizable(same_max, name: "same_max")) is Option.Some
+}
+
+test "linearizable: >= 64 op histories (multi-word bitset & memo rehash) prove valid and shrink violations past bit 64" {
+    // 1. 72 overlapping counter calls on one key (2 bitset words) prove cleanly
+    assert lin_proved<Add>(ctr_spec().try_linearizable(adds(72, Option<u64>.None), name: "ctr72"))
+
+    // 2. Planted lost update at call 66 (word 1, past bit 63) shrinks strictly to {66, 67} and replays
+    let h72_bad: Vec<verify.Call<Add>> = adds(72, Option.Some { value: 66 })
+    let p72 = ctr_spec().try_linearizable(h72_bad.clone(), name: "ctr72_bad")
+    let assert .Some(r) = report_of<Add>(p72)
+    let assert .Trial { token: .Some(token), steps, .. } = r.witness.origin
+    assert steps == Option.Some(2u64) && !r.witness.shrink.stopped
+    let rp: std.tape.Replay = std.tape.decode_token(token)?
+    assert rp.draws.len() == 3 && rp.draws[0] == 2
+    let a: u64 = rp.draws[1]
+    let b: u64 = rp.draws[2]
+    assert (a == 66 && b == 67) || (a == 67 && b == 66)
+    assert ctr_spec().try_linearizable(h72_bad, replay: token) is .Violated { .. }
+
+    // 3. 130-call single-key history (3 bitset words) with :info writes at word boundaries (0, 64, 128)
+    let h130: Vec<verify.Call<RegOp>> = []
+    let cur: u64 = 0
+    for i: u64 in 0..130u64 {
+        let cli: u16 = (i % 6).to_u16()
+        let inv: u64 = i * 10
+        if i == 0 || i == 64 || i == 128 {
+            cur = i + 1
+            h130.push(verify.Call.indeterminate<RegOp>(cli, inv, 0, RegOp.Write { v: cur }))
+        } else if i % 7 == 0 {
+            cur = i + 1
+            h130.push(verify.Call.completed<RegOp>(cli, inv, inv + 15, 0, RegOp.Write { v: cur }))
+        } else {
+            h130.push(verify.Call.completed<RegOp>(cli, inv, inv + 15, 0, RegOp.Read { v: cur }))
+        }
+    }
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(h130.clone(), name: "reg130"))
+
+    // 4. Negative control past bit 128: stale read after :info write at 128 took effect
+    h130.push(verify.Call.completed<RegOp>(7, 1400, 1410, 0, RegOp.Read { v: 129 }))
+    h130.push(verify.Call.completed<RegOp>(8, 1420, 1430, 0, RegOp.Read { v: 0 }))
+    let assert .Some(r2) = report_of<RegOp>(reg_spec().try_linearizable(h130, name: "reg130_bad"))
+    assert r2.witness.origin is .Trial { steps: .Some(2u64), .. }
+}
+
+test "linearizable: adversarial fuzz across tied times, shuffled logs, :info ops, and planted stale reads" {
+    let rng: std.rand.Rng = std.rand.seeded(0x5eed_cafe_1234u64)
+    for trial: u64 in 0..32u64 {
+        let n: u64 = 8 + rng.below(18)
+        let n_cli: u64 = 2 + rng.below(4)
+        // Generate valid concurrent calls by picking a true linearization point `lp` per call,
+        // ensuring per-client invoke_t is non-decreasing and real-time intervals wrap `lp`.
+        let cli_last_ret: Vec<u64> = []
+        for _c: u64 in 0..n_cli { cli_last_ret.push(0) }
+        let lps: Vec<u64> = []
+        let invs: Vec<u64> = []
+        let rets: Vec<u64> = []
+        let clis: Vec<u16> = []
+        let is_write: Vec<bool> = []
+        let wvals: Vec<u64> = []
+        let is_info: Vec<bool> = []
+        for i: u64 in 0..n {
+            let c: u64 = rng.below(n_cli)
+            let min_inv: u64 = cli_last_ret[c]
+            let inv: u64 = min_inv + rng.below(4)
+            let lp: u64 = inv + rng.below(5)
+            let ret: u64 = lp + rng.below(5)
+            let info: bool = rng.below(5) == 0
+            // After an :info op on client c, advance client c's next invoke strictly past lp
+            // (and never reuse c after a late-landing :info that wouldn't have returned).
+            let next_floor: u64 = if info { ret + 1 } else { ret }
+            let _ = try { cli_last_ret.set(c, next_floor)?; true } catch { std.NotFound { .. } => false }
+            clis.push(c.to_u16())
+            invs.push(inv)
+            rets.push(ret)
+            lps.push(lp)
+            let w: bool = rng.below(3) == 0
+            is_write.push(w)
+            wvals.push(i + 1)
+            is_info.push(info)
+        }
+        // Execute in ascending (lp, i) order to compute true linearizable register answers.
+        let done: Vec<bool> = []
+        for _i: u64 in 0..n { done.push(false) }
+        let ops: Vec<RegOp> = []
+        for _i: u64 in 0..n { ops.push(RegOp.Read { v: 0 }) }
+        let reg: u64 = 0
+        let last_write_ret: u64 = 0
+        let last_write_val: u64 = 0
+        for _step: u64 in 0..n {
+            let best: u64 = n
+            for i: u64 in 0..n {
+                if !done[i] {
+                    if best == n || lps[i] < lps[best] { best = i }
+                }
+            }
+            let _ = try { done.set(best, true)?; true } catch { std.NotFound { .. } => false }
+            if is_write[best] {
+                // Only apply :info write half the time (to exercise both took-effect and dropped :info)
+                let takes: bool = !is_info[best] || (best % 2 == 0)
+                if takes {
+                    reg = wvals[best]
+                    if !is_info[best] && rets[best] >= last_write_ret {
+                        last_write_ret = rets[best]
+                        last_write_val = reg
+                    }
+                }
+                let _ = try { ops.set(best, RegOp.Write { v: wvals[best] })?; true } catch { std.NotFound { .. } => false }
+            } else {
+                let _ = try { ops.set(best, RegOp.Read { v: reg })?; true } catch { std.NotFound { .. } => false }
+            }
+        }
+        let calls: Vec<verify.Call<RegOp>> = []
+        for i: u64 in 0..n {
+            if is_info[i] {
+                calls.push(verify.Call.indeterminate<RegOp>(clis[i], invs[i], 0, ops[i]))
+            } else {
+                calls.push(verify.Call.completed<RegOp>(clis[i], invs[i], rets[i], 0, ops[i]))
+            }
+        }
+        // Randomly swap pairs with strictly different invoke_t to exercise completion-order logging
+        if calls.len() >= 2 {
+            let a: u64 = rng.below(calls.len())
+            let b: u64 = rng.below(calls.len())
+            if a != b && calls[a].invoke_t != calls[b].invoke_t {
+                let ca: verify.Call<RegOp> = calls[a]
+                let cb: verify.Call<RegOp> = calls[b]
+                let _ = try { calls.set(a, cb)?; calls.set(b, ca)?; true } catch { std.NotFound { .. } => false }
+            }
+        }
+        assert lin_proved<RegOp>(reg_spec().try_linearizable(calls.clone(), name: "fuzz_ok"))
+
+        // Negative control: append an impossible read strictly after every call returned
+        let bad: Vec<verify.Call<RegOp>> = calls
+        let max_t: u64 = last_write_ret + 1000
+        let bogus_val: u64 = last_write_val + 99999
+        bad.push(verify.Call.completed<RegOp>(99u16, max_t, max_t + 5, 0, RegOp.Read { v: bogus_val }))
+        let p_bad = reg_spec().try_linearizable(bad.clone(), name: "fuzz_bad")
+        let assert .Some(r) = report_of<RegOp>(p_bad)
+        let assert .Trial { token: .Some(token), steps: .Some(n_steps), .. } = r.witness.origin
+        assert n_steps >= 1 && n_steps <= 2
+        assert reg_spec().try_linearizable(bad, replay: token) is .Violated { .. }
+    }
+}
+
+test "a one-call history with no linearization is Violated, never a proof or a trap" {
+    let calls: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 1, 0, RegOp.Read { v: 3 }),
+    ]
+    let assert .Violated { id, detail, .. } = reg_spec().try_linearizable(calls, name: "one_call")
+    assert id.op == "history" && id.kind == .Linearizability && detail.contains("no linearization")
+}
+
+test "linearizable: tied cross-key client order rejects cycle and proves valid order" {
+    // At tied [5, 5], c0 reads x=1 then writes y=1; c1 reads y=1 then writes x=1.
+    // Each key passes alone (write-before-read), but no global order satisfies both clients.
+    let cycle: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 5, 5, 0, RegOp.Read { v: 1 }),
+        call<RegOp>(0, 5, 5, 1, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 5, 5, 1, RegOp.Read { v: 1 }),
+        call<RegOp>(1, 5, 5, 0, RegOp.Write { v: 1 }),
+    ]
+    let out: verify.Proof<verify.Call<RegOp>> = reg_spec().try_linearizable(cycle, name: "tied_cycle")
+    assert out is verify.Proof.Violated { id, .. } && id.op == "history" && id.kind == verify.FailureKind.Linearizability
+    let bspec_cyc = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(BreakerSpec { mode: BreakerMode.Sound })
+    assert bspec_cyc.format_tape("tied_cycle", out, .None).contains("history protocol")
+
+    // Valid tied cross-key history: c0 writes x=1 then y=1; c1 reads y=1 then x=1.
+    let ok_hist: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 5, 5, 0, RegOp.Write { v: 1 }),
+        call<RegOp>(0, 5, 5, 1, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 5, 5, 1, RegOp.Read { v: 1 }),
+        call<RegOp>(1, 5, 5, 0, RegOp.Read { v: 1 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(ok_hist, name: "tied_ok"))
+}
+
+test "replay reports BudgetExceeded when max_configs is too tight and Sampled once raised" {
+    let pair: Vec<verify.Call<Add>> = [
+        call<Add>(0u16, 0u64, 1u64, 0u64, Add { got: 0u64 }),
+        call<Add>(1u16, 2u64, 3u64, 0u64, Add { got: 1u64 }),
+    ]
+    let tok: str = std.tape.replay_token("over", 0u64, [2u64, 0u64, 1u64])
+    assert ctr_spec().try_linearizable(pair.clone(), max_configs: 1u64, replay: tok.clone())
+        is verify.Proof.Unknown { reason: verify.UnknownReason.BudgetExceeded, .. }
+    assert ctr_spec().try_linearizable(pair, max_configs: 16u64, replay: tok)
+        is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+}
+
+test "replay strictly reproduces coupled tied_cycle violation with original failure id" {
+    let cycle: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 5, 5, 0, RegOp.Read { v: 1 }),
+        call<RegOp>(0, 5, 5, 1, RegOp.Write { v: 1 }),
+        call<RegOp>(1, 5, 5, 1, RegOp.Read { v: 1 }),
+        call<RegOp>(1, 5, 5, 0, RegOp.Write { v: 1 }),
+    ]
+    let reg = reg_spec()
+    let out: verify.Proof<verify.Call<RegOp>> = reg.try_linearizable(cycle.clone(), name: "tied_cycle")
+    let assert .Violated { id, witness: .Tape { witness: report }, .. } = out
+    let assert .Trial { token: .Some(token), .. } = report.origin
+    let rp: std.tape.Replay = std.tape.decode_token(token)?
+    let rep = reg.try_linearizable(cycle.clone(), replay: token)
+    assert rep is .Violated { id: rid, witness: .Tape { .. }, .. } && rid == id
+    // Replaying with the other key in the same coupled component reproduces the same failure.
+    let k1: str = std.tape.replay_token("tied_cycle", 1u64, rp.draws)
+    assert reg.try_linearizable(cycle.clone(), replay: k1) is .Violated { id: r2, .. } && r2 == id
+    // Absent and isolated keys fall back cleanly to single-key judges.
+    let miss: str = std.tape.replay_token("tied_cycle", 99u64, [0u64])
+    assert reg.try_linearizable(cycle.clone(), replay: miss)
+        is .Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+    let extra: str = std.tape.replay_token("tied_cycle", 99u64, [1u64, 0u64])
+    assert reg.try_linearizable(cycle, replay: extra) is .Unknown { reason: .DriftedReplay, .. }
+    let solo: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 1, 7, RegOp.Read { v: 3 }),
+        call<RegOp>(1, 10, 11, 8, RegOp.Write { v: 1 }),
+    ]
+    let tok_solo: str = std.tape.replay_token("solo", 7u64, [1u64, 0u64])
+    assert reg.try_linearizable(solo, replay: tok_solo) is .Violated { .. }
+}
+
+test "replay prechecks rootless models and malformed calls before vacuous pass or linearizability" {
+    let ni = verify.spec<NoInitSpec, u8, StuckAct>(NoInitSpec {})
+    let reg = reg_spec()
+    // 1. NoInitSpec with empty history and strict [0] fails with model/init.none (never Sampled).
+    assert ni.try_linearizable([], replay: std.tape.replay_token("ni_empty", 0u64, [0u64]))
+        is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone
+
+    // 2. NoInitSpec with nonempty selected calls fails with model/init.none for both planned=0 and planned=1.
+    let one_call: Vec<verify.Call<StuckAct>> = [call<StuckAct>(0u16, 0u64, 1u64, 0u64, StuckAct.Good)]
+    assert ni.try_linearizable(one_call.clone(), replay: std.tape.replay_token("ni_one", 0u64, [0u64]))
+        is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone
+    assert ni.try_linearizable(one_call, replay: std.tape.replay_token("ni_one", 0u64, [1u64, 0u64]))
+        is verify.Proof.Violated { id, .. } && id.op == "model" && id.kind == verify.FailureKind.InitNone
+
+    // 3. Selected completed call with return_t < invoke_t fails with history/malformed (not linearizability).
+    let bad_call: Vec<verify.Call<RegOp>> = [call<RegOp>(0u16, 2u64, 1u64, 0u64, RegOp.Write { v: 1u64 })]
+    assert reg.try_linearizable(bad_call.clone(), replay: std.tape.replay_token("mal", 0u64, [0u64]))
+        is verify.Proof.Violated { id, .. } && id.op == "history" && id.kind == verify.FailureKind.HistoryMalformed
+    assert reg.try_linearizable(bad_call, replay: std.tape.replay_token("mal", 0u64, [1u64, 0u64]))
+        is verify.Proof.Violated { id, .. } && id.op == "history" && id.kind == verify.FailureKind.HistoryMalformed
+
+    // 4. Indeterminate call (return_t: .None) cannot carry a return timestamp and replays cleanly as Sampled.
+    let indet: Vec<verify.Call<RegOp>> = [verify.Call.indeterminate<RegOp>(0u16, 2u64, 0u64, RegOp.Write { v: 1u64 })]
+    assert reg.try_linearizable(indet, replay: std.tape.replay_token("ind", 0u64, [1u64, 0u64]))
+        is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+}
+
+test "coupled multi-init linearizable short-circuits must==0 and generates roots on demand" {
+    let ms = multi_init_spec()
+    // 1. Four coupled indeterminate calls with 2^4 = 16 > 8 prove immediately without expanding roots.
+    let four_info: Vec<verify.Call<RegOp>> = []
+    for i: u64 in 0u64..4u64 {
+        four_info.push(verify.Call.indeterminate<RegOp>(0u16, i, i, RegOp.Read { v: 999u64 }))
+    }
+    assert ms.try_linearizable(four_info, name: "r5_m4", max_configs: 8u64, shrink_replays: 0u64)
+        is .Proved { stats: .Linear { calls: 4u64, configs: 0u64, keys: 4u32 } }
+
+    // 2. Twenty coupled indeterminate calls (2^20 > default max_configs) prove immediately.
+    let twenty_info: Vec<verify.Call<RegOp>> = []
+    for i: u64 in 0u64..20u64 {
+        twenty_info.push(verify.Call.indeterminate<RegOp>(0u16, i, i, RegOp.Read { v: 999u64 }))
+    }
+    assert ms.try_linearizable(twenty_info.clone(), name: "r5_m20")
+        is .Proved { stats: .Linear { calls: 20u64, configs: 0u64, keys: 20u32 } }
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(twenty_info, name: "r5_m20_tight", max_configs: 8u64, shrink_replays: 0u64))
+
+    // 3. must > 0 with 2^20 > max_configs succeeds on demand when root 0 [0, ..., 0] linearizes.
+    let root0_ok: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 10u64, 0u64, RegOp.Read { v: 0u64 }),
+        call<RegOp>(0u16, 0u64, 10u64, 1u64, RegOp.Read { v: 0u64 }),
+    ]
+    for i: u64 in 2u64..20u64 {
+        root0_ok.push(verify.Call.indeterminate<RegOp>(0u16, i, i, RegOp.Read { v: 999u64 }))
+    }
+    assert ms.try_linearizable(root0_ok, name: "r5_root0", max_configs: 8u64, shrink_replays: 0u64)
+        is .Proved { stats: .Linear { keys: 20u32, .. } }
+
+    // 4. Hitting the root cap returns Unknown (not Violated); raising the cap finds the late root.
+    let late_root: Vec<verify.Call<RegOp>> = []
+    for i: u64 in 0u64..4u64 {
+        late_root.push(call<RegOp>(0u16, 0u64, 10u64, i, RegOp.Read { v: 10u64 }))
+    }
+    assert multi_init_spec().try_linearizable(late_root.clone(), name: "r5_cap", max_configs: 8u64, shrink_replays: 0u64) is verify.Proof.Unknown { .. }
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(late_root, name: "r5_cap_ok", max_configs: 32u64, shrink_replays: 0u64))
+
+    // 5. Exhausting all r^k == max_configs coupled roots with no witness still reports Violated.
+    let all_bad: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 10u64, 0u64, RegOp.Read { v: 999u64 }),
+        call<RegOp>(0u16, 0u64, 10u64, 1u64, RegOp.Read { v: 999u64 }),
+    ]
+    assert multi_init_spec().try_linearizable(all_bad, name: "r5_exact4", max_configs: 4u64, shrink_replays: 0u64) is verify.Proof.Violated { .. }
+}
+
+@derive(Copy)
+priv struct R5SwimReg { priv ctl: bool }
+
+impl verify.Model<u64, RegOp> for R5SwimReg {
+    fn init(_m: Self, mut out: Vec<u64>) { (Reg {}).init(mut out) }
+    fn actions(_m: Self, s: u64, mut out: Vec<RegOp>) { (Reg {}).actions(s, mut out) }
+    fn step(_m: Self, s: u64, a: RegOp) -> Option<u64> { (Reg {}).step(s, a) }
+}
+
+impl verify.Named<RegOp> for R5SwimReg {
+    fn action_name(m: Self, a: RegOp) -> str {
+        match (a) {
+            RegOp.Write { .. } => if m.ctl { "w\n1" } else { "写" },
+            RegOp.Read { .. } => if m.ctl { "r\t0" } else { "R" },
+        }
+    }
+}
+
+test "swimlane aligns wide CJK labels and escapes control characters" {
+    assert std.text.str_width("写") == 2u64
+    let h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 1u64, 0u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(0u16, 2u64, 3u64, 0u64, RegOp.Read { v: 0u64 }),
+    ]
+    // "写" is 3 UTF-8 bytes but 2 display columns, so w = 9: [== 写 ==] is 10 cols, 8 spaces
+    // place [== R ===] at column 18 (2 * 9), and `^` lands under `]` at column 5 + 27 = 32.
+    let want_cjk: str = "\nc0  |[== 写 ==]${std.text.repeat(" ", 8)}[== R ===]\nt   |0\n${std.text.repeat(" ", 32)}^ impossible at t=3\n"
+    // Control chars escape to \xHH (4 cols each): "w\n1" -> "w\x0a1" (6 cols), "r\t0" -> "r\x090" (6 cols),
+    // so w = 13: [== w\x0a1 ==] is 14 cols, 12 spaces place [== r\x090 ==] at col 26, `^` at col 5 + 39 = 44.
+    let want_ctl: str = "\nc0  |[== w\\x0a1 ==]${std.text.repeat(" ", 12)}[== r\\x090 ==]\nt   |0\n${std.text.repeat(" ", 44)}^ impossible at t=3\n"
+    for (ctl, name, want) in [(false, "r5_cjk", want_cjk), (true, "r5_ctl", want_ctl)] {
+        let s = verify.spec<R5SwimReg, u64, RegOp>(R5SwimReg { ctl })
+        let assert .Violated { detail, .. } = s.try_linearizable(h.clone(), name: name.clone())
+        assert std.text.ends_with(detail, want)
+    }
+}
+
+test "linearizable: EventTime.Open sorts past u64.MAX and empty/indeterminate histories stay sentinel-free" {
+    let empty: Vec<verify.Call<RegOp>> = []
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(empty, name: "empty_hist"))
+
+    let max_t: u64 = std.u64.MAX
+    // Indeterminate write starts at 0 and remains open past max_t; completed read at [max_t, max_t]
+    // may observe the write or initial 0 without the open return cutting off scanning before max_t.
+    let open_ok: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0u16, 0u64, 0u64, RegOp.Write { v: 7u64 }),
+        verify.Call.completed<RegOp>(1u16, max_t, max_t, 0u64, RegOp.Read { v: 7u64 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(open_ok, name: "open_max_ok"))
+
+    let open_skip: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0u16, 0u64, 0u64, RegOp.Write { v: 7u64 }),
+        verify.Call.completed<RegOp>(1u16, max_t, max_t, 0u64, RegOp.Read { v: 0u64 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(open_skip, name: "open_max_skip"))
+
+    // Same-client indeterminate call on key 0 followed by completed call on key 1 at max_t couples both keys.
+    let coupled_ind: Vec<verify.Call<RegOp>> = [
+        verify.Call.indeterminate<RegOp>(0u16, 1u64, 0u64, RegOp.Write { v: 1u64 }),
+        verify.Call.completed<RegOp>(0u16, max_t, max_t, 1u64, RegOp.Read { v: 0u64 }),
+    ]
+    assert lin_proved<RegOp>(reg_spec().try_linearizable(coupled_ind, name: "coupled_ind_max"))
+}
+
+test "linearizable witnesses carry TapeProtocol.History and replay omits campaign_seed" {
+    let h: Vec<verify.Call<Add>> = [call<Add>(0, 0, 1, 7, Add { got: 99 })]
+    let fresh = ctr_spec().try_linearizable(h.clone(), name: "hist_fail")
+    let assert .Some(tok) = fresh.token()
+    let bspec_hist = verify.spec<BreakerSpec, BreakerMachine, BreakerAct>(BreakerSpec { mode: BreakerMode.Sound })
+    assert bspec_hist.format_tape("hist_fail", fresh, .None).contains("history protocol")
+    let replayed = ctr_spec().try_linearizable(h, replay: tok)
+    let assert .Violated { witness: .Tape { witness: rw }, .. } = replayed
+    assert rw.origin is .Trial {
+        attempt: 0, trial_seed: 7, campaign_seed: .None, steps: .Some(1), ..
+    }
+    let rep_fmt = bspec_hist.format_tape("hist_fail", replayed, .None)
+    assert rep_fmt.contains("(trial_seed 7; tape uses history protocol;")
+    assert !rep_fmt.contains("campaign_seed")
+}
+
+/// Non-Copy register model owning a heap string, verifying `Spec.try_linearizable` /
+/// `Spec.linearizable` do not require `M: Copy`.
+priv struct OwnedReg { priv tag: str }
+
+impl verify.Model<u64, RegOp> for OwnedReg {
+    fn init(_m: Self, mut out: Vec<u64>) { (Reg {}).init(mut out) }
+    fn actions(_m: Self, s: u64, mut out: Vec<RegOp>) { (Reg {}).actions(s, mut out) }
+    fn step(_m: Self, s: u64, a: RegOp) -> Option<u64> { (Reg {}).step(s, a) }
+}
+
+impl verify.Named<RegOp> for OwnedReg {
+    fn action_name(m: Self, a: RegOp) -> str {
+        match a {
+            RegOp.Write { v } => "${m.tag}:write ${v}",
+            RegOp.Read { v } => "${m.tag}:read ${v}",
+        }
+    }
+}
+
+test "Call.return_t Option, LinearOptions defaults, Spec.linearizable shell, and non-Copy models" {
+    let done = verify.Call.completed<RegOp>(0u16, 1u64, 5u64, 2u64, RegOp.Write { v: 7u64 })
+    let open = verify.Call.indeterminate<RegOp>(1u16, 3u64, 2u64, RegOp.Read { v: 7u64 })
+    assert done.return_t == Option.Some(5u64) && open.return_t is Option.None
+
+    let def_opts: verify.LinearOptions = .{}
+    assert def_opts.max_configs == 1_000_000u64 && def_opts.shrink_replays == 512u64
+    assert def_opts.name == "" && def_opts.replay == ""
+
+    // Repeated calls on a Copy Spec work with .{} and trailing labeled args.
+    let reg = reg_spec()
+    let ok_h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 2u64, 0u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(1u16, 3u64, 4u64, 0u64, RegOp.Read { v: 1u64 }),
+    ]
+    reg.linearizable(ok_h.clone(), .{})
+    reg.linearizable(ok_h.clone(), max_configs: 100u64)
+
+    // Non-Copy model works with both try_linearizable and linearizable.
+    let owned_spec = verify.spec<OwnedReg, u64, RegOp>(OwnedReg { tag: "owned" })
+    assert owned_spec.try_linearizable(ok_h.clone(), .{}) is verify.Proof.Proved { .. }
+    verify.spec<OwnedReg, u64, RegOp>(OwnedReg { tag: "owned" }).linearizable(ok_h, .{})
+
+    // Empty name defaults to a non-empty suite ("linearizable") whose emitted token round-trips.
+    let bad_h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 2u64, 0u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(1u16, 3u64, 4u64, 0u64, RegOp.Read { v: 0u64 }),
+    ]
+    let viol = reg.try_linearizable(bad_h.clone(), .{})
+    let assert .Some(tok) = viol.token()
+    assert viol is verify.Proof.Violated { id, .. } && id.suite_name() == Option.Some("linearizable")
+    let rp = std.tape.decode_token(tok)?
+    assert rp.suite == "linearizable"
+    assert reg.try_linearizable(bad_h.clone(), replay: tok.clone()) is verify.Proof.Violated { .. }
+    assert reg.try_linearizable(bad_h.clone(), name: "linearizable", replay: tok.clone()) is verify.Proof.Violated { .. }
+    assert reg.try_linearizable(bad_h, name: "other", replay: tok)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+}
+
+test "Spec.try_linearizable replay validates tokens, drift, suite mismatch, empty suite, and fixed histories" {
+    let reg = reg_spec()
+    let bad_h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 2u64, 0u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(1u16, 3u64, 4u64, 0u64, RegOp.Read { v: 0u64 }),
+    ]
+    let fixed_h: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 2u64, 0u64, RegOp.Write { v: 1u64 }),
+        call<RegOp>(1u16, 3u64, 4u64, 0u64, RegOp.Read { v: 1u64 }),
+    ]
+    let viol = reg.try_linearizable(bad_h.clone(), name: "stale")
+    let assert .Some(tok) = viol.token()
+
+    // Passing/fixed replay returns Sampled and succeeds under Spec.linearizable.
+    assert reg.try_linearizable(fixed_h.clone(), replay: tok.clone())
+        is verify.Proof.Sampled { accepted: 1u64, rejected: 0u64, masked: 0u64 }
+    reg.linearizable(fixed_h, replay: tok.clone())
+
+    // Explicit matching suite reproduces; mismatched suite reports DriftedReplay.
+    assert reg.try_linearizable(bad_h.clone(), name: "stale", replay: tok.clone()) is verify.Proof.Violated { .. }
+    assert reg.try_linearizable(bad_h.clone(), name: "wrong", replay: tok)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+
+    // Malformed, overflow, and empty-draw tokens -> InvalidSpec (checked before history prechecks).
+    assert reg.try_linearizable(bad_h.clone(), replay: "not_a_token")
+        is verify.Proof.Unknown { reason: verify.UnknownReason.InvalidSpec, .. }
+    assert reg.try_linearizable(bad_h.clone(), replay: "bt1_99999999999999999999_x_0")
+        is verify.Proof.Unknown { reason: verify.UnknownReason.InvalidSpec, .. }
+    assert reg.try_linearizable(bad_h.clone(), replay: std.tape.replay_token("stale", 0u64, []))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.InvalidSpec, .. }
+    let malformed_h: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0u16, 10u64, 5u64, 0u64, RegOp.Write { v: 1u64 }),
+    ]
+    assert reg.try_linearizable(malformed_h.clone(), replay: "not_a_token")
+        is verify.Proof.Unknown { reason: verify.UnknownReason.InvalidSpec, .. }
+    assert reg.try_linearizable(malformed_h.clone(), replay: std.tape.replay_token("stale", 0u64, []))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.InvalidSpec, .. }
+    assert reg.try_linearizable(malformed_h, replay: std.tape.replay_token("stale", 0u64, [2u64, 0u64]))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+
+    // Short, trailing, u64.MAX, and out-of-range tokens -> DriftedReplay.
+    assert reg.try_linearizable(bad_h.clone(), replay: std.tape.replay_token("stale", 0u64, [2u64, 0u64]))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+    assert reg.try_linearizable(bad_h.clone(), replay: std.tape.replay_token("stale", 0u64, [1u64, 0u64, 0u64]))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+    assert reg.try_linearizable(bad_h.clone(), replay: std.tape.replay_token("stale", 0u64, [std.u64.MAX, 0u64]))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+    assert reg.try_linearizable(bad_h.clone(), replay: std.tape.replay_token("stale", 0u64, [1u64, 99u64]))
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+
+    // Empty-suite token falls back to default suite when name is omitted, and mismatches when named.
+    let empty_suite_tok: str = std.tape.replay_token("", 0u64, [2u64, 0u64, 1u64])
+    assert reg.try_linearizable(bad_h.clone(), replay: empty_suite_tok.clone())
+        is verify.Proof.Violated { id, .. } && id.suite_name() == Option.Some("linearizable")
+    assert reg.try_linearizable(bad_h, name: "stale", replay: empty_suite_tok)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+}
+
+priv fn assert_no_step_on_drift(ok: bool) requires ok {}
+
+@derive(Copy)
+priv struct TrapOnZeroReg {}
+
+impl verify.Model<u64, RegOp> for TrapOnZeroReg {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(_m: Self, _s: u64, mut out: Vec<RegOp>) {
+        out.push(RegOp.Write { v: 1u64 })
+    }
+    fn step(_m: Self, _s: u64, a: RegOp) -> Option<u64> {
+        if a is RegOp.Write { v: 0u64 } {
+            assert_no_step_on_drift(false)
+        }
+        Option.Some(1u64)
+    }
+}
+
+impl verify.Named<RegOp> for TrapOnZeroReg {
+    fn action_name(_m: Self, _a: RegOp) -> str { "trap_op" }
+}
+
+test "out-of-range strict replay draw skips Model.step on index 0" {
+    let trap_spec = verify.spec<TrapOnZeroReg, u64, RegOp>(TrapOnZeroReg {})
+    let calls: Vec<verify.Call<RegOp>> = [
+        verify.Call.completed<RegOp>(0u16, 0u64, 1u64, 0u64, RegOp.Write { v: 0u64 }),
+        verify.Call.completed<RegOp>(0u16, 2u64, 3u64, 0u64, RegOp.Write { v: 1u64 }),
+    ]
+    let tok: str = std.tape.replay_token("trap_oor", 0u64, [1u64, 99u64])
+    assert trap_spec.try_linearizable(move calls, name: "trap_oor", replay: tok)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
+}
+
+test "max_configs is shared across independent keys, frontier, shrink, and coupled roots" {
+    let key0: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 2, 3, 0, Add { got: 1 }),
+        call<Add>(0, 4, 5, 0, Add { got: 2 }),
+    ]
+    let key1: Vec<verify.Call<Add>> = [
+        call<Add>(1, 10, 11, 1, Add { got: 0 }),
+        call<Add>(1, 12, 13, 1, Add { got: 1 }),
+        call<Add>(1, 14, 15, 1, Add { got: 2 }),
+    ]
+    assert ctr_spec().try_linearizable(key0.clone(), name: "k0", max_configs: 4)
+        is .Proved { stats: .Linear { configs: 3, .. } }
+    assert ctr_spec().try_linearizable(key1.clone(), name: "k1", max_configs: 4)
+        is .Proved { stats: .Linear { configs: 3, .. } }
+    let both = key0
+    for c in key1 { both.push(c) }
+    let both_tight = ctr_spec().try_linearizable(both.clone(), name: "both_tight", max_configs: 4)
+    assert both_tight is .Unknown { reason: .BudgetExceeded, detail }
+        && detail == "both_tight: searches exhausted the shared 4 budget before deciding"
+    assert ctr_spec().try_linearizable(both, name: "both_ok", max_configs: 6)
+        is .Proved { stats: .Linear { calls: 6, configs: 6, keys: 2 } }
+
+    // Violating history: tight shared max_configs still returns Violated and stops shrinking early.
+    let bad = adds(12, .Some(6))
+    let tight = ctr_spec().try_linearizable(bad.clone(), name: "shr_tight", max_configs: 20, shrink_replays: 64)
+    let assert .Violated { witness: .Tape { witness: tw }, .. } = tight
+    assert tw.shrink.stopped && tw.shrink.replays < 64
+
+    let full = ctr_spec().try_linearizable(bad, name: "shr_full", max_configs: 100_000, shrink_replays: 64)
+    let assert .Violated { witness: .Tape { witness: fw }, .. } = full
+    assert !fw.shrink.stopped && fw.origin is .Trial { steps: .Some(2), .. }
+
+    // Coupled multi-root components share the root budget (4 roots and 3 configs each).
+    let comp_a: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0, 0, 10, 0, .Read { v: 10 }),
+        call<RegOp>(0, 0, 10, 1, .Read { v: 10 }),
+    ]
+    let comp_b: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(1, 20, 30, 2, .Read { v: 10 }),
+        call<RegOp>(1, 20, 30, 3, .Read { v: 10 }),
+    ]
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_a.clone(), name: "ca", max_configs: 4, shrink_replays: 0))
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_b.clone(), name: "cb", max_configs: 4, shrink_replays: 0))
+    let coupled_both = comp_a
+    for c in comp_b { coupled_both.push(c) }
+    // 6 covers 3 + 3 entered configs, so only the shared 4 + 4 = 8 root budget rejects it.
+    assert multi_init_spec().try_linearizable(coupled_both.clone(), name: "cab_tight", max_configs: 6, shrink_replays: 0)
+        is .Unknown { reason: .BudgetExceeded, .. }
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(coupled_both, name: "cab_ok", max_configs: 8, shrink_replays: 0))
+}
+
+test "shrink_history refunds unstarted offers and keeps mid-replay exhaustion charged" {
+    // Two same-client calls on one key with tied return_t: 1 config proves the violation,
+    // 0 configs are spent in frontier, and 1 config replays the seed.
+    let two_bad: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+    ]
+    // Three same-client calls with tied return_t: 2 configs prove the violation, 0 in frontier,
+    // so max_configs: 3 starts the seed replay and hits .Over on its second config (stays charged).
+    let three_bad: Vec<verify.Call<Add>> = [
+        call<Add>(0, 0, 1, 0, Add { got: 0 }),
+        call<Add>(0, 0, 1, 0, Add { got: 1 }),
+        call<Add>(0, 0, 1, 0, Add { got: 1 }),
+    ]
+    for (three, n, mc, sr, want) in [
+        (false, "exact_1", 1u64, 64u64, 0u64),
+        (false, "exact_2", 2u64, 64u64, 1u64),
+        (false, "exact_0_budget", 1u64, 0u64, 0u64),
+        (true, "over_pre", 2u64, 64u64, 0u64),
+        (true, "over_mid", 3u64, 64u64, 1u64),
+    ] {
+        let h = if three { three_bad.clone() } else { two_bad.clone() }
+        let p = ctr_spec().try_linearizable(h, name: n.clone(), max_configs: mc, shrink_replays: sr)
+        let assert .Violated { witness: .Tape { witness: w }, .. } = p
+        assert w.shrink.replays == want && w.shrink.stopped
+    }
+}

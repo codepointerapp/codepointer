@@ -1,0 +1,911 @@
+/// Exhaustive pure-Blood `pkg/verify` BFS specs and non-tautological fail-first mutation gates for
+/// the unified scheduler protocols (pure `needs {}`, kept under `pkg/verify/` to avoid a circular
+/// dependency from `std/`):
+///
+/// 1. `LifoSpec`: `DQ_LIFO` `runnext` slot (`EMPTY`/`WRITING`/`READY`/`CLAIMING`) with a 2-slot
+///    packed `(steal, real)` FIFO ring, global injector overflow bitmask, 2-step flush/displacement
+///    (`CAS READY -> CLAIMING`), sleeping/waking thieves, and 3-hit LIFO streak cap.
+/// 2. `SearchSpec`: Dekker push-vs-searcher-park protocol (`ScanEmpty -> Dec -> Rescan -> Park`),
+///    wake suppression while `searching > 0`,
+///    last-searcher wake transition (`1 -> 0`), and `slot 0` non-searcher exclusion.
+/// 3. `ArchSpec`: `ChanWait` claim-before-move direct channel handoff (`WAITING` / `CLAIMED_SEND` /
+///    `CLAIMED_CANCEL`), unconditional wake, cancel race, `firing` drain-before-free, and
+///    wake-recheck before park.
+namespace verify.sched_deque_arch_spec
+
+priv fn bfs_opts(name: str, cap: u64) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: Option.Some(cap), deadlock: true }
+}
+
+// ===========================================================================
+// Model 1: DQ_LIFO `runnext` + packed FIFO ring + injector + sleeping thief
+// ===========================================================================
+priv const LS_EMPTY: u8 = 0
+priv const LS_WRITING: u8 = 1
+priv const LS_READY: u8 = 2
+priv const LS_CLAIMING: u8 = 3
+
+priv const LIFO_UNINIT: u8 = 255
+priv const LIFO_RING_CAP: u8 = 2
+priv const LIFO_STREAK_CAP: u8 = 3
+
+@derive(Eq, Hash, Copy)
+pub enum LifoFault {
+    None,
+    /// Owner pops `DQ_LIFO` without checking `CAS(READY -> CLAIMING)` (may read a slot a thief is claiming).
+    OwnerUncheckedTake,
+    /// Owner parks without flushing `READY`, and `pool_any_work_on` ignores `DQ_LIFO`.
+    ParkIgnoresLifo,
+    /// Thief reads `lifo_id` while `lifo_st == WRITING` (observes uninitialized or stale job id).
+    ThiefReadsWriting,
+    /// Owner omits the 3-hit `DQ_LIFO` streak cap, starving a waiting ring head past `LIFO_STREAK_CAP`.
+    NoStreakCap,
+    /// Thief commits `steal = r + k` instead of `cur_real` after a concurrent owner pop.
+    StealCommitRPlusK,
+}
+
+@derive(Copy)
+pub struct LifoSpec {
+    pub n_jobs: u8,
+    pub fault: LifoFault,
+}
+
+/// 2-slot circular buffer storing job ids indexed by `pos & 1`.
+@derive(Eq, Hash, Copy)
+pub struct LifoRingBuf {
+    pub s0: u8,
+    pub s1: u8,
+}
+
+@derive(Eq, Hash, Copy)
+pub struct LifoState {
+    pub lifo_st: u8,
+    /// Slot payload word; initialized to `LIFO_UNINIT` and retains prior job id while `WRITING`.
+    pub lifo_id: u8,
+    pub owner_writing_id: u8,
+    /// `true` while owner holds `CAS(READY -> CLAIMING)` to flush/displace `owner_disp_id`.
+    pub owner_flushing: bool,
+    pub owner_disp_id: u8,
+    pub steal: u8,
+    pub real: u8,
+    pub tail: u8,
+    pub ring: LifoRingBuf,
+    /// Bitmask of job ids spilled into the global injector when the ring is full.
+    pub inj_mask: u8,
+    pub thief_awake: bool,
+    pub thief_lifo_busy: bool,
+    pub thief_lifo_id: u8,
+    pub thief_ring_busy: bool,
+    pub thief_tr: u8,
+    pub thief_tk: u8,
+    pub next_id: u8,
+    pub streak: u8,
+    /// Number of consecutive owner `DQ_LIFO` pops while the ring was non-empty.
+    pub ring_wait: u8,
+    pub owner_parked: bool,
+    pub done_mask: u8,
+    pub double_run: bool,
+    pub read_uninit: bool,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum LifoAct {
+    ForkBeginLifo,
+    ForkFinishLifo,
+    ForkDirectRing,
+    OwnerFlushBegin,
+    OwnerFlushFinish,
+    OwnerPopLifo,
+    OwnerPopRing,
+    OwnerPopInj,
+    OwnerPark,
+    ThiefWake,
+    ThiefPark,
+    ThiefClaimLifo,
+    ThiefFinishLifo,
+    ThiefReserveRing,
+    ThiefCommitRing,
+    ThiefPopInj,
+    Stutter,
+}
+
+priv fn lifo_all_done(n_jobs: u8) -> u8 { (1 << n_jobs) - 1 }
+priv fn lifo_ring_count(s: LifoState) -> u8 { s.tail - s.real }
+priv fn lifo_ring_used(s: LifoState) -> u8 { s.tail - s.steal }
+priv fn lifo_ring_has_room(s: LifoState) -> bool { lifo_ring_used(s) < LIFO_RING_CAP }
+priv fn lifo_thief_busy(s: LifoState) -> bool { s.thief_lifo_busy || s.thief_ring_busy }
+
+priv fn rb_get(rb: LifoRingBuf, pos: u8) -> u8 { if (pos & 1) == 0 { rb.s0 } else { rb.s1 } }
+priv fn rb_set(rb: LifoRingBuf, pos: u8, v: u8) -> LifoRingBuf {
+    if (pos & 1) == 0 { LifoRingBuf { s0: v, s1: rb.s1 } } else { LifoRingBuf { s0: rb.s0, s1: v } }
+}
+
+priv fn lowest_bit_idx(mask: u8) -> u8 {
+    for i: u8 in 0..8 {
+        if (mask & (1 << i)) != 0 { return i }
+    }
+    255
+}
+
+priv fn lifo_pool_any_work(m: LifoSpec, s: LifoState) -> bool {
+    if lifo_ring_count(s) > 0 || s.inj_mask != 0 || s.owner_flushing { return true }
+    if m.fault is LifoFault.ParkIgnoresLifo { return false }
+    s.lifo_st != LS_EMPTY
+}
+
+priv fn lifo_terminal(m: LifoSpec, s: LifoState) -> bool {
+    s.done_mask == lifo_all_done(m.n_jobs)
+        && s.lifo_st == LS_EMPTY
+        && !s.owner_flushing
+        && lifo_ring_count(s) == 0
+        && s.inj_mask == 0
+        && !lifo_thief_busy(s)
+}
+
+priv fn lifo_record_done(s: LifoState, id: u8, n_jobs: u8) -> LifoState {
+    let ns = s
+    if id >= n_jobs {
+        ns.read_uninit = true
+        return ns
+    }
+    let bit: u8 = 1 << id
+    if (ns.done_mask & bit) != 0 { ns.double_run = true }
+    ns.done_mask = ns.done_mask | bit
+    ns
+}
+
+priv fn lifo_push_ring_or_inj(s: LifoState, id: u8) -> LifoState {
+    let ns = s
+    if lifo_ring_has_room(ns) {
+        ns.ring = rb_set(ns.ring, ns.tail, id)
+        ns.tail = ns.tail + 1
+    } else {
+        ns.inj_mask = ns.inj_mask | (1 << id)
+    }
+    ns
+}
+
+priv fn lifo_under_streak(m: LifoSpec, s: LifoState) -> bool {
+    (m.fault is LifoFault.NoStreakCap) || s.streak < LIFO_STREAK_CAP
+}
+
+priv fn lifo_owner_mid_op(s: LifoState) -> bool {
+    s.lifo_st == LS_WRITING || s.owner_flushing
+}
+
+impl verify.Model<LifoState, LifoAct> for LifoSpec {
+    fn init(m: LifoSpec, mut out: Vec<LifoState>) {
+        assert m.n_jobs >= 1 && m.n_jobs <= 6
+        out.push(LifoState {
+            lifo_st: LS_EMPTY,
+            lifo_id: LIFO_UNINIT,
+            owner_writing_id: LIFO_UNINIT,
+            owner_flushing: false,
+            owner_disp_id: LIFO_UNINIT,
+            steal: 0,
+            real: 0,
+            tail: 0,
+            ring: LifoRingBuf { s0: LIFO_UNINIT, s1: LIFO_UNINIT },
+            inj_mask: 0,
+            thief_awake: false,
+            thief_lifo_busy: false,
+            thief_lifo_id: LIFO_UNINIT,
+            thief_ring_busy: false,
+            thief_tr: 0,
+            thief_tk: 0,
+            next_id: 0,
+            streak: 0,
+            ring_wait: 0,
+            owner_parked: false,
+            done_mask: 0,
+            double_run: false,
+            read_uninit: false,
+        })
+    }
+    fn actions(m: LifoSpec, s: LifoState, mut out: Vec<LifoAct>) {
+        if lifo_terminal(m, s) {
+            out.push(LifoAct.Stutter)
+            return
+        }
+        if !s.owner_parked {
+            if s.lifo_st == LS_WRITING {
+                out.push(LifoAct.ForkFinishLifo)
+            } else if s.owner_flushing {
+                out.push(LifoAct.OwnerFlushFinish)
+            } else {
+                if s.next_id < m.n_jobs {
+                    if lifo_under_streak(m, s) && s.lifo_st == LS_EMPTY {
+                        out.push(LifoAct.ForkBeginLifo)
+                    } else if lifo_under_streak(m, s) && s.lifo_st == LS_READY {
+                        // Displace existing READY job (CAS READY -> CLAIMING) before forking into DQ_LIFO.
+                        out.push(LifoAct.OwnerFlushBegin)
+                    } else {
+                        out.push(LifoAct.ForkDirectRing)
+                    }
+                } else if s.lifo_st == LS_READY && lifo_ring_count(s) == 0 && s.inj_mask == 0 {
+                    // Flush-before-park path when no jobs remain to fork.
+                    out.push(LifoAct.OwnerFlushBegin)
+                }
+                let can_owner_lifo = s.lifo_st == LS_READY
+                    || ((m.fault is LifoFault.OwnerUncheckedTake) && s.lifo_st == LS_CLAIMING && s.thief_lifo_busy)
+                if can_owner_lifo && lifo_under_streak(m, s) {
+                    out.push(LifoAct.OwnerPopLifo)
+                }
+                if lifo_ring_count(s) > 0 { out.push(LifoAct.OwnerPopRing) }
+                if s.inj_mask != 0 { out.push(LifoAct.OwnerPopInj) }
+                if s.next_id == m.n_jobs && lifo_ring_count(s) == 0 && s.inj_mask == 0 {
+                    if (m.fault is LifoFault.ParkIgnoresLifo) || s.lifo_st == LS_EMPTY {
+                        out.push(LifoAct.OwnerPark)
+                    }
+                }
+            }
+        }
+        if !s.thief_awake {
+            if lifo_pool_any_work(m, s) { out.push(LifoAct.ThiefWake) }
+        } else if s.thief_lifo_busy {
+            out.push(LifoAct.ThiefFinishLifo)
+        } else if s.thief_ring_busy {
+            out.push(LifoAct.ThiefCommitRing)
+        } else {
+            let can_lifo = s.lifo_st == LS_READY
+                || ((m.fault is LifoFault.ThiefReadsWriting) && s.lifo_st == LS_WRITING)
+            if can_lifo { out.push(LifoAct.ThiefClaimLifo) }
+            if s.steal == s.real && lifo_ring_count(s) > 0 { out.push(LifoAct.ThiefReserveRing) }
+            if s.inj_mask != 0 { out.push(LifoAct.ThiefPopInj) }
+            if !can_lifo && lifo_ring_count(s) == 0 && s.inj_mask == 0 {
+                out.push(LifoAct.ThiefPark)
+            }
+        }
+    }
+    fn step(m: LifoSpec, st: LifoState, a: LifoAct) -> Option<LifoState> {
+        let s = st
+        match a {
+            LifoAct.Stutter => if lifo_terminal(m, s) { Option.Some { value: s } } else { Option.None }
+            LifoAct.ForkBeginLifo => {
+                if s.owner_parked || lifo_owner_mid_op(s) || s.next_id >= m.n_jobs || !lifo_under_streak(m, s) || s.lifo_st != LS_EMPTY {
+                    return Option.None
+                }
+                let id = s.next_id
+                s.next_id = id + 1
+                s.lifo_st = LS_WRITING
+                s.owner_writing_id = id
+                Option.Some { value: s }
+            }
+            LifoAct.ForkFinishLifo => {
+                if s.owner_parked || s.lifo_st != LS_WRITING { return Option.None }
+                s.lifo_id = s.owner_writing_id
+                s.lifo_st = LS_READY
+                Option.Some { value: s }
+            }
+            LifoAct.ForkDirectRing => {
+                if s.owner_parked || lifo_owner_mid_op(s) || s.next_id >= m.n_jobs { return Option.None }
+                if lifo_under_streak(m, s) && (s.lifo_st == LS_EMPTY || s.lifo_st == LS_READY) {
+                    return Option.None
+                }
+                let id = s.next_id
+                s.next_id = id + 1
+                Option.Some { value: lifo_push_ring_or_inj(s, id) }
+            }
+            LifoAct.OwnerFlushBegin => {
+                if s.owner_parked || lifo_owner_mid_op(s) || s.lifo_st != LS_READY { return Option.None }
+                let for_fork = s.next_id < m.n_jobs && lifo_under_streak(m, s)
+                let for_park = s.next_id == m.n_jobs && lifo_ring_count(s) == 0 && s.inj_mask == 0
+                if !for_fork && !for_park { return Option.None }
+                s.lifo_st = LS_CLAIMING
+                s.owner_flushing = true
+                s.owner_disp_id = s.lifo_id
+                Option.Some { value: s }
+            }
+            LifoAct.OwnerFlushFinish => {
+                if s.owner_parked || !s.owner_flushing { return Option.None }
+                let disp = s.owner_disp_id
+                s.owner_flushing = false
+                s.lifo_st = LS_EMPTY
+                Option.Some { value: lifo_push_ring_or_inj(s, disp) }
+            }
+            LifoAct.OwnerPopLifo => {
+                if s.owner_parked || lifo_owner_mid_op(s) || !lifo_under_streak(m, s) { return Option.None }
+                let ok_st = s.lifo_st == LS_READY
+                    || ((m.fault is LifoFault.OwnerUncheckedTake) && s.lifo_st == LS_CLAIMING && s.thief_lifo_busy)
+                if !ok_st { return Option.None }
+                let id = s.lifo_id
+                s.lifo_st = LS_EMPTY
+                s.streak = s.streak + 1
+                if lifo_ring_count(s) > 0 { s.ring_wait = s.ring_wait + 1 }
+                Option.Some { value: lifo_record_done(s, id, m.n_jobs) }
+            }
+            LifoAct.OwnerPopRing => {
+                if s.owner_parked || lifo_owner_mid_op(s) || lifo_ring_count(s) == 0 { return Option.None }
+                let id = rb_get(s.ring, s.real)
+                let nr = s.real + 1
+                if s.steal == s.real { s.steal = nr }
+                s.real = nr
+                s.streak = 0
+                s.ring_wait = 0
+                Option.Some { value: lifo_record_done(s, id, m.n_jobs) }
+            }
+            LifoAct.OwnerPopInj => {
+                if s.owner_parked || lifo_owner_mid_op(s) || s.inj_mask == 0 { return Option.None }
+                let id = lowest_bit_idx(s.inj_mask)
+                s.inj_mask = s.inj_mask & (255 ^ (1 << id))
+                s.streak = 0
+                Option.Some { value: lifo_record_done(s, id, m.n_jobs) }
+            }
+            LifoAct.OwnerPark => {
+                if lifo_terminal(m, s) || s.owner_parked || lifo_owner_mid_op(s) || s.next_id < m.n_jobs || lifo_ring_count(s) > 0 || s.inj_mask != 0 {
+                    return Option.None
+                }
+                if !(m.fault is LifoFault.ParkIgnoresLifo) && s.lifo_st != LS_EMPTY { return Option.None }
+                s.owner_parked = true
+                Option.Some { value: s }
+            }
+            LifoAct.ThiefWake => {
+                if s.thief_awake || !lifo_pool_any_work(m, s) { return Option.None }
+                s.thief_awake = true
+                Option.Some { value: s }
+            }
+            LifoAct.ThiefPark => {
+                if lifo_terminal(m, s) || !s.thief_awake || lifo_thief_busy(s) { return Option.None }
+                let can_lifo = s.lifo_st == LS_READY
+                    || ((m.fault is LifoFault.ThiefReadsWriting) && s.lifo_st == LS_WRITING)
+                if can_lifo || lifo_ring_count(s) > 0 || s.inj_mask != 0 { return Option.None }
+                s.thief_awake = false
+                Option.Some { value: s }
+            }
+            LifoAct.ThiefClaimLifo => {
+                if !s.thief_awake || lifo_thief_busy(s) { return Option.None }
+                if s.lifo_st == LS_WRITING {
+                    if !(m.fault is LifoFault.ThiefReadsWriting) { return Option.None }
+                    // Read the stale/uninitialized slot payload directly without setting any flag.
+                    s.thief_lifo_busy = true
+                    s.thief_lifo_id = s.lifo_id
+                    return Option.Some { value: s }
+                }
+                if s.lifo_st != LS_READY { return Option.None }
+                s.lifo_st = LS_CLAIMING
+                s.thief_lifo_busy = true
+                s.thief_lifo_id = s.lifo_id
+                Option.Some { value: s }
+            }
+            LifoAct.ThiefFinishLifo => {
+                if !s.thief_awake || !s.thief_lifo_busy { return Option.None }
+                let id = s.thief_lifo_id
+                s.thief_lifo_busy = false
+                if s.lifo_st == LS_CLAIMING && !s.owner_flushing { s.lifo_st = LS_EMPTY }
+                Option.Some { value: lifo_record_done(s, id, m.n_jobs) }
+            }
+            LifoAct.ThiefReserveRing => {
+                if !s.thief_awake || lifo_thief_busy(s) || s.steal != s.real || lifo_ring_count(s) == 0 {
+                    return Option.None
+                }
+                let avail = lifo_ring_count(s)
+                let k = (avail + 1) / 2
+                s.thief_ring_busy = true
+                s.thief_tr = s.real
+                s.thief_tk = k
+                s.real = s.real + k
+                s.ring_wait = 0
+                Option.Some { value: s }
+            }
+            LifoAct.ThiefCommitRing => {
+                if !s.thief_awake || !s.thief_ring_busy { return Option.None }
+                let ns = s
+                for off: u8 in 0..s.thief_tk {
+                    ns = lifo_record_done(ns, rb_get(ns.ring, s.thief_tr + off), m.n_jobs)
+                }
+                ns.steal = if m.fault is LifoFault.StealCommitRPlusK { s.thief_tr + s.thief_tk } else { ns.real }
+                ns.thief_ring_busy = false
+                ns.thief_tr = 0
+                ns.thief_tk = 0
+                Option.Some { value: ns }
+            }
+            LifoAct.ThiefPopInj => {
+                if !s.thief_awake || lifo_thief_busy(s) || s.inj_mask == 0 { return Option.None }
+                let id = lowest_bit_idx(s.inj_mask)
+                s.inj_mask = s.inj_mask & (255 ^ (1 << id))
+                Option.Some { value: lifo_record_done(s, id, m.n_jobs) }
+            }
+        }
+    }
+    fn check(_m: LifoSpec, s: LifoState, mut broken: Vec<verify.FailureId>) {
+        if s.double_run { broken.push(verify.FailureId.invariant("lifo", verify.FailureKind.Custom("no_double_run"))) }
+        if s.read_uninit { broken.push(verify.FailureId.invariant("lifo", verify.FailureKind.Custom("no_uninit_read"))) }
+        if s.ring_wait > LIFO_STREAK_CAP { broken.push(verify.FailureId.invariant("lifo", verify.FailureKind.Custom("ring_head_starved"))) }
+        if s.steal > s.real || s.real > s.tail || lifo_ring_used(s) > LIFO_RING_CAP {
+            broken.push(verify.FailureId.invariant("lifo", verify.FailureKind.Custom("ring_bounds")))
+        }
+        if !s.thief_ring_busy && s.steal != s.real {
+            broken.push(verify.FailureId.invariant("lifo", verify.FailureKind.Custom("ring_head_unwedged")))
+        }
+    }
+}
+
+// ===========================================================================
+// Model 2: Dekker push-vs-searcher-park + wake suppression + slot 0 exclusion
+// ===========================================================================
+priv const WS_IDLE: u8 = 0
+priv const WS_SEARCH: u8 = 1
+priv const WS_SCAN_EMPTY: u8 = 2
+priv const WS_DEC_DONE: u8 = 3
+priv const WS_BUSY: u8 = 4
+
+priv const SEARCH_JOBS: u8 = 2
+
+@derive(Eq, Hash, Copy)
+pub enum SearchFault {
+    None,
+    /// Worker parks from `WS_DEC_DONE` without rescanning `foreign_q` (Dekker race).
+    SkipRescanBeforePark,
+    /// Last searcher takes a job (`searching: 1 -> 0`) without waking a peer when more work remains.
+    LastSearcherNoWake,
+    /// `slot 0` (local-only) increments `POOL_SEARCHING`, suppressing detached wakes on `Push`.
+    Slot0CountsAsSearcher,
+}
+
+@derive(Copy)
+pub struct SearchSpec { pub fault: SearchFault }
+
+/// 3 detached workers (`w1..w3`) plus `slot 0` (local-tag only, never takes `foreign_q`).
+@derive(Eq, Hash, Copy)
+pub struct SearchState {
+    pub slot0_searching: bool,
+    pub w1: u8,
+    pub w2: u8,
+    pub w3: u8,
+    pub searching: u8,
+    pub to_push: u8,
+    pub foreign_q: u8,
+    pub done: u8,
+    pub underflow: bool,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum SearchAct {
+    Slot0Enter,
+    Slot0Leave,
+    PushForeign,
+    ScanEmpty { who: u8 },
+    DecSearch { who: u8 },
+    RescanOrPark { who: u8 },
+    TakeForeign { who: u8 },
+    FinishForeign { who: u8 },
+    Stutter,
+}
+
+priv fn search_get_w(s: SearchState, who: u8) -> u8 {
+    if who == 1 { s.w1 } else if who == 2 { s.w2 } else { s.w3 }
+}
+
+priv fn search_set_w(s: SearchState, who: u8, v: u8) -> SearchState {
+    let ns = s
+    if who == 1 { ns.w1 = v } else if who == 2 { ns.w2 = v } else { ns.w3 = v }
+    ns
+}
+
+priv fn search_dec(s: SearchState) -> SearchState {
+    let ns = s
+    if ns.searching == 0 { ns.underflow = true } else { ns.searching = ns.searching - 1 }
+    ns
+}
+
+priv fn search_wake_one_idle(s: SearchState) -> SearchState {
+    for who: u8 in 1..4 {
+        if search_get_w(s, who) == WS_IDLE {
+            let ns = search_set_w(s, who, WS_SEARCH)
+            ns.searching = ns.searching + 1
+            return ns
+        }
+    }
+    s
+}
+
+priv fn search_terminal(s: SearchState) -> bool {
+    s.done == SEARCH_JOBS
+        && s.to_push == 0
+        && s.foreign_q == 0
+        && !s.slot0_searching
+        && s.w1 == WS_IDLE
+        && s.w2 == WS_IDLE
+        && s.w3 == WS_IDLE
+}
+
+impl verify.Model<SearchState, SearchAct> for SearchSpec {
+    fn init(_m: SearchSpec, mut out: Vec<SearchState>) {
+        out.push(SearchState {
+            slot0_searching: false,
+            w1: WS_SEARCH,
+            w2: WS_IDLE,
+            w3: WS_IDLE,
+            searching: 1,
+            to_push: SEARCH_JOBS,
+            foreign_q: 0,
+            done: 0,
+            underflow: false,
+        })
+    }
+    fn actions(m: SearchSpec, s: SearchState, mut out: Vec<SearchAct>) {
+        if search_terminal(s) {
+            out.push(SearchAct.Stutter)
+            return
+        }
+        if !s.slot0_searching && s.done < SEARCH_JOBS { out.push(SearchAct.Slot0Enter) }
+        if s.slot0_searching { out.push(SearchAct.Slot0Leave) }
+        if s.to_push > 0 { out.push(SearchAct.PushForeign) }
+        for who: u8 in 1..4 {
+            let ws = search_get_w(s, who)
+            if ws == WS_SEARCH {
+                if s.foreign_q > 0 { out.push(SearchAct.TakeForeign { who }) }
+                else { out.push(SearchAct.ScanEmpty { who }) }
+            } else if ws == WS_SCAN_EMPTY {
+                out.push(SearchAct.DecSearch { who })
+            } else if ws == WS_DEC_DONE {
+                out.push(SearchAct.RescanOrPark { who })
+            } else if ws == WS_BUSY {
+                out.push(SearchAct.FinishForeign { who })
+            }
+        }
+    }
+    fn step(m: SearchSpec, st: SearchState, a: SearchAct) -> Option<SearchState> {
+        let s = st
+        match a {
+            SearchAct.Stutter => if search_terminal(s) { Option.Some { value: s } } else { Option.None }
+            SearchAct.Slot0Enter => {
+                if s.slot0_searching || s.done >= SEARCH_JOBS { return Option.None }
+                s.slot0_searching = true
+                if m.fault is SearchFault.Slot0CountsAsSearcher { s.searching = s.searching + 1 }
+                Option.Some { value: s }
+            }
+            SearchAct.Slot0Leave => {
+                if !s.slot0_searching { return Option.None }
+                s.slot0_searching = false
+                if m.fault is SearchFault.Slot0CountsAsSearcher { s = search_dec(s) }
+                Option.Some { value: s }
+            }
+            SearchAct.PushForeign => {
+                if s.to_push == 0 { return Option.None }
+                s.to_push = s.to_push - 1
+                s.foreign_q = s.foreign_q + 1
+                // Suppress wake whenever `searching > 0` (an active searcher will pick up the job
+                // or observe it in its post-decrement Dekker rescan).
+                if s.searching == 0 {
+                    s = search_wake_one_idle(s)
+                }
+                Option.Some { value: s }
+            }
+            SearchAct.ScanEmpty { who } => {
+                if who < 1 || who > 3 || search_get_w(s, who) != WS_SEARCH || s.foreign_q > 0 { return Option.None }
+                // Saw empty queue while still counted in `searching`; a concurrent Push may arrive
+                // and suppress its wake before DecSearch + RescanOrPark.
+                Option.Some { value: search_set_w(s, who, WS_SCAN_EMPTY) }
+            }
+            SearchAct.DecSearch { who } => {
+                if who < 1 || who > 3 || search_get_w(s, who) != WS_SCAN_EMPTY { return Option.None }
+                s = search_set_w(s, who, WS_DEC_DONE)
+                s = search_dec(s)
+                Option.Some { value: s }
+            }
+            SearchAct.RescanOrPark { who } => {
+                if who < 1 || who > 3 || search_get_w(s, who) != WS_DEC_DONE { return Option.None }
+                if s.foreign_q > 0 && !(m.fault is SearchFault.SkipRescanBeforePark) {
+                    s = search_set_w(s, who, WS_SEARCH)
+                    s.searching = s.searching + 1
+                } else {
+                    s = search_set_w(s, who, WS_IDLE)
+                }
+                Option.Some { value: s }
+            }
+            SearchAct.TakeForeign { who } => {
+                if who < 1 || who > 3 || search_get_w(s, who) != WS_SEARCH || s.foreign_q == 0 { return Option.None }
+                s.foreign_q = s.foreign_q - 1
+                s = search_set_w(s, who, WS_BUSY)
+                let was_last = s.searching == 1
+                s = search_dec(s)
+                if was_last && s.foreign_q > 0 && !(m.fault is SearchFault.LastSearcherNoWake) {
+                    s = search_wake_one_idle(s)
+                }
+                Option.Some { value: s }
+            }
+            SearchAct.FinishForeign { who } => {
+                // Note: because `SEARCH_JOBS == 2 < 3` detached workers, all workers are never busy
+                // simultaneously, so transitioning directly to `WS_IDLE` is sound under this bound.
+                if who < 1 || who > 3 || search_get_w(s, who) != WS_BUSY { return Option.None }
+                s.done = s.done + 1
+                s = search_set_w(s, who, WS_IDLE)
+                Option.Some { value: s }
+            }
+        }
+    }
+    fn check(_m: SearchSpec, s: SearchState, mut broken: Vec<verify.FailureId>) {
+        if s.underflow { broken.push(verify.FailureId.invariant("search", verify.FailureKind.Custom("no_underflow"))) }
+        let det_search: u8 = (if s.w1 == WS_SEARCH || s.w1 == WS_SCAN_EMPTY { 1 } else { 0 })
+            + (if s.w2 == WS_SEARCH || s.w2 == WS_SCAN_EMPTY { 1 } else { 0 })
+            + (if s.w3 == WS_SEARCH || s.w3 == WS_SCAN_EMPTY { 1 } else { 0 })
+        let dec_done: u8 = (if s.w1 == WS_DEC_DONE { 1 } else { 0 })
+            + (if s.w2 == WS_DEC_DONE { 1 } else { 0 })
+            + (if s.w3 == WS_DEC_DONE { 1 } else { 0 })
+        // Intentionally checks the real lost-wake condition (rather than `searching != det_search`)
+        // so `Slot0CountsAsSearcher` is caught via actual detached-worker wake suppression.
+        let any_idle = s.w1 == WS_IDLE || s.w2 == WS_IDLE || s.w3 == WS_IDLE
+        if s.foreign_q > 0 && det_search == 0 && dec_done == 0 && any_idle {
+            broken.push(verify.FailureId.invariant("search", verify.FailureKind.Custom("no_lost_wake")))
+        }
+    }
+}
+
+// ===========================================================================
+// Model 3: ARCH direct channel handoff (`ChanWait` claim-before-move + drain)
+// ===========================================================================
+priv const CW_NONE: u8 = 0
+priv const CW_WAITING: u8 = 1
+priv const CW_CLAIMED_SEND: u8 = 2
+priv const CW_CLAIMED_CANCEL: u8 = 3
+
+priv const RX_INIT: u8 = 0
+priv const RX_SPIN: u8 = 1
+priv const RX_PARKED: u8 = 2
+priv const RX_DONE_VAL: u8 = 3
+priv const RX_DONE_CANCEL: u8 = 4
+
+@derive(Eq, Hash, Copy)
+pub enum ArchFault {
+    None,
+    /// Receiver frees `ChanWait` without draining `firing == 0`; caught when a firer later touches `freed`.
+    NoDrainBeforeFree,
+    /// Sender writes and wakes before winning the claim CAS; receiver parks on `WAITING` right after the premature wake, causing a lost-wake deadlock.
+    SendWriteWakeBeforeClaim,
+    /// Receiver parks after checking `WAITING` without rechecking `claim == WAITING`.
+    ParkWithoutRecheck,
+    /// Canceller overwrites `CLAIMED_SEND` without CAS; caught by two winners (`send_won && cancel_won`).
+    CancelOverwritesClaim,
+}
+
+@derive(Copy)
+pub struct ArchSpec { pub fault: ArchFault }
+
+@derive(Eq, Hash, Copy)
+pub struct ArchState {
+    pub rx: u8,
+    pub claim: u8,
+    pub val_written: bool,
+    pub firing: u8,
+    pub send_pending: bool,
+    pub send_won: bool,
+    pub send_in_flight: bool,
+    pub cancel_pending: bool,
+    pub cancel_won: bool,
+    pub cancel_in_flight: bool,
+    pub cancel_woke: bool,
+    pub rx_checked_empty: bool,
+    pub freed: bool,
+    pub touched_after_free: bool,
+    pub firing_underflow: bool,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum ArchAct {
+    RxEnqueue,
+    RxCheckEmpty,
+    RxPark,
+    RxTakeVal,
+    RxTakeCancel,
+    SendClaim,
+    SendWriteAndWake,
+    SendEndFire,
+    CancelClaim,
+    CancelWake,
+    CancelEndFire,
+    Stutter,
+}
+
+priv fn arch_terminal(s: ArchState) -> bool {
+    (s.rx == RX_DONE_VAL || s.rx == RX_DONE_CANCEL)
+        && !s.send_in_flight
+        && !s.cancel_in_flight
+        && s.firing == 0
+}
+
+priv fn arch_dec_firing(s: ArchState) -> ArchState {
+    let ns = s
+    if ns.firing == 0 { ns.firing_underflow = true } else { ns.firing = ns.firing - 1 }
+    ns
+}
+
+impl verify.Model<ArchState, ArchAct> for ArchSpec {
+    fn init(_m: ArchSpec, mut out: Vec<ArchState>) {
+        out.push(ArchState {
+            rx: RX_INIT,
+            claim: CW_NONE,
+            val_written: false,
+            firing: 0,
+            send_pending: true,
+            send_won: false,
+            send_in_flight: false,
+            cancel_pending: true,
+            cancel_won: false,
+            cancel_in_flight: false,
+            cancel_woke: false,
+            rx_checked_empty: false,
+            freed: false,
+            touched_after_free: false,
+            firing_underflow: false,
+        })
+    }
+    fn actions(m: ArchSpec, s: ArchState, mut out: Vec<ArchAct>) {
+        if arch_terminal(s) {
+            out.push(ArchAct.Stutter)
+            return
+        }
+        if s.rx == RX_INIT { out.push(ArchAct.RxEnqueue) }
+        if s.rx == RX_SPIN {
+            if !s.rx_checked_empty && s.claim == CW_WAITING { out.push(ArchAct.RxCheckEmpty) }
+            if s.rx_checked_empty && ((m.fault is ArchFault.ParkWithoutRecheck) || s.claim == CW_WAITING) {
+                out.push(ArchAct.RxPark)
+            }
+            if s.claim == CW_CLAIMED_SEND && s.val_written && ((m.fault is ArchFault.NoDrainBeforeFree) || s.firing == 0) {
+                out.push(ArchAct.RxTakeVal)
+            }
+            if s.claim == CW_CLAIMED_CANCEL && ((m.fault is ArchFault.NoDrainBeforeFree) || s.firing == 0) {
+                out.push(ArchAct.RxTakeCancel)
+            }
+        }
+        if s.send_pending && s.claim == CW_WAITING {
+            if (m.fault is ArchFault.SendWriteWakeBeforeClaim) && !s.val_written {
+                out.push(ArchAct.SendWriteAndWake)
+            } else {
+                out.push(ArchAct.SendClaim)
+            }
+        }
+        if s.send_in_flight && !s.val_written { out.push(ArchAct.SendWriteAndWake) }
+        if s.send_in_flight && s.val_written { out.push(ArchAct.SendEndFire) }
+        if s.cancel_pending {
+            if s.claim == CW_WAITING || ((m.fault is ArchFault.CancelOverwritesClaim) && s.claim == CW_CLAIMED_SEND) {
+                out.push(ArchAct.CancelClaim)
+            }
+        }
+        if s.cancel_in_flight && !s.cancel_woke { out.push(ArchAct.CancelWake) }
+        if s.cancel_in_flight && s.cancel_woke { out.push(ArchAct.CancelEndFire) }
+    }
+    fn step(m: ArchSpec, st: ArchState, a: ArchAct) -> Option<ArchState> {
+        let s = st
+        match a {
+            ArchAct.Stutter => if arch_terminal(s) { Option.Some { value: s } } else { Option.None }
+            ArchAct.RxEnqueue => {
+                if s.rx != RX_INIT { return Option.None }
+                s.rx = RX_SPIN
+                s.claim = CW_WAITING
+                Option.Some { value: s }
+            }
+            ArchAct.RxCheckEmpty => {
+                if s.rx != RX_SPIN || s.rx_checked_empty || s.claim != CW_WAITING { return Option.None }
+                s.rx_checked_empty = true
+                Option.Some { value: s }
+            }
+            ArchAct.RxPark => {
+                if s.rx != RX_SPIN || !s.rx_checked_empty { return Option.None }
+                if !(m.fault is ArchFault.ParkWithoutRecheck) && s.claim != CW_WAITING { return Option.None }
+                s.rx = RX_PARKED
+                Option.Some { value: s }
+            }
+            ArchAct.RxTakeVal => {
+                if s.rx != RX_SPIN || s.claim != CW_CLAIMED_SEND || !s.val_written { return Option.None }
+                if !(m.fault is ArchFault.NoDrainBeforeFree) && s.firing > 0 { return Option.None }
+                s.rx = RX_DONE_VAL
+                s.freed = true
+                Option.Some { value: s }
+            }
+            ArchAct.RxTakeCancel => {
+                if s.rx != RX_SPIN || s.claim != CW_CLAIMED_CANCEL { return Option.None }
+                if !(m.fault is ArchFault.NoDrainBeforeFree) && s.firing > 0 { return Option.None }
+                s.rx = RX_DONE_CANCEL
+                s.freed = true
+                Option.Some { value: s }
+            }
+            ArchAct.SendClaim => {
+                if !s.send_pending || s.claim != CW_WAITING { return Option.None }
+                if (m.fault is ArchFault.SendWriteWakeBeforeClaim) && !s.val_written { return Option.None }
+                s.send_pending = false
+                s.send_won = true
+                s.send_in_flight = true
+                s.claim = CW_CLAIMED_SEND
+                s.firing = s.firing + 1
+                Option.Some { value: s }
+            }
+            ArchAct.SendWriteAndWake => {
+                let pre_claim = (m.fault is ArchFault.SendWriteWakeBeforeClaim) && s.send_pending && s.claim == CW_WAITING && !s.val_written
+                let post_claim = s.send_in_flight && !s.val_written
+                if !pre_claim && !post_claim { return Option.None }
+                if s.freed { s.touched_after_free = true }
+                s.val_written = true
+                if s.rx == RX_PARKED { s.rx = RX_SPIN }
+                Option.Some { value: s }
+            }
+            ArchAct.SendEndFire => {
+                if !s.send_in_flight || !s.val_written { return Option.None }
+                if s.freed { s.touched_after_free = true }
+                s.send_in_flight = false
+                Option.Some { value: arch_dec_firing(s) }
+            }
+            ArchAct.CancelClaim => {
+                if !s.cancel_pending { return Option.None }
+                let ok_st = s.claim == CW_WAITING
+                    || ((m.fault is ArchFault.CancelOverwritesClaim) && s.claim == CW_CLAIMED_SEND)
+                if !ok_st { return Option.None }
+                s.cancel_pending = false
+                s.cancel_won = true
+                s.cancel_in_flight = true
+                s.cancel_woke = false
+                s.claim = CW_CLAIMED_CANCEL
+                s.firing = s.firing + 1
+                Option.Some { value: s }
+            }
+            ArchAct.CancelWake => {
+                if !s.cancel_in_flight || s.cancel_woke { return Option.None }
+                if s.freed { s.touched_after_free = true }
+                s.cancel_woke = true
+                if s.rx == RX_PARKED { s.rx = RX_SPIN }
+                Option.Some { value: s }
+            }
+            ArchAct.CancelEndFire => {
+                if !s.cancel_in_flight || !s.cancel_woke { return Option.None }
+                if s.freed { s.touched_after_free = true }
+                s.cancel_in_flight = false
+                Option.Some { value: arch_dec_firing(s) }
+            }
+        }
+    }
+    fn check(_m: ArchSpec, s: ArchState, mut broken: Vec<verify.FailureId>) {
+        if s.firing_underflow { broken.push(verify.FailureId.invariant("arch", verify.FailureKind.Custom("no_firing_underflow"))) }
+        if s.touched_after_free { broken.push(verify.FailureId.invariant("arch", verify.FailureKind.Custom("no_uaf_on_return"))) }
+        if s.send_won && s.cancel_won { broken.push(verify.FailureId.invariant("arch", verify.FailureKind.Custom("no_double_claim"))) }
+        if s.rx == RX_DONE_CANCEL && s.val_written { broken.push(verify.FailureId.invariant("arch", verify.FailureKind.Custom("no_lost_message"))) }
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+test "DQ_LIFO + flush/displace + injector + packed FIFO ring (n=4) proves clean and catches 4 mutants" {
+    let ok = verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 4, fault: LifoFault.None }).try_explore(bfs_opts("lifo", 200_000))
+    let states_ok: u64 = match ok.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states, _ => 0 }
+    assert states_ok == 2_142
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("owner_unchecked_take", verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 4, fault: LifoFault.OwnerUncheckedTake }).try_explore(bfs_opts("l1", 200_000)).verdict, op: Option.Some("lifo"), kind: Option.Some(verify.FailureKind.Custom("no_double_run"))),
+        verify.breaks("park_ignores_lifo", verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 4, fault: LifoFault.ParkIgnoresLifo }).try_explore(bfs_opts("l2", 200_000)).verdict, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("thief_reads_writing", verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 4, fault: LifoFault.ThiefReadsWriting }).try_explore(bfs_opts("l3", 200_000)).verdict, op: Option.Some("lifo"), kind: Option.Some(verify.FailureKind.Custom("no_uninit_read"))),
+        verify.breaks("steal_commit_r_plus_k", verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 4, fault: LifoFault.StealCommitRPlusK }).try_explore(bfs_opts("l5", 200_000)).verdict, op: Option.Some("lifo"), kind: Option.Some(verify.FailureKind.Custom("ring_head_unwedged"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(4)
+}
+
+test "DQ_LIFO streak cap (n=5) proves clean and catches ring_head_starved mutant" {
+    let ok5 = verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 5, fault: LifoFault.None }).try_explore(bfs_opts("lifo5", 200_000))
+    let states_ok5: u64 = match ok5.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states, _ => 0 }
+    assert states_ok5 == 9_078
+    verify.breaks("no_streak_cap", verify.spec<LifoSpec, LifoState, LifoAct>(LifoSpec { n_jobs: 5, fault: LifoFault.NoStreakCap }).try_explore(bfs_opts("l4", 200_000)).verdict, op: Option.Some("lifo"), kind: Option.Some(verify.FailureKind.Custom("ring_head_starved"))).assert_caught()
+}
+
+test "Dekker push-vs-searcher-park + wake suppression proves clean and catches all 3 mutants" {
+    let ok = verify.spec<SearchSpec, SearchState, SearchAct>(SearchSpec { fault: SearchFault.None }).try_explore(bfs_opts("search", 50_000))
+    let states_ok: u64 = match ok.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states, _ => 0 }
+    assert states_ok == 190
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_rescan_before_park", verify.spec<SearchSpec, SearchState, SearchAct>(SearchSpec { fault: SearchFault.SkipRescanBeforePark }).try_explore(bfs_opts("s1", 50_000)).verdict, op: Option.Some("search"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+        verify.breaks("last_searcher_no_wake", verify.spec<SearchSpec, SearchState, SearchAct>(SearchSpec { fault: SearchFault.LastSearcherNoWake }).try_explore(bfs_opts("s2", 50_000)).verdict, op: Option.Some("search"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+        verify.breaks("slot0_counts_as_searcher", verify.spec<SearchSpec, SearchState, SearchAct>(SearchSpec { fault: SearchFault.Slot0CountsAsSearcher }).try_explore(bfs_opts("s3", 50_000)).verdict, op: Option.Some("search"), kind: Option.Some(verify.FailureKind.Custom("no_lost_wake"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(3)
+}
+
+test "ARCH direct channel handoff proves clean and catches all 4 mutants" {
+    let ok = verify.spec<ArchSpec, ArchState, ArchAct>(ArchSpec { fault: ArchFault.None }).try_explore(bfs_opts("arch", 20_000))
+    let states_ok: u64 = match ok.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states, _ => 0 }
+    assert states_ok == 22
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("no_drain_before_free", verify.spec<ArchSpec, ArchState, ArchAct>(ArchSpec { fault: ArchFault.NoDrainBeforeFree }).try_explore(bfs_opts("a1", 20_000)).verdict, op: Option.Some("arch"), kind: Option.Some(verify.FailureKind.Custom("no_uaf_on_return"))),
+        // Premature wake fires while claim is still WAITING, so compare-and-park succeeds and deadlocks.
+        verify.breaks("send_write_wake_before_claim", verify.spec<ArchSpec, ArchState, ArchAct>(ArchSpec { fault: ArchFault.SendWriteWakeBeforeClaim }).try_explore(bfs_opts("a2", 20_000)).verdict, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("park_without_recheck", verify.spec<ArchSpec, ArchState, ArchAct>(ArchSpec { fault: ArchFault.ParkWithoutRecheck }).try_explore(bfs_opts("a3", 20_000)).verdict, op: Option.Some("state"), kind: Option.Some(verify.FailureKind.Deadlock)),
+        verify.breaks("cancel_overwrites_claim", verify.spec<ArchSpec, ArchState, ArchAct>(ArchSpec { fault: ArchFault.CancelOverwritesClaim }).try_explore(bfs_opts("a4", 20_000)).verdict, op: Option.Some("arch"), kind: Option.Some(verify.FailureKind.Custom("no_double_claim"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(4)
+}

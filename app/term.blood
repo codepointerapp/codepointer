@@ -1,0 +1,511 @@
+/// The terminals of the bottom panel (section M14). The programs run in the host; this is what they
+/// show, and what the keys and the mouse send them.
+namespace codepointer.term
+
+const MARGIN: f32 = 4.0
+const BAR: f32 = 12.0
+/// How much of the output of a task is kept for its issues.
+const KEPT_LINES: u64 = 20_000
+
+pub struct Term {
+    pub id: u64
+    pub role: codepointer.app.Role
+    pub title: str
+    pub line: Option<codepointer.project.CommandLine> = .None
+    pub vt: vt.Terminal
+    pub snap: vt.Snapshot
+    pub running: bool = false
+    /// The descriptor to wait on, when the host has one.
+    pub fd: Option<i32> = .None
+    pub started: u64 = 0
+    /// How often it was asked to stop.
+    pub stops: u64 = 0
+    pub bell_until: u64 = 0
+    /// Where a selection began, in rows of the whole history.
+    priv from: Option<vt.AbsPoint> = .None
+    priv scrolling: bool = false
+    /// The output without colours, by lines, whatever the width of the panel. Only for a task.
+    pub plain: Vec<str> = []
+    priv escape: u8 = 0u8
+}
+
+pub fn codepointer.app.App.is_running(a: codepointer.app.App, role: codepointer.app.Role) -> bool { a.terms.any { t => t.role == role && t.running } }
+
+/// The terminal that is shown.
+pub fn shown(a: codepointer.app.App) -> Option<u64> {
+    if a.bottom is .Some(.Term { id }) { a.terms.find_index { t => t.id == id } } else { .None }
+}
+
+pub fn event(mut a: codepointer.app.App, _e: codepointer.app.Event) { let _ = a.terms.len() }
+
+fn show(mut a: codepointer.app.App, id: u64) {
+    a.bottom = .Some(.Term { id })
+    a.focus = .Term
+}
+
+/// Ctrl+T. The shell starts when it is shown for the first time.
+pub fn toggle(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    if a.bottom is .Some(.Term { .. }) {
+        a.bottom = .None
+        a.focus = .Edit { id: .Text }
+        return
+    }
+    if a.terms.find_index({ t => t.role == .Shell }) is .Some(i) {
+        show(mut a, a.terms[i].id)
+        return
+    }
+    let program = a.settings.text("terminal", "shell")
+    if program.is_empty() { program = std.os.env("SHELL") ?? "/bin/sh" }
+    let dir = a.settings.text("terminal", "initial_dir")
+    if dir.is_empty() { dir = a.project_root() }
+    if dir.is_empty() || !codepointer.files.is_dir(dir) { dir = codepointer.files.home() }
+    run(mut a, .Shell, codepointer.project.CommandLine { text: "Terminal", program: move program, args: [], dir: move dir })
+}
+
+/// Runs a program in the terminal for its role. A panel whose program has ended is used again.
+pub fn run(mut a: codepointer.app.App, role: codepointer.app.Role, line: codepointer.project.CommandLine) {
+    let found = a.terms.find_index { t => t.role == role && !t.running }
+    let i = if found is .Some(i) { i } else {
+        a.next_id += 1
+        a.terms.push(Term {
+            id: a.next_id
+            role
+            title: match role { .Shell => "Terminal", .Command => "Command", .Build => "Build", .Run => "Run" }
+            vt: vt.Terminal.new(24, 80)
+            snap: vt.Snapshot.empty()
+        })
+        a.terms.len() - 1
+    }
+    let size = a.terms[i].vt.size()
+    a.terms[i].vt = vt.Terminal.new(size.rows, size.cols)
+    a.terms[i].vt.set_palette(colors(a.palette))
+    a.terms[i].line = .Some(line.clone())
+    a.terms[i].plain = []
+    a.terms[i].stops = 0
+    a.terms[i].started = std.perf.now_ns()
+    a.terms[i].running = true
+    if role != .Shell { a.terms[i].vt.feed_str("\u{1b}[1m> ${line.text}\u{1b}[0m\r\n") }
+    if role == .Build { a.issues.term = a.terms[i].id }
+    let id = a.terms[i].id
+    show(mut a, id)
+    codepointer.layout.arrange(mut a)
+    a.wants.push(.StartTerm { id })
+}
+
+fn hex(x: u32) -> vt.Rgb { vt.Rgb { r: (x >> 16u32).to_u8(), g: ((x >> 8u32) & 0xffu32).to_u8(), b: (x & 0xffu32).to_u8() } }
+
+/// The colours of the window, and the usual sixteen.
+fn colors(p: codepointer.theme.Palette) -> vt.Palette {
+    let c = vt.Palette.default_dark()
+    c.base_fg = if p.dark { hex(0xdfe1e5) } else { hex(0x1f2328) }
+    c.base_bg = if p.dark { hex(0x1e1f22) } else { hex(0xffffff) }
+    if p.dark {
+        // The usual blues are not to be read on a dark ground.
+        c.base_ansi[4] = hex(0x5a96e6)
+        c.base_ansi[12] = hex(0x82b4ff)
+    } else {
+        // Yellow and white are not to be read on a white ground.
+        c.base_ansi[3] = hex(0x8a6d00)
+        c.base_ansi[7] = hex(0x57606a)
+        c.base_ansi[11] = hex(0x9a6700)
+        c.base_ansi[15] = hex(0x24292f)
+    }
+    c
+}
+
+pub fn recolor(mut a: codepointer.app.App) {
+    for i in 0..a.terms.len() {
+        a.terms[i].vt.set_palette(colors(a.palette))
+        refresh(mut a.terms[i])
+    }
+}
+
+/// Ctrl+C first. The second time the program is cut off.
+pub fn stop(mut a: codepointer.app.App, role: codepointer.app.Role) {
+    for i in 0..a.terms.len() {
+        if a.terms[i].role != role || !a.terms[i].running { continue }
+        a.terms[i].stops += 1
+        let id = a.terms[i].id
+        if a.terms[i].stops == 1 { a.wants.push(.Interrupt { id }) } else { a.wants.push(.KillTerm { id }) }
+    }
+}
+
+pub fn close(mut a: codepointer.app.App, id: u64) {
+    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
+    if a.terms[i].running { a.wants.push(.KillTerm { id }) }
+    a.terms.remove(i) catch { _ => return }
+    if a.bottom is .Some(.Term { id: now }) && now == id {
+        a.bottom = .None
+        a.focus = .Edit { id: .Text }
+    }
+}
+
+// What the program writes
+
+fn refresh(mut t: Term) { t.vt.snapshot_into(mut t.snap) }
+
+/// Keeps the text of a task: escape sequences are left out, and a carriage return starts its line
+/// again.
+fn Term.keep(mut t: Term, bytes: [u8]) {
+    if t.plain.is_empty() { t.plain.push("") }
+    let line = std.bytes.Bytes.new()
+    for b in bytes {
+        if t.escape == 1u8 {
+            t.escape = if b == '[' { 2u8 } else if b == ']' { 3u8 } else { 0u8 }
+            continue
+        }
+        if t.escape == 2u8 {
+            if b >= 0x40u8 && b <= 0x7eu8 { t.escape = 0u8 }
+            continue
+        }
+        if t.escape == 3u8 {
+            if b == 7u8 { t.escape = 0u8 } else if b == 27u8 { t.escape = 1u8 }
+            continue
+        }
+        match b {
+            27u8 => t.escape = 1u8
+            '\n' => {
+                let last = t.plain.len() - 1
+                t.plain[last].push(std.text.from_utf8_lossy(line.view_range(0, line.len())))
+                line.clear()
+                if t.plain.len() < KEPT_LINES { t.plain.push("") } else { t.plain[last] = "" }
+            }
+            _ => if b >= 32u8 || b == '\t' { line.push_byte(b) }
+        }
+    }
+    let last = t.plain.len() - 1
+    t.plain[last].push(std.text.from_utf8_lossy(line.view_range(0, line.len())))
+}
+
+pub fn fed(mut a: codepointer.app.App, id: u64, bytes: [u8]) {
+    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
+    a.terms[i].vt.feed(bytes)
+    if a.terms[i].role == .Build {
+        a.terms[i].keep(bytes)
+        a.issues.dirty = true
+    }
+    let events: Vec<vt.Event> = []
+    a.terms[i].vt.drain_events(mut events)
+    let bell = a.settings.bool("terminal", "visual_bell")
+    for e in events {
+        match e {
+            .Reply(answer) => a.wants.push(.Type { id, bytes: answer.clone() })
+            .Bell => if bell { a.terms[i].bell_until = std.perf.now_ns() + 150_000_000 }
+            _ => ()
+        }
+    }
+    refresh(mut a.terms[i])
+}
+
+pub fn ended(mut a: codepointer.app.App, id: u64, code: Option<u64>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
+    if !a.terms[i].running { return }
+    a.terms[i].running = false
+    a.terms[i].fd = .None
+    let seconds = (std.perf.now_ns() - a.terms[i].started + 500_000_000) / 1_000_000_000
+    let how = if code is .Some(c) { "ended with code $c" } else { "ended" }
+    a.terms[i].vt.feed_str("\r\n\u{1b}[0;2m[$how; Enter starts it again]\u{1b}[0m")
+    refresh(mut a.terms[i])
+    let role = a.terms[i].role
+    if role == .Build { if a.terms[i].line is .Some(line) { let l = line.clone(); codepointer.projects.ended(mut a, l, code, seconds) } }
+}
+
+pub fn failed(mut a: codepointer.app.App, id: u64, why: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
+    a.terms[i].vt.feed_str("The program did not start: $why")
+    ended(mut a, id, .None)
+}
+
+// Size
+
+pub fn arrange(mut a: codepointer.app.App, w: f32, h: f32) {
+    let .Some(i) = shown(a) else { return }
+    let cell = a.term_cell
+    let cols = std.num.clamp((w - 2.0 * MARGIN - BAR) / cell.w, 2.0, 1000.0).to_u64()
+    let rows = std.num.clamp((h - 2.0) / cell.h, 1.0, 500.0).to_u64()
+    let size = a.terms[i].vt.size()
+    if size.cols == cols && size.rows == rows { return }
+    a.terms[i].vt.resize(rows, cols)
+    refresh(mut a.terms[i])
+    a.wants.push(.ResizeTerm { id: a.terms[i].id })
+}
+
+/// Scrolls to where a line of the output is, for an issue.
+pub fn scroll_to_line(mut a: codepointer.app.App, id: u64, line: u64) {
+    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
+    if line >= a.terms[i].plain.len() { return }
+    let cols = a.terms[i].vt.cols()
+    let whole = a.terms[i].plain[line].trim_end()
+    let text = whole[..whole.floor_char_boundary(std.num.min(whole.len(), cols))].trim_end()
+    let past = a.terms[i].vt.scrollback_len()
+    for r in 0..past {
+        if a.terms[i].vt.scrollback_row_text(r).trim_end() == text {
+            a.terms[i].vt.scroll(.Bottom)
+            a.terms[i].vt.scroll(.Delta((past - r).to_i64()))
+            break
+        }
+    }
+    refresh(mut a.terms[i])
+}
+
+// Keys
+
+fn mods_of(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.cmd, super_key: m.ctrl } }
+
+fn key_of(key: ui.KeyIn) -> Option<vt.Key> {
+    match key {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32u32))
+        .Insert => .Some(.Insert)
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        .Hotkey { .. } => .None
+    }
+}
+
+fn send(mut a: codepointer.app.App, i: u64, move bytes: std.bytes.Bytes) {
+    if bytes.is_empty() || !a.terms[i].running { return }
+    a.terms[i].vt.scroll(.Bottom)
+    a.terms[i].vt.clear_selection()
+    refresh(mut a.terms[i])
+    a.wants.push(.Type { id: a.terms[i].id, bytes: move bytes })
+}
+
+pub fn key(mut a: codepointer.app.App, k: ui.KeyIn, mods: ui.Mods) {
+    let .Some(i) = shown(a) else { return }
+    if mods.cmd && mods.shift && k is .Char { ch } {
+        if ch == 67u32 || ch == 99u32 { copy(mut a) }
+        if ch == 86u32 || ch == 118u32 { a.wants.push(.Paste) }
+        return
+    }
+    if mods.shift && !mods.cmd && !mods.opt && !a.terms[i].vt.is_alt_screen() {
+        let to: Option<vt.ScrollTarget> = match k { .PageUp => .Some(.PageUp), .PageDown => .Some(.PageDown), .Home => .Some(.Top), .End => .Some(.Bottom), _ => .None }
+        if to is .Some(target) {
+            a.terms[i].vt.scroll(target)
+            refresh(mut a.terms[i])
+            return
+        }
+    }
+    if !a.terms[i].running {
+        if k is .Enter { if a.terms[i].line is .Some(line) { let l = line.clone(); let role = a.terms[i].role; run(mut a, role, l) } }
+        return
+    }
+    if key_of(k) is .Some(vk) { send(mut a, i, a.terms[i].vt.encode_key(vt.KeyEvent { key: vk, mods: mods_of(mods) }, .Both)) }
+}
+
+pub fn text(mut a: codepointer.app.App, t: str) {
+    if shown(a) is .Some(i) { send(mut a, i, t.clone().into_bytes()) }
+}
+
+pub fn paste(mut a: codepointer.app.App, t: str) {
+    if shown(a) is .Some(i) { send(mut a, i, a.terms[i].vt.encode_paste(t)) }
+}
+
+pub fn copy(mut a: codepointer.app.App) {
+    let .Some(i) = shown(a) else { return }
+    let t = a.terms[i].vt.selected_text()
+    if !t.is_empty() { a.wants.push(.Copy { text: move t }) }
+}
+
+// The mouse
+
+/// A program that takes the mouse gets it, unless Shift is held.
+fn takes_mouse(t: Term, mods: ui.Mods) -> bool { t.running && !mods.shift && !(t.vt.modes().mouse_tracking is .None) }
+
+pub fn input(mut a: codepointer.app.App, ev: ui.InputEvent, cell: codepointer.editor.Cell) {
+    let .Some(i) = shown(a) else { return }
+    let size = a.terms[i].vt.size()
+    let col = std.num.clamp((ev.x - MARGIN) / cell.w, 0.0, (size.cols - 1).to_f32()).to_u64()
+    let row = std.num.clamp(ev.y / cell.h, 0.0, (size.rows - 1).to_f32()).to_u64()
+    let s = a.terms[i].snap.scroll
+    let point = vt.AbsPoint.new(s.scrollback_len - s.viewport_offset + row, col)
+    let mouse = takes_mouse(a.terms[i], ev.mods)
+    match ev.kind {
+        .Down { button, clicks } => {
+            a.focus = .Term
+            if button is .Left && ev.x >= a.w - BAR {
+                a.terms[i].scrolling = true
+                scroll_bar(mut a, i, ev.y)
+                return
+            }
+            if mouse {
+                report(mut a, i, button_of(button), .Press, ev.mods, col, row)
+                return
+            }
+            if button is .Middle && a.settings.bool("terminal", "paste_on_middle_click") { a.wants.push(.Paste) }
+            if !(button is .Left) { return }
+            a.terms[i].from = .Some(point)
+            let line = clicks >= 3 && a.settings.bool("terminal", "triple_click_selects_line")
+            if clicks >= 2 { a.terms[i].vt.set_selection(vt.Selection { anchor: point, focus: point, kind: if line { .Line } else { .Word } }) } else { a.terms[i].vt.clear_selection() }
+        }
+        .Move => {
+            if a.terms[i].scrolling { scroll_bar(mut a, i, ev.y) } else if a.terms[i].from is .Some(from) {
+                if from != point { a.terms[i].vt.set_selection(vt.Selection { anchor: from, focus: point, kind: .Char }) }
+            } else if mouse { report(mut a, i, .Left, .Move, ev.mods, col, row) }
+        }
+        .Up { button } => {
+            if a.terms[i].scrolling { a.terms[i].scrolling = false } else if a.terms[i].from.is_some() {
+                a.terms[i].from = .None
+                if a.settings.bool("terminal", "copy_on_select") { copy(mut a) }
+            } else if mouse { report(mut a, i, button_of(button), .Release, ev.mods, col, row) }
+        }
+        .Cancel => {
+            a.terms[i].from = .None
+            a.terms[i].scrolling = false
+        }
+        .Wheel { dy, precise, .. } => {
+            let rows = if precise { dy / cell.h } else { dy * 3.0 }
+            if mouse { report(mut a, i, if dy < 0.0 { .WheelUp } else { .WheelDown }, .Press, ev.mods, col, row) } else {
+                a.terms[i].vt.scroll(.Delta((0.0 - rows).round().to_i64()))
+            }
+        }
+        _ => ()
+    }
+    refresh(mut a.terms[i])
+}
+
+fn button_of(b: ui.Button) -> vt.MouseButton { match b { .Left => .Left, .Right => .Right, .Middle => .Middle } }
+
+fn report(mut a: codepointer.app.App, i: u64, button: vt.MouseButton, action: vt.MouseAction, mods: ui.Mods, col: u64, row: u64) {
+    let bytes = a.terms[i].vt.encode_mouse(vt.MouseEvent { button, action, mods: mods_of(mods), col, row })
+    if !bytes.is_empty() { a.wants.push(.Type { id: a.terms[i].id, bytes: move bytes }) }
+}
+
+fn scroll_bar(mut a: codepointer.app.App, i: u64, y: f32) {
+    let s = a.terms[i].snap.scroll
+    let h = s.viewport_rows.to_f32() * a.term_cell.h
+    let top = std.num.clamp(y / h, 0.0, 1.0) * (s.scrollback_len + s.viewport_rows).to_f32() - s.viewport_rows.to_f32() / 2.0
+    let offset = std.num.clamp(s.scrollback_len.to_f32() - top, 0.0, s.scrollback_len.to_f32()).to_u64()
+    a.terms[i].vt.scroll(.Bottom)
+    a.terms[i].vt.scroll(.Delta(offset.to_i64()))
+}
+
+/// Whether a mouse move means anything.
+pub fn wants_moves(a: codepointer.app.App) -> bool {
+    if shown(a) is .Some(i) { a.terms[i].from.is_some() || a.terms[i].scrolling || a.terms[i].vt.modes().mouse_tracking is .Any | .Button } else { false }
+}
+
+// Drawing
+
+fn rgb(c: vt.Rgb) -> ui.Color { ui.Color.from_rgb((c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32(), 1.0) }
+
+fn color(t: Term, c: vt.Color, ground: bool) -> ui.Color {
+    match c {
+        .Default => rgb(t.vt.palette_color(if ground { .Background } else { .Foreground }))
+        .Indexed(n) => rgb(t.vt.palette_color(.Palette(n)))
+        .Rgb { r, g, b } => rgb(vt.Rgb { r, g, b })
+    }
+}
+
+/// Which arms a line character has: left, right, up, down.
+fn arms(c: u32) -> Option<(bool, bool, bool, bool)> {
+    match c {
+        0x2500u32 | 0x2501u32 => .Some((true, true, false, false))
+        0x2502u32 | 0x2503u32 => .Some((false, false, true, true))
+        0x250cu32 | 0x256du32 => .Some((false, true, false, true))
+        0x2510u32 | 0x256eu32 => .Some((true, false, false, true))
+        0x2514u32 | 0x2570u32 => .Some((false, true, true, false))
+        0x2518u32 | 0x256fu32 => .Some((true, false, true, false))
+        0x251cu32 => .Some((false, true, true, true))
+        0x2524u32 => .Some((true, false, true, true))
+        0x252cu32 => .Some((true, true, false, true))
+        0x2534u32 => .Some((true, true, true, false))
+        0x253cu32 => .Some((true, true, true, true))
+        _ => .None
+    }
+}
+
+pub fn paint<Msg>(mut v: ui.View<Msg>, t: Term, w: f32, h: f32, cell: codepointer.editor.Cell, p: codepointer.theme.Palette, focused: bool) {
+    let s = t.snap.scroll
+    let first = s.scrollback_len - s.viewport_offset
+    let flash = t.bell_until > std.perf.now_ns()
+    if flash { v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, h), fill: p.hover }) }
+    for r in 0..t.snap.rows.len() {
+        let y = r.to_f32() * cell.h
+        for b in t.snap.rows[r].bg_spans {
+            v.paint_rect(ui.PaintRect { at: ui.Rect.new(MARGIN + b.start_col.to_f32() * cell.w, y, (b.end_col - b.start_col).to_f32() * cell.w, cell.h), fill: color(t, b.color, true) })
+        }
+        for run in t.snap.rows[r].runs {
+            let at = ui.Rect.new(MARGIN + run.start_col.to_f32() * cell.w, y, (run.end_col - run.start_col).to_f32() * cell.w, cell.h)
+            if run.style.has_attr(vt.ATTR_REVERSE) { v.paint_rect(ui.PaintRect { at, fill: color(t, run.style.fg(), false) }) }
+            let ink = ink_of(t, run.style)
+            if !(run.style.underline() is .None) { v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, y + cell.h - 2.0, at.w, 1.0), fill: ink }) }
+            if run.style.has_attr(vt.ATTR_STRIKE) { v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, y + (cell.h / 2.0).floor(), at.w, 1.0), fill: ink }) }
+            if run.pinned { lines(mut v, run, at, cell, ink) }
+        }
+    }
+    if t.vt.selection() is .Some(sel) {
+        let (a, b) = if sel.anchor.abs_row < sel.focus.abs_row || (sel.anchor.abs_row == sel.focus.abs_row && sel.anchor.col <= sel.focus.col) { (sel.anchor, sel.focus) } else { (sel.focus, sel.anchor) }
+        for r in 0..t.snap.rows.len() {
+            let abs = first + r
+            if abs < a.abs_row || abs > b.abs_row { continue }
+            let whole = sel.kind is .Line
+            let x0 = if abs == a.abs_row && !whole { a.col } else { 0 }
+            let x1 = if abs == b.abs_row && !whole { b.col + 1 } else { t.snap.size.cols }
+            if x1 > x0 { v.paint_rect(ui.PaintRect { at: ui.Rect.new(MARGIN + x0.to_f32() * cell.w, r.to_f32() * cell.h, (x1 - x0).to_f32() * cell.w, cell.h), fill: p.selection }) }
+        }
+    }
+    if t.snap.cursor is .Visible { row, col, shape, .. } && t.running {
+        let x = MARGIN + col.to_f32() * cell.w
+        let y = row.to_f32() * cell.h
+        let at = match shape {
+            .Block => ui.Rect.new(x, y, cell.w, cell.h)
+            .Underline => ui.Rect.new(x, y + cell.h - 2.0, cell.w, 2.0)
+            .Bar => ui.Rect.new(x, y, 2.0, cell.h)
+        }
+        // Without the focus only its outline.
+        if focused { v.paint_rect(ui.PaintRect { at, fill: p.accent.with_alpha(0.6) }) } else { v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), border_w: 1.0, border_color: p.dim }) }
+    }
+    codepointer.editor.bar(mut v, true, w, h, first.to_f32(), s.viewport_rows.to_f32(), (s.scrollback_len + s.viewport_rows).to_f32(), p)
+    for r in 0..t.snap.rows.len() {
+        for run in t.snap.rows[r].runs {
+            if run.style.has_attr(vt.ATTR_HIDDEN) || (run.pinned && is_lines(run.text)) { continue }
+            let font = ui.Font.sized(cell.size, ui.FACE_MONO)
+            let at = ui.Rect.new(MARGIN + run.start_col.to_f32() * cell.w, r.to_f32() * cell.h, (run.end_col - run.start_col).to_f32() * cell.w * 2.0 + 40.0, cell.h)
+            v.paint_text(run.text, ui.PaintText { at, color: ink_of(t, run.style), font })
+            // There is no bold mono face: the text is drawn twice, a little apart.
+            if run.style.has_attr(vt.ATTR_BOLD) { v.paint_text(run.text, ui.PaintText { at: ui.Rect.new(at.x + 0.5, at.y, at.w, at.h), color: ink_of(t, run.style), font }) }
+        }
+    }
+}
+
+fn ink_of(t: Term, s: vt.Style) -> ui.Color {
+    let c = if s.has_attr(vt.ATTR_REVERSE) { color(t, s.bg(), true) } else { color(t, s.fg(), false) }
+    if s.has_attr(vt.ATTR_DIM) { c.with_alpha(0.6) } else { c }
+}
+
+fn is_lines(text: str) -> bool {
+    for c in text.chars() { if arms(c).is_none() { return false } }
+    !text.is_empty()
+}
+
+/// Lines are drawn, not written, so the ones of two rows meet.
+fn lines<Msg>(mut v: ui.View<Msg>, run: vt.CellRun, at: ui.Rect, cell: codepointer.editor.Cell, ink: ui.Color) {
+    if !is_lines(run.text) { return }
+    let x = at.x
+    for c in run.text.chars() {
+        if arms(c) is .Some(a) {
+            let mx = (x + cell.w / 2.0).floor()
+            let my = (at.y + cell.h / 2.0).floor()
+            let from = if a.0 { x } else { mx }
+            let to = if a.1 { x + cell.w } else { mx + 1.0 }
+            if a.0 || a.1 { v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, my, to - from, 1.0), fill: ink }) }
+            let up = if a.2 { at.y } else { my }
+            let down = if a.3 { at.y + cell.h } else { my + 1.0 }
+            if a.2 || a.3 { v.paint_rect(ui.PaintRect { at: ui.Rect.new(mx, up, 1.0, down - up), fill: ink }) }
+        }
+        x += cell.w
+    }
+}

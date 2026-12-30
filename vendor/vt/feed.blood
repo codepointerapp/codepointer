@@ -1,0 +1,2286 @@
+// Kernel: emit_ascii_run scans printable-ASCII ground runs with u8x32 SIMD (non_print_mask32), alongside inline LF/CR/CSI fast paths in feed_active and a byte-at-a-time VT500/UTF-8 fallback.
+// Reference: pkg/vt/vt_tests.blood#vt_feed_slow_bytes
+// Test: pkg/vt/vt_tests.blood#chunk boundaries preserve parsed screen, styles, events, and SIMD equivalence
+/// Two-speed VT byte-stream ingestion: `u8x32` SIMD printable-ASCII ground scanner
+/// plus inline fast paths for `LF`/`CR` and simple `ESC [ ... m/H/K` sequences,
+/// falling back to the exact Paul Williams VT500 + RFC 3629 UTF-8 state machine.
+///
+/// Every fast path is strictly equivalent to feeding one byte at a time through
+/// `feed_one_byte` for all visible state, modes, styles, events, and scrollback.
+namespace vt
+
+priv const REPLACEMENT_CHAR: u32 = 0xFFFDu32
+priv const GLYPH_MAX_APC_BYTES: u64 = 131_072u64
+
+/// Payload-handling policy for DCS and SOS/PM/APC string states.
+@derive(Copy, Eq)
+priv enum StrCapture {
+    /// Handle one byte via `feed_one_byte` (awaiting an APC prefix byte, or a non-string state).
+    StepOne,
+    /// Discard payload bytes until a terminator or cancel byte.
+    Ignore,
+    /// Append payload bytes into `Parser.str_buf` up to the given byte cap.
+    Capture(u64),
+}
+
+/// Classify how a `DcsKind` handles payload bytes.
+/// `feed_dcs_hook` routes `DcsKind.Ignore` directly to `.DcsIgnore`, so `.Ignore` is a fallback
+/// that does not occur under `.DcsPassthrough` during normal parsing.
+@inline(always)
+priv fn feed_dcs_capture(kind: DcsKind) -> StrCapture {
+    match kind {
+        .Ignore => .Ignore,
+        .Sixel => .Capture(MAX_SIXEL_DCS_BYTES),
+        .Xtgettcap | .Decrqss | .TmuxControl => .Capture(DCS_MAX_BYTES),
+    }
+}
+
+/// Classify how an APC `str_kind` handles payload bytes (`2` Kitty, `7` Glyph, `0` ignore).
+@inline(always)
+priv fn feed_apc_capture(str_kind: u8) -> StrCapture {
+    match str_kind {
+        2 => .Capture(KITTY_MAX_CHUNK_BYTES),
+        7 => .Capture(GLYPH_MAX_APC_BYTES),
+        0 => .Ignore,
+        _ => .StepOne,
+    }
+}
+
+/// Classify how `p`'s current parser state handles payload bytes.
+@inline(always)
+priv fn feed_str_capture(p: Parser) -> StrCapture {
+    match p.state {
+        .DcsIgnore => .Ignore,
+        .DcsPassthrough => feed_dcs_capture(p.dcs_kind),
+        .SosPmApcString => feed_apc_capture(p.str_kind),
+        _ => .StepOne,
+    }
+}
+
+/// 32-lane mask of bytes outside printable ASCII (`0x20..=0x7E`).
+@inline(always)
+@overflow(wrap)
+priv fn non_print_mask32(v: simd<u8, 32>) -> u32 {
+    ((v - std.simd.u8x32.splat(0x20u8)) >= std.simd.u8x32.splat(0x5Fu8)).bitmask()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_print_ascii(b: u8) -> bool {
+    (b - 0x20u8) < 0x5Fu8
+}
+
+/// Process a byte `b` in `Escape` state.
+priv fn step_escape(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, b: u8) {
+    if b == 0x1Bu8 {
+        p.csi.clear()
+        p.state = .Escape
+        return
+    }
+    if b == 0x18u8 || b == 0x1Au8 {
+        p.csi.clear()
+        p.state = .Ground
+        return
+    }
+    if b < 0x20u8 {
+        screen_execute_c0(mut s, modes, mut sink, b)
+        return
+    }
+    if b == 0x7Fu8 { return }
+    if b >= 0x20u8 && b <= 0x2Fu8 {
+        p.csi.push_intermediate(b)
+        p.state = .EscapeIntermediate
+        return
+    }
+    if b == '[' {
+        p.csi.clear()
+        p.state = .CsiEntry
+        return
+    }
+    if b == ']' {
+        p.osc_buf.clear()
+        p.osc_overflow = false
+        p.state = .OscString
+        return
+    }
+    if b == 'P' {
+        p.csi.clear()
+        p.str_clear()
+        p.state = .DcsEntry
+        return
+    }
+    if b == '_' {
+        p.str_clear()
+        p.str_kind = 1u8
+        p.state = .SosPmApcString
+        return
+    }
+    if b == 'X' || b == '^' {
+        p.str_clear()
+        p.state = .SosPmApcString
+        return
+    }
+    if b <= 0x7Eu8 {
+        screen_dispatch_esc(mut s, mut modes, p.csi, mut sink, b)
+    }
+    p.csi.clear()
+    p.state = .Ground
+}
+
+/// Process a byte `b` in `Ground` state with `p.utf8_need == 0`.
+priv fn step_ground_fresh(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, b: u8) {
+    if is_print_ascii(b) {
+        screen_put_scalar(mut s, modes, b.to_u32())
+        return
+    }
+    if b == 0x1Bu8 {
+        p.csi.clear()
+        p.state = .Escape
+        return
+    }
+    if b == 0x18u8 || b == 0x1Au8 || b == 0x7Fu8 {
+        return
+    }
+    if b < 0x20u8 {
+        screen_execute_c0(mut s, modes, mut sink, b)
+        return
+    }
+    if b >= 0xC2u8 && b <= 0xDFu8 {
+        p.utf8_cp = (b & 0x1Fu8).to_u32()
+        p.utf8_need = 1u8
+        p.utf8_lo = 0x80u8
+        p.utf8_hi = 0xBFu8
+    } else if b == 0xE0u8 {
+        p.utf8_cp = 0u32
+        p.utf8_need = 2u8
+        p.utf8_lo = 0xA0u8
+        p.utf8_hi = 0xBFu8
+    } else if (b >= 0xE1u8 && b <= 0xECu8) || b == 0xEEu8 || b == 0xEFu8 {
+        p.utf8_cp = (b & 0x0Fu8).to_u32()
+        p.utf8_need = 2u8
+        p.utf8_lo = 0x80u8
+        p.utf8_hi = 0xBFu8
+    } else if b == 0xEDu8 {
+        p.utf8_cp = 0x0Du32
+        p.utf8_need = 2u8
+        p.utf8_lo = 0x80u8
+        p.utf8_hi = 0x9Fu8
+    } else if b == 0xF0u8 {
+        p.utf8_cp = 0u32
+        p.utf8_need = 3u8
+        p.utf8_lo = 0x90u8
+        p.utf8_hi = 0xBFu8
+    } else if b >= 0xF1u8 && b <= 0xF3u8 {
+        p.utf8_cp = (b & 0x07u8).to_u32()
+        p.utf8_need = 3u8
+        p.utf8_lo = 0x80u8
+        p.utf8_hi = 0xBFu8
+    } else if b == 0xF4u8 {
+        p.utf8_cp = 0x04u32
+        p.utf8_need = 3u8
+        p.utf8_lo = 0x80u8
+        p.utf8_hi = 0x8Fu8
+    } else {
+        screen_put_scalar(mut s, modes, REPLACEMENT_CHAR)
+    }
+}
+
+@cold
+priv fn feed_dcs_hook(mut p: Parser, mut sink: TermSink, final_b: u8) {
+    if p.csi.private_prefix != 0u8 || p.csi.overflow || p.csi.sub_mask != 0u32 {
+        p.dcs_kind = .Ignore
+        p.state = .DcsIgnore
+        return
+    }
+    let h: DcsHeader = DcsHeader {
+        param0: if p.csi.len > 0u8 { p.csi.params[0u64] } else { 0u16 },
+        param_len: p.csi.len,
+        inter0: if p.csi.inter_len > 0u8 { p.csi.intermediates[0u64] } else { 0u8 },
+        inter_len: p.csi.inter_len,
+        final_b,
+    }
+    match dcs_classify(h) {
+        .Ignore => {
+            p.dcs_kind = .Ignore
+            p.state = .DcsIgnore
+        },
+        .Xtgettcap => {
+            p.dcs_kind = .Xtgettcap
+            p.str_buf.clear()
+            p.str_overflow = false
+            p.state = .DcsPassthrough
+        },
+        .Decrqss => {
+            p.dcs_kind = .Decrqss
+            p.str_buf.clear()
+            p.str_overflow = false
+            p.state = .DcsPassthrough
+        },
+        .TmuxControl => {
+            p.dcs_kind = .TmuxControl
+            p.str_buf.clear()
+            p.str_overflow = false
+            p.tmux_exited = false
+            sink.push_event(.TmuxControl(.Enter))
+            p.state = .DcsPassthrough
+        },
+        .Sixel => {
+            if sink.kitty.max_bytes == 0u64 {
+                p.dcs_kind = .Ignore
+                p.state = .DcsIgnore
+            } else {
+                p.dcs_kind = .Sixel
+                p.str_buf.clear()
+                p.str_overflow = false
+                p.state = .DcsPassthrough
+            }
+        },
+    }
+}
+
+@cold
+priv fn feed_dcs_passthrough(mut p: Parser, mut sink: TermSink, b: u8) {
+    if b == 0x1B {
+        p.state = .DcsEsc
+        return
+    }
+    let is_tmux = p.dcs_kind is .TmuxControl
+    if is_tmux && b == 0x0A {
+        if !p.str_overflow {
+            let ev = tmux_cc_parse_line(p.str_buf.view_of())
+            if ev is .Exit(_) { p.tmux_exited = true }
+            sink.push_event(.TmuxControl(move ev))
+        }
+        parser_reset_str_buf(mut p)
+        p.str_overflow = false
+        return
+    }
+    if (b >= 0x20 && b != 0x7F) || (is_tmux && (b == 0x09 || b == 0x0D)) {
+        if feed_dcs_capture(p.dcs_kind) is .Capture(limit) { p.str_push(b, limit) }
+    }
+}
+
+@cold
+priv fn feed_dcs_esc_active(
+    mut s: Screen,
+    modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    terminated: bool,
+) {
+    if terminated && !p.str_overflow {
+        match p.dcs_kind {
+            .Ignore => {},
+            .Xtgettcap => {
+                let rep: std.bytes.Bytes = dcs_handle_xtgettcap(p.str_buf.view_of())
+                if rep.len() > 0u64 {
+                    sink.push_event(.Reply(move rep))
+                }
+            },
+            .Decrqss => {
+                let snap: DcsStateSnapshot = DcsStateSnapshot {
+                    style: s.style,
+                    scroll_top: s.scroll_top,
+                    scroll_bottom: s.scroll_bottom,
+                    scroll_left: s.scroll_left,
+                    scroll_right: s.scroll_right,
+                    left_right_margin: modes.left_right_margin,
+                    cursor_shape: s.cursor.shape,
+                    cursor_blink: s.cursor.blink,
+                    modify_other_keys: modes.modify_other_keys,
+                }
+                let rep: std.bytes.Bytes = dcs_handle_decrqss(p.str_buf.view_of(), snap)
+                if rep.len() > 0u64 {
+                    sink.push_event(.Reply(move rep))
+                }
+            },
+            .TmuxControl => {
+                if p.str_buf.len() > 0u64 {
+                    let ev: TmuxCcEvent = tmux_cc_parse_line(p.str_buf.view_of())
+                    if ev is .Exit(_) { p.tmux_exited = true }
+                    sink.push_event(.TmuxControl(move ev))
+                }
+                if !p.tmux_exited {
+                    sink.push_event(.TmuxControl(.Exit("")))
+                }
+            },
+            .Sixel => {
+                feed_dispatch_sixel_dcs(mut s, modes, p.csi, mut sink, pixel_size, p.str_buf.view_of())
+            },
+        }
+    } else if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
+        sink.push_event(.TmuxControl(.Exit("")))
+    }
+    p.str_clear()
+    p.csi.clear()
+}
+
+@cold
+priv fn feed_apply_kitty_result(
+    mut s: Screen,
+    modes: Modes,
+    mut sink: TermSink,
+    move res: KittyExecResult,
+) {
+    let KittyExecResult { reply, cursor_dx, cursor_dy, dirty } = move res
+    match move reply {
+        .Some(rep) => {
+            if rep.len() > 0u64 {
+                sink.push_event(.Reply(move rep))
+            }
+        },
+        .None => {},
+    }
+    if cursor_dy > 1u32 || cursor_dx > 0u32 {
+        if cursor_dy > 1u32 {
+            let raw_down: u64 = (cursor_dy - 1u32).to_u64()
+            let max_down: u64 = if s.rows > 0u64 { s.rows } else { 1u64 }
+            let down: u64 = if raw_down > max_down { max_down } else { raw_down }
+            let k: u64 = 0u64
+            while k < down {
+                screen_index(mut s, modes)
+                k += 1u64
+            }
+        }
+        if cursor_dx > 0u32 && s.cols > 0u64 {
+            let dx: u64 = cursor_dx.to_u64()
+            let limit: u64 = s.cols - 1u64
+            s.cursor.col = if s.cursor.col < limit && limit - s.cursor.col > dx {
+                s.cursor.col + dx
+            } else {
+                limit
+            }
+        }
+        if s.has_double_width {
+            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+        }
+        s.cursor.pending_wrap = false
+    }
+    if dirty {
+        s.generation = wrap_add_u64(s.generation, 1u64)
+    }
+}
+
+@cold
+priv fn feed_graphics_anchor(
+    s: Screen,
+    modes: Modes,
+    mut sink: TermSink,
+    anchor_row: u64,
+) -> (bool, u64, RowId, GridSize) {
+    let alt_screen: bool = modes.screen is .Alternate
+    if !alt_screen && sink.kitty.placement_count() > 0u64 && s.evicted_rows != sink.kitty_last_pruned {
+        sink.kitty.prune_before_abs_row(s.evicted_rows)
+        sink.kitty_last_pruned = s.evicted_rows
+    }
+    let live_row = s.live_abs_row(anchor_row)
+    let abs_row: u64 = if alt_screen {
+        anchor_row
+    } else {
+        wrap_add_u64(s.evicted_rows, live_row)
+    }
+    let row_id = s.row_meta(live_row).row_id()
+    (alt_screen, abs_row, row_id, GridSize { rows: s.rows, cols: s.cols })
+}
+
+/// Decode a terminated DEC Sixel DCS body and store/place it via `KittyGraphicsStore.place_rgba`.
+/// When `modes.sixel_display` (`DECSDM`, `CSI ? 80 h`) is set, anchors at the active screen's
+/// top-left `(0, 0)` without scrolling or moving the text cursor. Otherwise applies sixel-scrolling
+/// cursor placement: when `pixel_size` is known, advances down to the text row below the image at
+/// the starting column (scrolling past the full image height, defensively capped at `MAX_SIXEL_DIM`
+/// rows; xterm leaves the cursor on the image's last row); when `pixel_size` is `.None`, the cursor
+/// stays put. `P1` and raster aspect ratios are currently ignored (1:1 pixel ratio).
+@cold
+priv fn feed_dispatch_sixel_dcs(
+    mut s: Screen,
+    modes: Modes,
+    csi: CsiParams,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    payload: [u8],
+) {
+    if payload.len() == 0u64 || sink.kitty.max_bytes == 0u64 { return }
+    let bg_mode: SixelBgMode = if csi.len >= 2u8 {
+        sixel_bg_mode_from_p2(csi.params[1u64])
+    } else {
+        .Opaque
+    }
+    let opts: SixelOptions = SixelOptions { bg_mode, max_bytes: sink.kitty.max_bytes, ..SixelOptions {} }
+    let img: SixelImage = try {
+        sixel_decode(payload, opts)?
+    } catch {
+        SixelTooLarge { .. } => return,
+    }
+    if img.width == 0u32 || img.height == 0u32 { return }
+    let (anchor_row, anchor_col) = if modes.sixel_display {
+        (0u64, 0u32)
+    } else {
+        (s.cursor.row, s.cursor.col.to_u32())
+    }
+    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, anchor_row)
+    let SixelImage { width, height, aspect_num: _, aspect_den: _, rgba } = move img
+    let res: KittyExecResult = sink.kitty.place_rgba(
+        width,
+        height,
+        move rgba,
+        anchor_col,
+        abs_row,
+        row_id,
+        alt_screen,
+        grid,
+        pixel_size,
+    )
+    let KittyExecResult { reply: _, cursor_dx: _, cursor_dy, dirty } = move res
+    if !modes.sixel_display && cursor_dy > 0u32 && s.rows > 0u64 {
+        let max_down: u64 = MAX_SIXEL_DIM.to_u64()
+        let down: u64 = if cursor_dy.to_u64() > max_down { max_down } else { cursor_dy.to_u64() }
+        let k: u64 = 0u64
+        while k < down {
+            screen_index(mut s, modes)
+            k += 1u64
+        }
+        if s.has_double_width {
+            s.cursor.col = screen_clamp_col_dw(s, s.cursor.row, s.cursor.col)
+        }
+        s.cursor.pending_wrap = false
+    }
+    if dirty {
+        s.generation = wrap_add_u64(s.generation, 1u64)
+    }
+}
+
+@cold
+priv fn feed_dispatch_kitty_apc(
+    mut s: Screen,
+    modes: Modes,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    payload: [u8],
+) {
+    let (alt_screen, abs_row, row_id, grid) = feed_graphics_anchor(s, modes, mut sink, s.cursor.row)
+    if sink.kitty_allow_external_pause {
+        let prep: KgExternalPrep = kg_try_prepare_external(
+            sink.kitty,
+            payload,
+            s.cursor.col.to_u32(),
+            abs_row,
+            row_id,
+            alt_screen,
+            grid,
+            pixel_size,
+        )
+        match move prep {
+            .PassThrough => {},
+            .Immediate(res) => {
+                feed_apply_kitty_result(mut s, modes, mut sink, move res)
+                return
+            },
+            .Pending { pending, request } => {
+                sink.kitty_pending_transfer = .Some(pending)
+                sink.kitty_pending_request = .Some(move request)
+                sink.action = .PauseForKittyTransfer
+                return
+            },
+        }
+    }
+    let res: KittyExecResult = sink.kitty.execute(
+        payload,
+        s.cursor.row.to_u32(),
+        s.cursor.col.to_u32(),
+        abs_row,
+        row_id,
+        alt_screen,
+        grid,
+        pixel_size,
+    )
+    feed_apply_kitty_result(mut s, modes, mut sink, move res)
+}
+
+@cold
+priv fn feed_dispatch_glyph_apc(mut sink: TermSink, payload: [u8]) {
+    if glyph_parse_request(payload) is .Some(req) {
+        if glyph_execute(mut sink.glyphs, req, false) is .Some(resp) {
+            let rep: std.bytes.Bytes = glyph_format_response(resp)
+            if rep.len() > 0u64 {
+                sink.push_event(.Reply(move rep))
+            }
+        }
+    }
+}
+
+@cold
+priv fn feed_apc_byte(mut p: Parser, b: u8) {
+    match feed_apc_capture(p.str_kind) {
+        .Capture(limit) => {
+            if b >= 0x20 && b != 0x7F { p.str_push(b, limit) }
+        },
+        .Ignore => {},
+        .StepOne => {
+            match p.str_kind {
+                1 => {
+                    if b == 'G' { p.str_kind = 2 }
+                    else if b == '2' { p.str_kind = 3 }
+                    else { p.str_kind = 0 }
+                },
+                3 => { p.str_kind = if b == '5' { 4 } else { 0 } },
+                4 => { p.str_kind = if b == 'a' { 5 } else { 0 } },
+                5 => { p.str_kind = if b == '1' { 6 } else { 0 } },
+                6 => { p.str_kind = if b == ';' { 7 } else { 0 } },
+                _ => { p.str_kind = 0 },
+            }
+        },
+    }
+}
+
+@cold
+priv fn feed_apc_esc_active(
+    mut s: Screen,
+    modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    pixel_size: Option<PixelSize>,
+    terminated: bool,
+) {
+    if terminated && !p.str_overflow {
+        if p.str_kind == 2u8 {
+            feed_dispatch_kitty_apc(mut s, modes, mut sink, pixel_size, p.str_buf.view_of())
+        } else if p.str_kind == 7u8 {
+            feed_dispatch_glyph_apc(mut sink, p.str_buf.view_of())
+        }
+    }
+    p.str_clear()
+}
+
+@cold
+priv fn feed_put_utf8_glyph(mut s: Screen, modes: Modes, glyphs: GlyphGlossary, cp: u32) {
+    let ov: u64 = if glyphs.width_override(cp) is .Some(gw) { gw.to_u64() } else { 0u64 }
+    screen_put_scalar_width(mut s, modes, cp, ov)
+}
+
+/// Process a single byte through the canonical Paul Williams + UTF-8 state machine.
+priv fn feed_one_byte(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, pixel_size: Option<PixelSize>, b: u8) {
+    if p.state is .Ground {
+        if p.utf8_need > 0u8 {
+            if b >= p.utf8_lo && b <= p.utf8_hi {
+                p.utf8_cp = (p.utf8_cp << 6u32) | (b & 0x3Fu8).to_u32()
+                p.utf8_need -= 1u8
+                p.utf8_lo = 0x80u8
+                p.utf8_hi = 0xBFu8
+                if p.utf8_need == 0u8 {
+                    let cp: u32 = p.utf8_cp
+                    if sink.glyphs.len() > 0u64 && glyph_is_pua(cp) {
+                        feed_put_utf8_glyph(mut s, modes, sink.glyphs, cp)
+                    } else {
+                        screen_put_scalar(mut s, modes, cp)
+                    }
+                }
+                return
+            }
+            // Ill-formed continuation: emit U+FFFD and re-process `b` as a fresh byte.
+            p.utf8_need = 0u8
+            p.utf8_lo = 0x80u8
+            p.utf8_hi = 0xBFu8
+            screen_put_scalar(mut s, modes, REPLACEMENT_CHAR)
+        }
+        step_ground_fresh(mut s, modes, mut p, mut sink, b)
+        return
+    }
+    // Global `CAN`/`SUB` cancel from every non-ground state.
+    if b == 0x18u8 || b == 0x1Au8 {
+        if (p.dcs_kind is .TmuxControl) && !p.tmux_exited {
+            sink.push_event(.TmuxControl(.Exit("")))
+        }
+        p.csi.clear()
+        p.osc_buf.clear()
+        p.osc_overflow = false
+        p.str_clear()
+        p.state = .Ground
+        return
+    }
+    match p.state {
+        .Ground => {},
+        .Escape => { step_escape(mut s, mut modes, mut p, mut sink, b) },
+        .EscapeIntermediate => {
+            if b == 0x1Bu8 {
+                p.csi.clear()
+                p.state = .Escape
+            } else if b < 0x20u8 {
+                screen_execute_c0(mut s, modes, mut sink, b)
+            } else if b == 0x7Fu8 {
+                // ignore
+            } else if b >= 0x20u8 && b <= 0x2Fu8 {
+                p.csi.push_intermediate(b)
+            } else if b <= 0x7Eu8 {
+                screen_dispatch_esc(mut s, mut modes, p.csi, mut sink, b)
+                p.csi.clear()
+                p.state = .Ground
+            } else {
+                p.csi.clear()
+                p.state = .Ground
+            }
+        },
+        .CsiEntry | .CsiParam | .CsiIntermediate => {
+            let in_params = !(p.state is .CsiIntermediate)
+            if b == 0x1B {
+                p.csi.clear()
+                p.state = .Escape
+            } else if b < 0x20 {
+                screen_execute_c0(mut s, modes, mut sink, b)
+            } else if b == 0x7F {
+                // ignore
+            } else if b >= 0x20 && b <= 0x2F {
+                p.csi.push_intermediate(b)
+                p.state = .CsiIntermediate
+            } else if b >= 0x40 && b <= 0x7E {
+                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, b)
+                p.csi.clear()
+                p.state = .Ground
+            } else if in_params && b >= 0x30 && b <= 0x39 {
+                p.csi.push_digit(b - 0x30)
+                p.state = .CsiParam
+            } else if in_params && (b == ';' || b == ':') {
+                p.csi.push_sep(b == ':')
+                p.state = .CsiParam
+            } else if (p.state is .CsiEntry) && b >= 0x3C && b <= 0x3F {
+                p.csi.private_prefix = b
+                p.state = .CsiParam
+            } else {
+                p.state = .CsiIgnore
+            }
+        },
+        .CsiIgnore => {
+            if b == 0x1Bu8 {
+                p.csi.clear()
+                p.state = .Escape
+            } else if b < 0x20u8 {
+                screen_execute_c0(mut s, modes, mut sink, b)
+            } else if b >= 0x40u8 && b <= 0x7Eu8 {
+                p.csi.clear()
+                p.state = .Ground
+            }
+        },
+        .OscString => {
+            if b == 0x1B {
+                finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .St)
+                p.csi.clear()
+                p.state = .Escape
+            } else if b == 0x07 {
+                finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .Bel)
+                p.state = .Ground
+            } else if b >= 0x20 && b != 0x7F {
+                p.osc_push(b)
+            }
+        },
+        .DcsEntry | .DcsParam | .DcsIntermediate => {
+            let in_params = !(p.state is .DcsIntermediate)
+            if b == 0x1B {
+                p.csi.clear()
+                p.str_clear()
+                p.state = .Escape
+            } else if b < 0x20 || b == 0x7F {
+                // ignore C0/DEL
+            } else if b >= 0x20 && b <= 0x2F {
+                if p.csi.inter_len.to_u64() >= MAX_INTERMEDIATES {
+                    p.state = .DcsIgnore
+                } else {
+                    p.csi.push_intermediate(b)
+                    p.state = .DcsIntermediate
+                }
+            } else if b >= 0x40 && b <= 0x7E {
+                feed_dcs_hook(mut p, mut sink, b)
+            } else if in_params && b >= 0x30 && b <= 0x39 {
+                p.csi.push_digit(b - 0x30)
+                p.state = .DcsParam
+            } else if in_params && b == ';' {
+                p.csi.push_sep(false)
+                p.state = .DcsParam
+            } else if (p.state is .DcsEntry) && b >= 0x3C && b <= 0x3F {
+                p.csi.private_prefix = b
+                p.state = .DcsParam
+            } else {
+                p.state = .DcsIgnore
+            }
+        },
+        .DcsPassthrough => {
+            feed_dcs_passthrough(mut p, mut sink, b)
+        },
+        .DcsIgnore => {
+            if b == 0x1Bu8 { p.state = .DcsEsc }
+        },
+        .SosPmApcString => {
+            if b == 0x1B {
+                p.state = .SosPmApcEsc
+            } else {
+                feed_apc_byte(mut p, b)
+            }
+        },
+        .DcsEsc | .SosPmApcEsc => {
+            if p.state is .DcsEsc {
+                if !(p.dcs_kind is .Ignore) {
+                    feed_dcs_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
+                }
+            } else if p.str_kind != 0 {
+                feed_apc_esc_active(mut s, modes, mut p, mut sink, pixel_size, b == '\\')
+            }
+            if b == '\\' {
+                p.state = .Ground
+            } else {
+                p.csi.clear()
+                p.state = .Escape
+                step_escape(mut s, mut modes, mut p, mut sink, b)
+            }
+        },
+    }
+}
+
+/// Fast parser for CSI sequences containing `:` subparameters, accumulating parameters in locals
+/// (matching `CsiParams.push_digit` / `push_sep` exactly) and committing once on dispatch.
+@overflow(wrap)
+priv fn try_fast_csi_colon(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, pixel_size: Option<PixelSize>, data: [u8], start: u64, n: u64) -> u64 {
+    let dn: u64 = if n < data.len() { n } else { data.len() }
+    let cur: u32 = 0u32
+    let has_d: bool = false
+    let started: bool = false
+    let plen: u64 = 0u64
+    let hmask: u32 = 0u32
+    let smask: u32 = 0u32
+    let j: u64 = start
+    while j < dn {
+        let c: u8 = data[j]
+        let d: u8 = c - 0x30u8
+        if d <= 9u8 {
+            if !started {
+                started = true
+                plen = 1u64
+                cur = d.to_u32()
+            } else {
+                cur = cur * 10u32 + d.to_u32()
+                if cur > 65535u32 { cur = 65535u32 }
+            }
+            has_d = true
+        } else if c == ';' || c == ':' {
+            let is_sub: bool = c == ':'
+            if !started {
+                started = true
+                p.csi.params[0u64] = 0u16
+                cur = 0u32
+                has_d = false
+                plen = 2u64
+                if is_sub { smask = 2u32 }
+            } else {
+                if plen >= MAX_CSI_PARAMS {
+                    p.csi.clear()
+                    return 0u64
+                }
+                let prev: u64 = plen - 1u64
+                p.csi.params[prev] = cur.to_u16()
+                if has_d { hmask = hmask | (1u32 << prev.to_u32()) }
+                cur = 0u32
+                has_d = false
+                if is_sub { smask = smask | (1u32 << plen.to_u32()) }
+                plen += 1u64
+            }
+        } else if c >= 0x40u8 && c <= 0x7Eu8 && c != 'h' && c != 'l' && c != 'u' {
+            if started {
+                let last: u64 = plen - 1u64
+                p.csi.params[last] = cur.to_u16()
+                if has_d { hmask = hmask | (1u32 << last.to_u32()) }
+            }
+            p.csi.len = plen.to_u8()
+            p.csi.sub_mask = smask
+            p.csi.has_val_mask = hmask
+            p.csi.private_prefix = 0u8
+            p.csi.inter_len = 0u8
+            p.csi.overflow = false
+            if c == 'm' {
+                screen_apply_sgr(mut s, p.csi)
+            } else {
+                if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+                screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, c)
+            }
+            p.csi.clear()
+            return j + 1u64
+        } else {
+            p.csi.clear()
+            return 0u64
+        }
+        j += 1u64
+    }
+    p.csi.clear()
+    0u64
+}
+
+/// Fast parser for `;`-chained `38;2;r;g;b` / `48;2;r;g;b` SGR parameters ending at `'m'`.
+/// Returns the byte index immediately after `'m'`, or `0` to fall back to the general CSI loop.
+@inline(always)
+@overflow(wrap)
+priv fn try_fast_sgr_rgb_chain(mut s: Screen, data: [u8], start: u64, n: u64) -> u64 {
+    let dn: u64 = if n < data.len() { n } else { data.len() }
+    let st: Style = s.style
+    let k: u64 = start
+    let touched_bg: bool = false
+    let params: u64 = 0u64
+    while k + 10u64 < dn {
+        if params + 5u64 > MAX_CSI_PARAMS { return 0u64 }
+        let c0: u8 = data[k]
+        if (c0 != '3' && c0 != '4')
+            || data[k + 1u64] != '8'
+            || data[k + 2u64] != ';'
+            || data[k + 3u64] != '2'
+            || data[k + 4u64] != ';' {
+            return 0u64
+        }
+        k += 5u64
+        let dr: u8 = data[k] - 0x30u8
+        if dr > 9u8 { return 0u64 }
+        let rv: u32 = dr.to_u32()
+        k += 1u64
+        while k < dn && (data[k] - 0x30u8) <= 9u8 {
+            rv = rv * 10u32 + (data[k] - 0x30u8).to_u32()
+            if rv > 255u32 { rv = 255u32 }
+            k += 1u64
+        }
+        if k + 4u64 >= dn || data[k] != ';' { return 0u64 }
+        let dg: u8 = data[k + 1u64] - 0x30u8
+        if dg > 9u8 { return 0u64 }
+        let gv: u32 = dg.to_u32()
+        k += 2u64
+        while k < dn && (data[k] - 0x30u8) <= 9u8 {
+            gv = gv * 10u32 + (data[k] - 0x30u8).to_u32()
+            if gv > 255u32 { gv = 255u32 }
+            k += 1u64
+        }
+        if k + 2u64 >= dn || data[k] != ';' { return 0u64 }
+        let db: u8 = data[k + 1u64] - 0x30u8
+        if db > 9u8 { return 0u64 }
+        let bv: u32 = db.to_u32()
+        k += 2u64
+        while k < dn && (data[k] - 0x30u8) <= 9u8 {
+            bv = bv * 10u32 + (data[k] - 0x30u8).to_u32()
+            if bv > 255u32 { bv = 255u32 }
+            k += 1u64
+        }
+        let col: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(rv.to_u8(), gv.to_u8(), bv.to_u8())
+        if c0 == '3' {
+            st.fg = col
+        } else {
+            st.bg = col
+            touched_bg = true
+        }
+        params += 5u64
+        if k >= dn { return 0u64 }
+        let sep: u8 = data[k]
+        if sep == 'm' {
+            if st != s.style {
+                s.style = st
+                s.cached_page_epoch = 0u64
+                if touched_bg {
+                    s.cached_erase_raw = if st.bg.is_default() { 0u64 } else { st.erase_cell_raw() }
+                }
+            }
+            return k + 1u64
+        }
+        if sep == ';' {
+            k += 1u64
+            continue
+        }
+        return 0u64
+    }
+    0u64
+}
+
+/// Fast parser for simple `;`-separated (and `:`-subparameter) CSI sequences starting right at `ESC`
+/// (`data[at] == 0x1B && data[at + 1] == '['`). Returns next index on success, or `0` to fall back.
+@overflow(wrap)
+priv fn try_fast_csi(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, pixel_size: Option<PixelSize>, data: [u8], at: u64, n: u64) -> u64 {
+    if modes.left_right_margin { return 0u64 }
+    let j: u64 = at + 2u64
+    if j >= n { return 0u64 }
+    let b0: u8 = data[j]
+    if b0 == 'K' {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        op_erase_line(mut s, 0, .All)
+        return j + 1u64
+    }
+    if b0 == 'H' {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        screen_set_cursor(mut s, modes, 1u64, 1u64)
+        return j + 1u64
+    }
+    if b0 == ':' {
+        return try_fast_csi_colon(mut s, mut modes, mut p, mut sink, pixel_size, data, at + 2u64, n)
+    }
+    if (b0 - 0x30u8) > 9u8 && b0 != ';' {
+        return 0u64
+    }
+    if (b0 == '3' || b0 == '4') && j + 10u64 < n && data[j + 2u64] == ';' {
+        let rgb_end: u64 = try_fast_sgr_rgb_chain(mut s, data, j, n)
+        if rgb_end != 0u64 { return rgb_end }
+    }
+    let ps: [u16; 16] = [0u16; 16]
+    let plen: u64 = 0u64
+    let hmask: u32 = 0u32
+    let cur: u32 = 0u32
+    let has_d: bool = false
+    let c: u8 = b0
+    loop {
+        if (c - 0x30u8) <= 9u8 {
+            cur = cur * 10u32 + (c - 0x30u8).to_u32()
+            if cur > 65535u32 { cur = 65535u32 }
+            has_d = true
+        } else if c == ';' {
+            if plen >= 15u64 { return 0u64 }
+            ps[plen] = cur.to_u16()
+            if has_d { hmask = hmask | (1u32 << plen.to_u32()) }
+            plen += 1u64
+            cur = 0u32
+            has_d = false
+        } else {
+            break
+        }
+        j += 1u64
+        if j >= n { return 0u64 }
+        c = data[j]
+    }
+    if c == ':' {
+        return try_fast_csi_colon(mut s, mut modes, mut p, mut sink, pixel_size, data, at + 2u64, n)
+    }
+    if has_d || plen > 0u64 {
+        ps[plen] = cur.to_u16()
+        if has_d { hmask = hmask | (1u32 << plen.to_u32()) }
+        plen += 1u64
+    }
+    if c == 'm' {
+        if plen >= 2u64 && !has_d {
+            plen -= 1u64
+        }
+        let st: Style = s.style
+        let k: u64 = 0u64
+        while k < plen {
+            let code: u64 = ps[k].to_u64()
+            if code == 38u64 || code == 48u64 || code == 58u64 {
+                if k + 1u64 >= plen { return 0u64 }
+                let col: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+                let a: u64 = if k + 2u64 < plen { ps[k + 2u64].to_u64() } else { 0u64 }
+                let b: u64 = if k + 3u64 < plen { ps[k + 3u64].to_u64() } else { 0u64 }
+                let c: u64 = if k + 4u64 < plen { ps[k + 4u64].to_u64() } else { 0u64 }
+                let consumed: u64 = decode_sgr_ext_semi(ps[k + 1u64].to_u64(), plen - (k + 1u64), a, b, c, mut col)
+                if consumed == 0u64 { return 0u64 }
+                set_sgr_ext_color(mut st, code, col)
+                k += consumed
+                continue
+            }
+            apply_sgr_basic(mut st, code)
+            k += 1u64
+        }
+        if st != s.style {
+            s.style = st
+            s.cached_page_epoch = 0u64
+            s.cached_erase_raw = if st.bg.is_default() { 0u64 } else { st.erase_cell_raw() }
+            if st.is_default() {
+                s.cached_style_id = 0u16
+                let pen: u64 = screen_pen_bits(s)
+                s.cached_ascii_base = ascii_cell_base_pen(0u16, s.has_active_link(), pen)
+            }
+        }
+        return j + 1u64
+    }
+    if c == 'H' && plen <= 2u64 {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        let r1: u64 = if plen >= 1u64 && ps[0u64] != 0u16 { ps[0u64].to_u64() } else { 1u64 }
+        let c1: u64 = if plen >= 2u64 && ps[1u64] != 0u16 { ps[1u64].to_u64() } else { 1u64 }
+        screen_set_cursor(mut s, modes, r1, c1)
+        return j + 1u64
+    }
+    if c == 'K' && plen == 1u64 {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        op_erase_line(mut s, ps[0u64].to_u64(), .All)
+        return j + 1u64
+    }
+    if c >= 0x40u8 && c <= 0x7Eu8 && c != 'h' && c != 'l' && c != 'u' {
+        p.csi.clear()
+        let k: u64 = 0u64
+        while k < plen { p.csi.params[k] = ps[k]; k += 1u64 }
+        p.csi.len = plen.to_u8()
+        p.csi.has_val_mask = hmask
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        screen_dispatch_csi(mut s, mut modes, p.csi, mut sink, pixel_size, c)
+        p.csi.clear()
+        return j + 1u64
+    }
+    0u64
+}
+
+/// Scan `data[start..n]` for the first C0 (`< 0x20`) or DEL (`0x7F`) byte using 2x-unrolled `u8x32`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_string_payload(data: [u8], start: u64, n: u64) -> u64 {
+    let e: u64 = start
+    let lo: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+    let del: simd<u8, 32> = std.simd.u8x32.splat(0x7Fu8)
+    while e + 64u64 <= n {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(data, e)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(data, e + 32u64)
+        let b0: simd<bool, 32> = (v0 < lo) | (v0 == del)
+        let b1: simd<bool, 32> = (v1 < lo) | (v1 == del)
+        if (b0 | b1).bitmask() != 0u32 {
+            let m0: u32 = b0.bitmask()
+            if m0 != 0u32 { return e + m0.trailing_zeros().to_u64() }
+            return e + 32u64 + b1.bitmask().trailing_zeros().to_u64()
+        }
+        e += 64u64
+    }
+    if e + 32u64 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(data, e)
+        let m: u32 = ((v < lo) | (v == del)).bitmask()
+        if m != 0u32 { return e + m.trailing_zeros().to_u64() }
+        e += 32u64
+    }
+    while e < n && data[e] >= 0x20u8 && data[e] != 0x7Fu8 { e += 1u64 }
+    e
+}
+
+/// Bulk-advance `.DcsIgnore`, `.DcsPassthrough`, or `.SosPmApcString` across `data[start..n]`
+/// using `scan_string_payload`. Skips ignored C0/DEL bytes inline and stops at `ESC`/`CAN`/`SUB`
+/// (plus `TAB`/`LF`/`CR` for tmux control mode). Returns `start` for states requiring single-byte
+/// handling (awaiting an APC prefix byte, or any non-string state).
+@inline(always)
+priv fn feed_advance_str_payload(mut p: Parser, data: [u8], start: u64, n: u64) -> u64 {
+    let capture = feed_str_capture(p)
+    if capture is .StepOne { return start }
+    let is_tmux = (p.state is .DcsPassthrough) && (p.dcs_kind is .TmuxControl)
+    let i = start
+    while i < n {
+        let e = scan_string_payload(data, i, n)
+        if e > i {
+            if capture is .Capture(limit) {
+                parser_str_push_bytes(mut p, data[i..e], limit)
+            }
+        }
+        if e >= n { return n }
+        let stop = data[e]
+        if stop == 0x1B || stop == 0x18 || stop == 0x1A { return e }
+        if is_tmux && (stop == 0x0A || stop == 0x09 || stop == 0x0D) { return e }
+        i = e + 1
+    }
+    n
+}
+
+/// Bulk-append `chunk` into `p.osc_buf`, matching `Parser.osc_push` overflow semantics
+/// (the `(MAX_OSC_BYTES + 1)`-th byte sets `osc_overflow` and clears the buffer).
+@inline(always)
+priv fn osc_bulk_push(mut p: Parser, chunk: [u8]) {
+    if p.osc_overflow { return }
+    let clen: u64 = chunk.len()
+    if clen > MAX_OSC_BYTES || p.osc_buf.len() > MAX_OSC_BYTES - clen {
+        p.osc_overflow = true
+        p.osc_buf.clear()
+        return
+    }
+    p.osc_buf.push_bytes(chunk)
+}
+
+/// Fast SIMD scan and zero-copy dispatch for OSC sequences ending in BEL/ST/CAN/SUB,
+/// plus bulk buffering across chunk boundaries and SIMD skipping for oversized payloads.
+@overflow(wrap)
+priv fn try_fast_osc(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], at: u64, n: u64) -> u64 {
+    let start: u64 = at + 2u64
+    let e: u64 = scan_string_payload(data, start, n)
+    if e >= n {
+        p.osc_buf.clear()
+        p.osc_overflow = false
+        osc_bulk_push(mut p, data[start..n])
+        p.state = .OscString
+        return n
+    }
+    if e - start > MAX_OSC_BYTES {
+        loop {
+            let stop: u8 = data[e]
+            if stop == 0x07u8 || stop == 0x18u8 || stop == 0x1Au8 {
+                if stop != 0x07u8 { p.csi.clear() }
+                p.osc_buf.clear()
+                p.osc_overflow = false
+                p.state = .Ground
+                return e + 1u64
+            }
+            if stop == 0x1Bu8 {
+                p.osc_buf.clear()
+                p.osc_overflow = false
+                if e + 1u64 < n && data[e + 1u64] == '\\' {
+                    p.state = .Ground
+                    return e + 2u64
+                }
+                p.csi.clear()
+                p.state = .Escape
+                return e + 1u64
+            }
+            e = scan_string_payload(data, e + 1u64, n)
+            if e >= n {
+                p.osc_buf.clear()
+                p.osc_overflow = true
+                p.state = .OscString
+                return n
+            }
+        }
+    }
+    let stop: u8 = data[e]
+    if stop == 0x07u8 {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        screen_dispatch_osc(mut s, modes, mut sink, mut palette, .Bel, data[start..e])
+        return e + 1u64
+    }
+    if stop == 0x1Bu8 {
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+        screen_dispatch_osc(mut s, modes, mut sink, mut palette, .St, data[start..e])
+        if e + 1u64 < n && data[e + 1u64] == '\\' { return e + 2u64 }
+        p.csi.clear(); p.state = .Escape
+        return e + 1u64
+    }
+    if stop == 0x18u8 || stop == 0x1Au8 {
+        p.csi.clear()
+        return e + 1u64
+    }
+    0u64
+}
+
+/// Widen printable ASCII bytes from `src` into `cells` OR'd with `base`.
+/// Left as a simple counted loop over matching slice bounds so LLVM drops bounds checks
+/// and emits `vpmovzxbq` + `vpor` auto-vectorization.
+@inline(always)
+@overflow(wrap)
+priv fn widen_ascii_cells(mut cells: [u64], src: [u8], base: u64) {
+    let n: u64 = if cells.len() < src.len() { cells.len() } else { src.len() }
+    let k: u64 = 0u64
+    while k < n {
+        cells[k] = base | src[k].to_u64()
+        k += 1u64
+    }
+}
+
+/// Write a batch of printable ASCII bytes onto the active row (when no insert/margin/DEC-graphics).
+@inline(always)
+@overflow(wrap)
+priv fn emit_ascii_run(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u64, has_link: bool) -> u64 {
+    if s.cursor.pending_wrap {
+        if modes.autowrap { wrap_cursor_row(mut s) }
+        else { s.cursor.col = s.cols - 1u64; s.cursor.pending_wrap = false }
+    }
+    let cols: u64 = s.cols
+    let col: u64 = s.cursor.col
+    if has_link {
+        let loc0: RowLoc = s.cursor_row_loc()
+        let meta0: RowMeta = std.buf.get<RowMeta>(s.pages.pages[loc0.page_id.to_u64()].meta, loc0.row_in_page.to_u64())
+        if (meta0.flags & ROW_HAS_HYPERLINK) != 0u16 && col < meta0.used_cols.to_u64() {
+            return i
+        }
+    }
+    let max_run: u64 = if n - i < cols - col { n - i } else { cols - col }
+    if max_run == 0u64 || !is_print_ascii(data[i]) { return i }
+    let run: u64 = 1u64
+    if 1u64 < max_run && is_print_ascii(data[i + 1u64]) {
+        run = 0u64
+        let hit: bool = false
+        while run + 32u64 <= max_run {
+            let m: u32 = non_print_mask32(std.simd.u8x32.load(data, i + run))
+            if m != 0u32 { run += m.trailing_zeros().to_u64(); hit = true; break }
+            run += 32u64
+        }
+        if !hit {
+            if run + 16u64 <= max_run {
+                let m16: u32 = ((std.simd.u8x16.load(data, i + run) - std.simd.u8x16.splat(0x20u8)) >= std.simd.u8x16.splat(0x5Fu8)).bitmask()
+                if m16 != 0u32 { run += m16.trailing_zeros().to_u64(); hit = true } else { run += 16u64 }
+            }
+            if !hit { while run < max_run && is_print_ascii(data[i + run]) { run += 1u64 } }
+        }
+        if run == 0u64 { return i }
+    }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    let sid: u16 = s.resolve_style_for_page(loc.page_id)
+    let base: u64 = s.cached_ascii_base
+    if (meta.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) != 0u16 && col < meta.used_cols.to_u64() {
+        if col <= 1u64 && (meta.flags & ROW_HAS_WIDE) != 0u16 {
+            let c0: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)
+            if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
+                if s.pages.deferred_scroll > 0u64 {
+                    s.flush_sb0_ring()
+                    loc = s.cursor_row_loc()
+                    pid = loc.page_id.to_u64()
+                    rip = loc.row_in_page.to_u64()
+                    meta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+                }
+                demote_prev_wide_head(mut s, s.cursor.row)
+            }
+        }
+        clear_range_overlaps(mut s, loc, col, col + run)
+    }
+    let extra_f: u16 = if sid != 0u16 { ROW_STYLED } else { 0u16 }
+    if has_link {
+        if screen_bind_active_link_range(mut s, loc.page_id, loc.cell_off + col, run) {
+            extra_f = extra_f | ROW_HAS_HYPERLINK
+        } else {
+            base = base & ~CELL_HYPERLINK_BIT
+        }
+    }
+    if run == 1u64 {
+        std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, base | data[i].to_u64())
+    } else {
+        let sl: [u64] = std.buf.slice_mut<u64>(mut s.pages.pages[pid].cells, loc.cell_off + col, loc.cell_off + col + run)
+        widen_ascii_cells(mut sl, data[i..i + run], base)
+    }
+    let end_col: u64 = col + run
+    screen_mark_dirty_loc_meta(mut s, s.cursor.row, pid, rip, meta, extra_f, end_col, run)
+    s.last_cp = data[i + run - 1u64].to_u32()
+    if end_col >= cols { s.cursor.col = cols - 1u64; s.cursor.pending_wrap = true } else { s.cursor.col = end_col }
+    i + run
+}
+
+priv fn emit_linked_ascii(mut s: Screen, modes: Modes, data: [u8], i: u64, n: u64) -> u64 {
+    emit_ascii_run(mut s, modes, data, i, n, true)
+}
+
+/// Fast inline UTF-8 decoding for valid 2/3/4-byte scalars (`data[i]` in `0xC2..=0xF4`).
+/// Returns `(0, 0)` on truncation or ill-formed bytes so callers fall back to RFC 3629 handling.
+@inline(always)
+@overflow(wrap)
+priv fn decode_utf8_fast(data: [u8], i: u64, n: u64) -> (u32, u64) {
+    let b0: u8 = data[i]
+    if b0 <= 0xDFu8 {
+        if i + 2u64 > n { return (0u32, 0u64) }
+        let b1: u8 = data[i + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        return (((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32(), 2u64)
+    }
+    if b0 <= 0xEFu8 {
+        if i + 3u64 > n { return (0u32, 0u64) }
+        let b1: u8 = data[i + 1u64]
+        let b2: u8 = data[i + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+        if (b0 == 0xE0u8 && b1 < 0xA0u8) || (b0 == 0xEDu8 && b1 >= 0xA0u8) { return (0u32, 0u64) }
+        return (((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32(), 3u64)
+    }
+    if i + 4u64 > n { return (0u32, 0u64) }
+    let b1: u8 = data[i + 1u64]
+    let b2: u8 = data[i + 2u64]
+    let b3: u8 = data[i + 3u64]
+    if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return (0u32, 0u64) }
+    if (b0 == 0xF0u8 && b1 < 0x90u8) || (b0 == 0xF4u8 && b1 > 0x8Fu8) { return (0u32, 0u64) }
+    (((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32(), 4u64)
+}
+
+/// Return the RFC 3629 maximal ill-formed subpart length (`1..=3`) starting at `data[i]`
+/// (matching `step_ground_fresh` + `feed_one_byte`), or `0` when `data[i..n]` is a valid
+/// complete sequence or a valid truncated prefix ending at `n`.
+@inline(always)
+@overflow(wrap)
+priv fn utf8_bad_subpart_len(data: [u8], i: u64, n: u64, b0: u8) -> u64 {
+    if b0 < 0xC2u8 || b0 > 0xF4u8 { return 1u64 }
+    if i + 1u64 >= n { return 0u64 }
+    let b1: u8 = data[i + 1u64]
+    if b0 <= 0xDFu8 { return if (b1 & 0xC0u8) == 0x80u8 { 0u64 } else { 1u64 } }
+    let lo: u8 = if b0 == 0xE0u8 { 0xA0u8 } else if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+    let hi: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+    if b1 < lo || b1 > hi { return 1u64 }
+    if i + 2u64 >= n { return 0u64 }
+    let b2: u8 = data[i + 2u64]
+    if (b2 & 0xC0u8) != 0x80u8 { return 2u64 }
+    if b0 <= 0xEFu8 { return 0u64 }
+    if i + 3u64 >= n { return 0u64 }
+    let b3: u8 = data[i + 3u64]
+    if (b3 & 0xC0u8) != 0x80u8 { 3u64 } else { 0u64 }
+}
+
+/// Return true when `cp` falls in a verified `Extended_Pictographic` width-2 range
+/// (all scalars `w == 2`, `cls == 16`; no regional indicators, Fitzpatrick modifiers, or joiners).
+@inline(always)
+@overflow(wrap)
+priv fn utf8_is_fast_emoji_wide(cp: u32) -> bool {
+    if cp < 0x1F300u32 || cp > 0x1FAC6u32 { return false }
+    (cp >= 0x1F442u32 && cp <= 0x1F4FCu32)
+        || (cp >= 0x1F5FBu32 && cp <= 0x1F64Fu32)
+        || (cp >= 0x1F680u32 && cp <= 0x1F6C5u32)
+        || (cp >= 0x1F37Eu32 && cp <= 0x1F393u32)
+        || (cp >= 0x1F400u32 && cp <= 0x1F43Eu32)
+        || (cp >= 0x1F4FFu32 && cp <= 0x1F53Du32)
+        || (cp >= 0x1F337u32 && cp <= 0x1F37Cu32)
+        || (cp >= 0x1F300u32 && cp <= 0x1F320u32)
+        || (cp >= 0x1F3A0u32 && cp <= 0x1F3CAu32)
+        || (cp >= 0x1F90Cu32 && cp <= 0x1F93Au32)
+        || (cp >= 0x1F947u32 && cp <= 0x1F9FFu32)
+        || (cp >= 0x1FA80u32 && cp <= 0x1FAC6u32)
+}
+
+/// Return `1` (narrow) or `2` (wide) when valid scalar `cp` (`>= 0x80`) is safe to place directly
+/// without joining a safe preceding cell or introducing a joiner/linker under `grapheme_cluster`,
+/// or `0` to fall back to `screen_put_scalar`.
+@cold
+@overflow(wrap)
+priv fn utf8_fast_width_general(cp: u32, grapheme_cluster: bool) -> u64 {
+    if cp >= 0x1F000u32 {
+        if utf8_is_fast_emoji_wide(cp) { return 2u64 }
+        if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+            return if grapheme_cluster { 0u64 } else { 2u64 }
+        }
+        if cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+            return if grapheme_cluster { 0u64 } else { 1u64 }
+        }
+        let w: u64 = ui.tokens.scalar_width(cp)
+        return if w == 0u64 { 0u64 } else if w >= 2u64 { 2u64 } else { 1u64 }
+    }
+    if (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3041u32 && cp <= 0x3096u32)
+        || (cp >= 0x309Bu32 && cp <= 0x30FFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x3000u32 && cp <= 0x3029u32)
+        || (cp >= 0x3031u32 && cp <= 0x303Cu32)
+        || cp == 0x303Eu32
+        || (cp >= 0xFF01u32 && cp <= 0xFF60u32)
+        || cp == 0x2705u32
+        || cp == 0x2728u32 {
+        return 2u64
+    }
+    if (cp >= 0x00A0u32 && cp <= 0x02FFu32)
+        || (cp >= 0x0370u32 && cp <= 0x0482u32)
+        || (cp >= 0x048Au32 && cp <= 0x052Fu32)
+        || (cp >= 0x2010u32 && cp <= 0x2027u32)
+        || (cp >= 0x2500u32 && cp <= 0x259Fu32)
+        || (cp >= 0x2800u32 && cp <= 0x28FFu32)
+        || cp == 0x2713u32
+        || cp == 0x2717u32
+        || cp == 0x26A0u32 {
+        return 1u64
+    }
+    if grapheme_cluster && cp >= 0x094Du32 && cp <= 0x11F42u32 {
+        return 0u64
+    }
+    let w: u64 = ui.tokens.scalar_width(cp)
+    if w == 0u64 { 0u64 } else if w >= 2u64 { 2u64 } else { 1u64 }
+}
+
+/// Return true when the cell at `cell_off + target_col` cannot be extended by any scalar
+/// accepted by `utf8_fast_width_general(..., true)` (matches `op_attach_to_prev` / `op_is_join_candidate`).
+@cold
+@overflow(wrap)
+priv fn utf8_is_prev_cell_safe(s: Screen, pid: u64, cell_off: u64, target_col: u64) -> bool {
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, cell_off + target_col)
+    if ((raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK) == WIDE_TAIL {
+        if target_col == 0u64 { return true }
+        raw = std.buf.get<u64>(s.pages.pages[pid].cells, cell_off + target_col - 1u64)
+    }
+    let tag: u64 = (raw >> CELL_TAG_SHIFT) & CELL_TAG_MASK
+    if tag == TAG_GRAPHEME { return false }
+    if tag != TAG_CODEPOINT { return true }
+    let pcp: u32 = (raw & CELL_SCALAR_MASK).to_u32()
+    pcp != 0x200Du32 && !op_is_conjunct_linker(pcp)
+        && !(pcp >= 0x1100u32 && pcp <= 0x115Fu32)
+        && !(pcp >= 0xA960u32 && pcp <= 0xA97Cu32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn utf8_is_prev_safe_inline(s: Screen, pid: u64, cell_off: u64, target_col: u64) -> bool {
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, cell_off + target_col)
+    if ((raw >> CELL_TAG_SHIFT) & CELL_TAG_MASK) == TAG_CODEPOINT
+        && ((raw >> CELL_WIDTH_SHIFT) & CELL_WIDTH_MASK) == WIDE_NARROW
+        && (raw & CELL_SCALAR_MASK) < 0x0900u64 {
+        return true
+    }
+    utf8_is_prev_cell_safe(s, pid, cell_off, target_col)
+}
+
+/// Return true when valid 3-byte UTF-8 triple `(c0, c1, c2)` (`c0` in `0xE3..=0xED`, valid
+/// continuation bytes `c1` and `c2`) decodes to a verified width-2 CJK/Kana/Hangul scalar.
+@inline(always)
+@overflow(wrap)
+priv fn is_fast_cjk_hangul_3(c0: u8, c1: u8, c2: u8) -> bool {
+    if c0 >= 0xE5u8 && c0 <= 0xE9u8 { return true }
+    if c0 == 0xEBu8 || c0 == 0xECu8 { return true }
+    if c0 == 0xE4u8 { return c1 != 0xB7u8 }
+    if c0 == 0xEAu8 { return c1 >= 0xB0u8 }
+    if c0 == 0xEDu8 { return c1 <= 0x9Du8 || (c1 == 0x9Eu8 && c2 <= 0xA3u8) }
+    if c1 >= 0x90u8 { return true }
+    if c1 == 0x83u8 { return true }
+    if c1 == 0x82u8 { return c2 >= 0x9Bu8 || c2 <= 0x96u8 }
+    if c1 == 0x81u8 { return c2 >= 0x81u8 }
+    c1 == 0x80u8 && c2 <= 0xA9u8
+}
+
+/// Return true when `(0xE2, c1, c2)` is a valid width-1 box-drawing, block, braille, or
+/// punctuation sequence (`U+2010..=U+2027`, `U+2500..=U+259F`, `U+2800..=U+28FF`).
+@inline(always)
+@overflow(wrap)
+priv fn is_fast_e2_3(c1: u8, c2: u8) -> bool {
+    (c2 & 0xC0u8) == 0x80u8
+        && ((c1 - 0x94u8) <= 1u8
+            || (c1 - 0xA0u8) <= 3u8
+            || (c1 == 0x96u8 && c2 <= 0x9Fu8)
+            || (c1 == 0x80u8 && (c2 - 0x90u8) <= 0x17u8))
+}
+
+/// Tight leaf loop for runs of verified width-2 CJK/Kana/Hangul 3-byte UTF-8 (`0xE3..=0xED`).
+/// Kept out-of-line to reduce register pressure in `try_fast_utf8`.
+@overflow(wrap)
+priv fn utf8_run_cjk_hangul(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u64, start_col: u64, base_wide: u64, base_tail: u64) -> (u64, u64) {
+    let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
+    let s_lim: u64 = if sl_len < sl.len() { sl_len } else { sl.len() }
+    let i: u64 = start_i
+    let col: u64 = start_col
+    if i >= d_lim || col >= s_lim { return (i, col) }
+    let max_bytes: u64 = ((s_lim - col) >> 1u64) * 3u64
+    let cap_i: u64 = if d_lim - i < max_bytes { d_lim } else { i + max_bytes }
+    while i + 5u64 < cap_i && col + 3u64 < s_lim {
+        let a0: u8 = data[i]
+        if a0 < 0xE3u8 || a0 > 0xEDu8 { break }
+        let a1: u8 = data[i + 1u64]
+        let a2: u8 = data[i + 2u64]
+        if ((a1 ^ 0x80u8) | (a2 ^ 0x80u8)) >= 0x40u8 || !is_fast_cjk_hangul_3(a0, a1, a2) { break }
+        let cp_a: u32 = ((a0 & 0x0Fu8).to_u32() << 12u32) | ((a1 & 0x3Fu8).to_u32() << 6u32) | (a2 & 0x3Fu8).to_u32()
+        let b0: u8 = data[i + 3u64]
+        let b1: u8 = data[i + 4u64]
+        let b2: u8 = data[i + 5u64]
+        if b0 < 0xE3u8 || b0 > 0xEDu8 || ((b1 ^ 0x80u8) | (b2 ^ 0x80u8)) >= 0x40u8 || !is_fast_cjk_hangul_3(b0, b1, b2) {
+            sl[col] = base_wide | cp_a.to_u64()
+            sl[col + 1u64] = base_tail
+            i += 3u64
+            col += 2u64
+            break
+        }
+        let cp_b: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+        sl[col] = base_wide | cp_a.to_u64()
+        sl[col + 1u64] = base_tail
+        sl[col + 2u64] = base_wide | cp_b.to_u64()
+        sl[col + 3u64] = base_tail
+        i += 6u64
+        col += 4u64
+    }
+    while i + 2u64 < cap_i && col + 1u64 < s_lim {
+        let c0: u8 = data[i]
+        if c0 < 0xE3u8 || c0 > 0xEDu8 { break }
+        let c1: u8 = data[i + 1u64]
+        let c2: u8 = data[i + 2u64]
+        if ((c1 ^ 0x80u8) | (c2 ^ 0x80u8)) >= 0x40u8 || !is_fast_cjk_hangul_3(c0, c1, c2) { break }
+        let cp: u32 = ((c0 & 0x0Fu8).to_u32() << 12u32) | ((c1 & 0x3Fu8).to_u32() << 6u32) | (c2 & 0x3Fu8).to_u32()
+        sl[col] = base_wide | cp.to_u64()
+        sl[col + 1u64] = base_tail
+        i += 3u64
+        col += 2u64
+    }
+    (i, col)
+}
+
+/// Tight leaf loop for runs of verified width-1 `0xE2` box/block/braille/punctuation sequences.
+/// Kept out-of-line to reduce register pressure in `try_fast_utf8`.
+@overflow(wrap)
+priv fn utf8_run_e2(data: [u8], dn: u64, mut sl: [u64], sl_len: u64, start_i: u64, start_col: u64, base: u64) -> (u64, u64) {
+    let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
+    let s_lim: u64 = if sl_len < sl.len() { sl_len } else { sl.len() }
+    let i: u64 = start_i
+    let col: u64 = start_col
+    if i >= d_lim || col >= s_lim { return (i, col) }
+    while i + 2u64 < d_lim && col < s_lim {
+        if data[i] != 0xE2u8 { break }
+        let c1: u8 = data[i + 1u64]
+        let c2: u8 = data[i + 2u64]
+        if c1 == 0x94u8 && c2 == 0x80u8 {
+            let hbar: u64 = base | 0x2500u64
+            while i + 11u64 < d_lim && col + 3u64 < s_lim {
+                if data[i] != 0xE2u8 || data[i + 1u64] != 0x94u8 || data[i + 2u64] != 0x80u8
+                    || data[i + 3u64] != 0xE2u8 || data[i + 4u64] != 0x94u8 || data[i + 5u64] != 0x80u8
+                    || data[i + 6u64] != 0xE2u8 || data[i + 7u64] != 0x94u8 || data[i + 8u64] != 0x80u8
+                    || data[i + 9u64] != 0xE2u8 || data[i + 10u64] != 0x94u8 || data[i + 11u64] != 0x80u8 {
+                    break
+                }
+                sl[col] = hbar
+                sl[col + 1u64] = hbar
+                sl[col + 2u64] = hbar
+                sl[col + 3u64] = hbar
+                col += 4u64
+                i += 12u64
+            }
+            while i + 2u64 < d_lim && col < s_lim
+                && data[i] == 0xE2u8 && data[i + 1u64] == 0x94u8 && data[i + 2u64] == 0x80u8 {
+                sl[col] = hbar
+                col += 1u64
+                i += 3u64
+            }
+            continue
+        }
+        if !is_fast_e2_3(c1, c2) { break }
+        let cp: u32 = 0x2000u32 | ((c1 & 0x3Fu8).to_u32() << 6u32) | (c2 & 0x3Fu8).to_u32()
+        sl[col] = base | cp.to_u64()
+        col += 1u64
+        i += 3u64
+    }
+    (i, col)
+}
+
+/// Coalesce a contiguous `(ZWJ, Extended_Pictographic)*` (and optional trailing `ZWJ`) chain
+/// starting at `data[start..]` onto an immediately preceding width-2 `TAG_CODEPOINT` emoji cell
+/// in one `push_grapheme_slice` call and one batched dirty update.
+/// Caller guarantees `data[start..start + 3]` is `0xE2 0x80 0x8D` (`ZWJ`) and `!modes.left_right_margin`.
+/// Returns the new byte offset `> start` on success, or `0` to fall back to `op_attach_to_prev`.
+@overflow(wrap)
+priv fn try_attach_zwj_run(mut s: Screen, modes: Modes, data: [u8], start: u64, dn: u64) -> u64 {
+    if !modes.grapheme_cluster || s.cursor.pending_wrap || s.cursor.col < 2u64 { return 0u64 }
+    let d_lim: u64 = if dn < data.len() { dn } else { data.len() }
+    if start + 6u64 >= d_lim || data[start + 3u64] != 0xF0u8 || data[start + 4u64] != 0x9Fu8 { return 0u64 }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let tc: u64 = s.cursor.col - 1u64
+    let tail_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + tc)
+    if Cell.from_raw(tail_raw).width_bits() != WIDE_TAIL { return 0u64 }
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + tc - 1u64)
+    let c: Cell = Cell.from_raw(raw)
+    if c.tag_bits() != TAG_CODEPOINT || c.width_bits() != WIDE_PRIMARY { return 0u64 }
+    let base_cp: u32 = c.codepoint()
+    if !op_is_ext_pict_w2_fast(base_cp) { return 0u64 }
+    let sc: [u32; 16] = [0u32; 16]
+    sc[0u64] = base_cp
+    let cnt: u64 = 1u64
+    let pos: u64 = start
+    while pos + 2u64 < d_lim
+        && data[pos] == 0xE2u8
+        && data[pos + 1u64] == 0x80u8
+        && data[pos + 2u64] == 0x8Du8
+        && cnt < 15u64
+        && cnt + 1u64 <= MAX_GRAPHEME_SCALARS {
+        sc[cnt] = 0x200Du32
+        cnt += 1u64
+        pos += 3u64
+        if pos + 3u64 < d_lim
+            && cnt < 16u64
+            && cnt < MAX_GRAPHEME_SCALARS
+            && data[pos] == 0xF0u8
+            && data[pos + 1u64] == 0x9Fu8 {
+            let b2: u8 = data[pos + 2u64]
+            let b3: u8 = data[pos + 3u64]
+            if ((b2 ^ 0x80u8) | (b3 ^ 0x80u8)) < 0x40u8 {
+                let ecp: u32 = 0x1F000u32 | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()
+                if utf8_is_fast_emoji_wide(ecp) {
+                    sc[cnt] = ecp
+                    cnt += 1u64
+                    pos += 4u64
+                    continue
+                }
+            }
+        }
+        break
+    }
+    if cnt < 3u64 { return 0u64 }
+    // If the pool stays full after compaction, match `feed_one_byte`: drop only the leading
+    // `ZWJ` (`start + 3`) so the following emoji is placed normally instead of being swallowed.
+    let .Some(gidx) = s.pages.pages[pid].push_grapheme_slice(sc[0u64..cnt], s.cols) else { return start + 3u64 }
+    let base: Cell = cell_grapheme_raw(gidx, WIDE_PRIMARY, c.style_id(), c.has_hyperlink())
+    let nc: Cell = cell_with_pen(base, raw)
+    std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + tc - 1u64, nc.raw())
+    s.mark_dirty_loc_n(s.cursor.row, loc, ROW_HAS_GRAPHEME, tc + 1u64, cnt - 1u64)
+    pos
+}
+
+/// Fast inline UTF-8 decoding and batched placement for non-joining 2/3/4-byte scalars,
+/// ill-formed UTF-8 subparts (replaced with `U+FFFD`), and interspersed printable ASCII.
+@overflow(wrap)
+priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u64) -> u64 {
+    let dn: u64 = if n < data.len() { n } else { data.len() }
+    if start >= dn { return start }
+    let i: u64 = start
+    let first_b0: u8 = data[i]
+    let gc: bool = modes.grapheme_cluster
+    let cp0: u32 = REPLACEMENT_CHAR
+    let blen0: u64 = 1u64
+    let w0: u64 = 1u64
+    if (first_b0 == 0xCCu8 || first_b0 == 0xCDu8) && i + 1u64 < dn {
+        let c1: u8 = data[i + 1u64]
+        if first_b0 == 0xCCu8 && (c1 & 0xC0u8) == 0x80u8 {
+            op_attach_combining_mark(mut s, modes, 0x0300u32 | (c1 & 0x3Fu8).to_u32())
+            return i + 2u64
+        }
+        if first_b0 == 0xCDu8 && c1 >= 0x80u8 && c1 <= 0xAFu8 {
+            op_attach_combining_mark(mut s, modes, 0x0340u32 | (c1 & 0x3Fu8).to_u32())
+            return i + 2u64
+        }
+    }
+    if first_b0 >= 0xE3u8 && first_b0 <= 0xEDu8 && i + 2u64 < dn
+        && ((data[i + 1u64] ^ 0x80u8) | (data[i + 2u64] ^ 0x80u8)) < 0x40u8
+        && is_fast_cjk_hangul_3(first_b0, data[i + 1u64], data[i + 2u64]) {
+        cp0 = ((first_b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((data[i + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (data[i + 2u64] & 0x3Fu8).to_u32()
+        blen0 = 3u64
+        w0 = 2u64
+    } else if first_b0 == 0xE2u8 && i + 2u64 < dn {
+        let c1: u8 = data[i + 1u64]
+        let c2: u8 = data[i + 2u64]
+        if c1 == 0x80u8 && c2 == 0x8Du8 {
+            let z_end: u64 = try_attach_zwj_run(mut s, modes, data, i, dn)
+            if z_end != 0u64 { return z_end }
+            let _ = op_attach_to_prev(mut s, modes, 0x200Du32, false)
+            return i + 3u64
+        } else if is_fast_e2_3(c1, c2) {
+            cp0 = 0x2000u32 | ((c1 & 0x3Fu8).to_u32() << 6u32) | (c2 & 0x3Fu8).to_u32()
+            blen0 = 3u64
+            w0 = 1u64
+        } else if c1 == 0x9Cu8 && (c2 == 0x85u8 || c2 == 0xA8u8) {
+            cp0 = if c2 == 0x85u8 { 0x2705u32 } else { 0x2728u32 }
+            blen0 = 3u64
+            w0 = 2u64
+        } else if c1 == 0x9Au8 && c2 == 0xA0u8 {
+            cp0 = 0x26A0u32
+            blen0 = 3u64
+            w0 = 1u64
+        } else if ((c1 ^ 0x80u8) | (c2 ^ 0x80u8)) < 0x40u8 {
+            let dcp: u32 = 0x2000u32 | ((c1 & 0x3Fu8).to_u32() << 6u32) | (c2 & 0x3Fu8).to_u32()
+            let dw: u64 = utf8_fast_width_general(dcp, gc)
+            if dw == 0u64 {
+                screen_put_scalar(mut s, modes, dcp)
+                return i + 3u64
+            }
+            cp0 = dcp
+            blen0 = 3u64
+            w0 = dw
+        } else {
+            let bad0: u64 = utf8_bad_subpart_len(data, i, dn, first_b0)
+            if bad0 == 0u64 { return start }
+            blen0 = bad0
+        }
+    } else if first_b0 == 0xF0u8 && i + 3u64 < dn && data[i + 1u64] == 0x9Fu8 {
+        let c2: u8 = data[i + 2u64]
+        let c3: u8 = data[i + 3u64]
+        if ((c2 ^ 0x80u8) | (c3 ^ 0x80u8)) < 0x40u8 {
+            let dcp: u32 = 0x1F000u32 | ((c2 & 0x3Fu8).to_u32() << 6u32) | (c3 & 0x3Fu8).to_u32()
+            if utf8_is_fast_emoji_wide(dcp) {
+                cp0 = dcp; blen0 = 4u64; w0 = 2u64
+            } else if dcp >= 0x1F3FBu32 && dcp <= 0x1F3FFu32 {
+                if gc {
+                    if op_attach_to_prev(mut s, modes, dcp, true) { return i + 4u64 }
+                    screen_put_scalar(mut s, modes, dcp)
+                    return i + 4u64
+                }
+                cp0 = dcp; blen0 = 4u64; w0 = 2u64
+            } else if dcp >= 0x1F1E6u32 && dcp <= 0x1F1FFu32 {
+                if gc {
+                    if op_attach_to_prev(mut s, modes, dcp, true) { return i + 4u64 }
+                    screen_put_scalar(mut s, modes, dcp)
+                    return i + 4u64
+                }
+                cp0 = dcp; blen0 = 4u64; w0 = 1u64
+            } else {
+                let dw: u64 = utf8_fast_width_general(dcp, gc)
+                if dw == 0u64 {
+                    screen_put_scalar(mut s, modes, dcp)
+                    return i + 4u64
+                }
+                cp0 = dcp; blen0 = 4u64; w0 = dw
+            }
+        } else {
+            let bad0: u64 = utf8_bad_subpart_len(data, i, dn, first_b0)
+            if bad0 == 0u64 { return start }
+            blen0 = bad0
+        }
+    } else if first_b0 >= 0xC2u8 && first_b0 <= 0xF4u8 {
+        let (dcp, dlen): (u32, u64) = decode_utf8_fast(data, i, dn)
+        if dlen > 0u64 {
+            if dcp == 0x200Du32 || dcp == 0xFE0Fu32 {
+                let _ = op_attach_to_prev(mut s, modes, dcp, false)
+                return i + dlen
+            }
+            cp0 = dcp
+            blen0 = dlen
+            w0 = if dcp == 0x2705u32 || dcp == 0x2728u32 {
+                2u64
+            } else if dcp == 0x26A0u32 {
+                1u64
+            } else {
+                utf8_fast_width_general(dcp, gc)
+            }
+            if w0 == 0u64 {
+                screen_put_scalar(mut s, modes, dcp)
+                return i + dlen
+            }
+        } else {
+            let bad0: u64 = utf8_bad_subpart_len(data, i, dn, first_b0)
+            if bad0 == 0u64 { return start }
+            blen0 = bad0
+        }
+    }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let col: u64 = s.cursor.col
+    let cols: u64 = s.cols
+    if s.cursor.pending_wrap {
+        if !modes.autowrap || (gc && !utf8_is_prev_safe_inline(s, pid, loc.cell_off, col)) {
+            screen_put_scalar(mut s, modes, cp0)
+            return i + blen0
+        }
+        wrap_cursor_row(mut s)
+        loc = s.cursor_row_loc()
+        pid = loc.page_id.to_u64()
+        col = s.cursor.col
+    }
+    let rip: u64 = loc.row_in_page.to_u64()
+    let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    let no_ov: bool = (meta.flags & (ROW_HAS_WIDE | ROW_HAS_HYPERLINK)) == 0u16 || col >= meta.used_cols.to_u64()
+    let prev_ok: bool = !gc || col == 0u64 || (no_ov && utf8_is_prev_safe_inline(s, pid, loc.cell_off, col - 1u64))
+    if !no_ov || !prev_ok || col >= cols || (w0 >= 2u64 && col + 2u64 > cols) {
+        if no_ov && !prev_ok && gc && w0 == 2u64 && cp0 >= 0x1F000u32 && utf8_is_fast_emoji_wide(cp0)
+            && op_attach_to_prev(mut s, modes, cp0, true) {
+            return i + blen0
+        }
+        screen_put_scalar(mut s, modes, cp0)
+        return i + blen0
+    }
+    let extra_f: u16 = if s.resolve_style_for_page(loc.page_id) != 0u16 { ROW_STYLED } else { 0u16 }
+    let base: u64 = s.cached_ascii_base
+    let base_wide: u64 = base | (WIDE_PRIMARY << CELL_WIDTH_SHIFT)
+    let base_tail: u64 = base | (WIDE_TAIL << CELL_WIDTH_SHIFT)
+    let sl: [u64] = std.buf.slice_mut<u64>(mut s.pages.pages[pid].cells, loc.cell_off, loc.cell_off + cols)
+    let sl_len: u64 = sl.len()
+    let has_wide: bool = false
+    let steps: u64 = 1u64
+    let last_cp: u32 = cp0
+    let pend_cp: u32 = 0u32
+    let pend_len: u64 = 0u64
+    if w0 == 1u64 {
+        if col < sl_len { sl[col] = base | cp0.to_u64() }
+        col += 1u64
+    } else {
+        if col + 1u64 < sl_len {
+            sl[col] = base_wide | cp0.to_u64()
+            sl[col + 1u64] = base_tail
+        }
+        has_wide = true
+        col += 2u64
+    }
+    i += blen0
+    while i < dn && col < sl_len {
+        let b0: u8 = data[i]
+        if b0 >= 0xE3u8 && b0 <= 0xEDu8 {
+            let c0_col: u64 = col
+            let (ni, nc): (u64, u64) = utf8_run_cjk_hangul(data, dn, mut sl, sl_len, i, col, base_wide, base_tail)
+            i = ni
+            col = nc
+            let wrote: u64 = col - c0_col
+            if wrote != 0u64 {
+                steps += wrote >> 1u64
+                has_wide = true
+                last_cp = ((data[i - 3u64] & 0x0Fu8).to_u32() << 12u32)
+                    | ((data[i - 2u64] & 0x3Fu8).to_u32() << 6u32)
+                    | (data[i - 1u64] & 0x3Fu8).to_u32()
+            }
+            if i >= dn || col >= sl_len { break }
+            b0 = data[i]
+            if b0 < 0xE3u8 || b0 > 0xEDu8 { continue }
+        } else if b0 == 0xE2u8 && i + 2u64 < dn {
+            let c1: u8 = data[i + 1u64]
+            let c2: u8 = data[i + 2u64]
+            if c1 == 0x80u8 && c2 == 0x8Du8 {
+                pend_cp = 0x200Du32
+                pend_len = 3u64
+                break
+            }
+            if is_fast_e2_3(c1, c2) {
+                let c0_col: u64 = col
+                let (ni, nc): (u64, u64) = utf8_run_e2(data, dn, mut sl, sl_len, i, col, base)
+                i = ni
+                col = nc
+                if col != c0_col {
+                    steps += col - c0_col
+                    last_cp = 0x2000u32
+                        | ((data[i - 2u64] & 0x3Fu8).to_u32() << 6u32)
+                        | (data[i - 1u64] & 0x3Fu8).to_u32()
+                }
+                if i >= dn || col >= sl_len { break }
+                b0 = data[i]
+                if b0 != 0xE2u8 { continue }
+            } else if c1 == 0x9Cu8 && (c2 == 0x85u8 || c2 == 0xA8u8) {
+                let cp: u32 = if c2 == 0x85u8 { 0x2705u32 } else { 0x2728u32 }
+                if col + 1u64 < sl_len {
+                    sl[col] = base_wide | cp.to_u64()
+                    sl[col + 1u64] = base_tail
+                    col += 2u64
+                    i += 3u64
+                    steps += 1u64
+                    has_wide = true
+                    last_cp = cp
+                    continue
+                }
+                pend_cp = cp
+                pend_len = 3u64
+                break
+            } else if c1 == 0x9Au8 && c2 == 0xA0u8 {
+                sl[col] = base | 0x26A0u64
+                col += 1u64
+                i += 3u64
+                steps += 1u64
+                last_cp = 0x26A0u32
+                continue
+            }
+        } else if b0 >= 0xC2u8 && b0 <= 0xD4u8 {
+            let c0_col: u64 = col
+            while i + 1u64 < dn && col < sl_len {
+                let c0: u8 = data[i]
+                if (c0 - 0x20u8) < 0x5Fu8 {
+                    sl[col] = base | c0.to_u64()
+                    col += 1u64
+                    i += 1u64
+                    last_cp = c0.to_u32()
+                    continue
+                }
+                if c0 < 0xC2u8 || c0 > 0xD4u8 { break }
+                let c1: u8 = data[i + 1u64]
+                if (c1 & 0xC0u8) != 0x80u8 { break }
+                let ok: bool = (c0 >= 0xC3u8 && c0 <= 0xCBu8)
+                    || (c0 >= 0xCEu8 && c0 <= 0xD1u8)
+                    || (c0 == 0xC2u8 && c1 >= 0xA0u8)
+                    || c0 == 0xD3u8
+                    || (c0 == 0xD2u8 && c1 >= 0x8Au8)
+                    || (c0 == 0xD4u8 && c1 <= 0xAFu8)
+                if !ok { break }
+                let cp: u32 = ((c0 & 0x1Fu8).to_u32() << 6u32) | (c1 & 0x3Fu8).to_u32()
+                sl[col] = base | cp.to_u64()
+                col += 1u64
+                i += 2u64
+                last_cp = cp
+            }
+            steps += col - c0_col
+            if i >= dn || col >= sl_len { break }
+            b0 = data[i]
+            if b0 < 0xC2u8 || b0 > 0xD4u8 { continue }
+        } else if b0 == 0xF0u8 {
+            while i + 3u64 < dn && col + 1u64 < sl_len {
+                let c0: u8 = data[i]
+                if c0 == 0x20u8 {
+                    sl[col] = base | 0x20u64
+                    col += 1u64
+                    i += 1u64
+                    steps += 1u64
+                    last_cp = 0x20u32
+                    continue
+                }
+                if c0 != 0xF0u8 || data[i + 1u64] != 0x9Fu8 { break }
+                let c2: u8 = data[i + 2u64]
+                let c3: u8 = data[i + 3u64]
+                if ((c2 ^ 0x80u8) | (c3 ^ 0x80u8)) >= 0x40u8 { break }
+                let cp: u32 = 0x1F000u32 | ((c2 & 0x3Fu8).to_u32() << 6u32) | (c3 & 0x3Fu8).to_u32()
+                if utf8_is_fast_emoji_wide(cp) || (!gc && cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32) {
+                    sl[col] = base_wide | cp.to_u64()
+                    sl[col + 1u64] = base_tail
+                    col += 2u64
+                    i += 4u64
+                    steps += 1u64
+                    last_cp = cp
+                    has_wide = true
+                    continue
+                }
+                if !gc && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+                    sl[col] = base | cp.to_u64()
+                    col += 1u64
+                    i += 4u64
+                    steps += 1u64
+                    last_cp = cp
+                    continue
+                }
+                break
+            }
+            if i >= dn || col >= sl_len { break }
+            b0 = data[i]
+            if b0 != 0xF0u8 { continue }
+        } else if (b0 - 0x20u8) < 0x5Fu8 {
+            let max_r: u64 = if dn - i < sl_len - col { dn - i } else { sl_len - col }
+            let run: u64 = 1u64
+            if run < max_r {
+                let hit: bool = false
+                while run + 16u64 <= max_r {
+                    let m16: u32 = ((std.simd.u8x16.load(data, i + run) - std.simd.u8x16.splat(0x20u8)) >= std.simd.u8x16.splat(0x5Fu8)).bitmask()
+                    if m16 != 0u32 { run += m16.trailing_zeros().to_u64(); hit = true; break }
+                    run += 16u64
+                }
+                if !hit {
+                    while run < max_r && is_print_ascii(data[i + run]) { run += 1u64 }
+                }
+            }
+            if run == 1u64 {
+                sl[col] = base | b0.to_u64()
+                last_cp = b0.to_u32()
+            } else {
+                widen_ascii_cells(mut sl[col..col + run], data[i..i + run], base)
+                last_cp = data[i + run - 1u64].to_u32()
+            }
+            col += run
+            i += run
+            steps += run
+            continue
+        } else if b0 < 0x80u8 {
+            break
+        } else if b0 < 0xC2u8 || b0 > 0xF4u8 {
+            let c0_col: u64 = col
+            while i < dn && col < sl_len {
+                let c0: u8 = data[i]
+                if c0 < 0x80u8 || (c0 >= 0xC2u8 && c0 <= 0xF4u8) { break }
+                sl[col] = base | REPLACEMENT_CHAR.to_u64()
+                col += 1u64
+                i += 1u64
+            }
+            steps += col - c0_col
+            last_cp = REPLACEMENT_CHAR
+            continue
+        } else if b0 == 0xEFu8 && i + 2u64 < dn && data[i + 1u64] == 0xB8u8 && data[i + 2u64] == 0x8Fu8 {
+            pend_cp = 0xFE0Fu32
+            pend_len = 3u64
+            break
+        }
+        // `b0` is in `0xC2..=0xF4`: general valid 2/3/4-byte scalar or invalid/truncated prefix.
+        let (ncp, nlen): (u32, u64) = decode_utf8_fast(data, i, dn)
+        if nlen > 0u64 {
+            if ncp == 0x200Du32 || ncp == 0xFE0Fu32 || (ncp >= 0x0300u32 && ncp <= 0x036Fu32) {
+                pend_cp = ncp
+                pend_len = nlen
+                break
+            }
+            let nw: u64 = if ncp == 0x2705u32 || ncp == 0x2728u32 {
+                2u64
+            } else if ncp == 0x26A0u32 {
+                1u64
+            } else {
+                utf8_fast_width_general(ncp, gc)
+            }
+            if nw == 1u64 {
+                sl[col] = base | ncp.to_u64()
+                col += 1u64
+                i += nlen
+                steps += 1u64
+                last_cp = ncp
+                continue
+            }
+            if nw >= 2u64 && col + 1u64 < sl_len {
+                sl[col] = base_wide | ncp.to_u64()
+                sl[col + 1u64] = base_tail
+                col += 2u64
+                i += nlen
+                steps += 1u64
+                last_cp = ncp
+                has_wide = true
+                continue
+            }
+            pend_cp = ncp
+            pend_len = nlen
+            break
+        }
+        let bad: u64 = utf8_bad_subpart_len(data, i, dn, b0)
+        if bad == 0u64 { break }
+        sl[col] = base | REPLACEMENT_CHAR.to_u64()
+        col += 1u64
+        i += bad
+        steps += 1u64
+        last_cp = REPLACEMENT_CHAR
+    }
+    if has_wide { extra_f = extra_f | ROW_HAS_WIDE }
+    screen_mark_dirty_loc_meta(mut s, s.cursor.row, pid, rip, meta, extra_f, col, steps)
+    s.last_cp = last_cp
+    if col >= cols { s.cursor.col = cols - 1u64; s.cursor.pending_wrap = true } else { s.cursor.col = col }
+    if pend_len > 0u64 {
+        if pend_cp >= 0x0300u32 && pend_cp <= 0x036Fu32 {
+            op_attach_combining_mark(mut s, modes, pend_cp)
+        } else if pend_cp == 0x200Du32 {
+            let z_end: u64 = try_attach_zwj_run(mut s, modes, data, i, dn)
+            if z_end != 0u64 { return z_end }
+            let _ = op_attach_to_prev(mut s, modes, 0x200Du32, false)
+        } else if pend_cp == 0xFE0Fu32 {
+            let _ = op_attach_to_prev(mut s, modes, 0xFE0Fu32, false)
+        } else if gc && pend_cp >= 0x1F3FBu32 && pend_cp <= 0x1F3FFu32 {
+            if !op_attach_to_prev(mut s, modes, pend_cp, true) {
+                screen_put_scalar(mut s, modes, pend_cp)
+            }
+        } else {
+            screen_put_scalar(mut s, modes, pend_cp)
+        }
+        return i + pend_len
+    }
+    i
+}
+
+/// Feed `data[start..n]` into active screen `s`, stopping early if a `ScreenAction` fires.
+/// Returns the next unread byte offset.
+@overflow(wrap)
+priv fn feed_active(mut s: Screen, mut modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, pixel_size: Option<PixelSize>, data: [u8], start: u64) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = start
+    while i < n {
+        if !(p.state is .Ground) || p.utf8_need != 0u8 || modes.insert_mode || modes.left_right_margin || s.has_single_shift() || s.active_is_dec_graphics() || s.has_double_width || sink.glyphs.len() > 0u64 {
+            i = feed_advance_str_payload(mut p, data, i, n)
+            if i >= n { return n }
+            feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data[i])
+            i += 1u64
+            if !(sink.action is .None) { return i }
+            continue
+        }
+        if s.has_active_link() {
+            let b0: u8 = data[i]
+            if is_print_ascii(b0) {
+                let ni: u64 = emit_linked_ascii(mut s, modes, data, i, n)
+                if ni != i { i = ni; continue }
+            }
+            if b0 == 0x1Bu8 && i + 1u64 < n && data[i + 1u64] == ']' {
+                let ni: u64 = try_fast_osc(mut s, modes, mut p, mut sink, mut palette, data, i, n)
+                if ni != 0u64 { i = ni; continue }
+            }
+            feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, b0)
+            i += 1u64
+            if !(sink.action is .None) { return i }
+            continue
+        }
+        s.in_feed_batch = true
+        while i < n {
+            let b0: u8 = data[i]
+            if is_print_ascii(b0) {
+                i = emit_ascii_run(mut s, modes, data, i, n, false)
+                while i + 1u64 < n && (data[i] == 0xCCu8 || data[i] == 0xCDu8) {
+                    let cb0: u8 = data[i]
+                    let cb1: u8 = data[i + 1u64]
+                    if cb0 == 0xCCu8 {
+                        if (cb1 & 0xC0u8) != 0x80u8 { break }
+                        op_attach_combining_mark(mut s, modes, 0x0300u32 | (cb1 & 0x3Fu8).to_u32())
+                    } else {
+                        if cb1 < 0x80u8 || cb1 > 0xAFu8 { break }
+                        op_attach_combining_mark(mut s, modes, 0x0340u32 | (cb1 & 0x3Fu8).to_u32())
+                    }
+                    i += 2u64
+                }
+                if i < n && data[i] == 0x0Du8 { s.cursor.col = 0u64; s.cursor.pending_wrap = false; i += 1u64 }
+                if i < n && data[i] == 0x0Au8 { screen_linefeed(mut s); if modes.newline_mode { s.cursor.col = 0u64 }; i += 1u64 }
+                continue
+            }
+            if b0 == 0x0Au8 { screen_linefeed(mut s); if modes.newline_mode { s.cursor.col = 0u64 }; i += 1u64; continue }
+            if b0 == 0x0Du8 { s.cursor.col = 0u64; s.cursor.pending_wrap = false; i += 1u64; continue }
+            if b0 == 0x08u8 { s.cursor.pending_wrap = false; if s.cursor.col > 0u64 { s.cursor.col -= 1u64 }; i += 1u64; continue }
+            if b0 == 0x09u8 {
+                if s.cursor.col + 1u64 < s.cols {
+                    let tc: u64 = s.cursor.col + 1u64
+                    while tc + 1u64 < s.cols && !s.has_tab(tc) { tc += 1u64 }
+                    s.cursor.col = tc
+                }
+                i += 1u64
+                continue
+            }
+            if b0 == 0x1Bu8 && i + 1u64 < n {
+                let b1: u8 = data[i + 1u64]
+                if b1 == '[' && i + 2u64 < n {
+                    let b2: u8 = data[i + 2u64]
+                    let rlen: u64 = if b2 == 'm' { 3u64 } else if b2 == '0' && i + 3u64 < n && data[i + 3u64] == 'm' { 4u64 } else { 0u64 }
+                    if rlen != 0u64 {
+                        if !s.style.is_default() {
+                            s.style = Style.default(); s.cached_erase_raw = 0u64; s.cached_style_id = 0u16
+                            let pen: u64 = screen_pen_bits(s)
+                            s.cached_ascii_base = ascii_cell_base_pen(0u16, false, pen)
+                        }
+                        i += rlen; continue
+                    }
+                    if b2 == 'H' {
+                        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+                        screen_set_cursor(mut s, modes, 1u64, 1u64)
+                        i += 3u64; continue
+                    }
+                    if b2 == 'K' {
+                        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+                        op_erase_line(mut s, 0, .All)
+                        i += 3u64; continue
+                    }
+                    let next_i: u64 = try_fast_csi(mut s, mut modes, mut p, mut sink, pixel_size, data, i, n)
+                    if next_i != 0u64 { i = next_i; if !(sink.action is .None) { s.in_feed_batch = false; if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }; return i }; continue }
+                } else if b1 == ']' {
+                    let next_i: u64 = try_fast_osc(mut s, modes, mut p, mut sink, mut palette, data, i, n)
+                    if next_i != 0u64 { i = next_i; if !(p.state is .Ground) || s.has_active_link() { break }; continue }
+                }
+            } else if b0 >= 0x80u8 {
+                let next_i: u64 = try_fast_utf8(mut s, modes, data, i, n)
+                if next_i != i {
+                    i = next_i
+                    if i < n && data[i] == 0x0Du8 { s.cursor.col = 0u64; s.cursor.pending_wrap = false; i += 1u64 }
+                    if i < n && data[i] == 0x0Au8 { screen_linefeed(mut s); if modes.newline_mode { s.cursor.col = 0u64 }; i += 1u64 }
+                    continue
+                }
+            }
+            s.in_feed_batch = false
+            if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+            feed_one_byte(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, b0)
+            i += 1u64
+            if !(sink.action is .None) { return i }
+            break
+        }
+        s.in_feed_batch = false
+        if s.pages.deferred_scroll > 0u64 { s.flush_sb0_ring() }
+    }
+    i
+}
+
+/// Bulk-scan and advance an in-progress `OscString` state across `data[start..n]`.
+@overflow(wrap)
+priv fn advance_osc_string(mut s: Screen, modes: Modes, mut p: Parser, mut sink: TermSink, mut palette: Palette, data: [u8], start: u64, n: u64) -> u64 {
+    let i: u64 = start
+    while i < n {
+        let e: u64 = scan_string_payload(data, i, n)
+        if e > i {
+            osc_bulk_push(mut p, data[i..e])
+        }
+        if e >= n { return n }
+        let stop: u8 = data[e]
+        if stop == 0x07 {
+            finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .Bel)
+            p.state = .Ground
+            return e + 1
+        }
+        if stop == 0x1B {
+            finish_osc_string(mut s, modes, mut p, mut sink, mut palette, .St)
+            if e + 1 < n && data[e + 1] == '\\' {
+                p.state = .Ground
+                return e + 2
+            }
+            p.csi.clear()
+            p.state = .Escape
+            return e + 1
+        }
+        if stop == 0x18u8 || stop == 0x1Au8 {
+            p.csi.clear()
+            p.osc_buf.clear()
+            p.osc_overflow = false
+            p.state = .Ground
+            return e + 1u64
+        }
+        i = e + 1u64
+    }
+    i
+}
+
+@inline(always)
+priv fn finish_osc_string(
+    mut s: Screen,
+    modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    mut palette: Palette,
+    term: OscTerminator,
+) {
+    if !p.osc_overflow {
+        screen_dispatch_osc(mut s, modes, mut sink, mut palette, term, p.osc_buf.view_of())
+    }
+    p.osc_buf.clear()
+    p.osc_overflow = false
+}
+
+@inline(always)
+priv fn feed_screen_step(
+    mut s: Screen,
+    mut modes: Modes,
+    mut p: Parser,
+    mut sink: TermSink,
+    mut palette: Palette,
+    pixel_size: Option<PixelSize>,
+    mut generation: u64,
+    data: [u8],
+    i: u64,
+    n: u64,
+) -> u64 {
+    let before = s.generation
+    let next = if p.state is .OscString {
+        advance_osc_string(mut s, modes, mut p, mut sink, mut palette, data, i, n)
+    } else {
+        feed_active(mut s, mut modes, mut p, mut sink, mut palette, pixel_size, data, i)
+    }
+    generation = wrap_add_u64(generation, wrap_sub_u64(s.generation, before))
+    next
+}
+
+@inline(always)
+priv fn feed_active_step(mut t: Terminal, data: [u8], i: u64, n: u64) -> u64 {
+    match t.modes.screen {
+        .Alternate => feed_screen_step(
+            mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette,
+            t.pixel_size, mut t.generation, data, i, n,
+        ),
+        .Primary => feed_screen_step(
+            mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette,
+            t.pixel_size, mut t.generation, data, i, n,
+        ),
+    }
+}
+
+priv fn term_prune_kitty_evicted(mut t: Terminal) {
+    if t.sink.kitty.placement_count() > 0u64 && t.primary.evicted_rows != t.sink.kitty_last_pruned {
+        t.sink.kitty.prune_before_abs_row(t.primary.evicted_rows)
+        t.sink.kitty_last_pruned = t.primary.evicted_rows
+    }
+}
+
+priv fn term_fail_pending_kitty_unsupported(mut t: Terminal) {
+    let unsupported: Result<Vec<u8>, KittyTransferError> = .Err(.Unsupported)
+    term_complete_kitty_transfer(mut t, move unsupported)
+}
+
+/// Ingest a slice of VT output bytes into `t`. Chunk boundaries are invisible: feeding
+/// one byte at a time yields the same screen, styles, cursor, modes, events, and scrollback
+/// as feeding the entire buffer at once.
+priv fn term_feed(mut t: Terminal, data: [u8]) {
+    if t.sink.kitty_pending_transfer is .Some(_) {
+        term_fail_pending_kitty_unsupported(mut t)
+    }
+    let n: u64 = data.len()
+    let i: u64 = 0
+    while i < n {
+        i = feed_active_step(mut t, data, i, n)
+        if !(t.sink.action is .None) {
+            term_flush_action(mut t)
+        }
+    }
+    term_prune_kitty_evicted(mut t)
+}
+
+priv fn term_feed_until_kitty_transfer(mut t: Terminal, data: [u8]) -> KittyFeedStep {
+    if t.sink.kitty_pending_transfer is .Some(_) {
+        term_fail_pending_kitty_unsupported(mut t)
+    }
+    t.sink.kitty_allow_external_pause = true
+    let n: u64 = data.len()
+    let i: u64 = 0
+    while i < n {
+        i = feed_active_step(mut t, data, i, n)
+        if t.sink.action is .PauseForKittyTransfer {
+            t.sink.action = .None
+            t.sink.kitty_allow_external_pause = false
+            let req: Option<KittyTransferRequest> = std.mem.replace<Option<KittyTransferRequest>>(mut t.sink.kitty_pending_request, .None)
+            term_prune_kitty_evicted(mut t)
+            return KittyFeedStep { consumed: i, request: move req }
+        }
+        if !(t.sink.action is .None) {
+            term_flush_action(mut t)
+        }
+    }
+    t.sink.kitty_allow_external_pause = false
+    term_prune_kitty_evicted(mut t)
+    KittyFeedStep { consumed: i, request: .None }
+}
+
+priv fn term_complete_kitty_transfer(mut t: Terminal, move payload: Result<Vec<u8>, KittyTransferError>) {
+    t.sink.kitty_pending_request = .None
+    let pending: KgPendingTransfer = match std.mem.replace<Option<KgPendingTransfer>>(mut t.sink.kitty_pending_transfer, .None) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let res: KittyExecResult = kg_complete_external(mut t.sink.kitty, pending, move payload)
+    match t.modes.screen {
+        .Alternate => {
+            let before: u64 = t.alt.generation
+            feed_apply_kitty_result(mut t.alt, t.modes, mut t.sink, move res)
+            t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
+        },
+        .Primary => {
+            let before: u64 = t.primary.generation
+            feed_apply_kitty_result(mut t.primary, t.modes, mut t.sink, move res)
+            t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
+        },
+    }
+    term_prune_kitty_evicted(mut t)
+}

@@ -1,0 +1,302 @@
+/// Linear GPU resource handles, bitmask usages, descriptors, and error types.
+///
+/// Every handle is `linear`, so forgetting to destroy a resource, double-freeing it, or failing to
+/// end/finish an `Encoder` or pass is a compile-time error. Handle payloads (`issuer` and `raw`)
+/// are private to `namespace gpu` so external callers cannot forge or duplicate a live handle.
+namespace gpu
+
+/// Bitmask declaring how a `Buffer` may be used. `UNIFORM` and `STORAGE` stay distinct so backends
+/// (such as Apple Silicon AGX) avoid routing divergent table gathers through constant-buffer paths.
+@derive(Copy, Eq, Show)
+pub struct BufferUsage {
+    pub bits: u32
+}
+
+pub const BUF_MAP_READ: u32 = 0x0001u32
+pub const BUF_MAP_WRITE: u32 = 0x0002u32
+pub const BUF_COPY_SRC: u32 = 0x0004u32
+pub const BUF_COPY_DST: u32 = 0x0008u32
+pub const BUF_INDEX: u32 = 0x0010u32
+pub const BUF_VERTEX: u32 = 0x0020u32
+pub const BUF_UNIFORM: u32 = 0x0040u32
+pub const BUF_STORAGE: u32 = 0x0080u32
+pub const BUF_INDIRECT: u32 = 0x0100u32
+
+@inline pub fn BufferUsage.empty() -> BufferUsage { BufferUsage { bits: 0u32 } }
+@inline pub fn BufferUsage.from_bits(bits: u32) -> BufferUsage { BufferUsage { bits } }
+@inline pub fn BufferUsage.with(u: BufferUsage, flag: u32) -> BufferUsage { BufferUsage { bits: u.bits | flag } }
+@inline pub fn BufferUsage.has(u: BufferUsage, flag: u32) -> bool { (u.bits & flag) == flag }
+@inline pub fn BufferUsage.is_empty(u: BufferUsage) -> bool { u.bits == 0u32 }
+
+/// Bitmask declaring how a `Texture` may be used.
+@derive(Copy, Eq, Show)
+pub struct TextureUsage {
+    pub bits: u32
+}
+
+pub const TEX_COPY_SRC: u32 = 0x0001u32
+pub const TEX_COPY_DST: u32 = 0x0002u32
+pub const TEX_SAMPLED: u32 = 0x0004u32
+pub const TEX_STORAGE: u32 = 0x0008u32
+pub const TEX_RENDER_ATTACHMENT: u32 = 0x0010u32
+
+@inline pub fn TextureUsage.empty() -> TextureUsage { TextureUsage { bits: 0u32 } }
+@inline pub fn TextureUsage.from_bits(bits: u32) -> TextureUsage { TextureUsage { bits } }
+@inline pub fn TextureUsage.with(u: TextureUsage, flag: u32) -> TextureUsage { TextureUsage { bits: u.bits | flag } }
+@inline pub fn TextureUsage.has(u: TextureUsage, flag: u32) -> bool { (u.bits & flag) == flag }
+@inline pub fn TextureUsage.is_empty(u: TextureUsage) -> bool { u.bits == 0u32 }
+
+/// Explicit texel encoding. `*Unorm` and `*UnormSrgb` are kept distinct so raw code values are
+/// never silently conflated with hardware piecewise sRGB decode.
+@derive(Copy, Eq, Show)
+pub enum TextureFormat {
+    R8Unorm
+    Rg8Uint
+    R16Float
+    Rgba8Unorm
+    Rgba8UnormSrgb
+    Bgra8Unorm
+    Bgra8UnormSrgb
+    Rgba16Float
+    Rgba32Float
+    Depth32Float
+}
+
+@inline
+pub fn TextureFormat.bytes_per_pixel(f: TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 1u32
+        .Rg8Uint | .R16Float => 2u32
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Depth32Float => 4u32
+        .Rgba16Float => 8u32
+        .Rgba32Float => 16u32
+    }
+}
+
+@inline
+pub fn TextureFormat.is_srgb(f: TextureFormat) -> bool {
+    f is .Rgba8UnormSrgb | .Bgra8UnormSrgb
+}
+
+@inline
+pub fn TextureFormat.is_depth(f: TextureFormat) -> bool {
+    f is .Depth32Float
+}
+
+/// Whether core WebGPU supports alpha blending on this format (excludes integer, `Rgba32Float`,
+/// and depth formats).
+@inline
+pub fn TextureFormat.is_blendable(f: TextureFormat) -> bool {
+    match f {
+        .R8Unorm | .R16Float | .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgba16Float => true
+        .Rg8Uint | .Rgba32Float | .Depth32Float => false
+    }
+}
+
+/// Memory residency hint. Backends map this onto `MTLStorageMode`, D3D12 heap types, or staging.
+@derive(Copy, Eq, Show)
+pub enum MemoryHint {
+    DevicePrivate
+    HostVisible
+    Readback
+}
+
+/// Source or binary representation passed to `Gpu.compile_shader`.
+@derive(Copy, Eq, Show)
+pub enum ShaderFormat {
+    Wgsl
+    Msl
+    Spirv
+    Metallib
+    Dxil
+}
+
+@derive(Copy, Eq, Show) pub enum LoadOp { Load, Clear }
+@derive(Copy, Eq, Show) pub enum StoreOp { Store, Discard }
+@derive(Copy, Eq, Show) pub enum IndexFormat { U16, U32 }
+@derive(Copy, Eq, Show) pub enum CullMode { None, Front, Back }
+@derive(Copy, Eq, Show) pub enum CompareOp { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+@inline
+pub fn IndexFormat.byte_size(f: IndexFormat) -> u64 {
+    match f { .U16 => 2u64, .U32 => 4u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClearColor {
+    pub r: f32 = 0.0f32
+    pub g: f32 = 0.0f32
+    pub b: f32 = 0.0f32
+    pub a: f32 = 1.0f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct BufferDesc {
+    pub size: u64
+    pub usage: BufferUsage
+    pub memory: MemoryHint = .DevicePrivate
+}
+
+/// Checks WebGPU-compatible buffer creation invariants (`size > 0`, known non-empty usage, and no
+/// illegal combinations of `MAP_READ` / `MAP_WRITE` with other usages).
+pub fn BufferDesc.validate(d: BufferDesc) fails { Error } {
+    if d.size == 0u64 || d.usage.is_empty() { fail .InvalidDesc }
+    let known = BUF_MAP_READ | BUF_MAP_WRITE | BUF_COPY_SRC | BUF_COPY_DST
+        | BUF_INDEX | BUF_VERTEX | BUF_UNIFORM | BUF_STORAGE | BUF_INDIRECT
+    if (d.usage.bits & (std.u32.MAX - known)) != 0u32 { fail .InvalidDesc }
+    if d.usage.has(BUF_MAP_READ) && (d.usage.bits & (std.u32.MAX - (BUF_MAP_READ | BUF_COPY_DST))) != 0u32 {
+        fail .InvalidUsage
+    }
+    if d.usage.has(BUF_MAP_WRITE) && (d.usage.bits & (std.u32.MAX - (BUF_MAP_WRITE | BUF_COPY_SRC))) != 0u32 {
+        fail .InvalidUsage
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextureDesc {
+    pub width: u32
+    pub height: u32
+    pub format: TextureFormat
+    pub usage: TextureUsage
+    pub memory: MemoryHint = .DevicePrivate
+    pub mip_levels: u32 = 1u32
+    pub samples: u32 = 1u32
+}
+
+/// Maximum valid mip count `1 + floor(log2(max(width, height)))` for non-zero dimensions.
+@inline
+pub fn max_mip_levels(width: u32, height: u32) -> u32 {
+    let m = std.num.max<u32>(width, height)
+    if m == 0u32 { 0u32 } else { 32u32 - std.u32.leading_zeros(m) }
+}
+
+/// Checked total uncompressed byte size across all `mip_levels` and `samples` (returns `.None` on
+/// overflow, invalid mip count, or zero dimensions).
+pub fn TextureDesc.total_bytes(d: TextureDesc) -> Option<u64> {
+    if d.width == 0u32 || d.height == 0u32 || d.mip_levels == 0u32 || d.samples == 0u32 { return .None }
+    if d.mip_levels > max_mip_levels(d.width, d.height) { return .None }
+    let bpp = d.format.bytes_per_pixel().to_u64()
+    let samples = d.samples.to_u64()
+    let total: u64 = 0u64
+    let w = d.width
+    let h = d.height
+    let lvl: u32 = 0u32
+    while lvl < d.mip_levels {
+        let row = w.to_u64() * bpp
+        let hh = h.to_u64()
+        if hh > 0u64 && row > std.u64.MAX / hh { return .None }
+        let plane = row * hh
+        if plane > std.u64.MAX / samples { return .None }
+        let bytes = plane * samples
+        if bytes > std.u64.MAX - total { return .None }
+        total += bytes
+        w = if w > 1u32 { w / 2u32 } else { 1u32 }
+        h = if h > 1u32 { h / 2u32 } else { 1u32 }
+        lvl += 1u32
+    }
+    .Some(total)
+}
+
+/// Checks 2D texture creation invariants (non-zero dimensions, bounded `mip_levels`, valid usage
+/// bits, sample count `1` or `4`, no storage usage on sRGB/depth/multisampled targets, and
+/// non-overflowing total byte size across all mips and samples).
+pub fn TextureDesc.validate(d: TextureDesc) fails { Error } {
+    if d.width == 0u32 || d.height == 0u32 || d.mip_levels == 0u32 || d.usage.is_empty() {
+        fail .InvalidDesc
+    }
+    if d.mip_levels > max_mip_levels(d.width, d.height) { fail .InvalidDesc }
+    let known = TEX_COPY_SRC | TEX_COPY_DST | TEX_SAMPLED | TEX_STORAGE | TEX_RENDER_ATTACHMENT
+    if (d.usage.bits & (std.u32.MAX - known)) != 0u32 { fail .InvalidDesc }
+    if d.samples != 1u32 && d.samples != 4u32 { fail .InvalidDesc }
+    if d.samples > 1u32 && (d.mip_levels != 1u32 || d.usage.has(TEX_STORAGE) || !d.usage.has(TEX_RENDER_ATTACHMENT)) {
+        fail .InvalidUsage
+    }
+    if d.usage.has(TEX_STORAGE) && (d.format.is_srgb() || d.format.is_depth()) {
+        fail .InvalidUsage
+    }
+    if d.total_bytes() is .None { fail .InvalidDesc }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderPipelineDesc {
+    pub color_format: TextureFormat
+    pub depth_format: Option<TextureFormat> = .None
+    pub vertex_stride: u32 = 0u32
+    pub cull: CullMode = .None
+    pub depth_write: bool = false
+    pub depth_compare: CompareOp = .Always
+    pub alpha_blend: bool = false
+    pub samples: u32 = 1u32
+}
+
+pub fn RenderPipelineDesc.validate(d: RenderPipelineDesc) fails { Error } {
+    if d.color_format.is_depth() { fail .InvalidDesc }
+    if d.alpha_blend && !d.color_format.is_blendable() { fail .InvalidDesc }
+    if d.samples != 1u32 && d.samples != 4u32 { fail .InvalidDesc }
+    if (d.vertex_stride.to_u64() % WEBGPU_COPY_ALIGN) != 0u64 { fail .Unaligned }
+    match d.depth_format {
+        .Some(df) => if !df.is_depth() { fail .InvalidDesc }
+        .None => if d.depth_write || !(d.depth_compare is .Always) { fail .InvalidDesc }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NoDevice
+    DeviceLost
+    OutOfMemory
+    InvalidDesc
+    InvalidUsage
+    OutOfBounds
+    Unaligned
+    InvalidShader
+    InvalidPipeline
+    InvalidHandle
+    EncoderFailed
+    SubmitFailed
+}
+
+/// Owned GPU buffer handle. Carries its issuing provider ID plus immutable `size`, `usage`, and `memory`.
+pub linear struct Buffer {
+    priv issuer: u64
+    priv raw: u64
+    priv size: u64
+    priv usage: BufferUsage
+    priv memory: MemoryHint
+}
+
+/// Owned 2D GPU texture handle. Carries its issuing provider ID plus immutable `desc`.
+pub linear struct Texture {
+    priv issuer: u64
+    priv raw: u64
+    priv desc: TextureDesc
+}
+
+/// Owned compiled shader module.
+pub linear struct Shader { priv issuer: u64, priv raw: u64 }
+/// Owned graphics pipeline state.
+pub linear struct Pipeline { priv issuer: u64, priv raw: u64 }
+/// Owned compute pipeline state.
+pub linear struct ComputePipeline { priv issuer: u64, priv raw: u64 }
+/// Owned resource bind group.
+pub linear struct BindGroup { priv issuer: u64, priv raw: u64 }
+/// In-progress bind group builder (must be consumed by `build_bind_group` or `discard_bind_group`).
+pub linear struct BindGroupBuilder { priv issuer: u64, priv raw: u64 }
+/// Active command encoder (must be consumed by `finish`, `discard_encoder`, or a pass `begin_*`).
+pub linear struct Encoder { priv issuer: u64, priv raw: u64 }
+/// Active compute pass (must be returned to its `Encoder` via `end_compute`).
+pub linear struct ComputePass { priv issuer: u64, priv raw: u64 }
+/// Active render pass (must be returned to its `Encoder` via `end_render`).
+pub linear struct RenderPass { priv issuer: u64, priv raw: u64 }
+/// Finished command buffer ready for `submit` (or `discard_commands`).
+pub linear struct CommandBuffer { priv issuer: u64, priv raw: u64 }
+
+@inline pub fn Buffer.size(b: Buffer) -> u64 { b.size }
+@inline pub fn Buffer.usage(b: Buffer) -> BufferUsage { b.usage }
+@inline pub fn Buffer.memory(b: Buffer) -> MemoryHint { b.memory }
+
+@inline pub fn Texture.desc(t: Texture) -> TextureDesc { t.desc }
+@inline pub fn Texture.width(t: Texture) -> u32 { t.desc.width }
+@inline pub fn Texture.height(t: Texture) -> u32 { t.desc.height }
+@inline pub fn Texture.format(t: Texture) -> TextureFormat { t.desc.format }
+@inline pub fn Texture.usage(t: Texture) -> TextureUsage { t.desc.usage }

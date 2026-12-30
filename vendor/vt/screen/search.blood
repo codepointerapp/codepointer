@@ -1,0 +1,439 @@
+/// Incremental and batch literal substring search across a `Screen`'s rows.
+/// Uses a streaming KMP matcher with a bounded `O(needle_len)` circular ring of source cell
+/// positions so search runs in strictly `O(text_len + needle_len)` time and `O(needle_len)` memory.
+namespace vt
+
+/// One literal match on `abs_row` covering half-open display columns `[start_col, end_col)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SearchMatch {
+    pub abs_row: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+}
+
+/// Progress outcome of one incremental `search_step` call.
+@derive(Copy, Eq, Hash, Show)
+pub enum SearchStep {
+    Continue,
+    Done,
+}
+
+/// Opaque resumable cursor for budgeted viewport/scrollback search.
+pub struct SearchState {
+    priv needle: std.bytes.Bytes,
+    priv lps: Vec<u64>,
+    priv ring_row: Vec<u64>,
+    priv ring_col: Vec<u64>,
+    priv ring_end: Vec<u64>,
+    priv ring_pos: u64,
+    priv matched: u64,
+    priv next_row: u64,
+    priv total_rows: u64,
+    priv generation: u64,
+    priv base_evicted: u64,
+    priv base_reflow_gen: u64,
+    priv base_first_row_id: u64,
+    priv out_prefix_len: u64,
+    priv started: bool,
+    priv done: bool,
+    priv icase: bool,
+    priv page_cache: PageReadCache,
+}
+
+@inline(always)
+priv fn sr_norm_byte(b: u8, icase: bool) -> u8 {
+    if icase && b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn sr_build_lps(pat: std.bytes.Bytes) -> Vec<u64> {
+    let n: u64 = pat.len()
+    let lps: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    let len: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u8 = pat.byte(i)
+        while len > 0u64 && cur != pat.byte(len) {
+            len = lps[len - 1u64]
+        }
+        if cur == pat.byte(len) {
+            len += 1u64
+        }
+        lps[i] = len
+        i += 1u64
+    }
+    lps
+}
+
+priv fn sr_first_row_id(s: Screen, mut cache: PageReadCache) -> u64 {
+    if s.pages.total_rows > 0u64 {
+        cm_cache_row_meta(mut cache, s.pages, 0u64).id
+    } else {
+        0u64
+    }
+}
+
+priv fn sr_start_with(s: Screen, needle: str, icase: bool) -> SearchState {
+    let nlen: u64 = needle.len()
+    let total: u64 = s.pages.total_rows
+    if nlen == 0u64 {
+        let empty_cache: PageReadCache = cm_cache_new()
+        let first_id: u64 = sr_first_row_id(s, mut empty_cache)
+        cm_cache_release(mut empty_cache)
+        return SearchState {
+            needle: std.bytes.Bytes.new(),
+            lps: Vec.new<u64>(),
+            ring_row: Vec.new<u64>(),
+            ring_col: Vec.new<u64>(),
+            ring_end: Vec.new<u64>(),
+            ring_pos: 0u64,
+            matched: 0u64,
+            next_row: 0u64,
+            total_rows: total,
+            generation: s.generation,
+            base_evicted: s.evicted_rows,
+            base_reflow_gen: s.reflow_gen,
+            base_first_row_id: first_id,
+            out_prefix_len: 0u64,
+            started: false,
+            done: true,
+            icase,
+            page_cache: move empty_cache,
+        }
+    }
+    let pat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nlen)
+    let i: u64 = 0u64
+    while i < nlen {
+        pat.push_byte(sr_norm_byte(std.text.byte(needle, i), icase))
+        i += 1u64
+    }
+    let lps: Vec<u64> = sr_build_lps(pat)
+    let cache: PageReadCache = cm_cache_new()
+    let first_id: u64 = sr_first_row_id(s, mut cache)
+    SearchState {
+        needle: pat,
+        lps,
+        ring_row: Vec.filled<u64>(nlen, 0u64),
+        ring_col: Vec.filled<u64>(nlen, 0u64),
+        ring_end: Vec.filled<u64>(nlen, 0u64),
+        ring_pos: 0u64,
+        matched: 0u64,
+        next_row: 0u64,
+        total_rows: total,
+        generation: s.generation,
+        base_evicted: s.evicted_rows,
+        base_reflow_gen: s.reflow_gen,
+        base_first_row_id: first_id,
+        out_prefix_len: 0u64,
+        started: false,
+        done: false,
+        icase,
+        page_cache: move cache,
+    }
+}
+
+/// Create a resumable search cursor scanning `s` for literal `needle`.
+pub fn search_start(s: Screen, needle: str) -> SearchState {
+    sr_start_with(s, needle, false)
+}
+
+@inline(always)
+priv fn sr_reset_pending(mut st: SearchState) {
+    st.matched = 0u64
+    st.ring_pos = 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sr_feed_byte(
+    mut st: SearchState,
+    b: u8,
+    row: u64,
+    col: u64,
+    cell_end: u64,
+    cols: u64,
+    mut out: Vec<SearchMatch>,
+) {
+    let nb: u8 = sr_norm_byte(b, st.icase)
+    let j: u64 = st.matched
+    let pat: [u8] = st.needle.view_of()
+    if j == 0u64 && nb != pat[0u64] {
+        return
+    }
+    let nlen: u64 = pat.len()
+    let idx: u64 = st.ring_pos
+    st.ring_row[idx] = row
+    st.ring_col[idx] = col
+    st.ring_end[idx] = cell_end
+    let next_pos: u64 = idx + 1u64
+    if next_pos == nlen {
+        next_pos = 0u64
+    }
+    st.ring_pos = next_pos
+    while j > 0u64 && pat[j] != nb {
+        j = st.lps[j - 1u64]
+    }
+    if pat[j] == nb {
+        j += 1u64
+        if j == nlen {
+            let srow: u64 = st.ring_row[next_pos]
+            let scol: u64 = st.ring_col[next_pos]
+            let rend: u64 = st.ring_end[idx]
+            let end_col: u64 = (row - srow) * cols + rend
+            out.push(SearchMatch { abs_row: srow, start_col: scol, end_col })
+            j = st.lps[nlen - 1u64]
+        }
+    }
+    st.matched = j
+}
+
+priv fn sr_feed_scalar(
+    mut st: SearchState,
+    cp_in: u32,
+    row: u64,
+    col: u64,
+    cell_end: u64,
+    cols: u64,
+    mut out: Vec<SearchMatch>,
+) {
+    let cp: u32 = if cp_in > 0x10FFFFu32 || (cp_in >= 0xD800u32 && cp_in <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        cp_in
+    }
+    if cp < 0x80u32 {
+        sr_feed_byte(mut st, cp.to_u8(), row, col, cell_end, cols, mut out)
+    } else if cp < 0x800u32 {
+        sr_feed_byte(mut st, (0xC0u32 | (cp >> 6u32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | (cp & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+    } else if cp < 0x10000u32 {
+        sr_feed_byte(mut st, (0xE0u32 | (cp >> 12u32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | (cp & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+    } else {
+        sr_feed_byte(mut st, (0xF0u32 | (cp >> 18u32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+        sr_feed_byte(mut st, (0x80u32 | (cp & 0x3Fu32)).to_u8(), row, col, cell_end, cols, mut out)
+    }
+}
+
+/// Find the trimmed content column count for an unwrapped row.
+@overflow(wrap)
+priv fn sr_trim_col(cells: [u64], cell_off: u64, limit: u64) -> u64 {
+    let last: u64 = limit
+    while last > 0u64 {
+        let raw: u64 = cells[cell_off + last - 1u64]
+        if raw == 0u64 {
+            last -= 1u64
+            continue
+        }
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL { break }
+        if wb == WIDE_HEAD || c.is_empty() || (c.tag_bits() == TAG_CODEPOINT && c.codepoint() == 32u32 && wb == WIDE_NARROW) {
+            last -= 1u64
+            continue
+        }
+        break
+    }
+    last
+}
+
+/// Stream one physical row's UTF-8 bytes from `p` through the KMP matcher, scanning up to
+/// `row_cols` (the effective width, halved on `DECDWL`/`DECDHL` rows) while keeping screen
+/// `cols` for cross-row `SearchMatch.end_col` stride calculations.
+@overflow(wrap)
+priv fn sr_scan_row_page(
+    mut st: SearchState,
+    p: Page,
+    cell_off: u64,
+    cols: u64,
+    row_cols: u64,
+    used_cols: u64,
+    row: u64,
+    wrapped: bool,
+    mut out: Vec<SearchMatch>,
+) {
+    let cells: [u64] = std.buf.view_of<u64>(p.cells)
+    let lim: u64 = if used_cols < row_cols { used_cols } else { row_cols }
+    let last: u64 = if wrapped { row_cols } else { sr_trim_col(cells, cell_off, lim) }
+    let first_b: u8 = st.needle.view_of()[0u64]
+    let icase: bool = st.icase
+    let col: u64 = 0u64
+    while col < last {
+        let raw: u64 = cells[cell_off + col]
+        if (raw & 0x0FFF_FF80u64) == 0u64 {
+            let b: u8 = (raw & 0x7Fu64).to_u8()
+            let ch: u8 = if b == 0u8 { 32u8 } else { b }
+            if st.matched != 0u64 || sr_norm_byte(ch, icase) == first_b {
+                sr_feed_byte(mut st, ch, row, col, col + 1u64, cols, mut out)
+            }
+            col += 1u64
+            continue
+        }
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL || wb == WIDE_HEAD {
+            col += 1u64
+            continue
+        }
+        let cell_end: u64 = col + if wb == WIDE_PRIMARY { 2u64 } else { 1u64 }
+        let tb: u64 = c.tag_bits()
+        if tb == TAG_GRAPHEME {
+            let sc: [u32] = p.graphemes.get(c.grapheme_index())
+            let j: u64 = 0u64
+            while j < sc.len() {
+                sr_feed_scalar(mut st, sc[j], row, col, cell_end, cols, mut out)
+                j += 1u64
+            }
+        } else if tb == TAG_CODEPOINT {
+            let cp: u32 = c.codepoint()
+            if cp == 0u32 {
+                sr_feed_byte(mut st, 32u8, row, col, cell_end, cols, mut out)
+            } else {
+                sr_feed_scalar(mut st, cp, row, col, cell_end, cols, mut out)
+            }
+        } else {
+            sr_feed_byte(mut st, 32u8, row, col, cell_end, cols, mut out)
+        }
+        col += 1u64
+    }
+    if !wrapped {
+        sr_reset_pending(mut st)
+    }
+}
+
+/// Advance `state` by up to `max_rows` rows (minimum 1 when `max_rows == 0`), appending matches
+/// into `out`. Any caller-owned entries already in `out` on the first `search_step` call are
+/// preserved across eviction rebasing and reflow/reset truncation (clamped if the caller shrinks `out`).
+///
+/// If `s` is mutated between calls (detected via `s.generation` or `s.reflow_gen`), pending cross-row
+/// KMP/ring state is reset, reflow/reset restarts scanning from row 0, and front scrollback eviction
+/// rebases row indices using the exact `s.evicted_rows` counter so scanning never goes out of bounds.
+/// Callers should restart search via `search_start` after mutation if a line may have been edited mid-search.
+pub fn search_step(s: Screen, mut state: SearchState, max_rows: u64, mut out: Vec<SearchMatch>) -> SearchStep {
+    if state.done {
+        return .Done
+    }
+    if state.needle.len() == 0u64 {
+        state.done = true
+        return .Done
+    }
+    if !state.started {
+        state.out_prefix_len = out.len()
+        state.started = true
+    } else if out.len() < state.out_prefix_len {
+        state.out_prefix_len = out.len()
+    }
+    let cache: PageReadCache = std.mem.replace(mut state.page_cache, cm_cache_new())
+    if state.generation != s.generation || state.base_reflow_gen != s.reflow_gen {
+        cm_cache_invalidate(mut cache)
+        let cur_first_id: u64 = sr_first_row_id(s, mut cache)
+        let cur_evicted: u64 = s.evicted_rows
+        if state.base_reflow_gen != s.reflow_gen || cur_evicted < state.base_evicted {
+            state.next_row = 0u64
+            state.total_rows = s.pages.total_rows
+            out.truncate(state.out_prefix_len)
+        } else if cur_evicted > state.base_evicted {
+            let evicted: u64 = cur_evicted - state.base_evicted
+            state.next_row = if evicted >= state.next_row { 0u64 } else { state.next_row - evicted }
+            state.total_rows = if evicted >= state.total_rows { 0u64 } else { state.total_rows - evicted }
+            let prefix: u64 = state.out_prefix_len
+            let write_i: u64 = prefix
+            let read_i: u64 = prefix
+            let n_out: u64 = out.len()
+            while read_i < n_out {
+                let m: SearchMatch = out[read_i]
+                if m.abs_row >= evicted {
+                    out[write_i] = SearchMatch {
+                        abs_row: m.abs_row - evicted,
+                        start_col: m.start_col,
+                        end_col: m.end_col,
+                    }
+                    write_i += 1u64
+                }
+                read_i += 1u64
+            }
+            out.truncate(write_i)
+        } else if cur_first_id != state.base_first_row_id {
+            state.next_row = 0u64
+            state.total_rows = s.pages.total_rows
+            out.truncate(state.out_prefix_len)
+        }
+        state.generation = s.generation
+        state.base_evicted = cur_evicted
+        state.base_reflow_gen = s.reflow_gen
+        state.base_first_row_id = cur_first_id
+        sr_reset_pending(mut state)
+    }
+    if state.total_rows > s.pages.total_rows {
+        state.total_rows = s.pages.total_rows
+    }
+    if state.next_row > state.total_rows {
+        state.next_row = state.total_rows
+    }
+    let limit: u64 = state.total_rows
+    if state.next_row >= limit {
+        cm_cache_release(mut cache)
+        state.done = true
+        return .Done
+    }
+    let budget: u64 = if max_rows == 0u64 { 1u64 } else { max_rows }
+    let rows_done: u64 = 0u64
+    while rows_done < budget && state.next_row < limit {
+        let r: u64 = state.next_row
+        let loc: RowLoc = s.pages.locate(r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        if cm_cache_load(mut cache, s.pages, pid) {
+            let meta: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
+            let continues: bool = meta.is_wrapped() && r + 1u64 < limit
+            let row_cols: u64 = line_size_effective_cols(s.cols, meta.line_size())
+            sr_scan_row_page(mut state, cache.page, loc.cell_off, s.cols, row_cols, meta.used_cols.to_u64(), r, continues, mut out)
+        } else {
+            let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+            let continues: bool = meta.is_wrapped() && r + 1u64 < limit
+            let row_cols: u64 = line_size_effective_cols(s.cols, meta.line_size())
+            sr_scan_row_page(mut state, s.pages.pages[pid], loc.cell_off, s.cols, row_cols, meta.used_cols.to_u64(), r, continues, mut out)
+        }
+        state.next_row = r + 1u64
+        rows_done += 1u64
+    }
+    if state.next_row >= limit {
+        cm_cache_release(mut cache)
+        state.done = true
+        return .Done
+    }
+    state.page_cache = move cache
+    .Continue
+}
+
+/// Return every literal match of `needle` in `s` in ascending `(abs_row, start_col)` order.
+pub fn search_find_all(s: Screen, needle: str) -> Vec<SearchMatch> {
+    let out: Vec<SearchMatch> = Vec.new<SearchMatch>()
+    if needle.len() == 0u64 {
+        return out
+    }
+    let st: SearchState = search_start(s, needle)
+    let limit: u64 = s.pages.total_rows
+    let budget: u64 = if limit == 0u64 { 1u64 } else { limit }
+    let _ = search_step(s, mut st, budget, mut out)
+    out
+}
+
+/// ASCII case-insensitive literal search; non-ASCII scalars still compare exactly.
+pub fn search_find_all_icase(s: Screen, needle: str) -> Vec<SearchMatch> {
+    let out: Vec<SearchMatch> = Vec.new<SearchMatch>()
+    if needle.len() == 0u64 {
+        return out
+    }
+    let st: SearchState = sr_start_with(s, needle, true)
+    let limit: u64 = s.pages.total_rows
+    let budget: u64 = if limit == 0u64 { 1u64 } else { limit }
+    let _ = search_step(s, mut st, budget, mut out)
+    out
+}

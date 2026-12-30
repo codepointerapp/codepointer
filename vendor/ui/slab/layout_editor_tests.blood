@@ -1,0 +1,1110 @@
+/// Regression tests:
+/// 1. `v.pad` / `v.clip` before `v.style` preservation (`pad`-before-`style` == `style`-before-`pad`)
+/// 2. `Row` water-filling `Hug` fairness (wide first `Hug` child no longer starves compact `Hug` siblings)
+/// 3. `View.editor` `.Hug` multiline height (both hard-newline and soft-wrapped paragraphs via `Window.headless`,
+///    verifying `FIELD_PAD_Y = 9.0` and un-widened `TextRun.rect.w == tr.w`) + `View.editor_in` explicit sizing
+/// 4. `ui.lint_layout` (`LayoutLintConfig`, `encode_gpu` + `audit_frame_panes` composition): clean frames (including
+///    `[Canvas, Text]` capsule pill, `overlay: true` floating sibling, and clipped status bar),
+///    overlapping siblings, asymmetric pill padding, duplicate sibling key, zero-size interactive,
+///    tiny hit target, and inline row alignment drift
+/// 5. `Window.invalidate`, `Window.a11y_count`, style/backdrop-aware `View.field` caret color, and `audit_frame_panes`
+///    `RUN_CLIP_INDEX` resolution.
+namespace ui.wave_b3_tests
+
+@derive(Eq, Show, Copy)
+enum Msg { Go }
+
+@derive(Copy)
+struct PadOrderApp { pad_first: bool }
+
+priv fn pad_order_app_draw(s: PadOrderApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        let pad = ui.Insets { left: 12.0, top: 10.0, right: 16.0, bottom: 14.0 }
+        let bg = ui.Color.srgb(36u8, 42u8, 54u8, 1.0)
+        let card_st = if s.pad_first {
+            v.style(ui.Style { pad, clip_children: true, radius: 10.0, bg: .Some(bg) })
+        } else {
+            let padded = ui.Style.with_pad(ui.Style { radius: 10.0, bg: .Some(bg) }, pad)
+            v.style(ui.Style { clip_children: true, ..padded })
+        }
+        v.col("card", ui.Box { style: card_st, w: .Fixed(220.0), h: .Hug, gap: 6.0 }, |mut v| {
+            v.text("title", "Preserved padding", ui.StyleId.none())
+            v.button("act", "Run", .Go)
+        })
+    })
+}
+
+test "View.pad and View.clip before View.style match View.style before View.pad bit-for-bit" {
+    let w1 = ui.Scene.open<Msg>(16, 320.0, 200.0)
+    let w2 = ui.Scene.open<Msg>(16, 320.0, 200.0)
+    w1.prefer(.Instant)
+    w2.prefer(.Instant)
+    let sh1 = ui.Window.headless(.Dark)
+    let sh2 = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w1.step_with(PadOrderApp { pad_first: true }, mut sh1, text, pad_order_app_draw)
+    let _ = w2.step_with(PadOrderApp { pad_first: false }, mut sh2, text, pad_order_app_draw)
+    let expected = ui.Insets { left: 12.0, top: 10.0, right: 16.0, bottom: 14.0 }
+    assert w1.slab.v.decl.style_of(1) == w2.slab.v.decl.style_of(1)
+    assert w1.slab.v.decl.style_of(1).pad == expected
+    assert w1.slab.v.decl.style_of(1).clip_children
+    assert w1.slab.laid.target == w2.slab.laid.target
+    assert w1.slab.shown.presented == w2.slab.shown.presented
+    assert sh1.core.fb.quads.len() == sh2.core.fb.quads.len()
+    assert sh1.core.fb.runs.len() == sh2.core.fb.runs.len()
+}
+
+@derive(Copy)
+struct HugRowApp { badge_first: bool }
+
+priv fn hug_row_app_draw(s: HugRowApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            if s.badge_first {
+                v.button("ok", "OK", .Go)
+                v.text("long", "A wide wrapping sentence that exceeds two hundred points on one line", ui.StyleId.none())
+            } else {
+                v.text("long", "A wide wrapping sentence that exceeds two hundred points on one line", ui.StyleId.none())
+                v.button("ok", "OK", .Go)
+            }
+        })
+    })
+}
+
+test "Row water-filling Hug cap preserves compact Hug siblings instead of starving them to 0 pt" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let w_trail = ui.Scene.open<Msg>(16, 200.0, 140.0)
+    let _ = w_trail.step_with(HugRowApp { badge_first: false }, mut sh, text, hug_row_app_draw)
+    let ok_id = ui.key("root").child("row").child("ok")
+    let long_id = ui.key("root").child("row").child("long")
+    let .Some(ok_ix) = w_trail.slab.v.decl.find(ok_id) else { assert false; return }
+    let .Some(long_ix) = w_trail.slab.v.decl.find(long_id) else { assert false; return }
+    let ok_r = w_trail.slab.laid.target[ok_ix.to_u64()]
+    let long_r = w_trail.slab.laid.target[long_ix.to_u64()]
+    // "OK" button is 14 + 16 = 30 pt; remaining width in 200 pt row with 8 pt gap is 162 pt.
+    assert ok_r.w == 30.0
+    assert long_r.w == 162.0
+    assert ok_r.right() == 200.0
+    assert long_r.h >= 32.0
+
+    let w_lead = ui.Scene.open<Msg>(16, 200.0, 140.0)
+    let _ = w_lead.step_with(HugRowApp { badge_first: true }, mut sh, text, hug_row_app_draw)
+    let .Some(ok2) = w_lead.slab.v.decl.find(ok_id) else { assert false; return }
+    let .Some(long2) = w_lead.slab.v.decl.find(long_id) else { assert false; return }
+    assert w_lead.slab.laid.target[ok2.to_u64()].w == 30.0
+    assert w_lead.slab.laid.target[long2.to_u64()].w == 162.0
+}
+
+struct MultiEditorApp {
+    doc_multi: ui.SharedDocument
+    pane_multi: ui.authority.Owner
+    doc_one: ui.SharedDocument
+    pane_one: ui.authority.Owner
+    doc_fixed: ui.SharedDocument
+    pane_fixed: ui.authority.Owner
+}
+
+priv fn multi_editor_app_draw(s: MultiEditorApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 6.0 }, |mut v| {
+        v.editor("one", "Single", s.doc_one, s.pane_one)
+        v.editor("multi", "Notes", s.doc_multi, s.pane_multi)
+        v.editor_in("fixed", "Custom", .Fill, .Fixed(92.0), ui.Font.body(), s.doc_fixed, s.pane_fixed)
+    })
+}
+
+test "View.editor sizes multiline content via .Hug instead of hardcoded 34 pt, and View.editor_in honors explicit height" {
+    let .Some(doc_one) = ui.SharedDocument.new(ui.key("d1"), "hello", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_one) = doc_one.mount(ui.key("p1"), 1) else { assert false; return }
+    let .Some(doc_multi) = ui.SharedDocument.new(ui.key("d2"), "alpha\nbeta\ngamma\ndelta", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_multi) = doc_multi.mount(ui.key("p2"), 1) else { assert false; return }
+    let .Some(doc_fixed) = ui.SharedDocument.new(ui.key("d3"), "a\nb", ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_fixed) = doc_fixed.mount(ui.key("p3"), 1) else { assert false; return }
+
+    let app = MultiEditorApp {
+        doc_multi: move doc_multi, pane_multi,
+        doc_one: move doc_one, pane_one,
+        doc_fixed: move doc_fixed, pane_fixed,
+    }
+    let w = ui.Scene.open<Msg>(16, 300.0, 400.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, multi_editor_app_draw)
+    let root = ui.key("root")
+    let .Some(i_one) = w.slab.v.decl.find(root.child("one")) else { assert false; return }
+    let .Some(i_multi) = w.slab.v.decl.find(root.child("multi")) else { assert false; return }
+    let .Some(i_fixed) = w.slab.v.decl.find(root.child("fixed")) else { assert false; return }
+    let h_one = w.slab.laid.target[i_one.to_u64()].h
+    let h_multi = w.slab.laid.target[i_multi.to_u64()].h
+    let h_fixed = w.slab.laid.target[i_fixed.to_u64()].h
+    // 1 line = 16 + 18 = 34 pt; 4 lines = 64 + 18 = 82 pt; explicit Fixed(92.0) = 92 pt.
+    assert h_one == 34.0
+    assert h_multi == 82.0 && h_multi > h_one
+    assert h_fixed == 92.0
+}
+
+struct SoftWrapEditorApp {
+    doc_soft: ui.SharedDocument
+    pane_soft: ui.authority.Owner
+}
+
+priv fn soft_wrap_editor_app_draw(s: SoftWrapEditorApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.col("box", ui.Box { w: .Fixed(180.0), h: .Hug }, |mut v| {
+            v.editor("soft", "Paragraph", s.doc_soft, s.pane_soft)
+        })
+    })
+}
+
+priv fn soft_wrap_editor_app_on(mut s: SoftWrapEditorApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = msg
+    cmds
+}
+
+test "Soft-wrapped View.editor encodes un-widened TextRun at tr.w and FIELD_PAD_Y = 9.0 under Window.headless" {
+    let para = "Soft wrapped multiline editor paragraph without any hard newline characters so layout and gpu_encode both wrap at container width"
+    let .Some(doc_soft) = ui.SharedDocument.new(ui.key("dsoft"), para, ui.doc.HistoryLimit {}, 2) else { assert false; return }
+    let .Some(pane_soft) = doc_soft.mount(ui.key("psoft"), 1) else { assert false; return }
+    let app = SoftWrapEditorApp { doc_soft: move doc_soft, pane_soft }
+
+    let w = ui.Scene.open<Msg>(16, 320.0, 260.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, soft_wrap_editor_app_draw)
+
+    let ed_id = ui.key("root").child("box").child("soft")
+    w.input_with(mut app, .Focus { id: ed_id }, soft_wrap_editor_app_draw, soft_wrap_editor_app_on)
+    let _ = w.step_with(app, mut sh, text, soft_wrap_editor_app_draw)
+
+    let .Some(ed_ix) = w.slab.v.decl.find(ed_id) else { assert false; return }
+    let at = w.slab.shown.presented[ed_ix.to_u64()]
+    // Unwrapped line advance exceeds 400 pt (> 180 pt box), so soft wrapping must grow height past 34 pt.
+    assert w.slab.laid.line[ed_ix.to_u64()] > 400.0
+    assert at.w == 180.0 && at.h > 34.0
+    // Single-line field chrome must skip .MultiLine editors (zero slides, zero single-line caret bars).
+    assert w.slab.shown.field_slides.len() == 0u64
+    assert w.slab.shown.field_paints.len() == 0u64
+
+    assert sh.core.fb.runs.len() == 1u64
+    let run_r = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].rect)
+    let tr_w = at.w - 2.0 * ui.engine.BUTTON_PAD_X
+    let tr_h = at.h - 2.0 * ui.engine.FIELD_PAD_Y
+    assert run_r[0u64] == at.x + ui.engine.BUTTON_PAD_X
+    assert run_r[1u64] == at.y + ui.engine.FIELD_PAD_Y
+    assert run_r[2u64] == tr_w && run_r[2u64] <= 180.0
+    assert run_r[3u64] == tr_h
+}
+
+@budget(max_heap_allocs: 0)
+fn paint_status_dot(mut c: ui.canvas.Ctx) {
+    let dot = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(72u8, 212u8, 122u8, 1.0) }
+    ui.canvas.Ctx.ring(mut c, ui.canvas.Pt.new(4.0, 4.0), 3.0, 0.0, 6.2831855, 1.0, dot)
+}
+
+@derive(Copy)
+enum LintCase {
+    Clean
+    CanvasDotPill
+    OverlaySibling
+    ClippedStatusBar
+    OverlapSiblings
+    AsymPill
+    DupKey
+    ZeroInteractive
+    TinyHit
+    RowDrift
+    FadedScrollPane
+}
+
+@derive(Copy)
+struct LintProbeApp { which: LintCase }
+
+priv fn lint_probe_app_draw(s: LintProbeApp, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { style: root_st, gap: 10.0 }, |mut v| {
+        match s.which {
+            .Clean => {
+                v.row("hdr", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(ui.Theme.dark().surface)
+                        corners: .Capsule
+                        pad: ui.Insets.xy(10.0, 4.0)
+                    })
+                    v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Fixed(24.0) }, |mut v| {
+                        v.text("tag", "LIVE", ui.StyleId.none())
+                    })
+                    v.text("title", "Clean Dashboard", ui.StyleId.none())
+                    v.spacer("flex", .Fill, .Fixed(1.0))
+                    v.button("run", "Deploy", .Go)
+                })
+            }
+            .CanvasDotPill => {
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Theme.dark().surface)
+                    corners: .Capsule
+                    pad: ui.Insets.xy(10.0, 4.0)
+                })
+                v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center }, |mut v| {
+                    v.canvas("dot", ui.Size { w: 8.0, h: 8.0 }, |mut c, _| { paint_status_dot(mut c) })
+                    v.text("tag", "LIVE", ui.StyleId.none())
+                })
+            }
+            .OverlaySibling => {
+                v.col("host", ui.Box { w: .Fixed(180.0), h: .Fixed(40.0), gap: -28.0 }, |mut v| {
+                    v.text("under", "Underlying content", ui.StyleId.none())
+                    let pop_st = v.style(ui.Style { bg: .Some(ui.Theme.dark().border), radius: 6.0, overlay: true, pad: ui.Insets.xy(8.0, 6.0) })
+                    v.col("pop", ui.Box { style: pop_st, w: .Hug, h: .Fixed(28.0) }, |mut v| {
+                        v.text("tip", "Tooltip", ui.StyleId.none())
+                    })
+                })
+            }
+            .ClippedStatusBar => {
+                v.spacer("above", .Fill, .Fixed(156.0))
+                let status_st = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface), pad: ui.Insets.xy(10.0, 4.0), clip_children: true })
+                v.row("status", ui.Box { style: status_st, w: .Fixed(320.0), h: .Fixed(28.0), gap: 8.0, align: .Center }, |mut v| {
+                    v.text("msg", "Ready", ui.StyleId.none())
+                })
+            }
+            .OverlapSiblings => {
+                v.stack("overlap", ui.Box { w: .Fixed(140.0), h: .Fixed(36.0) }, |mut v| {
+                    v.button_box("a", "First", .Fixed(100.0), .Fixed(32.0), ui.StyleId.none(), .Go)
+                    v.button_box("b", "Second", .Fixed(100.0), .Fixed(32.0), ui.StyleId.none(), .Go)
+                })
+            }
+            .AsymPill => {
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Theme.dark().surface)
+                    corners: .Capsule
+                    pad: ui.Insets { left: 22.0, top: 4.0, right: 4.0, bottom: 4.0 }
+                })
+                v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Fixed(26.0) }, |mut v| {
+                    v.text("tag", "SKEW", ui.StyleId.none())
+                })
+            }
+            .DupKey => {
+                v.row("row", ui.Box { h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("dup", "One", ui.StyleId.none())
+                    v.text("dup", "Two", ui.StyleId.none())
+                })
+            }
+            .ZeroInteractive => {
+                v.button_box("starved", "Hidden", .Fixed(0.0), .Fixed(28.0), ui.StyleId.none(), .Go)
+            }
+            .TinyHit => {
+                v.button_box("tiny", "x", .Fixed(12.0), .Fixed(12.0), ui.StyleId.none(), .Go)
+            }
+            .RowDrift => {
+                v.row("drift", ui.Box { h: .Hug, gap: 8.0 }, |mut v| {
+                    v.text("lbl", "Status", ui.StyleId.none())
+                    let tall_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 12.0) })
+                    v.button_box("tall", "Action", .Fixed(76.0), .Fixed(40.0), tall_st, .Go)
+                })
+            }
+            .FadedScrollPane => {
+                v.scroll("feed", ui.Box { w: .Fixed(320.0), h: .Fixed(120.0), gap: 4.0 }, |mut v| {
+                    v.text("first", "Top row", ui.StyleId.none())
+                })
+            }
+        }
+    })
+}
+
+fn has_rule(findings: Vec<ui.LayoutFinding>, want: ui.LayoutRule) -> bool {
+    for f in findings {
+        if f.rule == want { return true }
+    }
+    false
+}
+
+test "layout_lint passes clean frames (including canvas pill, overlay sibling, and status bar) and flags all 6 defect classes" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cfg = ui.LayoutLintConfig {}
+
+    for ok_case in [LintCase.Clean, LintCase.CanvasDotPill, LintCase.OverlaySibling, LintCase.ClippedStatusBar] {
+        let w_ok = ui.Scene.open<Msg>(32, 420.0, 240.0)
+        w_ok.prefer(.Instant)
+        let _ = w_ok.step_with(LintProbeApp { which: ok_case }, mut sh, text, lint_probe_app_draw)
+        let findings = ui.lint_layout(w_ok, cfg)
+        assert findings.len() == 0u64
+    }
+
+    // A real faded scroll pane flagged via explicit AuditPane preserves the raw GPU ref_id ("run:0").
+    let w_pane = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_pane.prefer(.Instant)
+    let _ = w_pane.step_with(LintProbeApp { which: .FadedScrollPane }, mut sh, text, lint_probe_app_draw)
+    let pane_clip = w_pane.slab.shown.presented[1u64]
+    let fb_pane = ui.engine.FrameBuffers.empty()
+    fb_pane.ensure_for(w_pane.slab.v.decl, w_pane.slab.shown)
+    ui.engine.encode_gpu(w_pane.slab.v.decl, w_pane.slab.shown, ui.tokens.Theme.Dark, mut fb_pane)
+    let pane_vp = ui.Rect.new(0.0, 0.0, 420.0, 240.0)
+    let panes: Vec<ui.AuditPane> = [ui.AuditPane { id: 1u64, clip: pane_clip, scroll_y: 0.0, top_fade_h: 22.0 }]
+    let run_owners: Vec<i32> = [0i32]
+    let pane_warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb_pane, [], [], [], panes.view_of(), [], [], [], [], run_owners.view_of(), [], ui.AuditConfig { viewport: pane_vp }, mut pane_warns)
+    assert pane_warns.len() == 1u64
+    assert pane_warns[0u64].kind == ui.AuditKind.UnscrolledTopFade
+    assert pane_warns[0u64].ref_id == "run:0"
+
+    let w_ov = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_ov.prefer(.Instant)
+    let _ = w_ov.step_with(LintProbeApp { which: .OverlapSiblings }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_ov, cfg), .SiblingOverlap)
+
+    let w_pill = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_pill.prefer(.Instant)
+    let _ = w_pill.step_with(LintProbeApp { which: .AsymPill }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_pill, cfg), .PillPadAsymmetry)
+
+    let w_dup = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_dup.prefer(.Instant)
+    let _ = w_dup.step_with(LintProbeApp { which: .DupKey }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_dup, cfg), .DuplicateSiblingKey)
+
+    let w_zero = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_zero.prefer(.Instant)
+    let _ = w_zero.step_with(LintProbeApp { which: .ZeroInteractive }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_zero, cfg), .ZeroSizeInteractive)
+
+    let w_tiny = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_tiny.prefer(.Instant)
+    let _ = w_tiny.step_with(LintProbeApp { which: .TinyHit }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_tiny, cfg), .TinyHitTarget)
+
+    let w_drift = ui.Scene.open<Msg>(32, 420.0, 240.0)
+    w_drift.prefer(.Instant)
+    let _ = w_drift.step_with(LintProbeApp { which: .RowDrift }, mut sh, text, lint_probe_app_draw)
+    assert has_rule(ui.lint_layout(w_drift, cfg), .RowAlignmentDrift)
+}
+
+@derive(Copy)
+struct InvalidateApp { count: u64 }
+
+priv fn invalidate_app_draw(s: InvalidateApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 6.0 }, |mut v| {
+        v.text("val", "count=${s.count}", ui.StyleId.none())
+        v.button("bump", "Bump", .Go)
+    })
+}
+
+priv fn invalidate_app_on(mut s: InvalidateApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = msg
+    s.count += 1u64
+    cmds
+}
+
+test "Window.invalidate clears staged draft view and forces Rebuild; Window.a11y_count reports committed nodes" {
+    let app = InvalidateApp { count: 0u64 }
+    let w = ui.Scene.open<Msg>(16, 240.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, invalidate_app_draw)
+    assert w.a11y_count() > 0u64 && w.a11y_count() == w.a11y.curr.nodes.len()
+
+    let btn_id = ui.key("root").child("bump")
+    w.input_with(mut app, .Activate { id: btn_id }, invalidate_app_draw, invalidate_app_on)
+    assert app.count == 1u64 && w.staged
+
+    // External state mutation outside App.on (e.g. async I/O drain) must discard w.draft via invalidate.
+    app.count = 42u64
+    w.invalidate()
+    assert !w.staged
+    assert w.pending is .Rebuild { cause: .Msg }
+
+    let kind = w.step_with(app, mut sh, text, invalidate_app_draw)
+    assert kind is .Rebuild { cause: .Msg }
+    let .Some(val_ix) = w.slab.v.decl.find(ui.key("root").child("val")) else { assert false; return }
+    let at = w.slab.v.decl.text_at[val_ix.to_u64()].to_u64()
+    assert w.slab.v.decl.text_len[val_ix.to_u64()] == 8u32
+    assert w.slab.v.decl.bytes[at + 6u64] == '4' && w.slab.v.decl.bytes[at + 7u64] == '2'
+}
+
+fn ignore_field(move change: ui.FieldChange) -> Msg {
+    let _ = change
+    .Go
+}
+
+struct CaretColorApp {
+    mode: u8
+    field: ui.TextField = ui.TextField {}
+}
+
+priv fn caret_color_app_draw(s: CaretColorApp, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { gap: 8.0 }, |mut v| {
+        if s.mode == 0u8 {
+            let f_st = v.style(ui.Style { color: .Some(ui.Color.srgb(24u8, 28u8, 34u8, 1.0)) })
+            v.text_field("f", "URL", s.field, ui.FieldSpec { style: f_st }, ignore_field)
+        } else if s.mode == 1u8 {
+            let f_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(248u8, 248u8, 245u8, 1.0)) })
+            v.text_field("f", "URL", s.field, ui.FieldSpec { style: f_st }, ignore_field)
+        } else {
+            v.text_field("f", "URL", s.field, ui.FieldSpec {}, ignore_field)
+        }
+    })
+}
+
+priv fn caret_color_app_on(mut s: CaretColorApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = msg
+    cmds
+}
+
+priv fn focused_caret_fill(mode: u8) -> ui.Color {
+    let app = CaretColorApp { mode }
+    let w = ui.Scene.open<Msg>(16, 300.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, caret_color_app_draw)
+    w.input_with(mut app, .Focus { id: ui.key("root").child("f") }, caret_color_app_draw, caret_color_app_on)
+    let _ = w.step_with(app, mut sh, text, caret_color_app_draw)
+    assert w.slab.shown.field_paints.len() == 1u64
+    w.slab.shown.field_paints[0u64].mark.fill
+}
+
+test "refresh_field_chrome derives dark caret color from dark color or light bg instead of hardcoded white" {
+    let c_ink = focused_caret_fill(0u8)
+    let c_light_bg = focused_caret_fill(1u8)
+    let c_dark_default = focused_caret_fill(2u8)
+    let expected_ink = ui.Color.srgb(24u8, 28u8, 34u8, 0.95)
+    let expected_light_bg = ui.Color.srgb(30u8, 34u8, 39u8, 0.95)
+    let expected_default = ui.Color.srgb(232u8, 238u8, 255u8, 0.95)
+    assert c_ink == expected_ink
+    assert c_light_bg == expected_light_bg
+    assert c_dark_default == expected_default
+    assert c_light_bg.r < 0.05 && c_dark_default.r > 0.75
+}
+
+test "audit_frame_panes dereferences fb.clips for RUN_CLIP_INDEX text runs and ICON_CLIP_INDEX icons" {
+    let vp = ui.Rect.new(0.0, 0.0, 200.0, 100.0)
+    let fb = ui.engine.FrameBuffers.new()
+    // Slot 0: in-bounds rounded clip; Slot 1: rounded clip spilling past 200 pt viewport right edge.
+    fb.clips.push(ui.engine.clip_rect_rounded(ui.Rect.new(10.0, 10.0, 120.0, 30.0), 8.0, 8.0, 8.0, 8.0))
+    fb.clips.push(ui.engine.clip_rect_rounded(ui.Rect.new(170.0, 10.0, 80.0, 30.0), 8.0, 8.0, 8.0, 8.0))
+
+    let ok_base = ui.engine.text_run(ui.Rect.new(16.0, 14.0, 60.0, 18.0), vp, 0u32, 5u32, 13.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 245u8, 255u8)
+    fb.runs.push(ui.engine.TextRun {
+        align: ok_base.align | ui.engine.RUN_CLIP_INDEX
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(0u32), 0.0, 0.0, 0.0])
+        ..ok_base
+    })
+    let clean_warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb, [], [], [], [], [], [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut clean_warns)
+    assert clean_warns.len() == 0u64
+
+    let bad_base = ui.engine.text_run(ui.Rect.new(180.0, 14.0, 60.0, 18.0), vp, 0u32, 5u32, 13.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 245u8, 255u8)
+    fb.runs.push(ui.engine.TextRun {
+        align: bad_base.align | ui.engine.RUN_CLIP_INDEX
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(1u32), 0.0, 0.0, 0.0])
+        ..bad_base
+    })
+    let spill_warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb, [], [], [], [], [], [], [], [], [], [], ui.AuditConfig { viewport: vp }, mut spill_warns)
+    assert spill_warns.len() == 1u64
+    assert spill_warns[0u64].kind == ui.AuditKind.ClipViolation
+    assert spill_warns[0u64].ref_id == "run:1"
+
+    // Unclipped banded TextRun (RUN_CLIP_INDEX | RUN_BANDED + NO_CLIP lane 0) must still be audited,
+    // while an ordinary RUN_CLIP_INDEX with NO_CLIP (out of range) continues to fail closed.
+    let fb2 = ui.engine.FrameBuffers.new()
+    let banded_run = ui.engine.text_run(ui.Rect.new(10.0, 10.0, 20.0, 18.0), ui.Rect.zero(), 0u32, 5u32, 13.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 245u8, 255u8)
+    fb2.runs.push(ui.engine.TextRun {
+        align: banded_run.align | ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(ui.engine.NO_CLIP), std.f32.from_bits(2u32), 0.0, 0.0])
+        ..banded_run
+    })
+    fb2.runs.push(ui.engine.TextRun {
+        align: banded_run.align | ui.engine.RUN_CLIP_INDEX
+        clip: std.simd.f32x4.from_array([std.f32.from_bits(ui.engine.NO_CLIP), 0.0, 0.0, 0.0])
+        ..banded_run
+    })
+    // ICON_PREWARM stamped with a non-zero low band nibble must remain skipped as non-drawable.
+    let pre = ui.engine.icon_symbol(ui.Rect.new(190.0, 10.0, 40.0, 40.0), ui.Rect.zero(), 0u32, 4u32, 14.0, 2u8, false, 255u8, 255u8, 255u8, 255u8)
+    let pre_b = ui.engine.IconRun { kind: ui.engine.ICON_PREWARM, ..pre }.with_band(3u32)
+    fb2.icons.push(pre_b)
+    let b_warns: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(fb2, [], [80.0, 80.0], [], [], [], [], [], [], [], [], ui.AuditConfig { viewport: vp, check_all_text_runs: true }, mut b_warns)
+    assert b_warns.len() == 1u64
+    assert b_warns[0u64].kind == ui.AuditKind.TextOverflow
+    assert b_warns[0u64].ref_id == "run:0"
+}
+struct ThemeCaretApp { field: ui.TextField = ui.TextField { value: "abc" }, mode: u8 = 0u8 }
+
+priv fn theme_caret_app_draw(s: ThemeCaretApp, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { style: root_st }, |mut v| {
+        let id = v.scope_id().child("f")
+        let f_st = if s.mode == 0u8 {
+            v.style(ui.Style { radius: 6.0, focus_for: id })
+        } else if s.mode == 1u8 {
+            v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: ui.Color.srgb(245, 248, 255, 1.0), to: ui.Color.srgb(230, 236, 245, 1.0) })
+                focus_for: id
+            })
+        } else {
+            v.style(ui.Style { vibrancy: true, focus_for: id })
+        }
+        v.text_field("f", "URL", s.field, ui.FieldSpec { style: f_st }, ignore_field)
+    })
+}
+
+priv fn theme_caret_app_on(mut s: ThemeCaretApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = msg
+    cmds
+}
+
+priv fn encoded_caret_red(mode: u8, theme: ui.tokens.Theme) -> (f32, ui.Rect) {
+    let app = ThemeCaretApp { mode }
+    let w = ui.Scene.open<Msg>(16, 300.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(theme)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, theme_caret_app_draw)
+    let fid = ui.key("root").child("f")
+    w.input_with(mut app, .Focus { id: fid }, theme_caret_app_draw, theme_caret_app_on)
+    let _ = w.step_with(app, mut sh, text, theme_caret_app_draw)
+    let fix = w.slab.shown.find(fid) ?? 0u64
+    let at = w.slab.shown.presented[fix]
+    let caret_r: f32 = -1.0
+    let ring_clip = ui.Rect.new(-9.0, -9.0, -9.0, -9.0)
+    for q in sh.core.fb.quads {
+        let rect = std.simd.f32x4.to_array(q.rect)
+        if rect[0] < at.x && rect[2] > at.w {
+            let c = std.simd.f32x4.to_array(q.clip)
+            ring_clip = ui.Rect.new(c[0], c[1], c[2], c[3])
+        }
+        if (rect[2] - 1.5).abs() < 0.05 {
+            let fill = std.simd.f16x4.to_array(q.fill)
+            caret_r = fill[0].to_f32()
+        }
+    }
+    (caret_r, ring_clip)
+}
+
+test "encode_gpu resolves semantic caret ink on light tones, gradients, and vibrancy and leaves focus ring unclipped" {
+    let (light_tone, ring_clip) = encoded_caret_red(0u8, .Light)
+    let (dark_tone, _) = encoded_caret_red(0u8, .Dark)
+    let (light_grad, _) = encoded_caret_red(1u8, .Dark)
+    let (light_vib, _) = encoded_caret_red(2u8, .Light)
+    assert light_tone >= 0.0 && light_tone < 0.05
+    assert dark_tone > 0.70
+    assert light_grad >= 0.0 && light_grad < 0.05
+    assert light_vib >= 0.0 && light_vib < 0.05
+    // Focus ring keeps the unclipped ancestor rect (0,0,0,0), not the tight field box.
+    assert ring_clip == ui.Rect.zero()
+}
+
+@derive(Copy)
+priv struct VibrancyGlassApp { vibrancy: bool, overlay: bool }
+
+priv fn vibrancy_glass_app_draw(s: VibrancyGlassApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        vibrancy: s.vibrancy
+        overlay: s.overlay
+        frost: 0.5
+        glass: ui.Glass.Surface
+        bg: .Some(ui.Color.srgb(20u8, 30u8, 40u8, 0.4))
+    })
+    v.col("box", ui.Box { style: st, w: .Fixed(80.0), h: .Fixed(40.0) }, |mut _v| {})
+}
+
+test "encode_gpu does not arm glass_layers when vibrancy takes precedence" {
+    let text = ui.OutlineText {}
+    for overlay in [false, true] {
+        let w_vib = ui.Scene.open<Msg>(8, 120.0, 80.0)
+        w_vib.prefer(.Instant)
+        let sh_vib = ui.Window.headless(.Dark)
+        let _ = w_vib.step_with(VibrancyGlassApp { vibrancy: true, overlay }, mut sh_vib, text, vibrancy_glass_app_draw)
+        assert sh_vib.core.fb.quads.len() == 1u64
+        assert sh_vib.core.fb.quads[0u64].kind == ui.engine.QUAD_VIBRANCY
+        assert (sh_vib.core.fb.quads[0u64].flags & ui.engine.QUAD_FROST) == 0u32
+        assert sh_vib.core.fb.glass_layers == 0u8
+
+        let w_gl = ui.Scene.open<Msg>(8, 120.0, 80.0)
+        w_gl.prefer(.Instant)
+        let sh_gl = ui.Window.headless(.Dark)
+        let _ = w_gl.step_with(VibrancyGlassApp { vibrancy: false, overlay }, mut sh_gl, text, vibrancy_glass_app_draw)
+        assert sh_gl.core.fb.glass_layers == (if overlay { 2u8 } else { 1u8 })
+    }
+}
+
+struct MlClipApp { text: str = "hello" }
+
+priv fn ml_clip_app_draw(s: MlClipApp, mut v: ui.View<Msg>) {
+    let root = v.open_col("r", ui.Box {})
+    let .Some(doc) = ui.SharedDocument.new(ui.key("d"), s.text.clone(), ui.doc.HistoryLimit {}, 2) else { v.end(move root); return }
+    let .Some(ow) = doc.mount(ui.key("s"), 1) else { v.end(move root); return }
+    v.editor_in("ed", "Ed", .Fixed(80.0), .Fixed(40.0), ui.Font.body(), doc, ow)
+    v.end(move root)
+}
+
+test "multiline field self-clips its text run without overwriting shown.clip" {
+    let w = ui.Scene.open<Msg>(16, 200.0, 120.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(MlClipApp {}, mut sh, ui.OutlineText {}, ml_clip_app_draw)
+    let ed = w.slab.shown.find(ui.key("r").child("ed")) ?? 0u64
+    assert ui.engine.is_no_clip(w.slab.shown.clip[ed])
+    assert sh.core.fb.runs.len() == 1u64
+    let rc = std.simd.f32x4.to_array(sh.core.fb.runs[0u64].clip)
+    assert rc[2] > 0.0 && rc[2] < 80.0
+}
+
+/// 30-byte UTF-8 text (above the 23-byte inline `str` limit) with a 2-byte scalar at bytes 1..3.
+priv const EDITOR_HEAP_TEXT: str = "a\u{00E9}b shared document text body"
+
+priv const EDITOR_BUDGET_DOCUMENT_KEY: str = "budget-doc"
+
+@derive(Copy)
+priv struct EditorBudgetIds {
+    priv missing: ui.Id,
+    priv button: ui.Id,
+    priv single: ui.Id,
+    priv other: ui.Id,
+    priv left: ui.Id,
+    priv disabled: ui.Id,
+    priv revoked: ui.Id,
+    priv retired: ui.Id,
+}
+
+priv fn make_editor_budget_ids(root: ui.Id) -> EditorBudgetIds {
+    EditorBudgetIds {
+        missing: root.child("missing"),
+        button: root.child("act"),
+        single: root.child("single"),
+        other: root.child("other"),
+        left: root.child("left"),
+        disabled: root.child("disabled"),
+        revoked: root.child("revoked"),
+        retired: root.child("retired"),
+    }
+}
+
+priv fn make_editor_heap_text() -> str {
+    let owned = std.text.with_capacity(EDITOR_HEAP_TEXT.len())
+    owned.push(EDITOR_HEAP_TEXT)
+    owned
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_shared_document_zero_alloc(mut document: ui.SharedDocument) {
+    let document_key = ui.key(EDITOR_BUDGET_DOCUMENT_KEY)
+    let document_owner = document.owner
+    let first_key = ui.key("pane-first")
+    let second_key = ui.key("pane-second")
+    let third_key = ui.key("pane-third")
+    let unknown_owner = ui.authority.Owner { key: third_key.bits, gen: 99 }
+    let text_len = EDITOR_HEAP_TEXT.len()
+
+    // pane_live rejects the document owner (action != PANE) and absent keys.
+    assert !document.pane_live(document_owner)
+    assert !document.pane_live(unknown_owner)
+    assert document.session(unknown_owner) is .None
+    assert !document.position(unknown_owner, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 10.0)
+
+    // mount rejects duplicate keys and full capacity, and appends distinct live panes.
+    assert document.mount(document_key, 1) is .None
+    let .Some(first) = document.mount(first_key, 1) else { assert false; return }
+    assert document.mount(first_key, 1) is .None
+    let .Some(second) = document.mount(second_key, 2) else { assert false; return }
+    assert document.panes.len() == 2
+    assert document.mount(third_key, 1) is .None
+    assert document.pane_live(first)
+    assert document.pane_live(second)
+
+    let .Some(first_session) = document.session(first) else { assert false; return }
+    assert first_session.owner == first
+    assert first_session.selection == ui.doc.Selection {}
+    assert first_session.scroll_y == 0.0
+    assert first_session.rev == 0
+
+    let .Some(second_session) = document.session(second) else { assert false; return }
+    assert second_session.owner == second
+    assert second_session.selection == ui.doc.Selection {}
+    assert second_session.scroll_y == 0.0
+    assert second_session.rev == 0
+
+    // position rejects stale revisions without mutating the pane.
+    assert !document.position(second, 1, ui.doc.Selection { anchor: 3, caret: 4 }, 19.0)
+    let .Some(preserved) = document.session(second) else { assert false; return }
+    assert preserved.selection == ui.doc.Selection {}
+    assert preserved.scroll_y == 0.0
+
+    // position snaps mid-scalar and out-of-range offsets via .Before and keeps reversed direction.
+    assert document.position(second, 0, ui.doc.Selection { anchor: 999, caret: 2 }, 24.5)
+    let .Some(positioned) = document.session(second) else { assert false; return }
+    assert positioned.selection.anchor == text_len
+    assert positioned.selection.caret == 1
+    assert positioned.scroll_y == 24.5
+    assert positioned.rev == 0
+
+    // position clamps scroll_y through ui.nonneg_f32.
+    for bad_scroll in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -5.0] {
+        assert document.position(first, 0, ui.doc.Selection { anchor: 0, caret: 4 }, 12.5)
+        assert document.position(first, 0, ui.doc.Selection { anchor: 2, caret: 3 }, bad_scroll)
+        let .Some(clamped) = document.session(first) else { assert false; return }
+        assert clamped.selection.anchor == 1
+        assert clamped.selection.caret == 3
+        assert clamped.scroll_y == 0.0
+    }
+    assert document.position(first, 0, ui.doc.Selection { anchor: 0, caret: 4 }, std.f32.MAX)
+    let .Some(capped) = document.session(first) else { assert false; return }
+    assert capped.selection.anchor == 0
+    assert capped.selection.caret == 4
+    assert capped.scroll_y == ui.MAX_LAYOUT_F32
+
+    // Retiring and remounting reuses the dead slot and rejects the stale pane generation.
+    assert document.lifetimes.retire(first)
+    assert !document.pane_live(first)
+    assert document.session(first) is .None
+    assert !document.position(first, 0, ui.doc.Selection { anchor: 1, caret: 1 }, 5.0)
+
+    let .Some(remounted) = document.mount(first_key, 3) else { assert false; return }
+    assert remounted != first
+    assert document.panes.len() == 2
+    assert !document.pane_live(first)
+    assert document.pane_live(remounted)
+    assert document.session(first) is .None
+    let .Some(fresh_session) = document.session(remounted) else { assert false; return }
+    assert fresh_session.owner == remounted
+    assert fresh_session.selection == ui.doc.Selection {}
+    assert fresh_session.scroll_y == 0.0
+    assert fresh_session.rev == 0
+
+    // A live PANE owner attached outside mount has no entry in panes.
+    assert document.lifetimes.retire(remounted)
+    let mount_one = ui.authority.Mount { window: 1 }
+    let .Some(untracked) = document.lifetimes.attach(third_key.bits, mount_one, ui.PANE) else {
+        assert false
+        return
+    }
+    assert document.pane_live(untracked)
+    assert document.session(untracked) is .None
+    assert !document.position(untracked, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 8.0)
+    assert document.lifetimes.retire(untracked)
+
+    // Retiring the document owner invalidates pane_live, session, position, and mount.
+    assert document.lifetimes.retire(document_owner)
+    assert !document.pane_live(second)
+    assert document.session(second) is .None
+    assert !document.position(second, 0, ui.doc.Selection { anchor: 0, caret: 1 }, 2.0)
+    assert document.mount(third_key, 1) is .None
+
+    // Re-attaching the document key under a newer generation stays rejected.
+    let home_mount = ui.authority.Mount { window: 0 }
+    let .Some(replacement) = document.lifetimes.attach(
+        document_owner.key, home_mount, ui.DOCUMENT,
+    ) else {
+        assert false
+        return
+    }
+    assert replacement != document_owner
+    assert !document.pane_live(second)
+    assert document.mount(third_key, 1) is .None
+}
+
+test "SharedDocument pane lifecycle and positioning perform zero heap allocations" {
+    let text = make_editor_heap_text()
+    let .Some(document) = ui.SharedDocument.new(
+        ui.key(EDITOR_BUDGET_DOCUMENT_KEY), move text, ui.doc.HistoryLimit {}, 2,
+    ) else {
+        assert false
+        return
+    }
+    exercise_shared_document_zero_alloc(mut document)
+}
+
+priv struct EditorBudgetApp {
+    priv document: ui.SharedDocument
+    priv other_document: ui.SharedDocument
+    priv left_pane: ui.authority.Owner
+    priv disabled_pane: ui.authority.Owner
+    priv revoked_pane: ui.authority.Owner
+    priv retired_pane: ui.authority.Owner
+    priv overlap_pane: ui.authority.Owner
+    priv remote_pane: ui.authority.Owner
+    priv other_pane: ui.authority.Owner
+    priv single_field: ui.TextField = ui.TextField {}
+}
+
+priv fn editor_budget_draw(state: EditorBudgetApp, mut builder: ui.View<Msg>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.button("act", "Go", .Go)
+        column.text_field("single", "Line", state.single_field, ui.FieldSpec {}, ignore_field)
+        column.editor("other", "Other", state.other_document, state.other_pane)
+        column.editor("left", "Left", state.document, state.left_pane)
+        column.editor("disabled", "Disabled", state.document, state.disabled_pane)
+        column.editor("revoked", "Revoked", state.document, state.revoked_pane)
+        column.editor("retired", "Retired", state.document, state.retired_pane)
+    }
+}
+
+priv fn editor_overlap_draw(state: EditorBudgetApp, mut builder: ui.View<Msg>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.editor("overlap", "Overlap", state.document, state.overlap_pane)
+    }
+}
+
+priv fn editor_remote_draw(state: EditorBudgetApp, mut builder: ui.View<u32>) {
+    builder.col("root", ui.Box {}) { mut column =>
+        column.editor("remote", "Remote", state.document, state.remote_pane)
+    }
+}
+
+priv fn editor_budget_on(
+    mut _state: EditorBudgetApp,
+    move _message: Msg,
+    move commands: ui.Cmds<Msg>,
+) -> ui.Cmds<Msg> {
+    commands
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_scene_editor_zero_alloc(
+    mut source: ui.Scene<Msg>,
+    mut same_window: ui.Scene<Msg>,
+    mut destination: ui.Scene<u32>,
+    mut document: ui.SharedDocument,
+    mut other_document: ui.SharedDocument,
+    ids: EditorBudgetIds,
+    left_pane: ui.authority.Owner,
+    delta: ui.doc.EditDelta,
+) {
+    let missing_id = ids.missing
+    let button_id = ids.button
+    let single_id = ids.single
+    let other_id = ids.other
+    let left_id = ids.left
+    let disabled_id = ids.disabled
+    let revoked_id = ids.revoked
+    let retired_id = ids.retired
+
+    // reconcile_document: mismatched preedit_document leaves active IME state untouched.
+    source.staged = true
+    source.pending = .Idle
+    source.reconcile_document(other_document, delta)
+    assert !source.staged
+    assert source.pending is .Rebuild(.Msg)
+    let .Some(untouched_mark) = source.eph.preedit else { assert false; return }
+    assert untouched_mark.field == left_id
+    assert untouched_mark.start == 5
+    assert untouched_mark.end == 11
+    assert untouched_mark.doc_rev == 0
+    assert !source.eph.cancel_ime
+
+    // reconcile_document: matching document shifts a non-overlapping preedit and joins pending.
+    source.staged = true
+    source.pending = .Rebuild(.Open)
+    source.reconcile_document(document, delta)
+    assert !source.staged
+    assert source.pending is .Rebuild(.Open)
+    let .Some(shifted_mark) = source.eph.preedit else { assert false; return }
+    assert shifted_mark.field == left_id
+    assert shifted_mark.start == 6
+    assert shifted_mark.end == 12
+    assert shifted_mark.doc_rev == 1
+    assert !source.eph.cancel_ime
+
+    // reconcile_document: matching document cancels an overlapping preedit.
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+    assert same_window.eph.preedit_document is .None
+    assert same_window.eph.cancel_ime
+    assert same_window.eph.preedit_text().is_empty()
+
+    // reconcile_document: absent preedit_document, then matching preedit_document with no preedit.
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+
+    same_window.eph.preedit_document = .Some(document.owner)
+    same_window.eph.cancel_ime = false
+    same_window.staged = true
+    same_window.pending = .Idle
+    same_window.reconcile_document(document, delta)
+    assert !same_window.staged
+    assert same_window.pending is .Rebuild(.Msg)
+    assert same_window.eph.preedit is .None
+    assert !same_window.eph.cancel_ime
+    assert same_window.eph.preedit_document == .Some(document.owner)
+
+    // detach_editor pre-call early return: same window id returns before Scene.editor_target.
+    same_window.staged = true
+    same_window.pending = .Idle
+    assert !source.detach_editor(mut same_window, mut document, left_id)
+    assert same_window.staged
+    assert same_window.pending is .Idle
+    assert source.control(left_id) is .Some
+
+    // Exercise file-local Scene.editor_target transitively through Scene.detach_editor.
+    destination.staged = true
+    destination.pending = .Idle
+    assert !source.detach_editor(mut destination, mut document, missing_id)
+    assert !source.detach_editor(mut destination, mut document, button_id)
+    assert !source.detach_editor(mut destination, mut document, single_id)
+    assert !source.detach_editor(mut destination, mut document, other_id)
+    assert !source.detach_editor(mut destination, mut document, retired_id)
+    assert !source.detach_editor(mut destination, mut document, disabled_id)
+    assert !source.detach_editor(mut destination, mut document, revoked_id)
+    assert destination.staged
+    assert destination.pending is .Idle
+    assert source.control(left_id) is .Some
+    assert source.eph.focus == left_id
+
+    // Successful detach skips the earlier other_id link, moves the owner, and retires local focus.
+    // The !move_owner branch in detach_editor is unreachable because editor_target already proved
+    // link.target.owner is live in lifetimes and Mount.parent is .None.
+    let .Some(before_right) = document.lifetimes.right(left_pane.key) else { assert false; return }
+    assert source.detach_editor(mut destination, mut document, left_id)
+    assert !destination.staged
+    assert destination.pending is .Rebuild(.Msg)
+    assert source.control(left_id) is .None
+    assert source.eph.focus.is_none()
+    let .Some(moved_right) = document.lifetimes.right(left_pane.key) else { assert false; return }
+    assert moved_right.target.window == 2
+    assert moved_right.target.owner == left_pane
+    assert moved_right.target.epoch != before_right.target.epoch
+    assert moved_right.enabled
+
+    // Detaching the now-retired control fails at w.control(field), and an empty editors list fails
+    // after passing the .MultiLine field_route check.
+    destination.staged = true
+    destination.pending = .Idle
+    assert !source.detach_editor(mut destination, mut document, left_id)
+    source.routing.displayed.editors.clear()
+    assert source.control(other_id) is .Some
+    assert !source.detach_editor(mut destination, mut other_document, other_id)
+    assert destination.staged
+    assert destination.pending is .Idle
+}
+
+test "Scene editor reconciliation and detach perform zero heap allocations" {
+    let text = make_editor_heap_text()
+    let .Some(document) = ui.SharedDocument.new(
+        ui.key("shared-doc"), move text, ui.doc.HistoryLimit {}, 6,
+    ) else {
+        assert false
+        return
+    }
+    let .Some(other_document) = ui.SharedDocument.new(
+        ui.key("other-doc"), "other body", ui.doc.HistoryLimit {}, 1,
+    ) else {
+        assert false
+        return
+    }
+    let .Some(left_pane) = document.mount(ui.key("left"), 1) else { assert false; return }
+    let .Some(disabled_pane) = document.mount(ui.key("disabled"), 1) else { assert false; return }
+    let .Some(revoked_pane) = document.mount(ui.key("revoked"), 1) else { assert false; return }
+    let .Some(retired_pane) = document.mount(ui.key("retired"), 1) else { assert false; return }
+    let .Some(overlap_pane) = document.mount(ui.key("overlap"), 1) else { assert false; return }
+    let .Some(remote_pane) = document.mount(ui.key("remote"), 2) else { assert false; return }
+    let .Some(other_pane) = other_document.mount(ui.key("other"), 1) else { assert false; return }
+
+    assert document.position(left_pane, 0, ui.doc.Selection { anchor: 5, caret: 11 }, 0.0)
+    assert document.position(overlap_pane, 0, ui.doc.Selection { anchor: 0, caret: 3 }, 0.0)
+
+    let app = EditorBudgetApp {
+        document: move document
+        other_document: move other_document
+        left_pane
+        disabled_pane
+        revoked_pane
+        retired_pane
+        overlap_pane
+        remote_pane
+        other_pane
+    }
+
+    let source = ui.Scene.open_in<Msg>(1, 32, 360.0, 600.0)
+    let same_window = ui.Scene.open_in<Msg>(1, 16, 360.0, 200.0)
+    let destination = ui.Scene.open_in<u32>(2, 16, 360.0, 200.0)
+    source.prefer(.Instant)
+    same_window.prefer(.Instant)
+    destination.prefer(.Instant)
+    let source_shell = ui.Window.headless(.Dark)
+    let same_shell = ui.Window.headless(.Dark)
+    let destination_shell = ui.Window.headless(.Dark)
+    let measurer = ui.OutlineText {}
+
+    let _ = source.step_with(app, mut source_shell, measurer, editor_budget_draw)
+    let _ = same_window.step_with(app, mut same_shell, measurer, editor_overlap_draw)
+    let _ = destination.step_with(app, mut destination_shell, measurer, editor_remote_draw)
+
+    let root = ui.key("root")
+    let ids = make_editor_budget_ids(root)
+    let button_id = ids.button
+    let single_id = ids.single
+    let other_id = ids.other
+    let left_id = ids.left
+    let disabled_id = ids.disabled
+    let revoked_id = ids.revoked
+    let retired_id = ids.retired
+    let overlap_id = root.child("overlap")
+    let remote_id = root.child("remote")
+
+    let composing = std.bytes.of_str("\u{4EEE}")
+    let composing_len = composing.len().to_u32()
+    source.input_with(mut app, .Focus(left_id), editor_budget_draw, editor_budget_on)
+    assert source.mark_document(app.document, left_id, composing.view_of(), 0, composing_len)
+    same_window.input_with(mut app, .Focus(overlap_id), editor_overlap_draw, editor_budget_on)
+    assert same_window.mark_document(
+        app.document, overlap_id, composing.view_of(), 0, composing_len,
+    )
+
+    let .Some(delta) = destination.edit_document(
+        mut app.document,
+        remote_id,
+        0,
+        .Replace { selection: ui.doc.Selection { anchor: 0, caret: 1 }, text: "XY" },
+    ) else {
+        assert false
+        return
+    }
+    assert delta == ui.doc.EditDelta { at: 0, deleted_len: 1, inserted_len: 2, rev: 1 }
+
+    // Mutate pane authority without re-stepping source so displayed routes still reach each guard.
+    assert app.document.lifetimes.retire(app.retired_pane)
+    assert app.document.lifetimes.set_enabled(app.disabled_pane, false)
+    assert app.document.lifetimes.revoke(app.revoked_pane)
+
+    // Query ui.authority.field_route directly (matching Scene.editor_target); Scene.field_route
+    // filters to the currently focused control.
+    let .Some(button_pick) = source.control(button_id) else { assert false; return }
+    assert ui.authority.field_route(source.latch.routes(), button_pick) is .None
+    let .Some(single_pick) = source.control(single_id) else { assert false; return }
+    let .Some(single_route) = ui.authority.field_route(source.latch.routes(), single_pick) else {
+        assert false
+        return
+    }
+    assert single_route.kind is .SingleLine
+    let .Some(other_pick) = source.control(other_id) else { assert false; return }
+    let .Some(other_route) = ui.authority.field_route(source.latch.routes(), other_pick) else {
+        assert false
+        return
+    }
+    assert other_route.kind is .MultiLine
+    assert source.control(left_id) is .Some
+    assert source.control(retired_id) is .Some
+    assert source.control(disabled_id) is .Some
+    assert source.control(revoked_id) is .Some
+    assert !app.document.pane_live(app.retired_pane)
+    assert app.document.pane_live(app.disabled_pane)
+    assert app.document.pane_live(app.revoked_pane)
+
+    exercise_scene_editor_zero_alloc(
+        mut source,
+        mut same_window,
+        mut destination,
+        mut app.document,
+        mut app.other_document,
+        ids,
+        left_pane,
+        delta,
+    )
+}

@@ -1,0 +1,1316 @@
+/// Tests for `motion`: spring tokens, closed-form spring segments across every damping
+/// regime, easing curves, and flow reaches and pulses.
+namespace motion
+
+priv fn run_for(mut m: Value, s: Spring, seconds: f32) -> u64 {
+    let frames: u64 = (seconds / 0.016).to_u64()
+    let moving: u64 = loop (i: u64 = 0) {
+        if i == frames { break i } else if !advance(mut m, s, 0.016, 0.5) { break i + 1 } else { continue(i + 1) }
+    }
+    moving
+}
+
+/// A zero-bounce token travels 100 cells, lands within half a cell in about its duration and
+/// never overshoots.
+test "token lands in about its duration without overshoot" {
+    let s: Spring = SETTLE.enter
+    let m: Value = rest(0.0)
+    retarget(mut m, 100.0)
+    let over: bool = loop (i: u64 = 0) {
+        if i == 40 { break false } else {
+            let _ = advance(mut m, s, 0.016, 0.5)
+            if m.x > 100.0 { break true } else { continue(i + 1) }
+        }
+    }
+    let n: Value = rest(0.0)
+    retarget(mut n, 100.0)
+    let frames: u64 = run_for(mut n, s, 2.0)
+    assert !over
+    assert n.x == 100.0
+    assert frames >= 15
+    assert frames <= 26
+}
+
+/// Turning around mid-flight keeps the velocity: the first step after the retarget still moves
+/// the old way, then it comes back without a jump. A fixed 0.32 s spring, not a token, so the
+/// numbers hold whatever the tokens are tuned to (a 0.28 s glide has turned by then).
+test "retarget keeps velocity" {
+    let s: Spring = Spring { duration: 0.32, bounce: 0.0 }
+    let m: Value = rest(0.0)
+    retarget(mut m, 100.0)
+    advance(mut m, s, 0.08, 0.5)
+    let mid: f32 = m.x
+    retarget(mut m, 0.0)
+    advance(mut m, s, 0.016, 0.5)
+    assert mid > 10.0
+    assert mid < 90.0
+    assert m.x > mid
+    assert m.v > 0.0
+}
+
+/// The generated tokens keep the preset mapping: snap is .25 / 0 and morph bounces .16 on the way in.
+test "tokens follow the presets" {
+    assert SNAP.enter.duration == 0.25
+    assert SNAP.enter.bounce == 0.0
+    assert MORPH.enter.bounce == 0.16
+    assert zeta(flat(MORPH.enter)) == 1.0
+}
+
+/// `x` after `seconds` of `advance` at `fps` frames a second, from 0 toward 100 on `s`, never
+/// landing early.
+priv fn after_at(s: Spring, fps: u64, seconds: f32) -> Value {
+    let m: Value = rest(0.0)
+    retarget(mut m, 100.0)
+    let dt: f32 = 1.0 / fps.to_f32()
+    let frames: u64 = (seconds * fps.to_f32() + 0.5).to_u64()
+    for _i in 0..frames { let _ = advance(mut m, s, dt, 0.0); }
+    m
+}
+
+/// A frame's length changes nothing but where the spring is sampled: 30, 60 and 120 frames a
+/// second agree to a thousandth of a cell over a 100-cell bouncy move, and its overshoot is the
+/// exact spring's (morph's .16 bounce peaks near 100.75), not the half a substepped Euler kept.
+test "frame rate does not change the pose" {
+    let s: Spring = MORPH.enter
+    let a: Value = after_at(s, 30, 0.4)
+    let b: Value = after_at(s, 60, 0.4)
+    let c: Value = after_at(s, 120, 0.4)
+    let same: bool = (a.x - b.x).abs() < 0.001 && (a.x - c.x).abs() < 0.001
+        && (a.v - b.v).abs() < 0.01 && (a.v - c.v).abs() < 0.01
+    let peak: f32 = loop (i: u64 = 1, top: f32 = 0.0) {
+        if i > 60 { break top } else {
+            let x: f32 = after_at(s, 120, i.to_f32() / 120.0).x
+            continue(i + 1, if x > top { x } else { top })
+        }
+    }
+    let exact: Pose = sample(s, 0.0, 0.0, 100.0, 0.4)
+    assert same
+    assert (a.x - exact.x).abs() < 0.001
+    assert peak > 100.5
+    assert peak < 101.5
+}
+
+test "advance, rest, and retarget never latch NaN or infinite moving on non-finite inputs" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    let s = SETTLE.enter
+
+    let r_bad = rest(nan)
+    assert r_bad.x == 0.0 && r_bad.to == 0.0 && !moving(r_bad)
+    let r_inf = rest(pinf)
+    assert r_inf.x == 0.0 && r_inf.to == 0.0 && !moving(r_inf)
+
+    let m = rest(10.0)
+    retarget(mut m, pinf)
+    retarget(mut m, nan)
+    assert m.to == 10.0 && !moving(m)
+
+    // dt = +Inf settles directly onto target instead of turning (x, v) into NaN forever.
+    retarget(mut m, 100.0)
+    assert !advance(mut m, s, pinf, 0.5)
+    assert m.x == 100.0 && m.v == 0.0 && !moving(m)
+
+    // dt = NaN or -Inf keeps current finite pose without NaN poisoning.
+    let m2 = rest(0.0)
+    retarget(mut m2, 50.0)
+    let _ = advance(mut m2, s, 0.05, 0.1)
+    let saved = m2
+    let _ = advance(mut m2, s, nan, 0.1)
+    assert m2.x == saved.x && m2.v == saved.v
+    let _ = advance(mut m2, s, ninf, 0.1)
+    assert m2.x == saved.x && m2.v == saved.v
+
+    // A manually poisoned Value recovers cleanly to finite rest on advance.
+    let poisoned = Value { x: nan, v: pinf, to: 25.0 }
+    assert !advance(mut poisoned, s, 0.016, 0.1)
+    assert poisoned.x == 25.0 && poisoned.v == 0.0 && !moving(poisoned)
+
+    let poisoned_to = Value { x: 12.0, v: 0.0, to: nan }
+    assert !advance(mut poisoned_to, s, 0.016, 0.1)
+    assert poisoned_to.x == 12.0 && poisoned_to.to == 12.0 && !moving(poisoned_to)
+}
+
+/// Exercises all 30 motion and ease helpers under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn exercise_motion_and_ease_helpers(nan: f32, pinf: f32, ninf: f32) -> bool {
+    let s: Spring = MORPH.enter
+    let f: Spring = flat(s)
+    let w: f32 = omega(s)
+    let z: f32 = zeta(s)
+    let zf: f32 = zeta(f)
+    let bad_s: Spring = Spring { duration: nan, bounce: nan }
+    let w_bad: f32 = omega(bad_s)
+    let z_bad: f32 = zeta(bad_s)
+    let r_bad: Value = rest(pinf)
+
+    let m: Value = rest(12.5)
+    let was_moving: bool = moving(m)
+    let stepped_rest: bool = advance(mut m, s, 0.016, 0.5)
+    let at_rest: bool = !was_moving && !stepped_rest && m.x == 12.5 && m.v == 0.0 && m.to == 12.5
+
+    retarget(mut m, ninf)
+    retarget(mut m, nan)
+    let ignored_retarget: bool = !moving(m) && m.to == 12.5
+
+    retarget(mut m, 100.0)
+    let started: bool = moving(m)
+    let stepped_mid: bool = advance(mut m, s, 0.016, 0.5)
+    let stepped_end: bool = advance(mut m, s, pinf, 0.5)
+    let landed: bool = started && stepped_mid && !stepped_end
+        && m.x == 100.0 && m.v == 0.0 && !moving(m)
+
+    let clamp_pinf: Value = Value { x: 7.0, v: 0.0, to: pinf }
+    let pinf_moving: bool = advance(mut clamp_pinf, s, 0.016, 0.1)
+    let ok_pinf: bool = !pinf_moving && clamp_pinf.x == 7.0 && clamp_pinf.v == 0.0 && clamp_pinf.to == 7.0
+
+    let clamp_both: Value = Value { x: ninf, v: 0.0, to: pinf }
+    let both_moving: bool = advance(mut clamp_both, s, 0.016, 0.1)
+    let ok_both: bool = !both_moving && clamp_both.x == 0.0 && clamp_both.v == 0.0 && clamp_both.to == 0.0
+
+    let ok_motion: bool = w > 0.0 && std.f32.is_finite(w)
+        && z > 0.0 && z < 1.0
+        && f.bounce == 0.0 && zf == 1.0
+        && w_bad > 0.0 && std.f32.is_finite(w_bad) && z_bad == 1.0
+        && r_bad.x == 0.0 && r_bad.to == 0.0
+        && at_rest && ignored_retarget && landed && ok_pinf && ok_both
+
+    let e_snap: Ease = Ease.snap()
+    let e_whip: Ease = Ease.whip()
+    let e_glide: Ease = Ease.glide()
+    let e_crisp: Ease = Ease.crisp()
+    let e_exit: Ease = Ease.exit()
+
+    let ok_clamp: bool = clamp01(nan) == 0.0 && clamp01(0.5) == 0.5 && clamp01(2.0) == 1.0
+    let ok_ratio: bool = ease_ratio(3.0, 2.0) == 1.5 && ease_ratio(1.0, 0.0) == EASE_SLOPE_MAX
+    let bc: f64 = bezier_coord(0.5, 0.0, 1.0)
+    let br: f64 = bezier_rate(0.5, 0.0, 1.0)
+    let bs_newton: f64 = bezier_solve(0.5, 0.25, 0.75)
+    let bs_bisect: f64 = bezier_solve(0.49, 1.0, 0.0)
+    let ok_end_slope: bool = bezier_end_slope(0.5, 1.0, 0.0, 0.0) == 2.0
+        && bezier_end_slope(0.0, 0.0, 0.5, 1.0) == 2.0
+        && bezier_end_slope(0.0, 0.0, 0.0, 0.0) == 1.0
+    let be: (f32, f32) = bezier_eval(0.5, 0.16, 1.0, 0.30, 1.0)
+    let ei: (f32, f32) = expo_in(0.5)
+    let eo: (f32, f32) = expo_out(0.5)
+    let ca: (f32, f32) = circ_arc(0.5)
+    let es0: f32 = ease_slope_start(e_snap)
+    let es1: f32 = ease_slope_end(e_exit)
+
+    let ev_snap: (f32, f32) = ease_eval(e_snap, 0.5)
+    let ev_whip: (f32, f32) = ease_eval(e_whip, nan)
+    let ev_glide: (f32, f32) = ease_eval(e_glide, 0.5)
+    let ev_crisp: (f32, f32) = ease_eval(e_crisp, 0.5)
+    let ev_exit: (f32, f32) = ease_eval(e_exit, 0.5)
+    let ev_eio_lo: (f32, f32) = ease_eval(Ease.ExpoInOut, 0.25)
+    let ev_eio_hi: (f32, f32) = ease_eval(Ease.ExpoInOut, 0.75)
+    let ev_cio: (f32, f32) = ease_eval(Ease.CircInOut, 0.25)
+    let ea: f32 = ease_at(e_snap, 0.5)
+
+    let rm: f32 = ramp(150u64, 100u64, 100u64)
+    let rm_top: f32 = ramp(std.u64.MAX, std.u64.MAX - 5u64, 10u64)
+    let cw: f32 = curve_window(150u64, 100u64, 100u64, Ease.Linear)
+    let sw: f32 = snap_window(150u64, 100u64, 100u64)
+    let ww: f32 = whip_window(150u64, 100u64, 100u64)
+
+    let ok_ease: bool = ok_clamp && ok_ratio
+        && bc == 0.5 && br == 1.5
+        && bs_newton > 0.0 && bs_newton < 1.0
+        && bs_bisect > 0.0 && bs_bisect < 1.0
+        && ok_end_slope
+        && be.0 > 0.9 && std.f32.is_finite(be.1)
+        && ei.0 > 0.0 && ei.0 < 1.0 && std.f32.is_finite(ei.1)
+        && eo.0 > 0.0 && eo.0 < 1.0 && std.f32.is_finite(eo.1)
+        && ca.0 > 0.0 && ca.0 < 1.0 && std.f32.is_finite(ca.1)
+        && es0 > 0.0 && std.f32.is_finite(es0)
+        && es1 > 0.0 && std.f32.is_finite(es1)
+        && ev_snap.0 > 0.9 && std.f32.is_finite(ev_snap.1)
+        && ev_whip.0 == 0.0 && ev_whip.1 == 0.0
+        && ev_glide.0 > 0.0 && ev_glide.0 < 1.0 && std.f32.is_finite(ev_glide.1)
+        && ev_crisp.0 > 0.0 && ev_crisp.0 < 1.0 && std.f32.is_finite(ev_crisp.1)
+        && ev_exit.0 > 0.0 && ev_exit.0 < 1.0 && std.f32.is_finite(ev_exit.1)
+        && ev_eio_lo.0 > 0.0 && ev_eio_lo.0 < 0.5 && std.f32.is_finite(ev_eio_lo.1)
+        && ev_eio_hi.0 > 0.5 && ev_eio_hi.0 < 1.0 && std.f32.is_finite(ev_eio_hi.1)
+        && ev_cio.0 > 0.0 && ev_cio.0 < 0.5 && std.f32.is_finite(ev_cio.1)
+        && ea == ev_snap.0
+        && rm == 0.5 && rm_top == 0.5
+        && cw == 0.5 && sw == ev_snap.0
+        && (ww - 0.5).abs() < 0.000_01
+
+    ok_motion && ok_ease
+}
+
+test "settled advance returns false unchanged, clamps non-finite targets, and helpers allocate nothing" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    let s: Spring = SETTLE.enter
+    let bad_s: Spring = Spring { duration: nan, bounce: pinf }
+
+    let settled: Value = rest(42.25)
+    let x_bits: u32 = settled.x.to_bits()
+    let v_bits: u32 = settled.v.to_bits()
+    let to_bits: u32 = settled.to.to_bits()
+    for dt in [ninf, -1.0, 0.0, 0.016, 10.0, pinf, nan] {
+        assert !advance(mut settled, s, dt, 0.5)
+        assert !advance(mut settled, s, dt, 0.0)
+        assert !advance(mut settled, bad_s, dt, 0.1)
+        assert settled.x.to_bits() == x_bits
+        assert settled.v.to_bits() == v_bits
+        assert settled.to.to_bits() == to_bits
+    }
+
+    // Signed zero counts as settled and leaves the value at rest.
+    let neg_zero: Value = Value {
+        x: std.f32.from_bits(0x8000_0000u32),
+        v: std.f32.from_bits(0x8000_0000u32),
+        to: 0.0,
+    }
+    assert !advance(mut neg_zero, s, 0.016, 0.0)
+    assert neg_zero.x == 0.0 && neg_zero.v == 0.0 && neg_zero.to == 0.0 && !moving(neg_zero)
+
+    // Non-finite targets clamp to finite x (or 0.0 when x is also non-finite) before the early return.
+    for bad_to in [pinf, ninf, nan] {
+        let keep_x: Value = Value { x: 12.0, v: 0.0, to: bad_to }
+        assert !advance(mut keep_x, s, 0.016, 0.1)
+        assert keep_x.x == 12.0 && keep_x.v == 0.0 && keep_x.to == 12.0
+
+        let zero_x: Value = Value { x: bad_to, v: 0.0, to: bad_to }
+        assert !advance(mut zero_x, s, 0.016, 0.1)
+        assert zero_x.x == 0.0 && zero_x.v == 0.0 && zero_x.to == 0.0
+
+        let bad_v: Value = Value { x: 12.0, v: nan, to: bad_to }
+        assert !advance(mut bad_v, s, 0.016, 0.1)
+        assert bad_v.x == 12.0 && bad_v.v == 0.0 && bad_v.to == 12.0
+
+        let moving_x: Value = Value { x: 12.0, v: 50.0, to: bad_to }
+        assert advance(mut moving_x, s, 0.016, 0.1)
+        assert moving_x.to == 12.0 && std.f32.is_finite(moving_x.x) && std.f32.is_finite(moving_x.v)
+    }
+
+    assert exercise_motion_and_ease_helpers(nan, pinf, ninf)
+}
+
+// Tests for the closed-form spring (`spring.blood`): reference golden values for `Spring(0.5, b)`, an
+// f64 RK4 differential over six springs and three start states, exact retargets, a pose
+// that depends only on `t`, zero allocations, and a pinned hash of 1,800 poses.
+
+priv fn near(got: f32, want: f32, tol: f32) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn step_from_rest(bounce: f32, t: f32) -> f32 {
+    sample(Spring { duration: 0.5, bounce }, 0.0, 0.0, 1.0, t).x
+}
+
+/// `Spring.sample` for `Spring(0.5, b)` from rest to 1 (track-6 of the motion graphics
+/// plan): 0.561960, 0.617685 and 0.446163 at t = 0.15 for b = 0, 0.15 and -0.3; the b = 0.15 peak
+/// is 1.00629; b = 0 stays within 1e-3 of 1 from 0.734 s, and within 1e-2 a second of still too
+/// (`settling`) once its speed omega x e^-x, x = omega t, falls to
+/// 1e-2 at x = 9.37: 0.7457 s.
+test "spring matches reference goldens" {
+    let smooth: Spring = Spring { duration: 0.5, bounce: 0.0 }
+    let snappy: Spring = Spring { duration: 0.5, bounce: 0.15 }
+    let peak_t: f32 = 3.141_592_7 / (omega(snappy) * std.f32.sqrt(1.0 - 0.85 * 0.85))
+    let peak: Pose = sample(snappy, 0.0, 0.0, 1.0, peak_t)
+    assert near(step_from_rest(0.0, 0.15), 0.561_960, 0.000_001)
+    assert near(step_from_rest(0.15, 0.15), 0.617_685, 0.000_001)
+    assert near(step_from_rest(-0.3, 0.15), 0.446_163, 0.000_001)
+    assert near(peak.x, 1.006_29, 0.000_005)
+    assert near(peak.v, 0.0, 0.000_1)
+    assert near(settle_within(segment(smooth, 0.0, 0.0, 1.0), 0.001, 1_000_000.0), 0.734, 0.001)
+    assert near(settling(smooth, 0.001), 0.745_7, 0.001)
+}
+
+/// `x'' = -k (x - target) - c x'` by classic RK4 in `f64` with step `dt`.
+@derive(Copy)
+pub struct Rk { pub x: f64, pub v: f64 }
+
+priv fn accel(k: f64, c: f64, x: f64, v: f64) -> f64 {
+    -(k * (x - 1.0)) - c * v
+}
+
+priv fn rk4(k: f64, c: f64, p: Rk, dt: f64) -> Rk {
+    let a1: f64 = p.v
+    let b1: f64 = accel(k, c, p.x, p.v)
+    let a2: f64 = p.v + 0.5 * dt * b1
+    let b2: f64 = accel(k, c, p.x + 0.5 * dt * a1, a2)
+    let a3: f64 = p.v + 0.5 * dt * b2
+    let b3: f64 = accel(k, c, p.x + 0.5 * dt * a2, a3)
+    let a4: f64 = p.v + dt * b3
+    let b4: f64 = accel(k, c, p.x + dt * a3, a4)
+    Rk { x: p.x + dt / 6.0 * (a1 + 2.0 * a2 + 2.0 * a3 + a4), v: p.v + dt / 6.0 * (b1 + 2.0 * b2 + 2.0 * b3 + b4) }
+}
+
+/// The checkpoint times of the differential test, in RK4 steps of `DT`.
+pub const DT: f64 = 0.000_2;
+
+priv fn checkpoint(i: u64) -> u64 {
+    if i == 0 { 50 } else if i == 1 { 250 } else if i == 2 { 650 } else if i == 3 { 1500 } else { 3550 }
+}
+
+/// The largest error, in units of the tolerances (so at most 1.0 passes), of `sample` against
+/// RK4 at t = 0.01, 0.05, 0.13, 0.3 and 0.71 s: position within `1e-4`, velocity within
+/// `1e-4 (omega + |v0|)`.
+priv fn worst_error(s: Spring, x0: f32, v0: f32) -> f64 {
+    let k: f64 = (omega(s) * omega(s)).to_f64()
+    let c: f64 = (2.0 * zeta(s) * omega(s)).to_f64()
+    let vtol: f64 = 0.000_1 * (omega(s) + v0.abs()).to_f64()
+    loop (n: u64 = 0, i: u64 = 0, p: Rk = Rk { x: x0.to_f64(), v: v0.to_f64() }, worst: f64 = 0.0) {
+        if i == 5 {
+            break worst
+        } else if n == checkpoint(i) {
+            let t: f32 = (n.to_f64() * DT).to_f32()
+            let got: Pose = sample(s, x0, v0, 1.0, t)
+            let ex: f64 = (got.x.to_f64() - p.x).abs() / 0.000_1
+            let ev: f64 = (got.v.to_f64() - p.v).abs() / vtol
+            let w: f64 = if ex > ev { ex } else { ev }
+            continue(n, i + 1, p, if w > worst { w } else { worst })
+        } else {
+            continue(n + 1, i, rk4(k, c, p, DT), worst)
+        }
+    }
+}
+
+priv fn reference_spring(i: u64) -> Spring {
+    if i == 0 {
+        Spring { duration: 0.3, bounce: 0.0 }
+    } else if i == 1 {
+        Spring { duration: 0.5, bounce: 0.3 }
+    } else if i == 2 {
+        Spring { duration: 0.4, bounce: 0.7 }
+    } else if i == 3 {
+        Spring { duration: 0.35, bounce: -0.5 }
+    } else if i == 4 {
+        Spring { duration: 0.6, bounce: 0.000_5 }
+    } else {
+        Spring { duration: 0.25, bounce: -0.000_5 }
+    }
+}
+
+/// Matches RK4 integration in every regime: critical, under, very bouncy,
+/// over, and both sides of critical, each from rest, thrown at 25 a second, and from 0.7 moving
+/// back at 8.
+test "spring matches rk4 in every regime" {
+    let worst: f64 = loop (i: u64 = 0, w: f64 = 0.0) {
+        if i == 18 {
+            break w
+        } else {
+            let j: u64 = i % 3
+            let x0: f32 = if j == 2 { 0.7 } else { 0.0 }
+            let v0: f32 = if j == 0 { 0.0 } else if j == 1 { 25.0 } else { -8.0 }
+            let e: f64 = worst_error(reference_spring(i / 3), x0, v0)
+            continue(i + 1, if e > w { e } else { w })
+        }
+    }
+    assert worst <= 1.0
+}
+
+/// A retarget starts a new segment from the exact pose; the old segment's pose at the retarget
+/// instant is the new one's start, bit for bit.
+test "spring retarget keeps position and velocity exact" {
+    let s: Spring = POP.enter
+    let a: Segment = segment(s, 0.0, 0.0, 100.0)
+    let at: Pose = pose(a, 0.07)
+    let b: Segment = retarget_at(s, a, 0.07, 0.0)
+    let start: Pose = pose(b, 0.0)
+    let turned: Pose = pose(b, 0.016)
+    assert start.x.to_bits() == at.x.to_bits()
+    assert start.v.to_bits() == at.v.to_bits()
+    assert at.v > 0.0
+    assert turned.x > at.x
+}
+
+/// The pose at `t` reached by `frames` equal frames from 0, through each frame's pose in turn.
+priv fn pose_after_frames(seg: Segment, t: f32, frames: u64) -> Pose {
+    loop (i: u64 = 1, p: Pose = pose(seg, 0.0)) {
+        if i > frames {
+            break p
+        } else {
+            let at: f32 = if i == frames { t } else { t * i.to_f32() / frames.to_f32() }
+            continue(i + 1, pose(seg, at))
+        }
+    }
+}
+
+/// A pose is a function of `t` alone: reached through 30, 60 or 120 frames a second it is the
+/// same bits.
+test "spring pose does not depend on the frame rate" {
+    let seg: Segment = segment(MORPH.enter, 3.0, -40.0, 90.0)
+    let a: Pose = pose_after_frames(seg, 0.5, 15)
+    let b: Pose = pose_after_frames(seg, 0.5, 30)
+    let c: Pose = pose_after_frames(seg, 0.5, 60)
+    assert a.x.to_bits() == b.x.to_bits()
+    assert b.x.to_bits() == c.x.to_bits()
+    assert a.v.to_bits() == c.v.to_bits()
+}
+
+/// Settle time bounds the whole tail: after `settling(s, 1e-3)` every pose stays within
+/// 1e-3 and every speed within 1e-2.
+test "spring settle time bounds the whole tail" {
+    assert loop (i: u64 = 0) {
+        if i == 4 {
+            break true
+        } else {
+            let s: Spring = if i == 0 {
+                Spring { duration: 0.3, bounce: 0.0 }
+            } else if i == 1 {
+                Spring { duration: 0.5, bounce: 0.3 }
+            } else if i == 2 {
+                Spring { duration: 0.4, bounce: -0.4 }
+            } else {
+                Spring { duration: 0.3, bounce: 0.9 }
+            }
+            let ts: f32 = settling(s, 0.001)
+            let tail: bool = loop (j: u64 = 0) {
+                if j == 2000 {
+                    break true
+                } else {
+                    let p: Pose = sample(s, 0.0, 0.0, 1.0, ts + j.to_f32() * 0.005)
+                    if (p.x - 1.0).abs() <= 0.001_01 && p.v.abs() <= 0.010_1 { continue(j + 1) } else { break false }
+                }
+            }
+            if ts > 0.0 && ts < 20.0 && tail { continue(i + 1) } else { break false }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+
+/// Whether `seg` stays within `ep` of its target and `ev` of still at 400 instants from `t`.
+priv fn tail_holds(seg: Segment, t: f32, ep: f32, ev: f32) -> bool {
+    loop (j: u64 = 0) {
+        if j == 400 {
+            break true
+        } else {
+            let p: Pose = pose(seg, t + j.to_f32() * 0.005)
+            if (p.x - seg.target).abs() <= ep * 1.01 && p.v.abs() <= ev * 1.01 { continue(j + 1) } else { break false }
+        }
+    }
+}
+
+/// `settle_within` in each regime: a segment at rest on its target is settled at once, and a
+/// critical, an under- and an overdamped throw each settle after a positive time their whole
+/// tail then stays inside.
+test "spring settle within bounds each regime" {
+    let at_rest: bool = settle_within(segment(POP.enter, 5.0, 0.0, 5.0), 0.001, 0.01) == 0.0
+    let thrown: bool = loop (i: u64 = 0) {
+        if i == 3 {
+            break true
+        } else {
+            let bounce: f32 = if i == 0 { 0.0 } else if i == 1 { 0.3 } else { -0.4 }
+            let seg: Segment = segment(Spring { duration: 0.4, bounce }, 0.7, -8.0, 1.0)
+            let ts: f32 = settle_within(seg, 0.001, 0.01)
+            if ts > 0.0 && ts < 20.0 && tail_holds(seg, ts, 0.001, 0.01) { continue(i + 1) } else { break false }
+        }
+    }
+    assert at_rest
+    assert thrown
+}
+
+test "spring omega and zeta clamp NaN and singular bounce values" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    assert omega(Spring { duration: nan, bounce: 0.0 }) > 0.0
+    for b in [nan, -2.0, -1.0, 1.0, 2.0] {
+        let sp = Spring { duration: 0.3, bounce: b }
+        let z = zeta(sp)
+        assert z > 0.0 && z == z
+        let p = sample(sp, 0.0, 0.0, 10.0, 0.1)
+        assert p.x == p.x && p.v == p.v
+    }
+}
+
+test "spring rejects +Inf, -Inf, and NaN in duration, state, target, and sample time" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    let bounces: Vec<f32> = [-0.5, 0.0, 0.5]
+    let times: Vec<f32> = [ninf, -1.0, 0.0, 0.1, 10.0, 120.0, pinf, nan]
+
+    // Non-finite durations across Under, Critical, and Over damping regimes snap to Form.Rest.
+    for d in [pinf, ninf, nan] {
+        for b in bounces {
+            let sp = Spring { duration: d, bounce: b }
+            let w = omega(sp)
+            assert std.f32.is_finite(w) && w > 0.0
+            let seg = segment(sp, 0.0, 5.0, 10.0)
+            assert seg.form is Form.Rest
+            assert settle_after(seg, 0.001) == 0.0
+            for t in times {
+                let p = pose(seg, t)
+                assert std.f32.is_finite(p.x) && std.f32.is_finite(p.v)
+                assert p.x == 10.0 && p.v == 0.0
+            }
+        }
+    }
+
+    // Non-finite x0 / v0 / target snap to a finite rest pose without locking settle_within at 120s.
+    let sp = Spring { duration: 0.3, bounce: 0.2 }
+    let bad_x = segment(sp, nan, 0.0, 42.0)
+    assert bad_x.form is Form.Rest && pose(bad_x, 0.05).x == 42.0
+    let bad_v = segment(sp, 0.0, pinf, 42.0)
+    assert bad_v.form is Form.Rest && pose(bad_v, 0.05).x == 42.0
+    let bad_t = segment(sp, 7.0, 0.0, pinf)
+    assert bad_t.form is Form.Rest && pose(bad_t, 0.05).x == 7.0
+    let all_bad = segment(sp, nan, ninf, pinf)
+    assert all_bad.form is Form.Rest && pose(all_bad, 0.0).x == 0.0
+
+    // Sampling valid segments at +Inf, -Inf, NaN, and MAX_SETTLE never produces NaN.
+    for b in bounces {
+        let seg = segment(Spring { duration: 0.25, bounce: b }, 0.0, 20.0, 100.0)
+        let p_inf = pose(seg, pinf)
+        assert p_inf.x == 100.0 && p_inf.v == 0.0
+        let p_nan = pose(seg, nan)
+        assert p_nan.x == 0.0 && p_nan.v == 20.0
+        let p_neg = pose(seg, ninf)
+        assert p_neg.x == 0.0 && p_neg.v == 20.0
+    }
+
+    // Large amplitude critical/under segments where x_lin * t or x_cos^2 would overflow stay finite.
+    let big_crit = segment(Spring { duration: 0.01, bounce: 0.0 }, 0.0, 1.0e35, 1.0)
+    let p_big = pose(big_crit, 50.0)
+    assert p_big.x == 1.0 && p_big.v == 0.0
+    let big_under = segment(Spring { duration: 0.2, bounce: 0.2 }, 0.0, 0.0, 1.0e22)
+    let ts_big = settle_after(big_under, 0.01)
+    assert std.f32.is_finite(ts_big) && ts_big > 0.0 && ts_big < MAX_SETTLE
+
+    // Non-positive or NaN tolerance returns MAX_SETTLE cleanly without hanging.
+    let seg = segment(sp, 0.0, 0.0, 10.0)
+    assert settle_within(seg, nan, 0.01) == MAX_SETTLE
+    assert settle_within(seg, 0.0, 0.01) == MAX_SETTLE
+}
+
+test "overdamped slow root uses rationalized form without cancellation at bounce = -0.999" {
+    let sp = Spring { duration: 0.5, bounce: -0.999 }
+    let seg = segment(sp, 0.0, 0.0, 1.0)
+    let w: f64 = omega(sp).to_f64()
+    let z: f64 = zeta(sp).to_f64()
+    let want_slow: f64 = -w / (z + (z * z - 1.0).sqrt())
+    let ok: bool = match seg.form {
+        Form.Over { slow, fast: _, x_slow: _, x_fast: _ } => {
+            let rel: f64 = (slow.to_f64() - want_slow).abs() / want_slow.abs()
+            slow < 0.0 && rel < 0.000_01
+        },
+        _ => false,
+    }
+    assert ok
+}
+
+test "underdamped settle_within avoids underflow on tiny amplitudes and overflow on huge ones" {
+    let tiny = segment(Spring { duration: 0.4, bounce: 0.3 }, 0.0, 0.0, 1.0e-25)
+    assert tiny.form is Form.Under
+    let ts_tiny = settle_within(tiny, 1.0e-30, 1.0e-30)
+    assert std.f32.is_finite(ts_tiny) && ts_tiny > 0.0 && ts_tiny < MAX_SETTLE
+    assert tail_holds(tiny, ts_tiny, 1.0e-30, 1.0e-30)
+
+    let huge = segment(Spring { duration: 0.2, bounce: 0.2 }, 0.0, 0.0, 1.0e20)
+    assert huge.form is Form.Under
+    let ts_huge = settle_after(huge, 0.01)
+    assert std.f32.is_finite(ts_huge) && ts_huge > 0.0 && ts_huge < MAX_SETTLE
+
+    // Direct Under envelopes: (0, 0), (3, 4), (1e20, 1e20), (1e-25, 1e-25), and (inf, NaN).
+    let env_zero = raw_envelopes(Segment { target: 0.0, x0: 0.0, v0: 0.0, form: Form.Under { decay: 1.0, omega: 1.0, x_cos: 0.0, x_sin: 0.0, v_cos: 0.0, v_sin: 0.0 } }, 0.0)
+    assert env_zero.0 == 0.0 && env_zero.1 == 0.0
+    let env_34 = raw_envelopes(Segment { target: 0.0, x0: 3.0, v0: 0.0, form: Form.Under { decay: 1.0, omega: 1.0, x_cos: 3.0, x_sin: 4.0, v_cos: 0.0, v_sin: 0.0 } }, 0.0)
+    assert env_34.0 == 5.0
+    let env_scale = raw_envelopes(Segment { target: 0.0, x0: 0.0, v0: 0.0, form: Form.Under { decay: 1.0, omega: 1.0, x_cos: 1.0e20, x_sin: 1.0e20, v_cos: 1.0e-25, v_sin: 1.0e-25 } }, 0.0)
+    assert (env_scale.0 - 1.4142135e20).abs() <= 1.0e14
+    assert (env_scale.1 - 1.4142135e-25).abs() <= 1.0e-31
+    let inf_seg = Segment { target: 0.0, x0: 0.0, v0: 0.0, form: Form.Under { decay: 1.0, omega: 1.0, x_cos: std.f32.INFINITY, x_sin: std.f32.NAN, v_cos: std.f32.NAN, v_sin: std.f32.INFINITY } }
+    let env_inf = raw_envelopes(inf_seg, 0.0)
+    assert env_inf.0 == std.f32.INFINITY && env_inf.1 == std.f32.INFINITY
+    assert settle_within(inf_seg, 1.0e38, 1.0e38) == MAX_SETTLE
+}
+
+/// Exercises the seven closed-form spring hot helpers (`rest_segment`, `finite_pose`, `taper_pose`,
+/// `segment`, `pose`, `sample`, `retarget_at`) under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn exercise_spring_helpers(nan: f32, pinf: f32, ninf: f32) -> bool {
+    let under: Spring = Spring { duration: 0.4, bounce: 0.9 }
+    let crit: Spring = Spring { duration: 0.3, bounce: 0.0 }
+    let over: Spring = Spring { duration: 0.5, bounce: -0.5 }
+
+    let s_rest: Segment = segment(crit, 5.0, 0.0, 5.0)
+    let s_under: Segment = segment(under, 0.0, 0.0, 100.0)
+    let s_over: Segment = segment(over, 10.0, -4.0, 0.0)
+    let s_bad_keep: Segment = segment(crit, nan, 0.0, 14.0)
+    let s_bad_zero: Segment = segment(crit, ninf, pinf, nan)
+    let s_priv_nan: Segment = rest_segment(nan)
+
+    let p_neg: Pose = pose(s_rest, -0.1)
+    let p_rest: Pose = pose(s_rest, 0.1)
+    let p_over: Pose = pose(s_over, 0.2)
+    let poisoned: Segment = Segment { target: 9.0, x0: nan, v0: pinf, form: Form.Rest }
+    let p_poison: Pose = pose(poisoned, 0.0)
+    let p_taper: Pose = pose(s_under, 3.5)
+    let p_taper_end: Pose = taper_pose(1.0, 0.0, 5.0, MAX_SETTLE)
+    let p_finite_ok: Pose = finite_pose(2.0, -3.0, 9.0)
+    let p_finite_inf: Pose = finite_pose(1.0, pinf, 9.0)
+    let p_done: Pose = pose(s_over, MAX_SETTLE)
+    let p_sample: Pose = sample(crit, 0.0, 0.0, 1.0, 0.15)
+
+    let turned: Segment = retarget_at(crit, s_under, 0.08, 0.0)
+    let p_turned: Pose = pose(turned, 0.016)
+    let turned_bad: Segment = retarget_at(crit, s_under, 0.08, pinf)
+    let p_turned_bad: Pose = pose(turned_bad, 0.016)
+
+    s_bad_keep.form is Form.Rest && s_bad_keep.target == 14.0
+        && s_bad_zero.form is Form.Rest && s_bad_zero.target == 0.0
+        && s_priv_nan.form is Form.Rest && s_priv_nan.target == 0.0
+        && p_neg.x == 5.0 && p_neg.v == 0.0
+        && p_rest.x == 5.0 && p_rest.v == 0.0
+        && std.f32.is_finite(p_over.x) && std.f32.is_finite(p_over.v)
+        && p_poison.x == 9.0 && p_poison.v == 0.0
+        && std.f32.is_finite(p_taper.x) && std.f32.is_finite(p_taper.v)
+        && p_taper_end.x == 5.0 && p_taper_end.v == 0.0
+        && p_finite_ok.x == 2.0 && p_finite_ok.v == -3.0
+        && p_finite_inf.x == 9.0 && p_finite_inf.v == 0.0
+        && p_done.x == 0.0 && p_done.v == 0.0
+        && std.f32.is_finite(p_sample.x) && std.f32.is_finite(p_sample.v)
+        && std.f32.is_finite(p_turned.x) && std.f32.is_finite(p_turned.v)
+        && turned_bad.form is Form.Rest
+        && std.f32.is_finite(p_turned_bad.x) && p_turned_bad.v == 0.0
+}
+
+test "spring hot helpers allocate nothing across taper, retarget, and non-finite paths" {
+    let zero: f32 = 0.0
+    let nan: f32 = zero / zero
+    let pinf: f32 = 1.0 / zero
+    let ninf: f32 = -1.0 / zero
+    assert exercise_spring_helpers(nan, pinf, ninf)
+}
+
+// ── Easing curves ──────────────────────────────────────────────────────────────────────────────
+
+priv fn ms(n: u64) -> u64 { n * 1_000_000 }
+
+/// Every named curve, the five presets, and two hand-written beziers (CSS `ease`, an overshoot).
+priv fn ease_test_curves() -> Vec<Ease> {
+    [
+        Ease.Linear, Ease.Smoothstep, Ease.CubicIn, Ease.CubicOut, Ease.CubicInOut, Ease.ExpoOut,
+        Ease.QuadOut, Ease.QuadInOut, Ease.QuartOut, Ease.QuartInOut, Ease.QuintOut, Ease.QuintInOut, Ease.ExpoIn, Ease.ExpoInOut,
+        Ease.CircOut, Ease.CircInOut, Ease.BackOut,
+        Ease.snap(), Ease.whip(), Ease.glide(), Ease.crisp(), Ease.exit(),
+        Ease.Bezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+        Ease.Bezier { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1.0 },
+    ]
+}
+
+/// True for a curve that leaves `[0, 1]` on purpose.
+priv fn ease_test_overshoots(e: Ease) -> bool {
+    match e {
+        Ease.BackOut => true
+        Ease.Bezier { y1, y2, .. } => y1 < 0.0 || y1 > 1.0 || y2 < 0.0 || y2 > 1.0
+        _ => false
+    }
+}
+
+test "ease: every curve pins (0, d0) and (1, d1), stays finite and meets its end values continuously" {
+    let curves = ease_test_curves()
+    for i in 0..curves.len() {
+        let e = curves[i]
+        let at0 = ease_eval(e, 0.0)
+        let at1 = ease_eval(e, 1.0)
+        assert at0.0 == 0.0 && at1.0 == 1.0
+        // Outside the range the curve holds its end value and end slope.
+        assert ease_eval(e, -3.0) == at0 && ease_eval(e, 7.5) == at1
+        assert std.f32.is_finite(at0.1) && std.f32.is_finite(at1.1)
+        assert at0.1.abs() <= EASE_SLOPE_MAX && at1.1.abs() <= EASE_SLOPE_MAX
+        // No step into or out of the ends.
+        let near0 = ease_eval(e, 0.00001)
+        let near1 = ease_eval(e, 0.99999)
+        assert near0.0.abs() < 0.01 && (near1.0 - 1.0).abs() < 0.01
+        for k in 1..400 {
+            let p = ease_eval(e, k.to_f32() / 400.0)
+            assert std.f32.is_finite(p.0) && std.f32.is_finite(p.1) && p.1.abs() <= EASE_SLOPE_MAX
+            if !ease_test_overshoots(e) { assert p.0 >= 0.0 && p.0 <= 1.0 }
+        }
+        assert ease_at(e, 0.37) == ease_eval(e, 0.37).0
+    }
+    // The end slopes, by name.
+    assert ease_eval(Ease.QuadOut, 0.0).1 == 2.0 && ease_eval(Ease.CubicOut, 0.0).1 == 3.0
+    assert ease_eval(Ease.QuartOut, 0.0).1 == 4.0 && ease_eval(Ease.QuintOut, 0.0).1 == 5.0
+    assert ease_eval(Ease.QuadOut, 1.0).1 == 0.0 && ease_eval(Ease.QuadInOut, 0.0).1 == 0.0 && ease_eval(Ease.QuadInOut, 1.0).1 == 0.0
+    assert ease_eval(Ease.QuartInOut, 0.0).1 == 0.0 && ease_eval(Ease.QuintInOut, 1.0).1 == 0.0
+    assert ease_eval(Ease.CircOut, 0.0).1 == EASE_SLOPE_MAX && ease_eval(Ease.CircOut, 1.0).1 == 0.0
+    assert (ease_eval(Ease.BackOut, 0.0).1 - 4.25).abs() < 0.0001 && ease_eval(Ease.BackOut, 1.0).1 == 0.0
+    assert (ease_eval(Ease.ExpoOut, 0.0).1 - 6.938247).abs() < 0.0001 && (ease_eval(Ease.ExpoIn, 1.0).1 - 6.938247).abs() < 0.0001
+    assert (ease_eval(Ease.ExpoIn, 0.0).1 - 0.0067756).abs() < 0.00001 && (ease_eval(Ease.ExpoInOut, 1.0).1 - 0.0067756).abs() < 0.00001
+    // A bezier leaves along its first handle and arrives along its second.
+    assert (ease_eval(Ease.snap(), 0.0).1 - 6.25).abs() < 0.0001 && ease_eval(Ease.snap(), 1.0).1 == 0.0
+    assert ease_eval(Ease.whip(), 0.0).1 == 0.0 && ease_eval(Ease.whip(), 1.0).1 == 0.0
+    assert ease_eval(Ease.exit(), 0.0).1 == 0.0 && (ease_eval(Ease.exit(), 1.0).1 - 6.25).abs() < 0.0001
+    // Degenerate handles: the straight line, and a handle on the y axis (a vertical tangent).
+    assert ease_eval(Ease.Bezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, 0.0).1 == 1.0
+    assert ease_eval(Ease.Bezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, 1.0).1 == 1.0
+    assert ease_eval(Ease.Bezier { x1: 0.0, y1: 0.5, x2: 0.5, y2: 1.0 }, 0.0).1 == EASE_SLOPE_MAX
+    assert ease_eval(Ease.Bezier { x1: 0.0, y1: 0.0, x2: 0.5, y2: 1.0 }, 0.0).1 == 2.0
+}
+
+test "ease: every curve but the overshoots rises monotonically, and BackOut peaks 5.7% past its target" {
+    let curves = ease_test_curves()
+    for i in 0..curves.len() {
+        let e = curves[i]
+        if ease_test_overshoots(e) { continue }
+        let prev: f32 = 0.0
+        for k in 1..1001 {
+            let p = ease_eval(e, k.to_f32() / 1000.0)
+            assert p.0 >= prev - 0.000001
+            assert p.1 >= -0.0001
+            prev = p.0
+        }
+    }
+    let peak: f32 = 0.0
+    for k in 0..1001 { peak = std.num.max<f32>(peak, ease_at(Ease.BackOut, k.to_f32() / 1000.0)) }
+    assert peak > 1.055 && peak < 1.059
+    // The power family, Pow2 to Pow5: exact values, a higher power is further along at every u,
+    // and each in-out peaks at its power times the mean speed.
+    assert ease_at(Ease.QuadOut, 0.5) == 0.75 && ease_at(Ease.QuadInOut, 0.25) == 0.125 && ease_at(Ease.QuadInOut, 0.75) == 0.875
+    for k in 1..90 {
+        let u = k.to_f32() / 100.0
+        assert ease_at(Ease.QuadOut, u) < ease_at(Ease.CubicOut, u) && ease_at(Ease.CubicOut, u) < ease_at(Ease.QuartOut, u) && ease_at(Ease.QuartOut, u) < ease_at(Ease.QuintOut, u)
+    }
+    assert ease_eval(Ease.QuadInOut, 0.5).1 == 2.0 && ease_eval(Ease.CubicInOut, 0.5).1 == 3.0
+    assert ease_eval(Ease.QuartInOut, 0.5).1 == 4.0 && ease_eval(Ease.QuintInOut, 0.5).1 == 5.0
+    // The in-out curves cross the middle at exactly one half; snap is nearly home by then.
+    assert (ease_at(Ease.QuadInOut, 0.5) - 0.5).abs() < 0.000001 && (ease_at(Ease.CubicInOut, 0.5) - 0.5).abs() < 0.000001
+    assert (ease_at(Ease.QuartInOut, 0.5) - 0.5).abs() < 0.000001 && (ease_at(Ease.QuintInOut, 0.5) - 0.5).abs() < 0.000001
+    assert (ease_at(Ease.ExpoInOut, 0.5) - 0.5).abs() < 0.000001 && (ease_at(Ease.CircInOut, 0.5) - 0.5).abs() < 0.000001
+    assert (ease_at(Ease.whip(), 0.5) - 0.5).abs() < 0.000001
+    assert ease_at(Ease.snap(), 0.5) > 0.95 && ease_at(Ease.exit(), 0.5) < 0.08
+    // crisp launches hardest; a tenth of the way in snap has passed it, and both lead glide.
+    assert ease_at(Ease.crisp(), 0.02) > ease_at(Ease.snap(), 0.02) && ease_at(Ease.snap(), 0.02) > ease_at(Ease.glide(), 0.02)
+    assert ease_at(Ease.snap(), 0.1) > ease_at(Ease.crisp(), 0.1) && ease_at(Ease.crisp(), 0.1) > ease_at(Ease.glide(), 0.1)
+    // snap and ExpoOut are the same move to within 1.5%.
+    for k in 0..101 { assert (ease_at(Ease.snap(), k.to_f32() / 100.0) - ease_at(Ease.ExpoOut, k.to_f32() / 100.0)).abs() < 0.015 }
+}
+
+test "ease: the analytic derivative of every curve matches a central finite difference" {
+    let curves = ease_test_curves()
+    let h: f32 = 0.0005
+    for i in 0..curves.len() {
+        let e = curves[i]
+        for k in 1..100 {
+            let u = k.to_f32() / 100.0
+            let d = ease_eval(e, u).1
+            // Where the slope is at its bound the tangent is vertical and no difference converges.
+            if d.abs() > 12.0 { continue }
+            let fd = (ease_eval(e, u + h).0 - ease_eval(e, u - h).0) / (2.0 * h)
+            assert (d - fd).abs() < 0.01 + 0.01 * d.abs()
+        }
+    }
+    // The steep starts are checked relatively, close in: snap's 6.25 and CircOut's 1 / sqrt(2u).
+    let s = ease_eval(Ease.snap(), 0.002)
+    assert s.1 > 6.0 && s.1 < 6.4 && (s.0 / 0.002 - s.1).abs() < 0.2
+    let c = ease_eval(Ease.CircOut, 0.02)
+    assert (c.1 - 0.98 / std.f32.sqrt(0.02 * 1.98)).abs() < 0.001
+    assert ease_eval(Ease.CircOut, 0.00001).1 == EASE_SLOPE_MAX
+    assert ease_eval(Ease.CircInOut, 0.5).1 == EASE_SLOPE_MAX
+}
+
+/// `y` of `cubic-bezier(x1, y1, x2, y2)` at parameter `t`, written out term by term.
+priv fn ease_test_bezier_point(t: f64, p1: f64, p2: f64) -> f64 {
+    let s = 1.0 - t
+    3.0 * s * s * t * p1 + 3.0 * s * t * t * p2 + t * t * t
+}
+
+test "ease: Bezier round-trips points of its own curve and matches the CSS reference values" {
+    let handles: [[f32; 4]; 7] = [
+        [0.16, 1.0, 0.30, 1.0], [0.83, 0.0, 0.17, 1.0], [0.70, 0.0, 0.84, 0.0], [0.25, 0.1, 0.25, 1.0],
+        [0.34, 1.56, 0.64, 1.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0],
+    ]
+    for i in 0..7 {
+        let hd = handles[i]
+        let e = Ease.Bezier { x1: hd[0], y1: hd[1], x2: hd[2], y2: hd[3] }
+        for k in 1..200 {
+            let t = k.to_f64() / 200.0
+            let x = ease_test_bezier_point(t, hd[0].to_f64(), hd[2].to_f64())
+            let y = ease_test_bezier_point(t, hd[1].to_f64(), hd[3].to_f64())
+            // (1, 0, 0, 1) stalls at its middle: a hair of x is a lot of y there, so allow for f32.
+            let tol: f32 = if i == 5 { 0.002 } else { 0.00001 }
+            assert (ease_at(e, x.to_f32()) - y.to_f32()).abs() < tol
+        }
+    }
+    // CSS `ease` at one half, `ease-in-out` at one half, and the straight line everywhere.
+    assert (ease_at(Ease.Bezier { x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }, 0.5) - 0.8024034).abs() < 0.00001
+    assert (ease_at(Ease.Bezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }, 0.5) - 0.5).abs() < 0.00001
+    assert (ease_at(Ease.Bezier { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }, 0.25) - 0.1291625).abs() < 0.00001
+    let line = Ease.Bezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
+    for k in 0..101 {
+        let u = k.to_f32() / 100.0
+        let p = ease_eval(line, u)
+        assert (p.0 - u).abs() < 0.000001 && (p.1 - 1.0).abs() < 0.0001
+    }
+    // Handles outside [0, 1] in x are clamped, so x never folds back; NaN-free at any input.
+    let wild = Ease.Bezier { x1: -2.0, y1: 0.5, x2: 3.0, y2: 0.5 }
+    assert ease_eval(wild, 0.5) == ease_eval(Ease.Bezier { x1: 0.0, y1: 0.5, x2: 1.0, y2: 0.5 }, 0.5)
+    // Variants compare by value.
+    assert Ease.snap() == Ease.Bezier { x1: 0.16, y1: 1.0, x2: 0.30, y2: 1.0 } && Ease.snap() != Ease.whip()
+    assert Ease.glide() == Ease.QuintOut && Ease.crisp() == Ease.CircOut
+}
+
+test "ease: curve_window, snap_window and whip_window clamp outside their window and ease inside it" {
+    assert snap_window(ms(50), ms(100), ms(400)) == 0.0 && snap_window(ms(500), ms(100), ms(400)) == 1.0
+    assert whip_window(ms(100), ms(100), ms(400)) == 0.0 && whip_window(ms(900), ms(100), ms(400)) == 1.0
+    assert snap_window(ms(300), ms(100), ms(400)) == ease_at(Ease.snap(), 0.5)
+    assert (whip_window(ms(300), ms(100), ms(400)) - 0.5).abs() < 0.000001
+    assert curve_window(ms(200), ms(100), ms(400), Ease.Linear) == 0.25
+    assert curve_window(ms(200), ms(100), ms(400), Ease.CubicOut) == ease_at(Ease.CubicOut, 0.25)
+    // A zero-length window is a step at its start.
+    assert curve_window(ms(100), ms(100), 0, Ease.snap()) == 0.0 && curve_window(ms(101), ms(100), 0, Ease.snap()) == 1.0
+}
+
+/// Near `std.u64.MAX` the window end `start_ns + dur_ns` would overflow, so ramp subtracts first and
+/// never traps; elapsed is 5 ns of a 10 ns window, exactly half way.
+test "ease: windows near u64::MAX keep exact progress and clamp without overflowing" {
+    let top: u64 = std.u64.MAX
+    let start: u64 = top - 5
+    let dur: u64 = 10
+    assert curve_window(top, start, dur, Ease.Linear) == 0.5
+    assert snap_window(top, start, dur) == ease_at(Ease.snap(), 0.5)
+    assert whip_window(top, start, dur) == ease_at(Ease.whip(), 0.5)
+    assert curve_window(top, start, dur, Ease.CubicOut) == ease_at(Ease.CubicOut, 0.5)
+    // At or before the start the progress is 0 even when start + dur would overflow.
+    assert curve_window(start, start, dur, Ease.Linear) == 0.0
+    assert snap_window(start, start, dur) == 0.0 && whip_window(start, start, dur) == 0.0
+    assert curve_window(top, top, std.u64.MAX, Ease.Linear) == 0.0
+    // A zero-length window is a step at its start.
+    assert curve_window(top, start, 0, Ease.Linear) == 1.0
+    assert curve_window(start, start, 0, Ease.Linear) == 0.0
+    // t - start >= dur clamps to 1 whether equal or past the window end.
+    assert curve_window(top, top - 10, 10, Ease.Linear) == 1.0
+    assert curve_window(top, top - 100, 10, Ease.Linear) == 1.0
+    let tiny = curve_window(top, start, std.u64.MAX, Ease.Linear)
+    assert tiny > 0.0 && tiny < 0.000001
+}
+
+// ── Flow reaches and pulses ────────────────────────────────────────────────────────────────────
+
+test "flow: splitting a measured line preserves timing, even for a reversed second traveller" {
+    let a = Knot { x: 0.0, y: 0.0, radius: 4.0, drag: 2.0 }.start()
+    let r = a.through([Knot { x: 3.0, y: 4.0, radius: 2.0, drag: 2.0 }])?
+    let split = r.fraction(0.5)
+    let p = Pulse.cross(a,1.0,5.0)?
+    let q = Pulse.between(r.last(),1.0,r.first(),2.0)?
+    assert r.at(p.at(2.0)).site.x == 1.5 && p.when(split) == 2.0
+    assert q.when(split) == 1.5 && q.when(a) == 2.0
+    let arm = split.fork(1.0).through([Knot { x: -2.5, y: 2.0, radius: 0.5, drag: 2.0 }])?
+    assert p.when(arm.first()) == p.when(split) && q.when(arm.first()) == q.when(split)
+    assert arm.first().site.x == 1.5 && arm.first().site.radius == 1.0
+    assert arm.at(q.at(q.when(arm.last()))).site.x == -2.5
+    assert r.at(-1.0).site.x == a.site.x && r.at(15.0).site.x == r.last().site.x
+}
+
+test "flow: curved reaches seek monotonically and reject a stopped clock or degenerate guide" {
+    let a = Knot { x: 1.0, y: 2.0, radius: 2.0 }.start()
+    let p = Pulse.cross(a,0.0,3.0)?
+    let r = a.through([Knot { x: 5.0, y: 2.0, radius: 1.0 }, Knot { x: 5.0, y: 7.0, radius: 0.25 }])?
+    assert r.last().distance > 9.0
+    for i in 1..r.count() {
+        let mark = r.mark(i)
+        assert p.when(mark) > p.when(r.mark(i-1))
+        assert std.f32.abs(r.at(p.at(p.when(mark))).site.x-mark.site.x) < 0.00001
+    }
+    assert try { let _ = a.through([a.site])?; false } catch { e => e == FlowError.Timeline }
+    assert try { let _ = Pulse.cross(a,1.0,0.0)?; false } catch { e => e == FlowError.Timeline }
+    assert try { let _ = Pulse.between(a,1.0,r.last(),1.0)?; false } catch { e => e == FlowError.Timeline }
+}
+
+test "flow: span and reaches handle huge and tiny separations without overflow or underflow" {
+    let o = Knot { x: 0.0, y: 0.0, radius: 1.0 }.start()
+    // 2e19^2 and 1e20^2 overflow f32, yet the true distances are finite and representable.
+    let r_axis = o.through([Knot { x: 2.0e19, y: 0.0, radius: 1.0 }])?
+    assert r_axis.last().distance == 2.0e19
+    let r_big = o.through([Knot { x: 1.0e20, y: 1.0e20, radius: 1.0 }])?
+    assert std.f32.is_finite(r_big.last().distance) && (r_big.last().distance - 1.4142135e20).abs() <= 1.0e14
+    let r_big_curve = o.through([
+        Knot { x: 1.0e20, y: 0.0, radius: 1.0 },
+        Knot { x: 1.0e20, y: 1.0e20, radius: 1.0 },
+    ])?
+    assert std.f32.is_finite(r_big_curve.last().distance) && r_big_curve.last().distance > 2.0e20
+    // 1e-25^2 underflows f32 to 0, yet the true distance is strictly positive.
+    let r_tiny_axis = o.through([Knot { x: 1.0e-25, y: 0.0, radius: 1.0 }])?
+    assert r_tiny_axis.last().distance == 1.0e-25
+    let r_tiny = o.through([Knot { x: 1.0e-25, y: 1.0e-25, radius: 1.0 }])?
+    assert r_tiny.last().distance > 0.0 && (r_tiny.last().distance - 1.4142135e-25).abs() <= 1.0e-31
+    let r_tiny_curve = o.through([
+        Knot { x: 1.0e-25, y: 0.0, radius: 1.0 },
+        Knot { x: 1.0e-25, y: 1.0e-25, radius: 1.0 },
+    ])?
+    assert r_tiny_curve.last().distance > 2.0e-25
+    // Direct span_f64 checks: (0, 0), (3, 4), (1e20, 1e20), (1e-25, 1e-25), and IEEE-754 (inf, NaN).
+    assert span_f64(o.site, o.site) == 0.0
+    assert span_f64(o.site, Knot { x: 3.0, y: 4.0, radius: 1.0 }) == 5.0
+    assert (span_f64(o.site, Knot { x: 1.0e20, y: 1.0e20, radius: 1.0 }) - 1.4142135623730951e20).abs() <= 1.0e14
+    assert (span_f64(o.site, Knot { x: 1.0e-25, y: 1.0e-25, radius: 1.0 }) - 1.4142135623730951e-25).abs() <= 1.0e-31
+    assert span_f64(o.site, Knot { x: std.f32.INFINITY, y: std.f32.NAN, radius: 1.0 }) == std.f64.INFINITY
+    assert span_f64(o.site, Knot { x: std.f32.NAN, y: std.f32.INFINITY, radius: 1.0 }) == std.f64.INFINITY
+}
+
+test "flow: Pulse.at stays finite across f32-overflowing or underflowing intermediates" {
+    let o = Knot { x: 0.0, y: 0.0, radius: 1.0 }.start()
+    let p = Pulse.cross(o, 0.0, 1.0e-20)?
+    let d: f32 = p.at(1.0e39)
+    assert std.f32.is_finite(d) && (d - 1.0e19).abs() <= 1.0e13
+    let d_rt: f32 = p.at(p.when(Mark { site: o.site, distance: 1.0e19 }))
+    assert std.f32.is_finite(d_rt) && (d_rt - 1.0e19).abs() <= 1.0e13
+    // Product overflows f32 (-4e38) while anchor + product (-1e38) stays finite.
+    let q = Pulse.cross(Mark { site: o.site, distance: 3.0e38 }, 0.0, -4.0e18)?
+    let d_sum: f32 = q.at(1.0e20)
+    assert std.f32.is_finite(d_sum) && (d_sum + 1.0e38).abs() <= 1.0e32
+    // Elapsed time underflows f32 to 0 while elapsed * speed stays finite.
+    let fast = Pulse.cross(o, 0.0, 1.0e38)?
+    let d_tiny: f32 = fast.at(1.0e-46)
+    assert std.f32.is_finite(d_tiny) && (d_tiny - 1.0e-8).abs() <= 1.0e-14
+}
+
+test "flow: Pulse.between and Pulse.when widen distances before subtracting" {
+    let site = Knot { x: 0.0, y: 0.0, radius: 1.0 }
+    let a = Mark { site, distance: 2.0e38 }
+    let b = Mark { site, distance: -2.0e38 }
+    let p = Pulse.between(a, 0.0, b, 2.0)?
+    assert p.speed() == -2.0e38
+    assert p.at(2.0) == b.distance
+    assert p.when(b) == 2.0
+}
+
+test "flow: Reach.build, Reach.fraction, and curve widen overflowing f32 intermediates" {
+    // High drags summing past f32.MAX with a tiny span still build a finite distance.
+    let start_hi = Knot { x: 0.0, y: 0.0, radius: 1.0, drag: 2.0e38 }.start()
+    let r_drag = start_hi.through([Knot { x: 1.0e-10, y: 0.0, radius: 1.0, drag: 2.0e38 }])?
+    assert std.f32.is_finite(r_drag.last().distance) && (r_drag.last().distance - 2.0e28).abs() <= 1.0e22
+
+    // Opposite-signed extreme distance bounds spanning 6e38 (> f32.MAX) interpolate cleanly.
+    let neg = Mark { site: Knot { x: 0.0, y: 0.0, radius: 1.0, drag: 3.0e38 }, distance: -3.0e38 }
+    let r_span = neg.through([Knot { x: 2.0, y: 0.0, radius: 1.0, drag: 3.0e38 }])?
+    assert r_span.last().distance == 3.0e38
+    let mid = r_span.fraction(0.5)
+    assert mid.distance == 0.0 && (mid.site.x - 1.0).abs() <= 1.0e-6
+    let q3 = r_span.fraction(0.75)
+    assert std.f32.is_finite(q3.distance) && std.f32.is_finite(q3.site.x)
+    assert (q3.site.x - 1.5).abs() <= 1.0e-6
+    assert r_span.fraction(0.0).distance == -3.0e38
+    assert r_span.fraction(1.0).distance == 3.0e38
+
+    // Adjacent chord spans summing past f32.MAX keep nonzero tangent weights instead of flattening.
+    let a = Knot { x: 0.0, y: 0.0, radius: 1.0, drag: 0.1 }.start()
+    let r_curve = a.through([
+        Knot { x: 2.0e38, y: 0.0, radius: 1.0, drag: 0.1 },
+        Knot { x: 2.0e38, y: 2.0e38, radius: 1.0, drag: 0.1 },
+        Knot { x: 0.0, y: 2.0e38, radius: 1.0, drag: 0.1 },
+    ])?
+    let bulge = r_curve.mark(12)
+    assert std.f32.is_finite(bulge.site.x) && bulge.site.x > 2.2e38
+
+    // Opposite-signed guide deltas (c.x - a.x = 4e38) stay finite when widening in curve.
+    let left = Knot { x: -2.0e38, y: 0.0, radius: 1.0, drag: 0.1 }.start()
+    let r_wide = left.through([
+        Knot { x: 0.0, y: 0.0, radius: 1.0, drag: 0.1 },
+        Knot { x: 2.0e38, y: 2.0e38, radius: 1.0, drag: 0.1 },
+        Knot { x: 2.0e38, y: 0.0, radius: 1.0, drag: 0.1 },
+    ])?
+    assert std.f32.is_finite(r_wide.last().distance) && std.f32.is_finite(r_wide.mark(12).site.x)
+}
+
+test "ease: bezier_solve falls back to bisection when x'(t) is flat near zero" {
+    let e = Ease.Bezier { x1: 0.0, y1: 1.0, x2: 0.0, y2: 1.0 }
+    // x(t) = t^3, y(t) = 1 - (1 - t)^3. At u = 8e-9, t = 0.002 and y ~= 0.005988.
+    let y1 = ease_at(e, 8.0e-9)
+    assert (y1 - 0.005988).abs() < 1.0e-4
+    // At u = 1e-12, t = 1e-4 and y ~= 0.0003.
+    let y2 = ease_at(e, 1.0e-12)
+    assert (y2 - 0.0003).abs() < 1.0e-5
+    // Stationary midpoint: (1, 1, 0, 0) has x'(0.5) = y'(0.5) = 0 -> slope 1.0; (1, 0, 0, 1) -> max.
+    assert bezier_solve(0.5, 1.0, 0.0).to_bits() == 0.5f64.to_bits()
+    assert bezier_rate(0.5, 1.0, 0.0).to_bits() == 0.0f64.to_bits()
+    assert ease_eval(.Bezier { x1: 1.0, y1: 1.0, x2: 0.0, y2: 0.0 }, 0.5).1.to_bits() == 1.0f32.to_bits()
+    assert ease_eval(.Bezier { x1: 1.0, y1: 0.0, x2: 0.0, y2: 1.0 }, 0.5).1.to_bits() == EASE_SLOPE_MAX.to_bits()
+}
+
+test "spring segment avoids overdamped cancellation and pose avoids intermediate critical overflow" {
+    // bounce = -0.999 -> zeta = 1000.0; duration = 0.62831853 -> omega ≈ 10.0.
+    let over = segment(Spring { duration: 0.62831853, bounce: -0.999 }, 1000.0, -1.0, 0.0)
+    let po = pose(over, 1.0e-6)
+    assert po.v < -0.5
+
+    // Critically damped (bounce = 0.0 -> zeta = 1.0, duration = 6.2831853 -> omega ≈ 1.0) with large finite v0.
+    let crit = segment(Spring { duration: 6.2831853, bounce: 0.0 }, 0.0, 3.0e38, 0.0)
+    let pc = pose(crit, 2.0)
+    assert std.f32.is_finite(pc.x) && pc.x > 1.0e37
+    assert std.f32.is_finite(pc.v) && pc.v < -1.0e37
+}
+
+test "spring taper stays non-negative near MAX_SETTLE and overdamped velocity overflow falls back to rest" {
+    // At t = 4.0 - 2^-21 (u = 1 - 2^-21), classic 1 - u^3*(10 - 15u + 6u^2) cancels to -2^-21.
+    let seg = Segment { target: 0.0, x0: 1.0e10, v0: 0.0, form: Form.Critical { decay: 0.0, x_const: 1.0e10, x_lin: 0.0, v_const: 0.0, v_lin: 0.0 } }
+    let t_near: f32 = 4.0 - std.f32.from_bits(0x3500_0000) // 2^-21
+    let p_near = pose(seg, t_near)
+    assert p_near.x >= 0.0 && std.f32.is_finite(p_near.x)
+    // Near u = 730 * 2^-22, the factored form rounds to 1 + 2^-23 without clamping s <= 1.0.
+    let t_hi: f32 = SETTLE_TAPER_START + 730.0 * std.f32.from_bits(0x3480_0000) * (MAX_SETTLE - SETTLE_TAPER_START)
+    let p_hi = pose(seg, t_hi)
+    assert p_hi.x <= 1.0e10
+    // Finite zero-decay critical segment with nonzero offset must not report settle_within == 0.
+    assert settle_within(seg, 0.01, 0.01) >= MAX_SETTLE
+
+    // Overdamped segment where x_slow/x_fast are finite (~7e35) but x_slow * slow overflows f32.
+    let over = segment(Spring { duration: 0.01, bounce: -0.0002 }, 5.0e34, 0.0, 0.0)
+    let p_over = pose(over, 0.001)
+    assert p_over.x == 0.0 && p_over.v == 0.0
+}
+
+test "flow Reach.build accepts f32-wide chord when dragged distance stays finite" {
+    let start = Knot { x: -2.0e38, y: 0.0, radius: 1.0, drag: 0.1 }.start()
+    let reach = start.through([Knot { x: 2.0e38, y: 0.0, radius: 1.0, drag: 0.1 }])?
+    assert std.f32.is_finite(reach.last().distance) && (reach.last().distance - 4.0e37).abs() <= 1.0e32
+}
+
+test "spring scaled_lin, critical_tail, and raw_envelopes handle extreme finite and non-finite rates" {
+    // scaled_lin with opposing signs where (b * e) * u overflows f32 while (a + b * u) * e is finite.
+    let sl = scaled_lin(-3.0e38, 3.0e38, 2.0, (-0.2f32).exp())
+    assert sl > 2.4e38 && sl < 2.5e38
+
+    // critical_tail handles -Inf, NaN, +Inf at t=0, and f32-overflowing extremum 1/w - a/b.
+    assert critical_tail(1.0, 0.0, std.f32.NEG_INFINITY, 0.0) == std.f32.INFINITY
+    assert critical_tail(1.0, 0.0, std.f32.NAN, 0.0) == std.f32.INFINITY
+    assert critical_tail(5.0, 1.0, std.f32.INFINITY, 0.0) == 5.0
+    assert critical_tail(5.0, 1.0, std.f32.INFINITY, 0.01) == 0.0
+    assert critical_tail(0.0, 1.0, 1.0e-40, 0.0) == std.f32.INFINITY
+    let ct_sub = critical_tail(-0.1, 3.0e-39, 3.0e-39, 0.0)
+    assert ct_sub > 0.33 && ct_sub < 0.34
+
+    // Underdamped envelope stays finite when unscaled hypot overflows f32 but decay brings it back.
+    let under_big = Segment { target: 0.0, x0: 3.0e38, v0: 0.0, form: Form.Under { decay: 0.5, omega: 0.5, x_cos: 3.0e38, x_sin: 2.0e38, v_cos: 0.0, v_sin: 0.0 } }
+    let (eu, _) = raw_envelopes(under_big, 1.0)
+    assert eu > 2.1e38 && eu < 2.3e38
+
+    // Wrong-sign rates on directly constructed Under/Over segments cannot report settled at t=0.
+    let bad_under = Segment { target: 0.0, x0: 0.01, v0: 0.0, form: Form.Under { decay: -1.0, omega: 1.0, x_cos: 0.01, x_sin: 0.0, v_cos: 0.0, v_sin: 0.0 } }
+    assert settle_within(bad_under, 0.1, 1.0) >= MAX_SETTLE
+    let bad_over = Segment { target: 0.0, x0: 0.01, v0: 0.0, form: Form.Over { slow: 1.0, fast: -1.0, x_slow: 0.01, x_fast: 0.0 } }
+    assert settle_within(bad_over, 0.1, 1.0) >= MAX_SETTLE
+    let nan_over = Segment { target: 0.0, x0: 1.0, v0: 0.0, form: Form.Over { slow: std.f32.NAN, fast: -1.0, x_slow: 1.0, x_fast: 0.0 } }
+    assert settle_within(nan_over, 0.1, 1.0) >= MAX_SETTLE
+    let inf_over = Segment { target: 0.0, x0: 2.0, v0: 0.0, form: Form.Over { slow: std.f32.NEG_INFINITY, fast: -1.0, x_slow: 2.0, x_fast: 0.0 } }
+    let (eo0, ev0) = raw_envelopes(inf_over, 0.0)
+    assert eo0 == 2.0 && ev0 == std.f32.INFINITY
+    let (eo1, ev1) = raw_envelopes(inf_over, 0.001)
+    assert eo1 == 0.0 && ev1 == 0.0
+    let ts = settle_within(inf_over, 0.1, 1.0)
+    assert ts > 0.0 && ts < 0.001
+
+    // critical_tail must upper-bound pose's sampled f32 exp when f32 rounds w*t slightly lower than f64.
+    let seg_rnd = Segment { target: 1.0, x0: 12793759.0, v0: -383812736.0, form: Form.Critical { decay: 30.0, x_const: 12793758.0, x_lin: 0.0, v_const: -383812736.0, v_lin: 0.0 } }
+    let t_rnd: f32 = 1.1f32
+    let off32: f32 = scaled_lin(12793758.0, 0.0, t_rnd, (-(30.0f32 * t_rnd)).exp()).abs()
+    let (ex_rnd, _) = raw_envelopes(seg_rnd, t_rnd)
+    let eps24: f32 = std.f32.from_bits(0x3380_0000) // 2^-24
+    assert ex_rnd >= off32 && ex_rnd > eps24
+    assert settle_within(seg_rnd, eps24, 1.0e9) > t_rnd
+
+    // Rounding plateau at the extremum: 0x3c66c2b4 and 0x3c66c2b5 both round 71*t to 1.0f32,
+    // so the successor has offset > 2^-24 while the analytic extremum equals 2^-24.
+    let v_plat: f32 = std.f32.from_bits(0x3740_ff7e)
+    let seg_plat = Segment { target: 1.0, x0: 1.0, v0: v_plat, form: Form.Critical { decay: 71.0, x_const: 0.0, x_lin: v_plat, v_const: v_plat, v_lin: -71.0 * v_plat } }
+    let t_succ: f32 = std.f32.from_bits(0x3c66_c2b5)
+    let off_succ: f32 = scaled_lin(0.0, v_plat, t_succ, (-(71.0f32 * t_succ)).exp()).abs()
+    let (ex_plat, _) = raw_envelopes(seg_plat, 0.0)
+    assert off_succ > eps24 && ex_plat >= off_succ
+    assert settle_within(seg_plat, eps24, 1.0) > t_succ
+
+    // Padding applies at t = 0 too: a = w = 0x3fffffff, b = 0x407ffffd has ext < 0,
+    // yet u = 0x39000401 rounds scaled_lin up to 2.0 > a.
+    let a0: f32 = std.f32.from_bits(0x3fff_ffff)
+    let b0: f32 = std.f32.from_bits(0x407f_fffd)
+    let u0: f32 = std.f32.from_bits(0x3900_0401)
+    let off0: f32 = scaled_lin(a0, b0, u0, (-(a0 * u0)).exp()).abs()
+    assert off0 == 2.0f32 && critical_tail(a0, b0, a0, 0.0) >= off0
+
+    // Subnormal f32 exp rounding (e.g. libm expf) at b = 0 and on a growing b > 0 plateau.
+    let w_sub: f32 = std.f32.from_bits(0x42cf_f0ec) // 103.97055f32
+    let off_sub: f32 = scaled_lin(1.0e38, 0.0, 1.0, std.f32.from_bits(1u32)).abs()
+    assert critical_tail(1.0e38, 0.0, w_sub, 1.0) >= off_sub
+    let off_sub_plat: f32 = scaled_lin(0.0, 1.0e33, 0.001004f32, std.f32.from_bits(1u32)).abs()
+    assert critical_tail(0.0, 1.0e33, 103500.0, 0.001f32) >= off_sub_plat
+    assert critical_tail(1.0e38, 0.0, 100.0, 2.0) == 0.0
+}
+
+/// Exercises the three flow hot helpers (`Reach.at`, `Pulse.at`, `Pulse.when`) under a
+/// zero-heap-allocation budget. Builds no heap-owning values: `Reach` and `Pulse` come from the caller.
+@budget(max_heap_allocs: 0)
+priv fn exercise_flow_helpers(r: Reach, p: Pulse) -> bool {
+    let first = r.first()
+    let last = r.last()
+    let before = r.at(first.distance - 1.0)
+    let mid = r.at(2.0)
+    let after = r.at(last.distance + 5.0)
+    let at_time = p.at(2.0)
+    let at_mark = p.when(Mark { site: first.site, distance: 4.0 })
+    let round_trip = r.at(p.at(p.when(mid)))
+    before.site.x == 0.0 && before.distance == first.distance
+        && mid.site.x == 2.0 && mid.distance == 2.0
+        && after.site.x == 4.0 && after.distance == last.distance
+        && p.at(1.0) == 0.0 && at_time == 2.0
+        && at_mark == 3.0 && round_trip.site.x == 2.0
+}
+
+test "flow hot helpers allocate nothing across clamped, interior, and pulse paths" {
+    let a = Knot { x: 0.0, y: 0.0, radius: 1.0 }.start()
+    let r = a.through([Knot { x: 4.0, y: 0.0, radius: 1.0 }])?
+    let p = Pulse.cross(a, 1.0, 2.0)?
+    assert exercise_flow_helpers(r, p)
+}
+
+test "spring: critical and underdamped segments keep small initial velocities at large offsets" {
+    let bounces: [f32; 6] = [0.0, 0.000_05, 0.000_5, 0.15, 0.5, 0.7]
+    let spans: [[f32; 2]; 2] = [[1_000_000.0, 0.0], [1_000_100.0, 100.0]]
+    let neg_zero: f32 = std.f32.from_bits(0x8000_0000)
+    let speeds: [f32; 4] = [0.125, -0.125, 0.0, neg_zero]
+    let dt: f32 = 1.0e-12
+    for bi in 0..6 {
+        let s = Spring { duration: 0.5, bounce: bounces[bi] }
+        let w: f64 = omega(s).to_f64()
+        for si in 0..2 {
+            let x0: f32 = spans[si][0]
+            let target: f32 = spans[si][1]
+            let a: f64 = (x0 - target).to_f64()
+            for vi in 0..4 {
+                let v0: f32 = speeds[vi]
+                let seg = segment(s, x0, v0, target)
+                match seg.form {
+                    .Critical { v_const, .. } => {
+                        assert bi < 2
+                        assert v_const.to_bits() == v0.to_bits()
+                    },
+                    .Under { v_cos, .. } => {
+                        assert bi >= 2
+                        assert v_cos.to_bits() == v0.to_bits()
+                    },
+                    .Rest | .Over => { assert false },
+                }
+                let want: f32 = (v0.to_f64() - w * w * a * dt.to_f64()).to_f32()
+                assert (pose(seg, dt).v - want).abs() < 1.0e-6
+            }
+        }
+    }
+}
+
+test "ease: power-out curves keep positive progress near zero and stay monotonic near one" {
+    let sub1 = std.f32.from_bits(1)
+    let half_ulp = std.f32.from_bits(0x3300_0000) // 2^-25
+    let near_one: [f32; 5] = [
+        0.9,
+        0.99,
+        std.f32.from_bits(0x3f7f_f000),
+        std.f32.from_bits(0x3f7f_f001),
+        std.f32.from_bits(0x3f7f_ffff),
+    ]
+    let cases: [(Ease, u32, f32); 4] = [
+        (.QuadOut, 2, 2.0),
+        (.CubicOut, 3, 3.0),
+        (.QuartOut, 4, 4.0),
+        (.QuintOut, 5, 5.0),
+    ]
+    for (curve, sub_bits, slope) in cases {
+        assert ease_at(curve, sub1) == std.f32.from_bits(sub_bits)
+        let at_half = ease_at(curve, half_ulp)
+        assert at_half > 0.0
+        assert (slope * half_ulp - at_half).abs() <= 2.0e-14
+        assert ease_at(curve, 1.0e-10) == slope * 1.0e-10
+        // Guard the factored f64 path against overshoot or dips as u approaches 1.0.
+        let prev: f32 = 0.0
+        for u in near_one {
+            let cur = ease_at(curve, u)
+            assert cur >= prev
+            assert cur <= 1.0
+            prev = cur
+        }
+        assert prev == 1.0
+    }
+    // At u = 1e-5, `1 - (1 - u)^2` in f32 drifted by ~2.7e-8; factored f64 stays exact in f32.
+    assert (ease_at(.QuadOut, 1.0e-5) - 1.99999e-5).abs() < 1.0e-10
+}
+
+test "ease: Bezier preserves the endpoint term for large opposite control values" {
+    let ys: [f32; 4] = [1.0e16, 1.0e20, std.f32.MAX, -std.f32.MAX]
+    let mids: [(f32, f32, f32); 7] = [
+        (0.0, 1.0, 0.5),
+        (0.25, 0.75, 0.5),
+        (0.5, 0.5, 0.5),
+        (1.0, 0.0, 0.5),
+        (0.75, 1.0, 0.78125),
+        (0.0, 0.0, 0.125),
+        (0.25, 0.5, 0.40625),
+    ]
+    for y in ys {
+        for (x1, x2, u) in mids {
+            assert ease_at(.Bezier { x1, y1: y, x2, y2: -y }, u) == 0.125
+        }
+    }
+    // Exact midpoint hits t = 0.5 even when Newton alone stops 1 ULP short.
+    let y51 = std.f32.from_bits(0x5900_0000) // 2^51
+    assert ease_at(.Bezier { x1: 0.77734375, y1: y51, x2: 0.0, y2: -y51 }, 0.41650390625) == 0.125
+    // Factored Bernstein keeps `t^3` at exact cancelling roots without a midpoint override.
+    assert bezier_coord(0.5, 1.0e25, -1.0e25) == 0.125
+    assert ease_at(.Bezier { x1: 1.0e-35, y1: 1.0e25, x2: 1.0, y2: -1.0e25 }, 0.5) == 0.125
+    let y60 = std.f32.from_bits(0x5d80_0000) // 2^60
+    assert ease_at(.Bezier { x1: 0.0, y1: y60, x2: 1.0, y2: -3.0 * y60 }, 0.15625) == 0.015625
+    assert ease_at(.Bezier { x1: 0.0, y1: -3.0 * y60, x2: 1.0, y2: y60 }, 0.84375) == 0.421875
+    // Sub-ULP handles that round away in f64 addition must not count as exact midpoints.
+    assert !bezier_is_midpoint(0.41650390625, 0.77734375, std.f32.from_bits(0x2464_0000).to_f64())
+    assert !bezier_is_midpoint(0.5, 1.0e-35, 1.0)
+}
+
+test "spring: critically damped pose stays anchored at x0 for small t and huge targets" {
+    let s = Spring { duration: 1.0, bounce: 0.0 }
+    let w: f32 = omega(s)
+    // Exact repro plus t <= 0, NaN, subnormal t, and extreme span where x0 drops out of f64 diff too.
+    assert sample(s, 1.0, 0.0, 1.0e8, 0.0).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, std.f32.NAN).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, std.f32.from_bits(1)).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e8, 1.0e-10).x == 1.0
+    assert sample(s, 1.0, 0.0, 1.0e30, 1.0e-20).x == 1.0
+
+    // Monotonic from rest toward both positive and negative huge targets across small and large u.
+    let pairs: [(f32, f32); 4] = [(1.0, 1.0e8), (-1.0, -1.0e8), (1.0, -1.0e8), (-1.0, 1.0e8)]
+    let times: [f32; 8] = [0.0, 1.0e-10, 1.0e-7, 1.0e-5, 1.0e-3, 1.0e-2, 0.1, 0.2]
+    for (x0, target) in pairs {
+        let seg = segment(s, x0, 0.0, target)
+        let prev: f32 = x0
+        for t in times {
+            let x: f32 = pose(seg, t).x
+            assert if target > x0 { x >= prev && x <= target } else { x <= prev && x >= target }
+            prev = x
+        }
+    }
+
+    // Non-zero initial velocity (toward and away from target) at small t.
+    let dt: f32 = 1.0e-6
+    let u_dt: f64 = w.to_f64() * dt.to_f64()
+    let step_dt: f64 = (1.0e8 - 1.0) * 0.5 * u_dt * u_dt
+    assert (sample(s, 1.0, 1000.0, 1.0e8, dt).x - (1.0 + step_dt + 1.0e-3).to_f32()).abs() < 1.0e-5
+    assert (sample(s, 1.0, -1.0e4, 1.0e8, dt).x - (1.0 + step_dt - 1.0e-2).to_f32()).abs() < 1.0e-5
+
+    // Continuity across the u = 1e-2 Taylor cutoff and the u = 1.0 small-u cutoff.
+    let seg = segment(s, 1.0, 0.0, 1.0e8)
+    let t_tay: f32 = 1.0e-2 / w
+    let x_tay_lo: f32 = pose(seg, std.f32.from_bits(t_tay.to_bits() - 1)).x
+    let x_tay_hi: f32 = pose(seg, std.f32.from_bits(t_tay.to_bits() + 1)).x
+    assert x_tay_hi >= x_tay_lo && (x_tay_hi - x_tay_lo) < 0.01
+    let t_one: f32 = 1.0 / w
+    let x_one_lo: f32 = pose(seg, std.f32.from_bits(t_one.to_bits() - 1)).x
+    let x_one_hi: f32 = pose(seg, std.f32.from_bits(t_one.to_bits() + 1)).x
+    assert (x_one_hi - x_one_lo).abs() < 32.0
+
+    // Overflowing f32 position falls back to (target, 0.0); custom/NaN hand-built segments keep x_const/x_lin.
+    let ovf = sample(Spring { duration: TAU, bounce: 0.0 }, 3.0e38, 3.0e38, 3.0e38, 0.5)
+    assert ovf.x == 3.0e38 && ovf.v == 0.0
+    let custom = Segment { target: 10.0, x0: 1.0, v0: 0.0, form: Form.Critical { decay: 1.0, x_const: -2.0, x_lin: 0.0, v_const: 0.0, v_lin: 0.0 } }
+    assert (pose(custom, 0.1).x - (10.0 - 2.0 * (-0.1f32).exp())).abs() < 1.0e-6
+    let nan_x0 = Segment { target: 10.0, x0: std.f32.NAN, v0: 0.0, form: Form.Critical { decay: 1.0, x_const: -2.0, x_lin: 0.0, v_const: 0.0, v_lin: 0.0 } }
+    assert (pose(nan_x0, 0.1).x - (10.0 - 2.0 * (-0.1f32).exp())).abs() < 1.0e-6
+}

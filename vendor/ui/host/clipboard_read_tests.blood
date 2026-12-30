@@ -1,0 +1,370 @@
+/// Tests for `host_clipboard_read` sizing, safety bound, and bounded length-change retries.
+namespace ui.engine
+
+@derive(Copy, Eq)
+priv enum FakeStep {
+    /// Reports `len` on a size probe or fills `out[0..len]` with `fill` (plus `'<'` and `'>'`
+    /// boundary markers when `len >= 2`) and returns `len` when `len <= out.len()`.
+    Pattern { len: u64, fill: u8 }
+    /// Returns `reported` without writing any bytes (simulates empty, grown, or bogus host reply).
+    ReportOnly { reported: u64 }
+    /// Writes `['o', 'k', 0xFF, '!']` (4 bytes) when `out.len() >= 4`, else reports `4`.
+    InvalidUtf8
+}
+
+priv struct FakeClipboardState {
+    priv steps: Vec<FakeStep>
+    priv calls: u64
+    priv last_host: u64
+    priv last_capacity: u64
+}
+
+priv service ClipboardReadHost.TestControl {
+    fn set_steps(move steps: Vec<FakeStep>)
+    fn calls() -> u64
+    fn last_host() -> u64
+    fn last_capacity() -> u64
+}
+
+priv layer ClipboardReadHost.Test: ClipboardReadHost, ClipboardReadHost.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeClipboardState>> =
+        std.sync.Shared.new_mutex<FakeClipboardState>(FakeClipboardState {
+            steps: [],
+            calls: 0u64,
+            last_host: 0u64,
+            last_capacity: 0u64,
+        })
+
+    fn set_steps(move steps: Vec<FakeStep>) {
+        std.sync.Shared.with_mutex<FakeClipboardState, ()>(state) { mut data =>
+            data.steps = move steps
+            data.calls = 0u64
+            data.last_host = 0u64
+            data.last_capacity = 0u64
+        }
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data => data.calls }
+    }
+
+    fn last_host() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data => data.last_host }
+    }
+
+    fn last_capacity() -> u64 {
+        std.sync.Shared.with_mutex<FakeClipboardState, u64>(state) { mut data =>
+            data.last_capacity
+        }
+    }
+
+    fn read(host: u64, mut out: [u8]) -> u64 {
+        let capacity = out.len()
+        let step = std.sync.Shared.with_mutex<FakeClipboardState, FakeStep>(state) { mut data =>
+            let index = data.calls
+            data.calls = index + 1u64
+            data.last_host = host
+            data.last_capacity = capacity
+            if index < data.steps.len() {
+                data.steps[index]
+            } else {
+                .ReportOnly { reported: 0u64 }
+            }
+        }
+        match step {
+            .Pattern { len, fill } => {
+                if capacity == 0u64 { return len }
+                if len > capacity { return 0u64 }
+                let index: u64 = 0u64
+                while index < len {
+                    out[index] = fill
+                    index += 1u64
+                }
+                if len >= 2u64 {
+                    out[0u64] = 60u8
+                    out[len - 1u64] = 62u8
+                }
+                len
+            }
+            .ReportOnly { reported } => reported
+            .InvalidUtf8 => {
+                if capacity == 0u64 { return 4u64 }
+                if capacity < 4u64 { return 0u64 }
+                out[0u64] = 111u8
+                out[1u64] = 107u8
+                out[2u64] = 0xFFu8
+                out[3u64] = 33u8
+                4u64
+            }
+        }
+    }
+}
+
+priv fn expected_pattern(len: u64, fill: str) -> str {
+    let out = std.text.with_capacity(len)
+    out.push("<")
+    out.push(std.text.repeat(fill, len - 2u64))
+    out.push(">")
+    out
+}
+
+test "clipboard read accepts payloads across and above the 1 MiB field undo limit" {
+    let sizes: [u64; 4] = [1_048_575u64, 1_048_576u64, 1_048_577u64, 1_400_000u64]
+    assert ui.FIELD_HISTORY_BYTES == 1_048_576u64
+    provide { ClipboardReadHost.Test } {
+        for size in sizes {
+            let step = FakeStep.Pattern { len: size, fill: 97u8 }
+            ClipboardReadHost.TestControl.set_steps([step, step])
+            let got = read_clipboard_text(7u64)
+            assert ClipboardReadHost.TestControl.calls() == 2u64
+            assert ClipboardReadHost.TestControl.last_host() == 7u64
+            assert ClipboardReadHost.TestControl.last_capacity() == size
+            let .Some(text) = got else {
+                assert false
+                return
+            }
+            assert text.len() == size
+            assert text == expected_pattern(size, "a")
+        }
+        // A >1 MiB aborted copy charges heap_allocs (heap-owned buf<u8>, not Arena).
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 1_400_000u64 },
+            .ReportOnly { reported: 0u64 },
+            .ReportOnly { reported: 0u64 },
+        ])
+        let a0 = std.perf.heap_allocs()
+        assert read_clipboard_text(7u64) is .None
+        assert std.perf.heap_allocs() - a0 == 1u64
+        // Empty probe allocates nothing.
+        ClipboardReadHost.TestControl.set_steps([.ReportOnly { reported: 0u64 }])
+        let a_empty = std.perf.heap_allocs()
+        assert read_clipboard_text(7u64) is .None
+        assert std.perf.heap_allocs() == a_empty
+    }
+}
+
+test "clipboard read rejects zero host, empty clipboard, and lengths past the 64 MiB guard" {
+    provide { ClipboardReadHost.Test } {
+        assert read_clipboard_text(0u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 0u64
+
+        ClipboardReadHost.TestControl.set_steps([.ReportOnly { reported: 0u64 }])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+
+        assert MAX_CLIPBOARD_TEXT_BYTES == 67_108_864u64
+        let over = MAX_CLIPBOARD_TEXT_BYTES + 1u64
+        ClipboardReadHost.TestControl.set_steps([.ReportOnly { reported: over }])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+        assert ClipboardReadHost.TestControl.last_capacity() == 0u64
+
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 0xffff_ffff_ffff_ffffu64 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 1u64
+    }
+}
+
+test "clipboard read retries when the length changes between probe and copy" {
+    provide { ClipboardReadHost.Test } {
+        // Grew between probe and copy: native host returns 0 on the short buffer, then succeeds.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 5u64 },
+            .ReportOnly { reported: 0u64 },
+            .Pattern { len: 11u64, fill: 98u8 },
+            .Pattern { len: 11u64, fill: 98u8 },
+        ])
+        assert read_clipboard_text(7u64) == .Some(expected_pattern(11u64, "b"))
+        assert ClipboardReadHost.TestControl.calls() == 4u64
+
+        // Shrank between probe and copy: returns the new shorter payload on the next attempt.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 11u64 },
+            .Pattern { len: 3u64, fill: 99u8 },
+            .Pattern { len: 3u64, fill: 99u8 },
+            .Pattern { len: 3u64, fill: 99u8 },
+        ])
+        assert read_clipboard_text(7u64) == .Some("<c>")
+        assert ClipboardReadHost.TestControl.calls() == 4u64
+
+        // Cleared between probe and copy: stops right after the empty re-probe.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 5u64 },
+            .ReportOnly { reported: 0u64 },
+            .ReportOnly { reported: 0u64 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 3u64
+
+        // Host reports more bytes than requested: treated as mismatch and bounded to 3 attempts.
+        ClipboardReadHost.TestControl.set_steps([
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 9u64 },
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 2u64 },
+            .ReportOnly { reported: 4u64 },
+            .ReportOnly { reported: 0u64 },
+            .Pattern { len: 4u64, fill: 100u8 },
+            .Pattern { len: 4u64, fill: 100u8 },
+        ])
+        assert read_clipboard_text(7u64) is .None
+        assert ClipboardReadHost.TestControl.calls() == 6u64
+
+        // Invalid UTF-8 is decoded lossily without failing the read.
+        ClipboardReadHost.TestControl.set_steps([.InvalidUtf8, .InvalidUtf8])
+        assert read_clipboard_text(7u64) == .Some("ok\u{FFFD}!")
+        assert ClipboardReadHost.TestControl.calls() == 2u64
+    }
+}
+
+test "pasting above 1 MiB into TextField succeeds while a failed host paste preserves state" {
+    let field = ui.TextField {}
+    field.set("keep")
+    let select_all = HostEvent { kind: EV_KEY, mods: 1u32, a: 'a', b: 0, t_ns: 1u64 }
+    let paste_key = HostEvent { kind: EV_KEY, mods: 1u32, a: 'v', b: 0, t_ns: 2u64 }
+    assert field.key(select_all) is .Handled
+    provide { ui.WindowHost } {
+        assert host_clipboard_read(0u64) is .None
+        assert host_clipboard_read(42u64) is .None
+        assert field.handle(42u64, paste_key) is .Handled
+    }
+    assert field.value == "keep"
+    assert field.selected() == "keep"
+
+    let large = std.text.repeat("x", ui.FIELD_HISTORY_BYTES + 1u64)
+    assert field.paste(large) is .Changed
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 1u64
+    // A further edit drops the oversized pre-edit snapshot instead of retaining it in undo.
+    assert field.paste("y") is .Changed
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 2u64
+    let undo_key = HostEvent { kind: EV_KEY, mods: 1u32, a: 'z', b: 0, t_ns: 3u64 }
+    assert field.key(undo_key) is .Handled
+    assert field.value.len() == ui.FIELD_HISTORY_BYTES + 2u64
+    assert field.value.ends_with("y")
+}
+
+namespace ui
+
+@derive(Copy, Eq)
+priv enum FakeImeStep {
+    Fill { len: u64, byte: u8 }
+    Need { len: u64 }
+}
+
+priv struct FakeImeState {
+    priv steps: Vec<FakeImeStep>
+    priv calls: u64
+    priv last_commit: bool
+    priv last_cap: u64
+}
+
+priv service ImeReadHost.TestControl {
+    fn set_steps(move steps: Vec<FakeImeStep>)
+    fn stats() -> (u64, bool, u64)
+}
+
+priv layer ImeReadHost.Test: ImeReadHost, ImeReadHost.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeImeState>> =
+        std.sync.Shared.new_mutex<FakeImeState>(FakeImeState {
+            steps: [], calls: 0u64, last_commit: false, last_cap: 0u64,
+        })
+
+    fn set_steps(move steps: Vec<FakeImeStep>) {
+        std.sync.Shared.with_mutex<FakeImeState, ()>(state) { mut d =>
+            d.steps = move steps
+            d.calls = 0u64
+            d.last_commit = false
+            d.last_cap = 0u64
+        }
+    }
+
+    fn stats() -> (u64, bool, u64) {
+        std.sync.Shared.with_mutex<FakeImeState, (u64, bool, u64)>(state) { mut d =>
+            (d.calls, d.last_commit, d.last_cap)
+        }
+    }
+
+    fn read(_host: u64, is_commit: bool, mut out: [u8]) -> u64 {
+        let cap = out.len()
+        let step = std.sync.Shared.with_mutex<FakeImeState, FakeImeStep>(state) { mut d =>
+            let ix = d.calls
+            d.calls = ix + 1u64
+            d.last_commit = is_commit
+            d.last_cap = cap
+            if ix < d.steps.len() { d.steps[ix] } else { .Need { len: 0u64 } }
+        }
+        match step {
+            .Fill { len, byte } => {
+                if len > cap { return len }
+                for i in 0u64..len { out[i] = byte }
+                if len >= 2u64 { out[0u64] = 60u8; out[len - 1u64] = 62u8 }
+                len
+            }
+            .Need { len } => len
+        }
+    }
+}
+
+priv fn ime_ev(kind: u32, mods: u32, a: i32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind, mods, a, b: 0, t_ns: 1u64 }
+}
+
+test "IME read handles stack/heap boundary, >1 MiB without arena overflow, retries, and cap" {
+    let commit = ui.engine.EV_COMMIT
+    let preedit = ui.engine.EV_PREEDIT
+    provide { ImeReadHost.Test } {
+        // Guards: zero host, empty preedit, unrelated event.
+        assert read_ime_text(0u64, ime_ev(commit, 0u32, 4)) == ""
+        assert read_ime_text(7u64, ime_ev(preedit, 0u32, 0)) == ""
+        assert read_ime_text(7u64, ime_ev(ui.engine.EV_KEY, 0u32, 65)) == ""
+        assert ImeReadHost.TestControl.stats().0 == 0u64
+
+        // Short commit stays on the 1024 B stack buffer with zero heap allocations (SSO str).
+        ImeReadHost.TestControl.set_steps([.Fill { len: 4u64, byte: 97u8 }])
+        let a_small = std.perf.heap_allocs()
+        assert read_ime_text(7u64, ime_ev(commit, 0u32, 4)) == "<aa>"
+        assert std.perf.heap_allocs() == a_small
+
+        // Exact 1024 B stack fast path (single call) and 1025 B growth onto heap.
+        ImeReadHost.TestControl.set_steps([.Fill { len: 1024u64, byte: 97u8 }])
+        let s1024 = read_ime_text(7u64, ime_ev(commit, 0u32, 0))
+        assert s1024.len() == 1024u64 && s1024.starts_with("<a") && s1024.ends_with("a>")
+        assert ImeReadHost.TestControl.stats() == (1u64, true, 1024u64)
+
+        ImeReadHost.TestControl.set_steps([.Fill { len: 1025u64, byte: 98u8 }, .Fill { len: 1025u64, byte: 98u8 }])
+        let s1025 = read_ime_text(7u64, ime_ev(preedit, 1u32, 0))
+        assert s1025.len() == 1025u64 && s1025.starts_with("<b") && s1025.ends_with("b>")
+        assert ImeReadHost.TestControl.stats() == (2u64, false, 1025u64)
+
+        // Multi-step growth past 1 MiB (hint clamped to 1 MiB -> 1.4 MB -> 1.5 MB) leaves no arena overflow slab.
+        ImeReadHost.TestControl.set_steps([
+            .Need { len: 1_400_000u64 },
+            .Need { len: 1_500_000u64 },
+            .Fill { len: 1_500_000u64, byte: 99u8 },
+        ])
+        let big = read_ime_text(7u64, ime_ev(commit, 0u32, 2_000_000))
+        assert big.len() == 1_500_000u64 && big.starts_with("<c") && big.ends_with("c>")
+        assert ImeReadHost.TestControl.stats() == (3u64, true, 1_500_000u64)
+
+        // A >1 MiB retry allocates a heap-owned buf<u8> (charges heap_allocs, unlike Arena).
+        ImeReadHost.TestControl.set_steps([.Need { len: 1_400_000u64 }, .Need { len: 0u64 }])
+        let a_big = std.perf.heap_allocs()
+        assert read_ime_text(7u64, ime_ev(commit, 0u32, 0)) == ""
+        assert std.perf.heap_allocs() - a_big == 1u64
+
+        // needed == 0 on retry stops immediately; > i32.MAX is rejected without allocating; 3-attempt cap.
+        ImeReadHost.TestControl.set_steps([.Need { len: 2048u64 }, .Need { len: 0u64 }, .Fill { len: 4u64, byte: 100u8 }])
+        assert read_ime_text(7u64, ime_ev(commit, 0u32, 0)) == ""
+        assert ImeReadHost.TestControl.stats().0 == 2u64
+
+        ImeReadHost.TestControl.set_steps([.Need { len: std.i32.MAX.to_u64() + 1u64 }])
+        assert read_ime_text(7u64, ime_ev(commit, 0u32, 0)) == ""
+        assert ImeReadHost.TestControl.stats() == (1u64, true, 1024u64)
+
+        ImeReadHost.TestControl.set_steps([.Need { len: 2048u64 }, .Need { len: 4096u64 }, .Need { len: 8192u64 }])
+        assert read_ime_text(7u64, ime_ev(preedit, 10u32, 0)) == ""
+        assert ImeReadHost.TestControl.stats() == (3u64, false, 4096u64)
+    }
+}

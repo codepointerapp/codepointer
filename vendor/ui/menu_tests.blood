@@ -1,0 +1,1202 @@
+/// Pure (`needs {}`) tests for `pkg/ui/menu.blood`.
+namespace ui
+
+@derive(Eq, Show)
+priv enum MnTestAction {
+    NewDoc
+    OpenRecent { path: str }
+    ClearRecent
+    Save
+    SaveAs
+    WordWrap
+    Quit
+}
+
+@derive(Eq, Show)
+priv struct MnTestOwned {
+    title: str
+    tags: Vec<str>
+}
+
+priv fn mn_test_roundtrip_unbounded<M>(move first: M, move second: M) -> (Option<M>, Option<M>, Option<M>) {
+    let m = ui.Menu.new<M>()
+    m.item("First", move first)
+    m.item("Second", move second)
+    let a = m.take(1u32)
+    let a_again = m.take(1u32)
+    let b = m.take(2u32)
+    (a, a_again, b)
+}
+
+priv fn mn_test_decode_ok(bytes: [u8]) -> Vec<ui.MenuNode> {
+    try {
+        ui.decode_menu(bytes)?
+    } catch {
+        err => {
+            let _ = err
+            assert false
+            Vec.new<ui.MenuNode>()
+        }
+    }
+}
+
+priv fn mn_test_expect_err(bytes: [u8], want: ui.MenuDecodeError) {
+    let got: Option<ui.MenuDecodeError> = try {
+        let _ = ui.decode_menu(bytes)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    assert got == .Some(want)
+}
+
+priv fn mn_test_expect_invalid_label(label: [u8]) {
+    let b_item = std.bytes.Bytes.new()
+    b_item.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_item, ui.MENU_FLAG_ENABLED, 1u32, label, false, 0u32, 0u16)
+    mn_test_expect_err(b_item.view_of(), .InvalidLabel { at: 9u64 })
+
+    let b_sub = std.bytes.Bytes.new()
+    b_sub.push_byte(ui.MENU_WIRE_VERSION)
+    b_sub.push_byte(ui.MENU_TAG_SUBMENU_START)
+    b_sub.push_u16_le(label.len().to_u16())
+    b_sub.push_bytes(label)
+    b_sub.push_byte(ui.MENU_TAG_SUBMENU_END)
+    mn_test_expect_err(b_sub.view_of(), .InvalidLabel { at: 4u64 })
+}
+
+priv fn mn_test_push_item(
+    mut b: std.bytes.Bytes,
+    flags: u8,
+    id: u32,
+    label: [u8],
+    has_key: bool,
+    key_code: u32,
+    mods: u16,
+) {
+    b.push_byte(ui.MENU_TAG_ITEM)
+    b.push_byte(flags)
+    b.push_u32_le(id)
+    b.push_u16_le(label.len().to_u16())
+    b.push_bytes(label)
+    if has_key {
+        b.push_u32_le(key_code)
+        b.push_u16_le(mods)
+    }
+}
+
+priv fn mn_test_repeat(unit: str, count: u64) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, unit.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(unit)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mn_test_build_sample(mut m: ui.Menu<MnTestAction>, save_enabled: bool, wrap_checked: bool, save_label: str) {
+    m.clear()
+    m.item("New", .NewDoc)
+    m.key(ui.cmd("n"))
+    m.menu("Open Recent") { mut sub =>
+        sub.item("notes.md", .OpenRecent { path: "notes.md" })
+        sub.line()
+        sub.item("Clear Menu", .ClearRecent)
+        sub.enabled(false)
+    }
+    m.line()
+    m.item(save_label, .Save)
+    m.key(ui.cmd("s"))
+    m.enabled(save_enabled)
+    m.item("Save As With A Long Heap Label...", .SaveAs)
+    m.key(ui.cmd_shift("s"))
+    m.item("Word Wrap", .WordWrap)
+    m.key(ui.alt("z"))
+    m.checked(wrap_checked)
+    m.line()
+    m.item("Quit", .Quit)
+    m.key(ui.cmd("q"))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mn_test_warm_matches(m: ui.Menu<MnTestAction>, prev: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    m.matches_wire(prev, mut scratch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mn_test_warm_take_u32(mut m: ui.Menu<u32>, id: u32) -> Option<u32> {
+    m.take(id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mn_test_warm_take_owned(mut m: ui.Menu<MnTestOwned>, id: u32) -> Option<MnTestOwned> {
+    m.take(id)
+}
+
+// --- Builder & chaining ---
+
+test "menu: layout ceiling for Copy error enum" {
+    assert std.mem.size_of<ui.MenuDecodeError>() <= 64u64
+}
+
+test "menu: declarative builder with trailing block submenu and modifiers" {
+    let m = ui.Menu.new<MnTestAction>()
+    assert m.is_empty()
+    assert m.node_count() == 0u64
+    assert m.item_count() == 0u64
+    assert m.next_id() == .Some(1u32)
+    assert !m.overflowed()
+
+    m.item("New", .NewDoc)
+    m.key(ui.cmd("n"))
+    m.menu("Open Recent") { mut m =>
+        m.item("alpha.txt", .OpenRecent { path: "alpha.txt" })
+        m.line()
+        m.item("Clear", .ClearRecent)
+        m.enabled(false)
+    }
+    m.line()
+    m.item("Word Wrap", .WordWrap)
+    m.checked(true)
+    m.key(ui.alt("z"))
+
+    assert !m.is_empty()
+    assert m.item_count() == 4u64
+    assert m.node_count() == 8u64
+    assert m.next_id() == .Some(5u32)
+    assert !m.overflowed()
+
+    let nodes = m.nodes()
+    assert nodes[0u64] == ui.MenuNode.Item {
+        id: 1u32
+        label: "New"
+        chord: .Some(ui.cmd("n"))
+        enabled: true
+        checked: false
+    }
+    assert nodes[1u64] == ui.MenuNode.SubmenuStart { label: "Open Recent" }
+    assert nodes[2u64] == ui.MenuNode.Item {
+        id: 2u32
+        label: "alpha.txt"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+    assert nodes[3u64] == ui.MenuNode.Line
+    assert nodes[4u64] == ui.MenuNode.Item {
+        id: 3u32
+        label: "Clear"
+        chord: .None
+        enabled: false
+        checked: false
+    }
+    assert nodes[5u64] == ui.MenuNode.SubmenuEnd
+    assert nodes[6u64] == ui.MenuNode.Line
+    assert nodes[7u64] == ui.MenuNode.Item {
+        id: 4u32
+        label: "Word Wrap"
+        chord: .Some(ui.alt("z"))
+        enabled: true
+        checked: true
+    }
+
+    assert !m.is_enabled(0u32)
+    assert m.is_enabled(1u32)
+    assert m.is_enabled(2u32)
+    assert !m.is_enabled(3u32)
+    assert m.is_enabled(4u32)
+    assert !m.is_enabled(5u32)
+    assert !m.is_enabled(999u32)
+}
+
+// --- Move-once Msg & no Clone/Storable bound ---
+
+test "menu: owned non-Copy payload and unbounded generic type parameter" {
+    let m = ui.Menu.new<MnTestOwned>()
+    let p1 = MnTestOwned { title: "first", tags: ["a", "b"] }
+    let p2 = MnTestOwned { title: "second", tags: ["c"] }
+    m.item("One", move p1)
+    m.item("Two", move p2)
+
+    assert m.take(0u32) is .None
+    assert m.take(3u32) is .None
+    assert m.take(1u32) == .Some(MnTestOwned { title: "first", tags: ["a", "b"] })
+    assert m.take(1u32) is .None
+    assert m.take(2u32) == .Some(MnTestOwned { title: "second", tags: ["c"] })
+    assert m.take(2u32) is .None
+
+    let u1 = MnTestOwned { title: "gen1", tags: ["x"] }
+    let u2 = MnTestOwned { title: "gen2", tags: ["y"] }
+    let (r1, r1_dup, r2) = mn_test_roundtrip_unbounded<MnTestOwned>(move u1, move u2)
+    assert r1 == .Some(MnTestOwned { title: "gen1", tags: ["x"] })
+    assert r1_dup is .None
+    assert r2 == .Some(MnTestOwned { title: "gen2", tags: ["y"] })
+}
+
+// --- Modifier target clearing ---
+
+test "menu: empty builder, line, submenu, and overflow clear last_item" {
+    let m = ui.Menu.new<u32>()
+    // Empty builder: safe no-ops.
+    m.key(ui.cmd("a"))
+    m.enabled(false)
+    m.checked(true)
+    assert m.is_empty()
+
+    // line() clears last_item.
+    m.item("Keep", 1u32)
+    m.line()
+    m.key(ui.cmd("k"))
+    m.enabled(false)
+    m.checked(true)
+    assert m.nodes()[0u64] == ui.MenuNode.Item {
+        id: 1u32
+        label: "Keep"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+
+    // Entering and exiting menu() both clear last_item.
+    m.item("BeforeSub", 2u32)
+    m.menu("Sub") { mut sub =>
+        sub.key(ui.cmd("b"))
+        sub.enabled(false)
+        sub.checked(true)
+        sub.item("Inside", 3u32)
+    }
+    m.key(ui.cmd("z"))
+    m.enabled(false)
+    m.checked(true)
+
+    assert m.nodes()[2u64] == ui.MenuNode.Item {
+        id: 2u32
+        label: "BeforeSub"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+    assert m.nodes()[4u64] == ui.MenuNode.Item {
+        id: 3u32
+        label: "Inside"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+
+    // Overflowed item clears last_item so the previous item is untouched.
+    let full = ui.Menu.with_base_id<u32>(std.u32.MAX)
+    full.item("Only", 7u32)
+    full.item("Dropped", 8u32)
+    assert full.overflowed()
+    full.key(ui.cmd("d"))
+    full.enabled(false)
+    full.checked(true)
+    assert full.nodes()[0u64] == ui.MenuNode.Item {
+        id: std.u32.MAX
+        label: "Only"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+}
+
+// --- Base IDs & u32::MAX saturation ---
+
+test "menu: with_base_id clamps zero, offsets ids, and saturates at u32 MAX" {
+    let clamped = ui.Menu.with_base_id<u32>(0u32)
+    clamped.item("A", 10u32)
+    assert clamped.next_id() == .Some(2u32)
+    assert clamped.take(0u32) is .None
+    assert clamped.take(1u32) == .Some(10u32)
+
+    let shifted = ui.Menu.with_base_id<u32>(100u32)
+    shifted.item("X", 1u32)
+    shifted.item("Y", 2u32)
+    assert shifted.next_id() == .Some(102u32)
+    assert shifted.take(99u32) is .None
+    assert !shifted.is_enabled(99u32)
+    assert shifted.is_enabled(100u32)
+    assert shifted.take(100u32) == .Some(1u32)
+    assert shifted.take(101u32) == .Some(2u32)
+    assert shifted.take(102u32) is .None
+
+    let edge = ui.Menu.with_base_id<u32>(std.u32.MAX)
+    assert edge.next_id() == .Some(std.u32.MAX)
+    edge.item("Max", 42u32)
+    assert !edge.overflowed()
+    assert edge.item_count() == 1u64
+    assert edge.next_id() is .None
+    edge.item("PastMax", 43u32)
+    assert edge.overflowed()
+    assert edge.item_count() == 1u64
+    assert edge.node_count() == 1u64
+    assert edge.next_id() is .None
+    assert edge.take(0u32) is .None
+    assert edge.take(std.u32.MAX) == .Some(42u32)
+    assert edge.take(std.u32.MAX) is .None
+}
+
+// --- Depth & node bounds ---
+
+test "menu: MAX_MENU_DEPTH caps nesting cleanly and stays balanced" {
+    let m = ui.Menu.new<u32>()
+    m.menu("d1") { mut d1 =>
+        d1.menu("d2") { mut d2 =>
+            d2.menu("d3") { mut d3 =>
+                d3.menu("d4") { mut d4 =>
+                    d4.menu("d5") { mut d5 =>
+                        d5.menu("d6") { mut d6 =>
+                            d6.menu("d7") { mut d7 =>
+                                d7.menu("d8") { mut d8 =>
+                                    d8.item("LeafAt8", 8u32)
+                                    assert !d8.overflowed()
+                                    d8.menu("d9_dropped") { mut d9 =>
+                                        d9.item("MustNotRun", 9u32)
+                                    }
+                                    assert d8.overflowed()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert m.overflowed()
+    assert m.item_count() == 1u64
+    assert m.node_count() == 17u64
+    let wire = m.encode_bytes()
+    let decoded = mn_test_decode_ok(wire.view_of())
+    assert std.slice.eq(decoded.view_of(), m.nodes())
+}
+
+test "menu: MAX_MENU_NODES inside submenu reserves SubmenuEnd and stays balanced" {
+    let m = ui.Menu.new<u32>()
+    m.menu("Big") { mut sub =>
+        let i: u64 = 0u64
+        while i < 600u64 {
+            sub.item("x", i.to_u32())
+            i += 1u64
+        }
+        sub.line()
+    }
+    assert m.overflowed()
+    assert m.node_count() == ui.MAX_MENU_NODES
+    assert m.item_count() == ui.MAX_MENU_NODES - 2u64
+    assert m.next_id() is .None
+    assert m.nodes()[0u64] == ui.MenuNode.SubmenuStart { label: "Big" }
+    assert m.nodes()[ui.MAX_MENU_NODES - 1u64] == ui.MenuNode.SubmenuEnd
+
+    let wire = m.encode_bytes()
+    let decoded = mn_test_decode_ok(wire.view_of())
+    assert std.slice.eq(decoded.view_of(), m.nodes())
+
+    // Opening a submenu with only 1 node slot left is refused cleanly without invoking body.
+    let tight = ui.Menu.new<u32>()
+    let j: u64 = 0u64
+    while j < ui.MAX_MENU_NODES - 1u64 {
+        tight.line()
+        j += 1u64
+    }
+    assert !tight.overflowed()
+    tight.menu("NoRoom") { mut sub =>
+        sub.item("Skipped", 1u32)
+    }
+    assert tight.overflowed()
+    assert tight.node_count() == ui.MAX_MENU_NODES - 1u64
+    assert tight.item_count() == 0u64
+}
+
+// --- Label sanitization ---
+
+test "menu: menu_sanitize_label strips controls/bidi, preserves UTF-8, and truncates on scalar boundary" {
+    assert menu_sanitize_label("") == ""
+    assert menu_sanitize_label("Save As...") == "Save As..."
+    assert menu_sanitize_label("Caf\u{00E9}\u{2026}") == "Caf\u{00E9}\u{2026}"
+    assert menu_sanitize_label("\u{958B}\u{304F}") == "\u{958B}\u{304F}"
+
+    let dirty = "A\u{0}B\rC\nD\u{1B}E\u{7F}F\u{0080}G\u{009B}H\u{009F}I\u{2028}J\u{2029}K\u{061C}L\u{200E}M\u{200F}N\u{202A}O\u{202E}P\u{2066}Q\u{2069}R"
+    assert menu_sanitize_label(dirty) == "ABCDEFGHIJKLMNOPQR"
+
+    let invis = "a\u{00AD}b\u{180E}c\u{200B}d\u{200C}e\u{200D}f\u{2060}g\u{2064}h\u{FEFF}i\u{FFF9}j\u{FFFB}k\u{E0000}l\u{E0041}m\u{E007F}n"
+    assert menu_sanitize_label(invis) == "abcdefghijklmn"
+
+    // 2-byte scalar boundary: 255 + 2 = 257 -> 255; 254 + 2 = 256 -> 256.
+    let a255 = mn_test_repeat("a", 255u64)
+    let a254 = mn_test_repeat("a", 254u64)
+    let over2 = a255.clone()
+    over2.push("\u{00E9}")
+    assert menu_sanitize_label(over2) == a255
+
+    let fit2 = a254.clone()
+    fit2.push("\u{00E9}")
+    assert menu_sanitize_label(fit2) == fit2
+    assert menu_sanitize_label(fit2).len() == 256u64
+
+    // 3-byte scalar boundary: 254 + 3 = 257 -> 254.
+    let over3 = a254.clone()
+    over3.push("\u{958B}")
+    assert menu_sanitize_label(over3) == a254
+
+    // 4-byte scalar boundary: 253 + 4 = 257 -> 253; 252 + 4 = 256 -> 256.
+    let a253 = mn_test_repeat("a", 253u64)
+    let a252 = mn_test_repeat("a", 252u64)
+    let over4 = a253.clone()
+    over4.push("\u{1F600}")
+    assert menu_sanitize_label(over4) == a253
+
+    let fit4 = a252.clone()
+    fit4.push("\u{1F600}")
+    assert menu_sanitize_label(fit4) == fit4
+    assert menu_sanitize_label(fit4).len() == 256u64
+
+    // Stripped prefix bytes do not consume the 256-byte output budget.
+    let bidi_prefix = mn_test_repeat("\u{202E}", 100u64)
+    let a256 = mn_test_repeat("a", 256u64)
+    bidi_prefix.push(a256)
+    assert menu_sanitize_label(bidi_prefix) == a256
+}
+
+// --- Shortcut helpers & masking ---
+
+test "menu: shortcut helpers normalize ASCII case, reject invalid inputs, and mask mods" {
+    assert ui.cmd("s") == ui.cmd("S")
+    assert ui.cmd("s") == ui.KeyChord { key_code: 's', mods: ui.tokens.MOD_SUPER.to_u16() }
+    assert ui.cmd_shift("z") == ui.cmd_shift("Z")
+    assert ui.cmd_shift("z") == ui.KeyChord {
+        key_code: 'z'
+        mods: ui.tokens.MOD_SUPER.to_u16() | ui.tokens.MOD_SHIFT.to_u16()
+    }
+    assert ui.alt("x") == ui.KeyChord { key_code: 'x', mods: ui.tokens.MOD_ALT.to_u16() }
+    assert ui.keys(.F { n: 5u8 }, ui.Mods { cmd: true }) == ui.KeyChord {
+        key_code: ui.tokens.KEY_F1 + 4u32
+        mods: ui.tokens.MOD_SUPER.to_u16()
+    }
+
+    assert ui.cmd("").key_code == 0u32
+    assert ui.cmd("ab").key_code == 0u32
+    assert ui.cmd("\n").key_code == 0u32
+    assert ui.cmd("\u{0}").key_code == 0u32
+    assert ui.cmd("\u{7F}").key_code == 0u32
+    assert ui.cmd("\u{0085}").key_code == 0u32
+    assert ui.cmd("\u{200B}") == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.cmd("\u{202E}") == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.cmd("\u{00AD}") == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.cmd("\u{FEFF}") == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.cmd("\u{E0001}") == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+
+    assert ui.keys(.Char { ch: 'S' }, ui.Mods { cmd: true }) == ui.cmd("s")
+    assert ui.keys(.Char { ch: 's' }, ui.Mods { opt: true }) == ui.alt("s")
+    assert ui.keys(.Char { ch: '\n' }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0u32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0xD800u32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0xDFFFu32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0x11_0000u32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0x200Bu32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0x202Eu32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Char { ch: 0xE0001u32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.Space, ui.Mods {}) == ui.KeyChord { key_code: ' ', mods: 0u16 }
+    assert ui.keys(.Hotkey { id: 1u32 }, ui.Mods { cmd: true }) == ui.KeyChord { key_code: 0u32, mods: 0u16 }
+    assert ui.keys(.F { n: 0u8 }, ui.Mods {}).key_code == 0u32
+
+    let m = ui.Menu.new<u32>()
+    m.item("Test", 1u32)
+    m.key(ui.KeyChord { key_code: 'k', mods: 0xFFFFu16 })
+    assert m.nodes()[0u64] == ui.MenuNode.Item {
+        id: 1u32
+        label: "Test"
+        chord: .Some(ui.KeyChord { key_code: 'k', mods: 0x000Fu16 })
+        enabled: true
+        checked: false
+    }
+    m.key(ui.KeyChord { key_code: 0u32, mods: 0x000Fu16 })
+    assert m.nodes()[0u64] == ui.MenuNode.Item {
+        id: 1u32
+        label: "Test"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+}
+
+test "menu: Menu.key and decode_menu accept functional and valid scalars and reject invalid key codes" {
+    let bad_keys: [u32; 14] = [
+        0u32, 0x0Au32, 0x1Fu32, 0x80u32, 0x9Fu32, 0x00ADu32, 0x200Bu32, 0x202Eu32,
+        0xD800u32, 0xDFFFu32, 0xFEFFu32, 0xE0001u32, 0x11_0000u32, 0xFFFF_FFFFu32,
+    ]
+    let ok_lbl: [u8; 4] = [0x54u8, 0x65u8, 0x73u8, 0x74u8]
+    let m = ui.Menu.new<u32>()
+    m.item("Test", 1u32)
+    for bad in bad_keys {
+        m.key(ui.cmd("s"))
+        m.key(ui.KeyChord { key_code: bad, mods: ui.tokens.MOD_SUPER.to_u16() })
+        assert m.nodes()[0u64] == .Item {
+            id: 1u32
+            label: "Test"
+            chord: .None
+            enabled: true
+            checked: false
+        }
+        let wire = m.encode_bytes()
+        let decoded = mn_test_decode_ok(wire.view_of())
+        assert decoded[0u64] == .Item {
+            id: 1u32
+            label: "Test"
+            chord: .None
+            enabled: true
+            checked: false
+        }
+
+        let b_item = std.bytes.Bytes.new()
+        b_item.push_byte(ui.MENU_WIRE_VERSION)
+        mn_test_push_item(mut b_item, ui.MENU_FLAG_HAS_KEY, 1u32, ok_lbl, true, bad, 0u16)
+        mn_test_expect_err(b_item.view_of(), .InvalidKeyChord)
+    }
+
+    let good_keys: [u32; 13] = [
+        ui.tokens.KEY_TAB,
+        ui.tokens.KEY_ENTER,
+        ui.tokens.KEY_ESCAPE,
+        ui.tokens.KEY_BACKSPACE,
+        ' ',
+        'a',
+        'A',
+        0xD7FFu32,
+        0xE000u32,
+        ui.tokens.KEY_DELETE,
+        ui.tokens.KEY_F1,
+        ui.tokens.KEY_F1 + 34u32,
+        0x10_FFFFu32,
+    ]
+    for ok_key in good_keys {
+        let gm = ui.Menu.new<u32>()
+        gm.item("Good", 1u32)
+        gm.key(ui.KeyChord { key_code: ok_key, mods: 0x00FFu16 })
+        assert gm.nodes()[0u64] == .Item {
+            id: 1u32
+            label: "Good"
+            chord: .Some(ui.KeyChord { key_code: ok_key, mods: 0x000Fu16 })
+            enabled: true
+            checked: false
+        }
+        let gwire = gm.encode_bytes()
+        let gdec = mn_test_decode_ok(gwire.view_of())
+        assert gdec[0u64] == .Item {
+            id: 1u32
+            label: "Good"
+            chord: .Some(ui.KeyChord { key_code: ok_key, mods: 0x000Fu16 })
+            enabled: true
+            checked: false
+        }
+    }
+
+    let tab_chord = ui.keys(.Tab, ui.Mods {})
+    assert tab_chord == ui.KeyChord { key_code: ui.tokens.KEY_TAB, mods: 0u16 }
+    let tm = ui.Menu.new<u32>()
+    tm.item("Tab", 1u32)
+    tm.key(tab_chord)
+    let twire = tm.encode_bytes()
+    let tdec = mn_test_decode_ok(twire.view_of())
+    assert tdec[0u64] == .Item {
+        id: 1u32
+        label: "Tab"
+        chord: .Some(tab_chord)
+        enabled: true
+        checked: false
+    }
+
+    let tab_char = ui.keys(.Char { ch: '\t' }, ui.Mods {})
+    assert tab_char.key_code == 0u32
+    tm.key(tab_char)
+    assert tm.nodes()[0u64] == .Item {
+        id: 1u32
+        label: "Tab"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+}
+
+// --- Encode, decode, matches_wire, clear ---
+
+test "menu: encode/decode round-trip, matches_wire diffing, and empty stream" {
+    let empty = ui.Menu.new<u32>()
+    let empty_wire = empty.encode_bytes()
+    assert empty_wire.len() == 1u64
+    assert empty_wire.byte(0u64) == ui.MENU_WIRE_VERSION
+    assert mn_test_decode_ok(empty_wire.view_of()).is_empty()
+
+    let m = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m, true, false, "Save")
+    let wire = m.encode_bytes()
+    let decoded = mn_test_decode_ok(wire.view_of())
+    assert std.slice.eq(decoded.view_of(), m.nodes())
+
+    let scratch = std.bytes.Bytes.with_capacity(1024u64)
+    let m_same = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_same, true, false, "Save")
+    assert m_same.matches_wire(wire.view_of(), mut scratch)
+
+    let m_label = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_label, true, false, "Save...")
+    assert !m_label.matches_wire(wire.view_of(), mut scratch)
+
+    let m_enabled = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_enabled, false, false, "Save")
+    assert !m_enabled.matches_wire(wire.view_of(), mut scratch)
+
+    let m_checked = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_checked, true, true, "Save")
+    assert !m_checked.matches_wire(wire.view_of(), mut scratch)
+
+    let m_key = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_key, true, false, "Save")
+    m_key.key(ui.cmd_shift("q"))
+    assert !m_key.matches_wire(wire.view_of(), mut scratch)
+}
+
+test "menu: clear preserves capacity and resets ids" {
+    let m = ui.Menu.with_base_id<u32>(50u32)
+    let i: u32 = 0u32
+    while i < 16u32 {
+        m.item("Item", i)
+        i += 1u32
+    }
+    let nodes_cap = m.nodes.cap()
+    let msgs_cap = m.msgs.cap()
+    assert nodes_cap >= 16u64 && msgs_cap >= 16u64
+
+    m.clear()
+    assert m.is_empty()
+    assert m.node_count() == 0u64
+    assert m.item_count() == 0u64
+    assert !m.overflowed()
+    assert m.next_id() == .Some(50u32)
+    assert m.nodes.cap() == nodes_cap
+    assert m.msgs.cap() == msgs_cap
+
+    m.item("Fresh", 999u32)
+    assert m.next_id() == .Some(51u32)
+    assert m.take(50u32) == .Some(999u32)
+    assert m.take(51u32) is .None
+}
+
+// --- Strict decode error coverage ---
+
+test "menu: decode_menu rejects every MenuDecodeError variant" {
+    // Empty
+    let b_empty = std.bytes.Bytes.new()
+    mn_test_expect_err(b_empty.view_of(), .Empty)
+
+    // TooLarge
+    let b_huge = std.bytes.Bytes.zeroed(ui.MAX_MENU_WIRE_BYTES + 1u64)
+    b_huge.set(0u64, ui.MENU_WIRE_VERSION)
+    mn_test_expect_err(b_huge.view_of(), .TooLarge { have: ui.MAX_MENU_WIRE_BYTES + 1u64, max: ui.MAX_MENU_WIRE_BYTES })
+
+    // UnsupportedVersion
+    let b_ver = std.bytes.Bytes.new()
+    b_ver.push_byte(2u8)
+    mn_test_expect_err(b_ver.view_of(), .UnsupportedVersion { found: 2u8 })
+
+    // UnknownTag
+    let b_tag = std.bytes.Bytes.new()
+    b_tag.push_byte(ui.MENU_WIRE_VERSION)
+    b_tag.push_byte(99u8)
+    mn_test_expect_err(b_tag.view_of(), .UnknownTag { tag: 99u8 })
+
+    // Truncated item header (tag only and 6 of 7 bytes)
+    let b_tr1 = std.bytes.Bytes.new()
+    b_tr1.push_byte(ui.MENU_WIRE_VERSION)
+    b_tr1.push_byte(ui.MENU_TAG_ITEM)
+    mn_test_expect_err(b_tr1.view_of(), .Truncated { at: 2u64 })
+
+    let b_tr2 = std.bytes.Bytes.new()
+    b_tr2.push_byte(ui.MENU_WIRE_VERSION)
+    b_tr2.push_byte(ui.MENU_TAG_ITEM)
+    b_tr2.push_byte(ui.MENU_FLAG_ENABLED)
+    b_tr2.push_u32_le(1u32)
+    b_tr2.push_byte(0u8)
+    mn_test_expect_err(b_tr2.view_of(), .Truncated { at: 2u64 })
+
+    // Truncated item label
+    let b_tr3 = std.bytes.Bytes.new()
+    b_tr3.push_byte(ui.MENU_WIRE_VERSION)
+    b_tr3.push_byte(ui.MENU_TAG_ITEM)
+    b_tr3.push_byte(ui.MENU_FLAG_ENABLED)
+    b_tr3.push_u32_le(1u32)
+    b_tr3.push_u16_le(4u16)
+    b_tr3.push_str("hi")
+    mn_test_expect_err(b_tr3.view_of(), .Truncated { at: 9u64 })
+
+    // Truncated item key (missing and 5 of 6 bytes)
+    let b_tr4 = std.bytes.Bytes.new()
+    b_tr4.push_byte(ui.MENU_WIRE_VERSION)
+    let ok_lbl: [u8; 2] = [0x6Fu8, 0x6Bu8]
+    mn_test_push_item(mut b_tr4, ui.MENU_FLAG_HAS_KEY, 1u32, ok_lbl, false, 0u32, 0u16)
+    mn_test_expect_err(b_tr4.view_of(), .Truncated { at: 11u64 })
+
+    b_tr4.push_u32_le('s')
+    b_tr4.push_byte(0u8)
+    mn_test_expect_err(b_tr4.view_of(), .Truncated { at: 11u64 })
+
+    // Truncated submenu header and label
+    let b_tr5 = std.bytes.Bytes.new()
+    b_tr5.push_byte(ui.MENU_WIRE_VERSION)
+    b_tr5.push_byte(ui.MENU_TAG_SUBMENU_START)
+    mn_test_expect_err(b_tr5.view_of(), .Truncated { at: 2u64 })
+
+    b_tr5.push_byte(3u8)
+    mn_test_expect_err(b_tr5.view_of(), .Truncated { at: 2u64 })
+
+    b_tr5.push_byte(0u8)
+    b_tr5.push_str("ab")
+    mn_test_expect_err(b_tr5.view_of(), .Truncated { at: 4u64 })
+
+    // InvalidFlags
+    let b_flags = std.bytes.Bytes.new()
+    b_flags.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_flags, 0x08u8, 1u32, ok_lbl, false, 0u32, 0u16)
+    mn_test_expect_err(b_flags.view_of(), .InvalidFlags { flags: 0x08u8 })
+
+    // ZeroItemId
+    let b_zero = std.bytes.Bytes.new()
+    b_zero.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_zero, ui.MENU_FLAG_ENABLED, 0u32, ok_lbl, false, 0u32, 0u16)
+    mn_test_expect_err(b_zero.view_of(), .ZeroItemId)
+
+    // DuplicateItemId
+    let b_dup = std.bytes.Bytes.new()
+    b_dup.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_dup, ui.MENU_FLAG_ENABLED, 7u32, ok_lbl, false, 0u32, 0u16)
+    mn_test_push_item(mut b_dup, ui.MENU_FLAG_ENABLED, 7u32, ok_lbl, false, 0u32, 0u16)
+    mn_test_expect_err(b_dup.view_of(), .DuplicateItemId { id: 7u32 })
+
+    // InvalidKeyChord: key_code == 0 and upper mods bits set
+    let b_k0 = std.bytes.Bytes.new()
+    b_k0.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_k0, ui.MENU_FLAG_HAS_KEY, 1u32, ok_lbl, true, 0u32, 0u16)
+    mn_test_expect_err(b_k0.view_of(), .InvalidKeyChord)
+
+    let b_km = std.bytes.Bytes.new()
+    b_km.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_km, ui.MENU_FLAG_HAS_KEY, 1u32, ok_lbl, true, 's', 0x0010u16)
+    mn_test_expect_err(b_km.view_of(), .InvalidKeyChord)
+
+    // LabelTooLong (item and submenu)
+    let long_lbl = std.bytes.Bytes.with_capacity(257u64)
+    long_lbl.resize(257u64, 'a')
+    let b_ll1 = std.bytes.Bytes.new()
+    b_ll1.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_ll1, ui.MENU_FLAG_ENABLED, 1u32, long_lbl.view_of(), false, 0u32, 0u16)
+    mn_test_expect_err(b_ll1.view_of(), .LabelTooLong { have: 257u64, max: ui.MAX_MENU_LABEL_BYTES })
+
+    let b_ll2 = std.bytes.Bytes.new()
+    b_ll2.push_byte(ui.MENU_WIRE_VERSION)
+    b_ll2.push_byte(ui.MENU_TAG_SUBMENU_START)
+    b_ll2.push_u16_le(257u16)
+    b_ll2.push_bytes(long_lbl.view_of())
+    b_ll2.push_byte(ui.MENU_TAG_SUBMENU_END)
+    mn_test_expect_err(b_ll2.view_of(), .LabelTooLong { have: 257u64, max: ui.MAX_MENU_LABEL_BYTES })
+
+    // InvalidUtf8 (item and submenu)
+    let bad_utf8: [u8; 1] = [0xFFu8]
+    let b_u1 = std.bytes.Bytes.new()
+    b_u1.push_byte(ui.MENU_WIRE_VERSION)
+    mn_test_push_item(mut b_u1, ui.MENU_FLAG_ENABLED, 1u32, bad_utf8, false, 0u32, 0u16)
+    mn_test_expect_err(b_u1.view_of(), .InvalidUtf8)
+
+    let b_u2 = std.bytes.Bytes.new()
+    b_u2.push_byte(ui.MENU_WIRE_VERSION)
+    b_u2.push_byte(ui.MENU_TAG_SUBMENU_START)
+    b_u2.push_u16_le(1u16)
+    b_u2.push_bytes(bad_utf8)
+    b_u2.push_byte(ui.MENU_TAG_SUBMENU_END)
+    mn_test_expect_err(b_u2.view_of(), .InvalidUtf8)
+
+    // InvalidLabel (item and submenu) for NUL, LF, C1 U+009B, bidi U+202E, and ZWSP U+200B
+    let bad_nul: [u8; 3] = [0x61u8, 0x00u8, 0x62u8]
+    let bad_lf: [u8; 3] = [0x61u8, 0x0Au8, 0x62u8]
+    let bad_c1: [u8; 2] = [0xC2u8, 0x9Bu8]
+    let bad_bidi: [u8; 3] = [0xE2u8, 0x80u8, 0xAEu8]
+    let bad_zwsp: [u8; 3] = [0xE2u8, 0x80u8, 0x8Bu8]
+    mn_test_expect_invalid_label(bad_nul)
+    mn_test_expect_invalid_label(bad_lf)
+    mn_test_expect_invalid_label(bad_c1)
+    mn_test_expect_invalid_label(bad_bidi)
+    mn_test_expect_invalid_label(bad_zwsp)
+
+    // InvalidLabel reports label_start offset even after preceding nodes
+    let b_il_off = std.bytes.Bytes.new()
+    b_il_off.push_byte(ui.MENU_WIRE_VERSION)
+    b_il_off.push_byte(ui.MENU_TAG_LINE)
+    mn_test_push_item(mut b_il_off, ui.MENU_FLAG_ENABLED, 1u32, bad_zwsp, false, 0u32, 0u16)
+    mn_test_expect_err(b_il_off.view_of(), .InvalidLabel { at: 10u64 })
+
+    // TooDeep (9 nested submenus)
+    let b_deep = std.bytes.Bytes.new()
+    b_deep.push_byte(ui.MENU_WIRE_VERSION)
+    let d: u8 = 0u8
+    while d <= ui.MAX_MENU_DEPTH {
+        b_deep.push_byte(ui.MENU_TAG_SUBMENU_START)
+        b_deep.push_u16_le(0u16)
+        d += 1u8
+    }
+    let e: u8 = 0u8
+    while e <= ui.MAX_MENU_DEPTH {
+        b_deep.push_byte(ui.MENU_TAG_SUBMENU_END)
+        e += 1u8
+    }
+    mn_test_expect_err(b_deep.view_of(), .TooDeep { max: ui.MAX_MENU_DEPTH })
+
+    // UnmatchedSubmenuEnd
+    let b_unm = std.bytes.Bytes.new()
+    b_unm.push_byte(ui.MENU_WIRE_VERSION)
+    b_unm.push_byte(ui.MENU_TAG_SUBMENU_END)
+    mn_test_expect_err(b_unm.view_of(), .UnmatchedSubmenuEnd)
+
+    // UnclosedSubmenu
+    let b_unc = std.bytes.Bytes.new()
+    b_unc.push_byte(ui.MENU_WIRE_VERSION)
+    b_unc.push_byte(ui.MENU_TAG_SUBMENU_START)
+    b_unc.push_u16_le(0u16)
+    b_unc.push_byte(ui.MENU_TAG_SUBMENU_START)
+    b_unc.push_u16_le(0u16)
+    mn_test_expect_err(b_unc.view_of(), .UnclosedSubmenu { depth: 2u8 })
+
+    // TooManyNodes (513 lines)
+    let b_many = std.bytes.Bytes.with_capacity(ui.MAX_MENU_NODES + 2u64)
+    b_many.push_byte(ui.MENU_WIRE_VERSION)
+    let k: u64 = 0u64
+    while k <= ui.MAX_MENU_NODES {
+        b_many.push_byte(ui.MENU_TAG_LINE)
+        k += 1u64
+    }
+    mn_test_expect_err(b_many.view_of(), .TooManyNodes { max: ui.MAX_MENU_NODES })
+}
+
+// --- Zero-allocation budget checks ---
+
+/// 29-byte label exceeding the 23-byte inline `str` threshold to test heap-backed borrows.
+priv const MENU_HEAP_LABEL: str = "Save Document With Heap Label"
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_menu_zero_alloc(
+    empty_menu: Menu<u32>,
+    sample_menu: Menu<MnTestAction>,
+    heap_label: str,
+) {
+    let shift_modifier = ui.tokens.MOD_SHIFT.to_u16()
+    let alt_modifier = ui.tokens.MOD_ALT.to_u16()
+    let control_modifier = ui.tokens.MOD_CTRL.to_u16()
+    let super_modifier = ui.tokens.MOD_SUPER.to_u16()
+    let super_shift = super_modifier | shift_modifier
+    let all_modifiers = Mods { cmd: true, shift: true, opt: true, ctrl: true }
+    let all_modifier_bits = shift_modifier | alt_modifier | control_modifier | super_modifier
+    let empty_chord = KeyChord { key_code: 0, mods: 0 }
+    assert heap_label.len() == MENU_HEAP_LABEL.len()
+
+    // cmd: lowercase, ASCII uppercase folding bounds, multi-byte scalars, and rejected strings.
+    assert cmd("s") == KeyChord { key_code: 's', mods: super_modifier }
+    assert cmd("A") == KeyChord { key_code: 'a', mods: super_modifier }
+    assert cmd("Z") == KeyChord { key_code: 'z', mods: super_modifier }
+    assert cmd("@") == KeyChord { key_code: '@', mods: super_modifier }
+    assert cmd("[") == KeyChord { key_code: '[', mods: super_modifier }
+    assert cmd("\u{00E9}") == KeyChord { key_code: 0x00E9, mods: super_modifier }
+    assert cmd("\u{20AC}") == KeyChord { key_code: 0x20AC, mods: super_modifier }
+    assert cmd("\u{1F600}") == KeyChord { key_code: 0x1F600, mods: super_modifier }
+    for rejected in [
+        "", "ab", "\u{00E9}x", "\n", "\u{0}", "\u{7F}",
+        "\u{0085}", "\u{200B}", "\u{202E}", "\u{FEFF}", "\u{E0001}",
+    ] {
+        assert cmd(rejected) == empty_chord
+    }
+    assert cmd(heap_label) == empty_chord
+
+    // cmd_shift: valid ASCII/multi-byte scalars and empty, multi-scalar, and control rejections.
+    assert cmd_shift("z") == KeyChord { key_code: 'z', mods: super_shift }
+    assert cmd_shift("Z") == KeyChord { key_code: 'z', mods: super_shift }
+    assert cmd_shift("\u{00E9}") == KeyChord { key_code: 0x00E9, mods: super_shift }
+    for rejected in ["", "zz", "\t", "\u{200B}"] {
+        assert cmd_shift(rejected) == empty_chord
+    }
+    assert cmd_shift(heap_label) == empty_chord
+
+    // alt: valid ASCII/multi-byte scalars and empty, multi-scalar, and control rejections.
+    assert alt("x") == KeyChord { key_code: 'x', mods: alt_modifier }
+    assert alt("X") == KeyChord { key_code: 'x', mods: alt_modifier }
+    assert alt("\u{20AC}") == KeyChord { key_code: 0x20AC, mods: alt_modifier }
+    for rejected in ["", "xy", "\u{1B}", "\u{00AD}"] {
+        assert alt(rejected) == empty_chord
+    }
+    assert alt(heap_label) == empty_chord
+
+    // keys: Char folding, scalar boundaries, rejected scalars, and non-Char KeyIn mapping.
+    assert keys(.Char('A'), Mods { cmd: true }) == KeyChord { key_code: 'a', mods: super_modifier }
+    assert keys(.Char('Z'), Mods { opt: true }) == KeyChord { key_code: 'z', mods: alt_modifier }
+    assert keys(.Char('s'), all_modifiers) == KeyChord { key_code: 's', mods: all_modifier_bits }
+    assert keys(.Char(0x00E9), Mods {}) == KeyChord { key_code: 0x00E9, mods: 0 }
+    assert keys(.Char(0xD7FF), Mods {}) == KeyChord { key_code: 0xD7FF, mods: 0 }
+    assert keys(.Char(0xE000), Mods {}) == KeyChord { key_code: 0xE000, mods: 0 }
+    assert keys(.Char(0x10_FFFF), Mods { ctrl: true }) == KeyChord {
+        key_code: 0x10_FFFF
+        mods: control_modifier
+    }
+    let bad_scalars: [u32; 9] = [
+        0, '\n', 0x7F, 0xD800, 0xDFFF, 0x11_0000, 0x200B, 0x202E, 0xE0001,
+    ]
+    for scalar in bad_scalars {
+        assert keys(.Char(scalar), all_modifiers) == empty_chord
+    }
+
+    assert keys(.Tab, Mods {}) == KeyChord { key_code: ui.tokens.KEY_TAB, mods: 0 }
+    assert keys(.Enter, Mods { cmd: true }) == KeyChord {
+        key_code: ui.tokens.KEY_ENTER
+        mods: super_modifier
+    }
+    assert keys(.Escape, Mods {}) == KeyChord { key_code: ui.tokens.KEY_ESCAPE, mods: 0 }
+    assert keys(.Backspace, Mods { shift: true }) == KeyChord {
+        key_code: ui.tokens.KEY_BACKSPACE
+        mods: shift_modifier
+    }
+    assert keys(.Space, Mods {}) == KeyChord { key_code: ' ', mods: 0 }
+    assert keys(.F(1), Mods { cmd: true }) == KeyChord {
+        key_code: ui.tokens.KEY_F1
+        mods: super_modifier
+    }
+    assert keys(.F(KEY_FN_MAX), all_modifiers) == KeyChord {
+        key_code: ui.tokens.KEY_F1 + (KEY_FN_MAX - 1).to_u32()
+        mods: all_modifier_bits
+    }
+    assert keys(.F(0), all_modifiers) == empty_chord
+    assert keys(.F(KEY_FN_MAX + 1), all_modifiers) == empty_chord
+    assert keys(.Hotkey(1), all_modifiers) == empty_chord
+
+    // Menu.nodes: empty slice and populated pre-order slice with all four variants and heap label.
+    assert empty_menu.nodes().is_empty()
+    let nodes = sample_menu.nodes()
+    assert nodes.len() == 12
+    assert nodes[0] == .Item {
+        id: 1
+        label: "New"
+        chord: .Some(KeyChord { key_code: 'n', mods: super_modifier })
+        enabled: true
+        checked: false
+    }
+    assert nodes[1] == .SubmenuStart("Open Recent")
+    assert nodes[3] is .Line
+    assert nodes[4] == .Item {
+        id: 3
+        label: "Clear Menu"
+        chord: .None
+        enabled: false
+        checked: false
+    }
+    assert nodes[5] is .SubmenuEnd
+    if nodes[7] is .Item { id, label, chord, enabled, checked } {
+        assert id == 4
+        assert label == heap_label
+        assert chord == .Some(KeyChord { key_code: 's', mods: super_modifier })
+        assert enabled
+        assert !checked
+    } else {
+        assert false
+    }
+    assert nodes[9] == .Item {
+        id: 6
+        label: "Word Wrap"
+        chord: .Some(KeyChord { key_code: 'z', mods: alt_modifier })
+        enabled: true
+        checked: true
+    }
+    assert nodes[11] == .Item {
+        id: 7
+        label: "Quit"
+        chord: .Some(KeyChord { key_code: 'q', mods: super_modifier })
+        enabled: true
+        checked: false
+    }
+}
+
+test "menu: shortcut helpers and node slice borrowing perform zero heap allocations" {
+    let empty_menu = Menu.new<u32>()
+    let heap_label = std.text.with_capacity(MENU_HEAP_LABEL.len())
+    heap_label.push(MENU_HEAP_LABEL)
+    let sample_menu = Menu.new<MnTestAction>()
+    mn_test_build_sample(mut sample_menu, true, true, heap_label)
+    exercise_menu_zero_alloc(empty_menu, sample_menu, heap_label)
+}
+
+test "menu: warm matches_wire stays 0-alloc under @budget" {
+    let m = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m, true, false, "Save")
+    let prev = m.encode_bytes()
+    let scratch = std.bytes.Bytes.with_capacity(prev.len() + 64u64)
+    let m_diff = ui.Menu.new<MnTestAction>()
+    mn_test_build_sample(mut m_diff, true, true, "Save")
+
+    assert mn_test_warm_matches(m, prev.view_of(), mut scratch)
+    assert !mn_test_warm_matches(m_diff, prev.view_of(), mut scratch)
+}
+
+test "menu: take is 0-alloc on full-capacity menu under @budget" {
+    let m = ui.Menu.new<u32>()
+    m.item("first", 1u32)
+    while m.msgs.len() < m.msgs.cap() && m.item_count() < ui.MAX_MENU_NODES {
+        let v: u32 = m.item_count().to_u32() + 1u32
+        m.item("fill", v)
+    }
+    assert m.msgs.len() == m.msgs.cap()
+    let cap_before = m.msgs.cap()
+    let total = m.item_count()
+    assert mn_test_warm_take_u32(mut m, 1u32) == .Some(1u32)
+    assert mn_test_warm_take_u32(mut m, 1u32) is .None
+    assert m.msgs.cap() == cap_before
+    assert m.item_count() == total
+
+    // Explicit 3-item and 4-item menus (covering both len == cap sentinel and power-of-two counts).
+    let m3 = ui.Menu.new<u32>()
+    m3.item("a", 1u32)
+    m3.item("b", 2u32)
+    m3.item("c", 3u32)
+    assert mn_test_warm_take_u32(mut m3, 2u32) == .Some(2u32)
+    assert mn_test_warm_take_u32(mut m3, 3u32) == .Some(3u32)
+
+    let m4 = ui.Menu.new<u32>()
+    m4.item("a", 1u32)
+    m4.item("b", 2u32)
+    m4.item("c", 3u32)
+    m4.item("d", 4u32)
+    assert mn_test_warm_take_u32(mut m4, 4u32) == .Some(4u32)
+
+    let owned = ui.Menu.new<MnTestOwned>()
+    owned.item("o1", MnTestOwned { title: "alpha-heap-owned-label-00000000", tags: ["t1"] })
+    while owned.msgs.len() < owned.msgs.cap() && owned.item_count() < ui.MAX_MENU_NODES {
+        owned.item("ox", MnTestOwned { title: "extra-heap-owned-label-00000000", tags: ["tx"] })
+    }
+    assert owned.msgs.len() == owned.msgs.cap()
+    let owned_cap = owned.msgs.cap()
+    assert mn_test_warm_take_owned(mut owned, 1u32) == .Some(MnTestOwned {
+        title: "alpha-heap-owned-label-00000000"
+        tags: ["t1"]
+    })
+    assert owned.msgs.cap() == owned_cap
+
+    let full = ui.Menu.new<u32>()
+    let i: u64 = 0u64
+    while i < ui.MAX_MENU_NODES {
+        full.item("x", i.to_u32() + 10u32)
+        i += 1u64
+    }
+    assert mn_test_warm_take_u32(mut full, 1u32) == .Some(10u32)
+    assert mn_test_warm_take_u32(mut full, ui.MAX_MENU_NODES.to_u32()) == .Some(ui.MAX_MENU_NODES.to_u32() + 9u32)
+}
+
+test "menu: is_enabled reflects declared flag after take moves payload" {
+    let m = ui.Menu.new<MnTestOwned>()
+    m.item("Enabled", MnTestOwned { title: "e", tags: [] })
+    m.item("Disabled", MnTestOwned { title: "d", tags: [] })
+    m.enabled(false)
+
+    assert m.is_enabled(1u32)
+    assert !m.is_enabled(2u32)
+    assert m.take(1u32) == .Some(MnTestOwned { title: "e", tags: [] })
+    assert m.take(1u32) is .None
+    assert m.is_enabled(1u32)
+    assert m.take(2u32) == .Some(MnTestOwned { title: "d", tags: [] })
+    assert !m.is_enabled(2u32)
+}
+
+test "menu: max-size 512 keyed 256-byte items round-trip at MAX_MENU_WIRE_BYTES" {
+    assert ui.MAX_MENU_WIRE_BYTES == 138_241u64
+    let label256 = mn_test_repeat("m", ui.MAX_MENU_LABEL_BYTES)
+    let m = ui.Menu.new<u32>()
+    let i: u64 = 0u64
+    while i < ui.MAX_MENU_NODES {
+        m.item(label256, i.to_u32())
+        m.key(ui.cmd("s"))
+        i += 1u64
+    }
+    assert !m.overflowed()
+    assert m.node_count() == ui.MAX_MENU_NODES
+    assert m.item_count() == ui.MAX_MENU_NODES
+    assert m.next_id() is .None
+
+    let wire = m.encode_bytes()
+    assert wire.len() == ui.MAX_MENU_WIRE_BYTES
+    let decoded = mn_test_decode_ok(wire.view_of())
+    assert decoded.len() == ui.MAX_MENU_NODES
+    assert std.slice.eq(decoded.view_of(), m.nodes())
+}
+
+test "menu: clear inside submenu callback keeps stream balanced and resets to root" {
+    let m = ui.Menu.new<u32>()
+    m.item("Before", 1u32)
+    m.menu("Outer") { mut outer =>
+        outer.item("Inner", 2u32)
+        outer.menu("Nested") { mut inner =>
+            inner.item("Gone", 3u32)
+            inner.clear()
+            assert inner.is_empty()
+            assert inner.next_id() == .Some(1u32)
+            inner.item("RootAfterClear", 10u32)
+        }
+        outer.item("AlsoRoot", 20u32)
+    }
+    assert !m.overflowed()
+    assert m.item_count() == 2u64
+    assert m.node_count() == 2u64
+    assert m.next_id() == .Some(3u32)
+    assert m.nodes()[0u64] == ui.MenuNode.Item {
+        id: 1u32
+        label: "RootAfterClear"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+    assert m.nodes()[1u64] == ui.MenuNode.Item {
+        id: 2u32
+        label: "AlsoRoot"
+        chord: .None
+        enabled: true
+        checked: false
+    }
+    let wire = m.encode_bytes()
+    let decoded = mn_test_decode_ok(wire.view_of())
+    assert std.slice.eq(decoded.view_of(), m.nodes())
+    assert m.take(1u32) == .Some(10u32)
+    assert m.take(2u32) == .Some(20u32)
+}
+
+test "menu: encode and encode_bytes inside submenu callback emit balanced snapshot" {
+    let m = ui.Menu.new<u32>()
+    m.item("Top", 1u32)
+    m.menu("File") { mut file =>
+        file.item("New", 2u32)
+        let snap1 = std.bytes.Bytes.new()
+        file.encode(mut snap1)
+        let dec1 = mn_test_decode_ok(snap1.view_of())
+        assert dec1.len() == 4u64
+        assert dec1[0u64] == ui.MenuNode.Item { id: 1u32, label: "Top", chord: .None, enabled: true, checked: false }
+        assert dec1[1u64] == ui.MenuNode.SubmenuStart { label: "File" }
+        assert dec1[2u64] == ui.MenuNode.Item { id: 2u32, label: "New", chord: .None, enabled: true, checked: false }
+        assert dec1[3u64] == ui.MenuNode.SubmenuEnd
+
+        file.menu("Recent") { mut rec =>
+            rec.item("a.txt", 3u32)
+            let snap2 = rec.encode_bytes()
+            let dec2 = mn_test_decode_ok(snap2.view_of())
+            assert dec2.len() == 7u64
+            assert dec2[3u64] == ui.MenuNode.SubmenuStart { label: "Recent" }
+            assert dec2[4u64] == ui.MenuNode.Item { id: 3u32, label: "a.txt", chord: .None, enabled: true, checked: false }
+            assert dec2[5u64] == ui.MenuNode.SubmenuEnd
+            assert dec2[6u64] == ui.MenuNode.SubmenuEnd
+        }
+    }
+    assert m.node_count() == 7u64
+    let final_wire = m.encode_bytes()
+    let dec_final = mn_test_decode_ok(final_wire.view_of())
+    assert std.slice.eq(dec_final.view_of(), m.nodes())
+}

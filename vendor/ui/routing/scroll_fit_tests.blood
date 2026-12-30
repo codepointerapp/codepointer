@@ -1,0 +1,423 @@
+/// Tests for `Ephemera.fit_scrolls`: a `View.scroll` never rests past the end of its content after
+/// a layout, in `Scene.step`, synchronous live resize and `ui.ios.Surface`.
+namespace ui.scroll_fit_tests
+
+@derive(Copy)
+priv struct ListApp { rows: u64 = 20u64, view: f32 = 100.0 }
+
+priv fn list_draw(s: ListApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.scroll("list", ui.Box { w: .Fixed(100.0), h: .Fixed(s.view) }, |mut v| {
+            for i in 0..s.rows { v.button_box("r$i", "r", .Fixed(100.0), .Fixed(30.0), ui.StyleId.none(), i) }
+        })
+    })
+}
+
+priv fn list_on(mut _s: ListApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
+
+priv fn list_id() -> ui.Id { ui.key("root").child("list") }
+
+priv fn relist(mut w: ui.Scene<u64>, app: ListApp, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+}
+
+test "a scroll past the end of shorter content or a taller viewport moves back to the end in the same frame" {
+    let app = ListApp {}
+    let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let list = list_id()
+    relist(mut w, app, mut sh)
+    w.input_with(mut app, .Move { x: 10.0, y: 10.0 }, list_draw, list_on)
+    w.input_with(mut app, .Wheel { x: 10.0, y: 10.0, dy: 1000.0 }, list_draw, list_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+    assert w.scroll_of(list) == 500.0
+    // Longer content leaves the offset alone.
+    app.rows = 21
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 500.0
+    app.rows = 5
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 50.0
+    let .Some(last) = w.rect_of(list.child("r4")) else { assert false; return }
+    assert last.y + last.h == 100.0
+    // The same frame picks hover from the new place, and nothing is left to paint.
+    assert w.eph.hover == list.child("r2")
+    assert !w.wants_frame()
+    app.view = 120.0
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 30.0
+    app.rows = 2
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 0.0 && w.eph.scroll.len() == 0
+    assert w.eph.hover == list.child("r0")
+    assert !w.wants_frame()
+}
+
+test "a collapsed viewport keeps its scroll offset until it has a height again" {
+    let app = ListApp {}
+    let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let list = list_id()
+    relist(mut w, app, mut sh)
+    assert w.eph.scroll_by(list, 500.0, 500.0, 0u64)
+    app.view = 0.0
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 500.0
+    app.view = 100.0
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 500.0
+    // Shorter content while collapsed is caught when the viewport opens.
+    app.view = 0.0
+    app.rows = 5
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 500.0
+    app.view = 100.0
+    relist(mut w, app, mut sh)
+    assert w.scroll_of(list) == 50.0
+}
+
+test "content that shrinks under a rubber band ends the bounce at the new end; growth lets it settle" {
+    let fns: u64 = 16_666_667u64
+    for shrink in [true, false] {
+        let app = ListApp {}
+        let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+        let sh = ui.FakeShell {}
+        let list = list_id()
+        relist(mut w, app, mut sh)
+        w.input_with(mut app, .Move { x: 10.0, y: 10.0 }, list_draw, list_on)
+        w.input_with(mut app, .Pan { x: 10.0, y: 10.0, dy: 540.0 }, list_draw, list_on)
+        w.input_with(mut app, .Tick { now_ns: fns }, list_draw, list_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, list_draw)
+        assert w.eph.scroll_of(list) == 500.0 && w.eph.scroll_at(list, w.now_ns).x > 500.0
+        app.rows = if shrink { 5 } else { 21 }
+        relist(mut w, app, mut sh)
+        assert w.scroll_of(list) == (if shrink { 50.0 } else { 500.0 })
+        assert w.eph.scroll_busy(w.now_ns) == !shrink
+        if shrink { assert w.eph.hover == list.child("r2") }
+    }
+}
+
+test "fit_scrolls reports a clamped target even when the spring is passing the new end" {
+    let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+    let sh = ui.FakeShell {}
+    relist(mut w, ListApp { rows: 5 }, mut sh)
+    let list = list_id()
+    for (rows, end) in [(5u64, 50.0f32), (2u64, 0.0f32)] {
+        relist(mut w, ListApp { rows }, mut sh)
+        // Shown exactly at the new end now, on the way to a target past it.
+        let y = ui.engine.Sprung.from(
+            .Some(motion.Spring { duration: 0.3, bounce: 0.0 }),
+            motion.Pose { x: end, v: 0.0 }, 200.0, 0u64, 0.01,
+        )
+        w.eph.scroll.push(ui.engine.ScrollAt { id: list, y })
+        assert w.eph.scroll_at(list, 0u64).x == end && w.eph.scroll_busy(0u64)
+        let clock = w.eph.scroll_clock
+        assert w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, 0u64)
+        assert w.eph.scroll_of(list) == end && !w.eph.scroll_busy(0u64)
+        assert w.eph.scroll_clock != clock
+        assert !w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, 0u64)
+        w.eph.scroll.clear()
+    }
+}
+
+@derive(Copy)
+priv struct PanesApp { rows: [u64; 4] }
+
+priv fn panes_draw(s: PanesApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box {}, |mut v| {
+        for p in 0..4u64 {
+            v.scroll("p$p", ui.Box { w: .Fixed(100.0), h: .Fixed(50.0) }, |mut v| {
+                for i in 0..s.rows[p] { v.spacer("r$i", .Fixed(100.0), .Fixed(25.0)) }
+            })
+        }
+    })
+}
+
+test "every scroll region is fitted once, whichever entries return to 0" {
+    // Ten rows end at 200 in every pane; 1, 4, 8 and 2 rows end at 0, 50, 150 and 0.
+    // Pane 2 was only scrolled to 100, so it stays.
+    let ends: [f32; 4] = [0.0, 50.0, 100.0, 0.0]
+    let orders: [[u64; 4]; 5] = [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1], [0, 3, 1, 2]]
+    let gone = ui.key("root").child("gone")
+    for order in orders {
+        let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(PanesApp { rows: [10, 10, 10, 10] }, mut sh, ui.OutlineText {}, panes_draw)
+        for p in order {
+            let to = if p == 2 { 100.0 } else { 200.0 }
+            assert w.eph.scroll_by(ui.key("root").child("p$p"), to, 200.0, 0u64)
+        }
+        assert w.eph.scroll_by(gone, 70.0, 200.0, 0u64)
+        w.invalidate()
+        let _ = w.step_with(PanesApp { rows: [1, 4, 8, 2] }, mut sh, ui.OutlineText {}, panes_draw)
+        for p in 0..4u64 { assert w.scroll_of(ui.key("root").child("p$p")) == ends[p] }
+        // A region this frame does not declare keeps its place for when it returns.
+        assert w.scroll_of(gone) == 70.0
+        assert w.eph.scroll.len() == 3
+    }
+}
+
+@derive(Copy)
+priv struct FillApp {}
+
+priv fn fill_draw(_s: FillApp, mut v: ui.View<u64>) {
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        for i in 0..10u64 { v.button_box("r$i", "r", .Fixed(100.0), .Fixed(30.0), ui.StyleId.none(), i) }
+    })
+}
+
+priv fn fill_on(mut _s: FillApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
+
+test "ios Surface fits a scroll in the frame that laid it out and keeps it while collapsed" {
+    provide { ui.WindowHost } {
+        let app = ListApp {}
+        let surf = ui.ios.Surface.new<u64>(64, .Dark)
+        surf.window.prefer(.Instant)
+        surf.window.input_with(mut app, .Resize { width: 200.0, height: 400.0 }, list_draw, list_on)
+        surf.frame_with(app, 0u64, list_draw)
+        let list = list_id()
+        assert surf.window.eph.scroll_by(list, 500.0, 500.0, 0u64)
+        for (rows, view, end) in [(20u64, 0.0f32, 500.0f32), (20u64, 100.0f32, 500.0f32), (5u64, 100.0f32, 50.0f32)] {
+            app.rows = rows
+            app.view = view
+            surf.window.invalidate()
+            let shown = surf.window.frames
+            surf.frame_with(app, 0u64, list_draw)
+            assert surf.window.scroll_of(list) == end
+            assert surf.window.frames == shown + 1u64
+        }
+    }
+}
+
+test "fit_scrolls clamps negative and NaN targets to zero and clears list residuals" {
+    let w = ui.Scene.open<u64>(64, 200.0, 400.0)
+    let sh = ui.FakeShell {}
+    let list = list_id()
+    relist(mut w, ListApp { rows: 5 }, mut sh)
+    for bad in [-30.0f32, std.f32.NAN] {
+        let y = ui.engine.Sprung.rest(bad)
+        // Sprung.rest sanitizes NaN to 0.0; seed seg directly to test fit_scrolls' guard.
+        y.seg.target = bad
+        y.seg.x0 = bad
+        w.eph.scroll.push(ui.engine.ScrollAt { id: list, y })
+        let clock = w.eph.scroll_clock
+        assert w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, 0u64)
+        assert w.eph.scroll_of(list) == 0.0 && w.eph.scroll.len() == 0u64
+        assert w.eph.scroll_clock != clock
+    }
+    // Overwriting an equal resting scroll offset with set_list_scroll re-tags the slot.
+    assert w.eph.scroll_by(list, 20.0, 50.0, 0u64)
+    assert w.eph.set_list_scroll(list, 20.0, 0u64)
+    assert w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, 0u64)
+    assert w.eph.scroll_of(list) == 0.0 && w.eph.scroll.len() == 0u64
+    // A collapsed viewport still rejects a negative resting target.
+    relist(mut w, ListApp { rows: 5, view: 0.0 }, mut sh)
+    w.eph.scroll.push(ui.engine.ScrollAt { id: list, y: ui.engine.Sprung.rest(-15.0) })
+    assert w.eph.fit_scrolls(w.slab.v.decl, w.slab.laid, 0u64)
+    assert w.eph.scroll_of(list) == 0.0 && w.eph.scroll.len() == 0u64
+}
+
+@derive(Copy, Eq)
+priv enum SwapMode { List, Scroll, Hidden }
+
+@derive(Copy)
+priv enum SwapMsg { Pin, Scroll(f32) }
+
+@derive(Copy)
+priv struct SwapApp {
+    mode: SwapMode = .List
+    scroll_y: f32 = 200.0
+    animated: bool = false
+}
+
+priv fn swap_on(mut s: SwapApp, move m: SwapMsg, move cmds: ui.Cmds<SwapMsg>) -> ui.Cmds<SwapMsg> {
+    match m {
+        .Pin => cmds.animate(list_id().child("r7"), ui.Prop.Y, 12.0, motion.SNAP)
+        .Scroll(y) => { s.scroll_y = y }
+    }
+    cmds
+}
+
+priv fn swap_draw(s: SwapApp, mut v: ui.View<SwapMsg>) {
+    let root = v.open_col("root", ui.Box { w: .Fill, h: .Fill })
+    match s.mode {
+        .List => {
+            let heights: Vec<i64> = Vec.filled(20u64, ui.engine.units(40.0))
+            let heads: Vec<bool> = Vec.filled(20u64, false)
+            let vl = ui.VList.from(20u64, 0u64, heights, heads, 200.0, 80.0)
+            let _ = vl.scroll_to(ui.engine.units(s.scroll_y))
+            let at = vl.shown()
+            let anim_st = if s.animated { v.style(ui.Style { animate: true }) } else { ui.StyleId.none() }
+            let curve_st = if s.animated {
+                v.style(ui.Style { transition: .Curve(motion.SNAP.enter) })
+            } else {
+                ui.StyleId.none()
+            }
+            let list = v.open_list("list", ui.Box { w: .Fixed(100.0), h: .Fixed(200.0) }, at)
+            for i in at.first..at.end {
+                let st = if i == 5u64 { anim_st } else if i == 6u64 { curve_st } else { ui.StyleId.none() }
+                let row = v.open_col("r$i", ui.Box { style: st, w: .Fixed(100.0), h: .Fixed(40.0) })
+                if i == 6u64 && s.animated {
+                    v.rect("inner", ui.Box { style: anim_st, w: .Fixed(100.0), h: .Fixed(12.0) })
+                }
+                v.end(move row)
+            }
+            v.end(move list)
+        }
+        .Scroll => {
+            let sc = v.open_scroll("list", ui.Box { w: .Fixed(100.0), h: .Fixed(200.0) })
+            for i in 0u64..20u64 {
+                v.rect("r$i", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) })
+            }
+            v.end(move sc)
+        }
+        .Hidden => ()
+    }
+    v.end(move root)
+}
+
+test "shift_list residual and busy scroll spring do not leak across same-Id List and Scroll rebuilds" {
+    let app = SwapApp {}
+    let w = ui.Scene.open<SwapMsg>(128, 200.0, 400.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let list = list_id()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+
+    // Negative residual: List -> Scroll directly.
+    assert w.shift_list(list, -30.0)
+    assert w.step_with(app, mut sh, ui.OutlineText {}, swap_draw) is .Paint
+    app.mode = .Scroll
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert w.scroll_of(list) == 0.0
+    let .Some(r0_neg) = w.rect_of(list.child("r0")) else { assert false; return }
+    assert r0_neg.y == 0.0
+
+    // Positive residual (<= most): List -> Hidden -> Scroll.
+    app.mode = .List
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert w.shift_list(list, 40.0)
+    app.mode = .Hidden
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert w.scroll_of(list) == 0.0
+    app.mode = .Scroll
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert w.scroll_of(list) == 0.0
+    let .Some(r0_pos) = w.rect_of(list.child("r0")) else { assert false; return }
+    assert r0_pos.y == 0.0
+
+    // Busy rubber-band spring targeting 0.0: Scroll -> List.
+    let spring = motion.Spring { duration: 0.3, bounce: 0.0 }
+    assert w.eph.pan(list, -60.0, 600.0, 200.0, w.now_ns, .Some(spring))
+    assert w.scroll_of(list) == 0.0
+    assert w.eph.scroll_at(list, w.now_ns).x < 0.0 && w.eph.scroll_busy(w.now_ns)
+    app.mode = .List
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert w.scroll_of(list) == 0.0
+    assert w.eph.scroll_at(list, w.now_ns).x == 0.0 && !w.eph.scroll_busy(w.now_ns)
+    let .Some(r5) = w.rect_of(list.child("r5")) else { assert false; return }
+    assert r5.y == 0.0
+}
+
+test "shift_list followed by a Cause.Msg rebuild does not jump animated or pinned Kind.List rows" {
+    let app = SwapApp { animated: true }
+    let w = ui.Scene.open<SwapMsg>(128, 200.0, 400.0)
+    let sh = ui.FakeShell {}
+    let list = list_id()
+    let r5 = list.child("r5")
+    let r6 = list.child("r6")
+    let r6_in = r6.child("inner")
+    let r7 = list.child("r7")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    ui.dispatch_with(mut w, mut app, .Pin, swap_draw, swap_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    w.input_with(mut app, .Tick { now_ns: 2_000_000_000u64 }, swap_draw, swap_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+
+    // Paint a +40.0 residual, then bake it into ListAt on a Cause.Msg rebuild.
+    assert w.shift_list(list, 40.0)
+    assert w.step_with(app, mut sh, ui.OutlineText {}, swap_draw) is .Paint
+    let .Some(p5) = w.rect_of(r5) else { assert false; return }
+    let .Some(p6) = w.rect_of(r6) else { assert false; return }
+    let .Some(p6_in) = w.rect_of(r6_in) else { assert false; return }
+    let .Some(p7) = w.rect_of(r7) else { assert false; return }
+
+    ui.dispatch_with(mut w, mut app, .Scroll(240.0), swap_draw, swap_on)
+    let k = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert k is .Rebuild { cause: .Msg }
+    assert w.scroll_of(list) == 0.0
+    let .Some(a5) = w.rect_of(r5) else { assert false; return }
+    let .Some(a6) = w.rect_of(r6) else { assert false; return }
+    let .Some(a6_in) = w.rect_of(r6_in) else { assert false; return }
+    let .Some(a7) = w.rect_of(r7) else { assert false; return }
+    assert std.f32.abs(a5.y - p5.y) < 0.01
+    assert std.f32.abs(a6.y - p6.y) < 0.01
+    assert std.f32.abs(a6_in.y - p6_in.y) < 0.01
+    assert std.f32.abs(a7.y - p7.y) < 0.01
+    assert !w.motion.has_track(r5, .Y)
+    assert !w.motion.has_track(r6, .Y)
+    assert !w.motion.has_track(r6_in, .Y)
+    assert w.motion.is_pinned(r7, .Y)
+    assert std.f32.abs(w.motion.at(r7, .Y, w.now_ns).x - 12.0) < 0.01
+
+    // An uncommitted shift_list (no .Paint before rebuild) is not baked into prev.laid.
+    assert w.shift_list(list, 20.0)
+    ui.dispatch_with(mut w, mut app, .Scroll(260.0), swap_draw, swap_on)
+    let k2 = w.step_with(app, mut sh, ui.OutlineText {}, swap_draw)
+    assert k2 is .Rebuild { cause: .Msg }
+    let .Some(u6) = w.rect_of(r6) else { assert false; return }
+    assert std.f32.abs(u6.y - a6.y) < 0.01
+}
+
+namespace ui.engine
+
+test "a live resize to a taller window shows the new end, and the next step picks hover there" {
+    provide { ui.WindowHost } {
+        let app = ui.scroll_fit_tests.FillApp {}
+        let sh = ui.Window.headless(.Dark)
+        sh.core.handle = 101u64
+        let w = ui.Scene.open<u64>(64, 200.0, 100.0)
+        w.prefer(.Instant)
+        let list = ui.key("list")
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.scroll_fit_tests.fill_draw)
+        w.input_with(
+            mut app,
+            .Move { x: 10.0, y: 10.0 },
+            ui.scroll_fit_tests.fill_draw,
+            ui.scroll_fit_tests.fill_on,
+        )
+        w.input_with(mut app, .Wheel { x: 10.0, y: 10.0, dy: 1000.0 }, ui.scroll_fit_tests.fill_draw, ui.scroll_fit_tests.fill_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, ui.scroll_fit_tests.fill_draw)
+        assert w.scroll_of(list) == 200.0 && w.eph.hover == list.child("r7") && !w.wants_frame()
+        let pool = ui.LiveRelayoutPool.empty()
+        for (height, end, row) in [(160i32, 140.0f32, "r5"), (0i32, 140.0f32, "r5"), (400i32, 0.0f32, "r0")] {
+            assert pool.park(mut sh, mut w, false, 4u64)
+            let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 200 * 16, b: height * 16, t_ns: 1000u64 }
+            assert ui.live_relayout_dispatch(101u64, ev, pool.box_id()) == 1u64
+            pool.unpark_last(mut sh, mut w)
+            // The frame the live resize showed is already at the end.
+            assert w.scroll_of(list) == end
+            if height > 0 {
+                let .Some(first) = w.rect_of(list.child("r0")) else { assert false; return }
+                assert first.y == 0.0 - end
+                // The box holds no authority to pick with: the moved scroll asks for one more frame.
+                assert w.wants_frame_now()
+                assert w.step_with(app, mut sh, ui.OutlineText {}, ui.scroll_fit_tests.fill_draw) is .Paint
+            }
+            assert w.eph.hover == list.child(row)
+            assert !w.wants_frame()
+        }
+        pool.close()
+        sh.core.handle = 0u64
+        sh.close()
+    }
+}

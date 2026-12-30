@@ -1,0 +1,912 @@
+/// Regression tests for modal backdrop coverage on controls crossing or outside the viewport edge.
+namespace ui.projection_tests
+
+@derive(Copy, Eq)
+priv enum ModalMode { Full, Partial, OffscreenFull, OffscreenPartial, OffscreenCovered }
+
+@derive(Copy)
+priv struct EdgeState {
+    priv mode: ModalMode = .Full
+    priv hit: u64 = 0
+}
+
+priv fn draw_edge(s: EdgeState, mut v: ui.View<u64>) {
+    let top_h: f32 = match s.mode {
+        .Full | .Partial => 180.0
+        .OffscreenFull | .OffscreenPartial | .OffscreenCovered => 220.0
+    }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        // Extend page past y = 200 so a11y does not already drop target via page occlusion on base.
+        v.col("page", ui.Box { w: .Fill, h: .Fixed(260.0) }) { mut v =>
+            v.spacer("top", .Fill, .Fixed(top_h))
+            v.button_box("target", "Delete", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 7)
+        }
+        match s.mode {
+            .Full | .OffscreenFull => {
+                ui.kit.dialog(mut v, "dlg", true, "Confirm", .Dark, 99) { mut v =>
+                    v.text("msg", "hello", ui.StyleId.none())
+                }
+            }
+            .Partial | .OffscreenPartial => draw_scrim(mut v, "partial", .Fill, .Fixed(190.0))
+            .OffscreenCovered => {
+                v.col("band_wrap", ui.Box.fill()) { mut v =>
+                    v.spacer("gap", .Fill, .Fixed(100.0))
+                    draw_scrim(mut v, "band", .Fill, .Fixed(180.0))
+                }
+            }
+        }
+    }
+}
+
+priv fn on_edge(mut s: EdgeState, move m: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    s.hit = m
+    move c
+}
+
+priv fn has_hit<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    for h in w.slab.out.hits {
+        if h.id == id { break true }
+    } else {
+        false
+    }
+}
+
+priv fn open_stepped<A>(
+    state: A, draw: (A, mut ui.View<u64>) -> (), cap: u64 = 64, size: [f32; 2] = [300.0, 200.0],
+) -> ui.Scene<u64> {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<u64>(cap, size[0], size[1])
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn draw_scrim(mut v: ui.View<u64>, key: str, w: ui.Sizing, h: ui.Sizing) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.col(key, ui.Box { w, h, style: scrim }) { mut _v => }
+}
+
+priv fn sync_a11y(mut w: ui.Scene<u64>) {
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, false)
+}
+
+priv fn assert_a11y_stable(mut w: ui.Scene<u64>) needs { std.test.Asserts } {
+    let before = w.a11y.diffs
+    sync_a11y(mut w)
+    assert w.a11y.diffs == before
+}
+
+priv fn restage(mut w: ui.Scene<u64>) needs { std.test.Asserts } {
+    assert w.routing.prepare(mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+        w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops)
+    w.routing.publish(mut w.latch)
+}
+
+priv fn decl_ix(w: ui.Scene<u64>, id: ui.Id) -> u64 needs { std.test.Asserts } {
+    let assert .Some(node) = w.slab.v.decl.find(id)
+    node.to_u64()
+}
+
+priv enum FieldMsg { Changed(str), Close }
+
+priv struct FieldState {
+    priv open: bool = false
+    priv value: str = "init"
+}
+
+priv fn draw_field(s: FieldState, mut v: ui.View<FieldMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fill, .Fixed(180.0))
+            let spec = ui.FieldSpec { w: .Fixed(120.0), h: .Fixed(40.0) }
+            v.field("note", "Note", s.value, spec) { move t => .Changed(move t) }
+        }
+        if s.open {
+            ui.kit.dialog(mut v, "dlg", true, "Confirm", .Dark, .Close) { mut v =>
+                v.text("msg", "hello", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn on_field(
+    mut s: FieldState, move m: FieldMsg, move c: ui.Cmds<FieldMsg>,
+) -> ui.Cmds<FieldMsg> {
+    match m {
+        .Changed(t) => { s.value = move t }
+        .Close => { s.open = false }
+    }
+    move c
+}
+
+test "modal backdrop blocks edge-crossing and covered offscreen buttons, not uncovered ones" {
+    let target = ui.key("root").child("page").child("target")
+    let cases = [
+        (ModalMode.Full, true),
+        (ModalMode.Partial, false),
+        (ModalMode.OffscreenFull, true),
+        (ModalMode.OffscreenPartial, false),
+        (ModalMode.OffscreenCovered, true),
+    ]
+    for (mode, blocked) in cases {
+        let s = EdgeState { mode }
+        let w = open_stepped(s, draw_edge)
+        let .Some(rect) = w.rect_of(target) else { assert false; return }
+        assert rect.y + rect.h > 200.0
+        assert (w.a11y.node(target) is .None) == blocked
+        assert has_hit(w, target) == !blocked
+        w.input_with(mut s, .Key { key: .Tab }, draw_edge, on_edge)
+        w.input_with(mut s, .Key { key: .Enter }, draw_edge, on_edge)
+        if blocked { assert s.hit != 7 } else { assert s.hit == 7 }
+    }
+}
+
+test "full-window modal clears focus from a pre-focused field crossing the window edge" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let note = ui.key("root").child("page").child("note")
+    let w = ui.Scene.open<FieldMsg>(64, 300.0, 200.0)
+    w.prefer(.Instant)
+    let s = FieldState {}
+    let _ = w.step_with(s, mut sh, text, draw_field)
+    let .Some(rect) = w.rect_of(note) else { assert false; return }
+    assert rect.y + rect.h > 200.0
+    w.input_with(mut s, .Focus { id: note }, draw_field, on_field)
+    let _ = w.step_with(s, mut sh, text, draw_field)
+    assert w.eph.focus == note
+
+    s.open = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, draw_field)
+    assert w.eph.focus.is_none()
+    w.input_with(mut s, .Commit { text: "leaked" }, draw_field, on_field)
+    assert s.value == "init"
+}
+
+@derive(Copy, Eq)
+priv enum OverflowClip { Open, Clipped }
+
+priv fn draw_overflow_row(clip: OverflowClip, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let row_style = v.style(ui.Style { clip_children: clip is .Clipped })
+        v.row("row", ui.Box { w: .Fixed(100.0), h: .Fixed(260.0), style: row_style }) { mut v =>
+            v.spacer("sp", .Fixed(100.0), .Fixed(40.0))
+            v.button_box("btn", "Go", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 7)
+        }
+        draw_scrim(mut v, "ov", .Fixed(100.0), .Fixed(200.0))
+    }
+}
+
+test "partial overlay keeps overflowing child of unclipped row in a11y tree" {
+    let root = ui.key("root")
+    let row = root.child("row")
+    let btn = row.child("btn")
+    let ov = root.child("ov")
+
+    let w = open_stepped(OverflowClip.Open, draw_overflow_row)
+    let .Some(rect) = w.rect_of(btn) else { assert false; return }
+    assert rect.x == 100.0
+    assert rect.w == 100.0
+    assert w.a11y.node(row) is .None
+    let .Some(sem) = w.a11y.node(btn) else { assert false; return }
+    assert sem.parent == root
+    let d0 = w.a11y.diffs
+    let sig0 = w.a11y.vis_sig
+    assert_a11y_stable(mut w)
+    let .Some(ov_ix) = w.slab.shown.find(ov) else { assert false; return }
+    w.slab.shown.presented[ov_ix].w = 200.0
+    sync_a11y(mut w)
+    assert w.a11y.diffs == d0 + 1
+    assert w.a11y.vis_sig != sig0
+    assert w.a11y.node(btn) is .None
+
+    let wc = open_stepped(OverflowClip.Clipped, draw_overflow_row)
+    assert wc.a11y.node(btn) is .None
+    assert_a11y_stable(mut wc)
+}
+
+priv fn draw_wide_root(_s: EdgeState, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, min_w: 600.0 }) { mut v =>
+        v.key(.Char { ch: 'k' }, ui.Mods {}, 11)
+        v.button_box("btn", "Behind", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 7)
+        draw_scrim(mut v, "ov", .Fixed(300.0), .Fixed(200.0))
+    }
+}
+
+test "Routing.prepare keeps full-window shortcut barrier when root min_w exceeds viewport" {
+    let btn = ui.key("root").child("btn")
+    let s = EdgeState {}
+    let w = open_stepped(s, draw_wide_root)
+    assert w.slab.laid.target[0].w == 600.0
+    assert w.routing.displayed.top_modal is .Some
+
+    ui.engine.project(w.slab.v.decl, w.slab.shown, false, mut w.slab.out)
+    restage(mut w)
+    assert w.routing.displayed.top_modal is .Some
+    assert !has_hit(w, btn)
+    assert w.routing.displayed.is_occluded(btn)
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw_wide_root, on_edge)
+    assert s.hit == 0
+}
+
+priv fn draw_nested_chain(depth: u64, mut v: ui.View<u64>) {
+    if depth == 0 {
+        v.button_box("nested", "In", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 8)
+        return
+    }
+    v.col("c", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }) { mut v =>
+        draw_nested_chain(depth - 1, mut v)
+    }
+}
+
+priv fn draw_sub_modal(dlg_h: f32, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let clipped = v.style(ui.Style { clip_children: true })
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.spacer("hdr", .Fill, .Fixed(36.0))
+            v.scroll("list", ui.Box { w: .Fill, h: .Fixed(260.0) }) { mut v =>
+                v.spacer("gap", .Fill, .Fixed(184.0))
+                v.row("line", ui.Box { w: .Fill, h: .Fixed(40.0) }) { mut v =>
+                    v.button_box("row", "Row", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 7)
+                    v.col("wrap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: clipped }) {
+                        mut v =>
+                        draw_nested_chain(12, mut v)
+                    }
+                }
+                v.spacer("gap2", .Fill, .Fixed(40.0))
+                v.col("past_wrap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: clipped }) {
+                    mut v =>
+                    v.button_box("past", "Past", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 9)
+                }
+            }
+        }
+        v.col("side", ui.Box { w: .Fill, h: .Fixed(260.0) }) { mut v =>
+            v.spacer("sgap", .Fill, .Fixed(220.0))
+            v.col("swrap", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: clipped }) { mut v =>
+                v.button_box("out", "Out", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 10)
+            }
+        }
+        let scrim = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.col("tiny", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: scrim }) { mut _v => }
+        v.col("ov_wrap", ui.Box.fill()) { mut v =>
+            v.spacer("ov_hdr", .Fill, .Fixed(36.0))
+            v.col("dlg", ui.Box { w: .Fill, h: .Fixed(dlg_h), style: scrim }) { mut _v => }
+        }
+    }
+}
+
+test "sub-viewport modal occludes offscreen row inside overflowing scroll container" {
+    let root = ui.key("root")
+    let list = root.child("page").child("list")
+    let line = list.child("line")
+    let nested = line.child("wrap")
+    for _ in 0..12 { nested = nested.child("c") }
+    let past = list.child("past_wrap").child("past")
+    let out = root.child("side").child("swrap").child("out")
+    let targets = [line.child("row"), nested.child("nested")]
+    for (dlg_h, blocked) in [(164.0f32, true), (100.0f32, false)] {
+        let w = open_stepped(dlg_h, draw_sub_modal, 128)
+        for id in targets {
+            let .Some(rect) = w.rect_of(id) else { assert false; return }
+            assert rect.y == 220.0
+            assert has_hit(w, id) == !blocked
+            assert ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, id) == blocked
+            assert (w.a11y.node(id) is .None) == blocked
+        }
+        let .Some(past_ix) = w.slab.shown.find(past) else { assert false; return }
+        assert w.slab.shown.presented[past_ix].y == 300.0
+        assert w.slab.shown.clip[past_ix] == ui.engine.empty_clip()
+        assert ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, past) == blocked
+        assert w.routing.displayed.is_occluded(past) == blocked
+        // Sibling offscreen clip outside `list` falls back to the full viewport, not `list`'s clip.
+        assert has_hit(w, out)
+        assert w.a11y.node(out) is .Some
+        assert !w.routing.displayed.is_occluded(out)
+        assert_a11y_stable(mut w)
+    }
+}
+
+priv fn draw_nested_overlay(flags: u8, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        draw_scrim(mut v, "ov1", .Fixed(100.0), .Fixed(200.0))
+        let clipped = v.style(ui.Style { clip_children: true })
+        v.col("box", ui.Box { w: .Fixed(100.0), h: .Fixed(200.0), style: clipped }) { mut v =>
+            if flags != 0 { v.describe(flags, "") }
+            let layer = v.style(ui.Style { overlay: true })
+            v.col("ov2", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0), style: layer }) { mut v =>
+                v.button_box("btn", "Top", .Fixed(80.0), .Fixed(30.0), ui.StyleId.none(), 7)
+            }
+        }
+    }
+}
+
+test "occluded clipping container keeps later nested overlay child and disabled flag in a11y" {
+    let box_id = ui.key("root").child("box")
+    let btn = box_id.child("ov2").child("btn")
+    for flags in [0u8, ui.DISABLED] {
+        let w = open_stepped(flags, draw_nested_overlay)
+        assert w.a11y.node(box_id) is .None
+        let .Some(sem) = w.a11y.node(btn) else { assert false; return }
+        assert (sem.flags & ui.DISABLED) == flags
+        assert has_hit(w, btn) == (flags == 0)
+        assert_a11y_stable(mut w)
+    }
+}
+
+priv fn draw_occluded_owner(_s: u64, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.row("outer", ui.Box { w: .Fixed(300.0), h: .Fixed(40.0) }) { mut v =>
+                v.on_click(1)
+                v.row("inner", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }) { mut v =>
+                    v.on_click(2)
+                    v.spacer("sp", .Fixed(100.0), .Fixed(40.0))
+                    v.text_box("del", "Delete", .Fixed(60.0), .Fixed(20.0), ui.StyleId.none())
+                }
+                v.spacer("gap", .Fixed(100.0), .Fixed(40.0))
+                v.text("open", "Open", ui.StyleId.none())
+            }
+            v.stack("st", ui.Box { w: .Fixed(300.0), h: .Fixed(40.0) }) { mut v =>
+                v.row("inner", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }) { mut v =>
+                    v.on_click(3)
+                    v.spacer("sp", .Fixed(100.0), .Fixed(40.0))
+                    v.text_box("del", "Delete", .Fixed(60.0), .Fixed(20.0), ui.StyleId.none())
+                }
+                v.rect("hit", ui.Box { w: .Fixed(300.0), h: .Fixed(40.0) })
+                v.on_click(4)
+            }
+        }
+        draw_scrim(mut v, "ov", .Fixed(100.0), .Fixed(200.0))
+    }
+}
+
+test "occluded interactive container keeps overflowing text out of outer and sibling labels" {
+    let page = ui.key("root").child("page")
+    let outer = page.child("outer")
+    let inner = outer.child("inner")
+    let st = page.child("st")
+    let st_inner = st.child("inner")
+    let hit = st.child("hit")
+
+    let w = open_stepped(0u64, draw_occluded_owner)
+    assert w.a11y.node(inner) is .None
+    assert w.a11y.node(inner.child("del")) is .Some
+    assert w.a11y.speak(outer) == "Open, button"
+    assert w.a11y.node(st_inner) is .None
+    assert w.a11y.node(st_inner.child("del")) is .Some
+    assert w.a11y.speak(hit) == "button"
+}
+
+priv fn draw_skipped_containers(flags: u8, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            // 1-2. Occluded (100x40) and zero-area unclipped stacks with overflowing label + hit.
+            let stacks = [
+                ("occ_st", 100.0f32, 40.0f32, "Save", 1u64),
+                ("zero_st", 0.0f32, 0.0f32, "Apply", 2u64),
+            ]
+            for (key, sw, sh, label, msg) in stacks {
+                v.stack(key, ui.Box { w: .Fixed(sw), h: .Fixed(sh) }) { mut v =>
+                    v.row("lbl", ui.Box { w: .Fixed(200.0), h: .Fixed(20.0) }) { mut v =>
+                        v.spacer("sp", .Fixed(120.0), .Fixed(20.0))
+                        v.text_box("txt", label, .Fixed(60.0), .Fixed(20.0), ui.StyleId.none())
+                    }
+                    v.rect("hit", ui.Box { w: .Fixed(200.0), h: .Fixed(40.0) })
+                    v.on_click(msg)
+                }
+            }
+            v.spacer("pad", .Fixed(1.0), .Fixed(40.0))
+            // 3. Zero-area unclipped disabled + interactive container inside an outer clickable row.
+            v.row("outer", ui.Box { w: .Fixed(300.0), h: .Fixed(40.0) }) { mut v =>
+                v.on_click(3)
+                v.row("zero_in", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0) }) { mut v =>
+                    v.on_click(4)
+                    if flags != 0 { v.describe(flags, "") }
+                    v.spacer("sp", .Fixed(120.0), .Fixed(20.0))
+                    v.text_box("del", "Delete", .Fixed(60.0), .Fixed(20.0), ui.StyleId.none())
+                    v.button_box("btn", "Go", .Fixed(40.0), .Fixed(20.0), ui.StyleId.none(), 5)
+                }
+                v.spacer("gap", .Fixed(230.0), .Fixed(20.0))
+                v.text_box("open", "Open", .Fixed(50.0), .Fixed(20.0), ui.StyleId.none())
+            }
+        }
+        draw_scrim(mut v, "ov", .Fixed(100.0), .Fixed(200.0))
+    }
+}
+
+test "skipped unclipped containers preserve stack labels, owner scoping, and disabled flag" {
+    let page = ui.key("root").child("page")
+    let occ_st = page.child("occ_st")
+    let zero_st = page.child("zero_st")
+    let outer = page.child("outer")
+    let zero_in = outer.child("zero_in")
+    let btn = zero_in.child("btn")
+
+    for flags in [0u8, ui.DISABLED] {
+        let w = open_stepped(flags, draw_skipped_containers)
+        assert w.a11y.node(occ_st) is .None
+        assert w.a11y.speak(occ_st.child("hit")) == "Save, button"
+        assert w.a11y.node(zero_st) is .None
+        assert w.a11y.speak(zero_st.child("hit")) == "Apply, button"
+        assert w.a11y.node(zero_in) is .None
+        assert w.a11y.node(zero_in.child("del")) is .Some
+        assert w.a11y.speak(outer) == "Open, button"
+        let .Some(sem) = w.a11y.node(btn) else { assert false; return }
+        assert (sem.flags & ui.DISABLED) == flags
+        assert has_hit(w, btn) == (flags == 0)
+        assert_a11y_stable(mut w)
+    }
+}
+
+test "modal_backdrop_cover returns None for out-of-bounds, ghost, or mismatched rows" {
+    let w = open_stepped(EdgeState { mode: .Partial }, draw_edge)
+    let ov_ix = decl_ix(w, ui.key("root").child("partial"))
+    assert ov_ix + 1u64 == w.slab.v.decl.len()
+    assert w.slab.shown.live_row_len() == ov_ix + 1u64
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .Some(_)
+    assert w.a11y.overlays.len() == 1u64
+
+    // Past decl.len()
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix + 1u64) is .None
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, std.u64.MAX) is .None
+
+    // Past exiting_from (ghost/uncommitted row) and a11y.sync clears prior overlay
+    let saved_exiting = w.slab.shown.exiting_from
+    w.slab.shown.exiting_from = ov_ix.to_u32()
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 0u64
+    w.slab.shown.exiting_from = saved_exiting
+
+    // Mismatched shown.id
+    let saved_id = w.slab.shown.id[ov_ix]
+    w.slab.shown.id[ov_ix] = ui.key("stale")
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.id[ov_ix] = saved_id
+
+    // All five columns guarded by Shown.live_row_len (and modal_backdrop_cover).
+    let saved_clip = w.slab.shown.clip[ov_ix]
+    w.slab.shown.clip.truncate(ov_ix)
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.clip.push(saved_clip)
+
+    let saved_alpha = w.slab.shown.alpha[ov_ix]
+    w.slab.shown.alpha.truncate(ov_ix)
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.alpha.push(saved_alpha)
+
+    let saved_presented = w.slab.shown.presented[ov_ix]
+    w.slab.shown.presented.truncate(ov_ix)
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.presented.push(saved_presented)
+
+    let saved_style = w.slab.shown.style[ov_ix]
+    w.slab.shown.style.truncate(ov_ix)
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.style.push(saved_style)
+
+    w.slab.shown.id.truncate(ov_ix)
+    assert w.slab.shown.live_row_len() == ov_ix
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    w.slab.shown.id.push(saved_id)
+    assert w.slab.shown.live_row_len() == ov_ix + 1u64
+
+    // Non-overlay early return in collect_overlays clears prior overlays.
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 1u64
+    w.slab.v.decl.has_overlay = false
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .None
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 0u64
+    w.slab.v.decl.has_overlay = true
+    assert ui.engine.modal_backdrop_cover(w.slab.v.decl, w.slab.shown, ov_ix) is .Some(_)
+}
+
+priv fn draw_live_modal(_s: u64, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button("bg", "Back", 1u64)
+        let scrim = v.style(ui.Style { overlay: true, blocks_input: true })
+        v.col("modal", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+            v.text("msg", "hello", ui.StyleId.none())
+        }
+    }
+}
+
+test "Access.sync and focus_occluded stay aligned with Shown.live_row_len and shown.id" {
+    let w = open_stepped(0u64, draw_live_modal)
+    let bg = ui.key("root").child("bg")
+    let modal = ui.key("root").child("modal")
+    let msg = modal.child("msg")
+    let modal_ix = decl_ix(w, modal)
+    let msg_ix = decl_ix(w, msg)
+    assert msg_ix + 1u64 == w.slab.v.decl.len()
+    assert w.a11y.overlays.len() == 1u64
+    assert w.a11y.node(bg) is .None && w.a11y.node(msg) is .Some(_)
+    assert ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, bg)
+
+    // Dropping the modal past exiting_from must hide its subtree in build too (no split-brain).
+    let saved_exiting = w.slab.shown.exiting_from
+    w.slab.shown.exiting_from = modal_ix.to_u32()
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 0u64
+    assert w.a11y.node(bg) is .Some(_) && w.a11y.node(msg) is .None
+    w.slab.shown.exiting_from = saved_exiting
+
+    // Truncated alpha, clip, and style columns on Kind.Text msg do not trap in Access.sync.
+    let saved_alpha = w.slab.shown.alpha[msg_ix]
+    w.slab.shown.alpha.truncate(msg_ix)
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 1u64
+    assert w.a11y.node(bg) is .None && w.a11y.node(msg) is .None
+    w.slab.shown.alpha.push(saved_alpha)
+
+    let saved_clip = w.slab.shown.clip[msg_ix]
+    w.slab.shown.clip.truncate(msg_ix)
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, true)
+    assert w.a11y.node(msg) is .None
+    w.slab.shown.clip.push(saved_clip)
+
+    let saved_style = w.slab.shown.style[msg_ix]
+    w.slab.shown.style.truncate(msg_ix)
+    w.a11y.begin()
+    w.a11y.sync(w.slab.v.decl, w.slab.shown, w.eph, true)
+    assert w.a11y.node(msg) is .None
+    w.slab.shown.style.push(saved_style)
+
+    // Mismatched modal shown.id drops both the backdrop and the modal subtree together.
+    w.slab.shown.id[modal_ix] = ui.key("stale")
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 0u64
+    assert w.a11y.node(bg) is .Some(_) && w.a11y.node(msg) is .None
+    w.slab.shown.id[modal_ix] = modal
+
+    // Restoring live alignment restores the occluded modal tree.
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 1u64
+    assert w.a11y.node(bg) is .None && w.a11y.node(msg) is .Some(_)
+
+    // Stale leaf shown.id (without changing overlays) still triggers visibility_signature.
+    w.slab.shown.id[msg_ix] = ui.key("stale-msg")
+    sync_a11y(mut w)
+    assert w.a11y.overlays.len() == 1u64
+    assert w.a11y.node(msg) is .None
+}
+
+priv fn draw_partial_after(_s: EdgeState, mut v: ui.View<u64>) {
+    v.key(.Char { ch: 'g' }, ui.Mods {}, 11u64)
+    v.stack("root", ui.Box.fill()) { mut v =>
+        draw_scrim(mut v, "partial", .Fixed(200.0), .Fixed(120.0))
+        v.col("after", ui.Box { w: .Fixed(100.0), h: .Fixed(40.0) }) { mut v =>
+            v.key(.Delete, ui.Mods {}, 77u64)
+            v.button("btn", "Del", 88u64)
+        }
+    }
+}
+
+test "focus_occluded and scoped View.key honor live_row_len after a live partial overlay" {
+    let s = EdgeState {}
+    let w = open_stepped(s, draw_partial_after)
+    let after = ui.key("root").child("after")
+    let btn = after.child("btn")
+    let after_ix = decl_ix(w, after)
+    assert decl_ix(w, ui.key("root").child("partial")) < after_ix
+    assert w.routing.displayed.top_modal is .None
+    assert ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, after)
+    assert ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, btn)
+
+    // Keep the partial overlay inside live_row_len() while dropping after's alpha row.
+    w.slab.shown.alpha.truncate(after_ix)
+    assert w.slab.shown.live_row_len() == after_ix
+    assert !ui.engine.focus_occluded(w.slab.v.decl, w.slab.shown, after)
+
+    // Re-staging routes must fail closed for the unaligned scoped shortcut and button
+    // behind the live partial overlay, while keeping the unscoped window shortcut active.
+    restage(mut w)
+    assert w.routing.displayed.top_modal is .None
+    assert w.routing.displayed.is_occluded(btn)
+    w.input_with(mut s, .Key { key: .Delete }, draw_partial_after, on_edge)
+    assert s.hit == 0u64
+    w.input_with(mut s, .Key { key: .Char { ch: 'g' } }, draw_partial_after, on_edge)
+    assert s.hit == 11u64
+}
+
+priv fn draw_finite_origin(_s: EdgeState, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.button("btn", "Act", 1u64)
+        v.on_key(.Enter, ui.Mods {}, 55u64)
+        v.scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(60.0) }) { mut v =>
+            v.button("row", "Row", 2u64)
+            v.button("keep", "Keep", 3u64)
+            v.button("inp", "Inp", 4u64)
+            v.on_input(|move _e| ui.Reply.Pass)
+            v.field("fld", "Name", "hi", ui.FieldSpec {}) { move _s => 5u64 }
+        }
+    }
+}
+
+priv fn restage_with_focus(mut w: ui.Scene<u64>, focus: ui.Id) {
+    let _ = w.routing.prepare_at(
+        mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+        w.slab.out.hits, w.slab.v.fields, w.slab.v.field_stops,
+        false, 0.0, 0.0, focus, false,
+    )
+    w.routing.publish(mut w.latch)
+}
+
+test "routes and a11y reject non-finite presented origins while modal occlusion stays closed" {
+    let w = open_stepped(EdgeState {}, draw_finite_origin)
+
+    let root = ui.key("root")
+    let btn = root.child("btn")
+    let sc = root.child("sc")
+    let row = sc.child("row")
+    let keep = sc.child("keep")
+    let inp = sc.child("inp")
+    let fld = sc.child("fld")
+    let .Some(btn_n) = w.slab.v.decl.find(btn) else { assert false; return }
+    let btn_ix = btn_n.to_u64()
+    let row_ix = decl_ix(w, row)
+    let inp_ix = decl_ix(w, inp)
+    let fld_ix = decl_ix(w, fld)
+
+    // Unclipped button: non-finite x or y drops both a11y_local_area and owned on_key.
+    assert ui.engine.is_no_clip(w.slab.shown.clip[btn_ix])
+    assert w.a11y.node(btn) is .Some(_)
+    assert w.routing.displayed.keys.len() == 1u64
+    assert w.routing.displayed.keys[0u64].node == btn_n
+    let btn_ok = w.slab.shown.presented[btn_ix]
+    for bad in [
+        ui.Rect.new(std.f32.NAN, btn_ok.y, btn_ok.w, btn_ok.h),
+        ui.Rect.new(btn_ok.x, std.f32.INFINITY, btn_ok.w, btn_ok.h),
+    ] {
+        w.slab.shown.presented[btn_ix] = bad
+        sync_a11y(mut w)
+        assert w.a11y.node(btn) is .None
+        restage_with_focus(mut w, ui.Id.none())
+        assert w.routing.displayed.keys[0u64].node == ui.NO_NODE
+    }
+    w.slab.shown.presented[btn_ix] = btn_ok
+
+    // In-scroll row (a11y_node_area): non-finite x drops row while finite sibling stays.
+    let row_ok = w.slab.shown.presented[row_ix]
+    w.slab.shown.presented[row_ix] = ui.Rect.new(-std.f32.INFINITY, row_ok.y, row_ok.w, row_ok.h)
+    sync_a11y(mut w)
+    assert w.a11y.node(row) is .None
+    assert w.a11y.node(keep) is .Some(_)
+
+    // Focused offscreen input and single-line field require finite x/y (not just w/h).
+    w.slab.shown.state[fld_ix] = w.slab.shown.state[fld_ix] | ui.engine.FOCUS
+    w.slab.shown.presented[inp_ix] = ui.Rect.new(0.0, 500.0, 80.0, 24.0)
+    w.slab.shown.presented[fld_ix] = ui.Rect.new(0.0, 540.0, 120.0, 24.0)
+    restage_with_focus(mut w, inp)
+    assert w.routing.displayed.focused_input is .Some(_)
+    assert w.routing.displayed.focused_field is .Some(_)
+
+    w.slab.shown.presented[inp_ix] = ui.Rect.new(std.f32.NAN, 500.0, 80.0, 24.0)
+    w.slab.shown.presented[fld_ix] = ui.Rect.new(0.0, std.f32.INFINITY, 120.0, 24.0)
+    restage_with_focus(mut w, inp)
+    assert w.routing.displayed.focused_input is .None
+    assert w.routing.displayed.focused_field is .None
+
+    // Full-viewport modal still occludes a scoped View.key with non-finite x via backdrop_frame.
+    let sm = EdgeState {}
+    let wm = open_stepped(sm, draw_partial_after, 64, [200.0, 120.0])
+    let after = ui.key("root").child("after")
+    let a_ix = decl_ix(wm, after)
+    let a_ok = wm.slab.shown.presented[a_ix]
+    wm.slab.shown.presented[a_ix] = ui.Rect.new(std.f32.NAN, a_ok.y, a_ok.w, a_ok.h)
+    assert ui.engine.focus_occluded(wm.slab.v.decl, wm.slab.shown, after)
+    restage_with_focus(mut wm, ui.Id.none())
+    wm.input_with(mut sm, .Key { key: .Delete }, draw_partial_after, on_edge)
+    assert sm.hit == 0u64
+}
+
+priv fn draw_single_field(_s: EdgeState, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.field("fld", "Name", "hi", ui.FieldSpec {}) { move _s => 1u64 }
+    }
+}
+
+test "focused offscreen field layer uses matched binding and honors live_row_len" {
+    let w = open_stepped(EdgeState {}, draw_single_field, 32, [200.0, 120.0])
+    let fld = ui.key("root").child("fld")
+    let .Some(fld_n) = w.slab.v.decl.find(fld) else { assert false; return }
+    let fld_ix = fld_n.to_u64()
+    assert w.routing.displayed.fields.len() == 1u64
+    assert w.routing.displayed.fields[0u64].layer.node == fld_n
+
+    // An earlier read-only binding sharing the same id must not shadow the matched field's layer.
+    let real = w.slab.v.fields[0u64]
+    let stale_ro = ui.engine.FieldBinding { node: ui.NO_NODE, read_only: true, ..real }
+    let dup = [stale_ro, real]
+    let no_hits = Vec.new<ui.engine.Hit>()
+    w.slab.shown.state[fld_ix] = w.slab.shown.state[fld_ix] | ui.engine.FOCUS
+    w.slab.shown.style[fld_ix].overlay = true
+    w.slab.shown.clip[fld_ix] = ui.Rect.new(0.0, 0.0, 100.0, 40.0)
+    w.slab.shown.presented[fld_ix] = ui.Rect.new(0.0, 200.0, 100.0, 24.0)
+    assert w.routing.prepare(
+        mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+        no_hits, dup, w.slab.v.field_stops,
+    )
+    w.routing.publish(mut w.latch)
+    assert w.routing.displayed.focused_field is .Some(_)
+    let .Some(layer) = w.routing.displayed.focused_field_layer else { assert false; return }
+    assert layer.node == fld_n && layer.overlay
+
+    // Re-staging without a matching editable binding clears both focused_field and its layer.
+    let only_ro = [stale_ro]
+    assert w.routing.prepare(
+        mut w.latch, w.members, w.slab.v.decl, w.slab.laid, w.slab.shown,
+        no_hits, only_ro, w.slab.v.field_stops,
+    )
+    w.routing.publish(mut w.latch)
+    assert w.routing.displayed.focused_field is .None
+    assert w.routing.displayed.focused_field_layer is .None
+
+    // Onscreen field_displayed_layer drops rows outside Shown.live_row_len().
+    w.slab.shown.alpha.truncate(fld_ix)
+    restage(mut w)
+    assert w.routing.displayed.fields.len() == 1u64
+    assert w.routing.displayed.fields[0u64].layer.node == ui.NO_NODE
+    assert !w.routing.displayed.fields[0u64].layer.overlay
+}
+
+priv struct MarkLookupApp {
+    f: ui.TextField = ui.TextField { value: "hello" }
+    ro: ui.TextField = ui.TextField { value: "locked", read_only: true }
+}
+
+priv fn mark_lookup_edit(move _c: ui.FieldChange) -> u64 { 0u64 }
+
+priv fn mark_lookup_draw(s: MarkLookupApp, mut v: ui.View<u64>) {
+    let spec = ui.FieldSpec { w: .Fixed(100.0), h: .Fixed(24.0) }
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.button("before", "Before", 1u64)
+        v.describe(ui.DISABLED, "b")
+        v.text_field("edit", "Edit", s.f, spec, mark_lookup_edit)
+        v.describe(0u8, "override")
+        v.text_field("ro", "RO", s.ro, spec, mark_lookup_edit)
+        v.col("dis_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text_field("dis_f", "Dis", s.f, spec, mark_lookup_edit)
+        }
+        v.button("after", "After", 2u64)
+        v.describe(ui.SELECTED, "a")
+    }
+}
+
+test "sorted mark lookups resolve field_flags, field_text_span, and bounded is_disabled_node" {
+    let w = open_stepped(MarkLookupApp {}, mark_lookup_draw)
+    let root = ui.key("root")
+    let edit_id = root.child("edit")
+    let ro_id = root.child("ro")
+    let dis_id = root.child("dis_box").child("dis_f")
+    let .Some(edit_n) = w.slab.v.decl.find(edit_id) else { assert false; return }
+    assert ui.engine.field_flags(w.slab.v.decl, edit_n.to_u64()) == (false, true)
+    assert ui.engine.field_flags(w.slab.v.decl, decl_ix(w, root.child("after"))) == (false, false)
+    let assert .Some((at, len)) = ui.engine.field_text_span(w.slab.v.decl, edit_id)
+    assert len == 8u32 && w.slab.v.decl.bytes[at.to_u64()] == "o".byte(0u64)
+    let assert .Some((ro_at, ro_len)) = ui.engine.field_text_span(w.slab.v.decl, ro_id)
+    assert ro_len == 6u32 && w.slab.v.decl.bytes[ro_at.to_u64()] == "l".byte(0u64)
+
+    // Pointer focus is visible only on enabled, editable fields.
+    w.eph.pointer_focus = true
+    for (tag, id, want) in [("edit", edit_id, true), ("ro", ro_id, false), ("dis", dis_id, false)] {
+        w.eph.focus = id
+        std.test.assert_msg(ui.engine.focus_is_visible(w.slab.v.decl, w.eph) == want, tag)
+    }
+
+    // Cyclic Decl.parent terminates without hanging when has_any_disabled is true.
+    w.slab.v.decl.parent[edit_n.to_u64()] = edit_n
+    w.eph.focus = edit_id
+    assert ui.engine.focus_is_visible(w.slab.v.decl, w.eph)
+}
+
+@derive(Copy)
+priv struct MultiCardApp {
+    priv show_cards: bool = true
+}
+
+priv fn multi_card_on(mut _s: MultiCardApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+priv fn draw_multi_card(s: MultiCardApp, mut v: ui.View<u64>) {
+    let names = ["c0", "c1", "c2", "c3"]
+    let leaves = ["l0", "l1", "l2", "l3"]
+    let alphas: [f32; 4] = [0.25, 0.4, 0.6, 0.8]
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.button_box("btn_a", "A", .Fixed(40.0), .Fixed(20.0), ui.StyleId.none(), 1u64)
+        v.button_box("btn_b", "B", .Fixed(40.0), .Fixed(20.0), ui.StyleId.none(), 2u64)
+        if s.show_cards {
+            for k in 0u64..4u64 {
+                let cst = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(200u8, 200u8, 200u8, 1.0))
+                    opacity: alphas[k]
+                    group_opacity: true
+                })
+                let leaf_op: f32 = if k == 1u64 { 0.5 } else { 1.0 }
+                let lst = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(30u8, 60u8, 90u8, 1.0))
+                    opacity: leaf_op
+                    fade_exit: true
+                })
+                let cb = ui.Box { w: .Fixed(80.0), h: .Fixed(24.0), style: cst }
+                let lb = ui.Box { w: .Fixed(40.0), h: .Fixed(12.0), style: lst }
+                v.col(names[k], cb) { mut v =>
+                    v.col(leaves[k], lb) { mut _v => }
+                }
+            }
+        }
+    }
+}
+
+test "Shown.group_alpha_at keeps multi-card fast_hover and direct commit exit ghosts exact" {
+    // 1. fast_hover stays enabled with 4 active group_opacity cards and keeps both buffers unbaked.
+    let want_ga: [f32; 4] = [0.25, 0.4, 0.6, 0.8]
+    let want_ghost: [f32; 4] = [0.25, 0.2, 0.6, 0.8]
+    let app = MultiCardApp { show_cards: true }
+    let w = ui.Scene.open<u64>(64u64, 240.0, 240.0)
+    w.slab.shown.rotation_supported = true
+    w.slab.prev.rotation_supported = true
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_multi_card)
+    assert w.slab.shown.cards().len() == 4u64
+    let root = ui.key("root")
+    let .Some(ia) = w.slab.shown.find(root.child("btn_a")) else { assert false; return }
+    let .Some(ib) = w.slab.shown.find(root.child("btn_b")) else { assert false; return }
+    let ra = w.slab.shown.presented[ia]
+    let rb = w.slab.shown.presented[ib]
+    for (r, want) in [(ra, 0u64), (rb, 1u64), (ra, 2u64)] {
+        w.input_with(mut app, .Move { x: r.x + 2.0, y: r.y + 2.0 }, draw_multi_card, multi_card_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_multi_card)
+        assert w.hover_fast_hits == want
+    }
+    for k in 0u64..4u64 {
+        let sc = w.slab.shown.cards()
+        let pc = w.slab.prev.cards()
+        assert std.f32.abs(sc[k].group_alpha - want_ga[k]) < 1e-4
+        assert std.f32.abs(pc[k].group_alpha - want_ga[k]) < 1e-4
+        assert w.slab.shown.alpha[sc[k].from] == 1.0
+        assert w.slab.prev.alpha[pc[k].from] == 1.0
+    }
+
+    // 2. Direct swap_shown + commit starts exiting ghosts in slots 0..4 at prev.alpha * group_alpha
+    // without mutating prev.alpha or prev.cards().
+    let empty = ui.Scene.open<u64>(32u64, 240.0, 240.0)
+    let sh_empty = ui.FakeShell {}
+    let _ = empty.step_with(
+        MultiCardApp { show_cards: false }, mut sh_empty, ui.OutlineText {}, draw_multi_card,
+    )
+    let names = ["c0", "c1", "c2", "c3"]
+    let leaves = ["l0", "l1", "l2", "l3"]
+    let t_ns = w.now_ns + 16_666_667u64
+    let kind = ui.engine.FrameKind.Rebuild { cause: .Msg }
+    ui.engine.ensure_track_capacity(mut w.motion, empty.slab.v.decl, w.slab.shown, kind)
+    w.slab.swap_shown()
+    ui.engine.commit(
+        empty.slab.v.decl, empty.slab.laid, w.eph, w.slab.prev,
+        mut w.motion, kind, t_ns, mut w.slab.shown,
+    )
+    let live_end = w.slab.shown.exiting_from.to_u64()
+    assert live_end == empty.slab.v.decl.len()
+    for k in 0u64..4u64 {
+        let lid = root.child(names[k]).child(leaves[k])
+        let .Some(gi) = w.slab.shown.find(lid) else { assert false; return }
+        assert gi >= live_end
+        assert std.f32.abs(w.slab.shown.alpha[gi] - want_ghost[k]) < 1e-4
+        assert std.f32.abs(w.motion.at(lid, ui.Prop.Alpha, t_ns).x - want_ghost[k]) < 1e-4
+        let pc = w.slab.prev.cards()
+        assert std.f32.abs(pc[k].group_alpha - want_ga[k]) < 1e-4
+        assert w.slab.prev.alpha[pc[k].from] == 1.0
+    }
+    let .Some(p_l1) = w.slab.prev.find(root.child("c1").child("l1")) else { assert false; return }
+    assert std.f32.abs(w.slab.prev.alpha[p_l1] - 0.5) < 1e-4
+}

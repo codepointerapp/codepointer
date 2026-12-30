@@ -1,0 +1,1390 @@
+/// Serialization of terminal screen and scrollback state into VT escape sequences or plain text.
+namespace vt
+
+/// Default maximum number of scrollback rows included when persisting terminal history.
+pub const DEFAULT_PERSIST_ROWS: u64 = 2000u64
+
+@inline(always)
+priv fn fm_cell_at(p: Page, cell_off: u64, col: u64) -> Cell {
+    Cell.from_raw(std.buf.get<u64>(p.cells, cell_off + col))
+}
+
+@inline(always)
+priv fn fm_style_at(p: Page, c: Cell) -> Style {
+    resolve_cell_style(c, p.styles.get(c.style_id()))
+}
+
+@overflow(wrap)
+priv fn fm_plain_row_page(p: Page, cell_off: u64, cols: u64, used_cols: u64, keep_trailing: bool, mut out: std.bytes.Bytes) {
+    let cells: [u64] = std.buf.view_of<u64>(p.cells)
+    let last: u64 = cols
+    if !keep_trailing {
+        if used_cols < last { last = used_cols }
+        while last > 0u64 {
+            let raw: u64 = cells[cell_off + last - 1u64]
+            if raw == 0u64 { last -= 1u64; continue }
+            let c: Cell = Cell.from_raw(raw)
+            if !c.is_empty() && !(c.tag_bits() == TAG_CODEPOINT && c.codepoint() == 32u32 && c.width_bits() == WIDE_NARROW) { break }
+            last -= 1u64
+        }
+    }
+    if last > 0u64 { out.reserve(last) }
+    let col: u64 = 0u64
+    while col < last {
+        let raw: u64 = cells[cell_off + col]
+        if (raw & 0x0FFF_FF80u64) == 0u64 {
+            let b: u8 = (raw & 0x7Fu64).to_u8()
+            out.push_byte(if b == 0u8 { 32u8 } else { b }); col += 1u64; continue
+        }
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL || wb == WIDE_HEAD {
+            col += 1u64
+            continue
+        }
+        let tb: u64 = c.tag_bits()
+        if tb == TAG_GRAPHEME {
+            let sc: [u32] = p.graphemes.get(c.grapheme_index())
+            let j: u64 = 0u64
+            while j < sc.len() {
+                let _ = out.push_scalar(sc[j])
+                j += 1u64
+            }
+        } else if tb == TAG_CODEPOINT {
+            let cp: u32 = c.codepoint()
+            if cp == 0u32 {
+                out.push_byte(32u8)
+            } else {
+                let _ = out.push_scalar(cp)
+            }
+        } else {
+            out.push_byte(32u8)
+        }
+        col += 1u64
+    }
+}
+
+priv fn fm_plain_screen_into(s: Screen, max_scrollback_rows: u64, mut out: std.bytes.Bytes) {
+    let sb: u64 = s.scrollback_len()
+    let start: u64 = if sb > max_scrollback_rows { sb - max_scrollback_rows } else { 0u64 }
+    let total: u64 = if s.has_scrollback { s.pages.total_rows } else { s.rows }
+    if total > start { out.reserve((total - start) * (if s.cols < 64u64 { s.cols + 1u64 } else { 64u64 })) }
+    let cache: PageReadCache = cm_cache_new()
+    let prev_wrapped: bool = false
+    let r: u64 = start
+    while r < total {
+        if r > start && !prev_wrapped {
+            out.push_byte(10u8)
+        }
+        let loc: RowLoc = s.pages.locate(r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        let wrapped: bool = if cm_cache_load(mut cache, s.pages, pid) {
+            let m: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
+            let w: bool = m.is_wrapped()
+            let row_cols: u64 = line_size_effective_cols(s.cols, m.line_size())
+            fm_plain_row_page(cache.page, loc.cell_off, row_cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
+            w
+        } else {
+            let m: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+            let w: bool = m.is_wrapped()
+            let row_cols: u64 = line_size_effective_cols(s.cols, m.line_size())
+            fm_plain_row_page(s.pages.pages[pid], loc.cell_off, row_cols, m.used_cols.to_u64(), r + 1u64 < total && w, mut out)
+            w
+        }
+        prev_wrapped = wrapped
+        r += 1u64
+    }
+}
+
+priv fn fm_bg_cell(c: Cell) -> bool {
+    if c.has_hyperlink() {
+        return false
+    }
+    if c.width_bits() != WIDE_NARROW {
+        return false
+    }
+    let tb: u64 = c.tag_bits()
+    tb == TAG_BG_PALETTE || tb == TAG_BG_RGB
+}
+
+priv fn fm_vt_trailing_skip(p: Page, c: Cell) -> bool {
+    let wb: u64 = c.width_bits()
+    if wb == WIDE_TAIL || wb == WIDE_HEAD {
+        return true
+    }
+    if c.has_hyperlink() {
+        return false
+    }
+    if c.tag_bits() == TAG_CODEPOINT {
+        let cp: u32 = c.codepoint()
+        if cp == 0u32 || (cp == 32u32 && wb == WIDE_NARROW) {
+            let st: Style = fm_style_at(p, c)
+            if st.is_default() && !c.is_protected() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn fm_fill_style(fill_tag: u64, fill_payload: u32) -> Style {
+    let pc: ui.tokens.PackedColor = if fill_tag == TAG_BG_PALETTE {
+        ui.tokens.PackedColor.indexed(fill_payload.to_u8())
+    } else {
+        let r: u8 = ((fill_payload >> 16u32) & 0xFFu32).to_u8()
+        let g: u8 = ((fill_payload >> 8u32) & 0xFFu32).to_u8()
+        let b: u8 = (fill_payload & 0xFFu32).to_u8()
+        ui.tokens.PackedColor.rgb(r, g, b)
+    }
+    Style {
+        fg: ui.tokens.PackedColor.default(),
+        bg: pc,
+        underline_color: ui.tokens.PackedColor.default(),
+        attrs: 0u16,
+        underline: .None,
+    }
+}
+
+priv fn fm_sgr_num(mut out: std.bytes.Bytes, sep: bool, n: u64) -> bool {
+    if sep {
+        out.push_byte(';')
+    }
+    out.push_u64(n)
+    true
+}
+
+priv fn fm_sgr_sub(mut out: std.bytes.Bytes, sep: bool, code: u64, sub: u64) -> bool {
+    if sep {
+        out.push_byte(';')
+    }
+    out.push_u64(code)
+    out.push_byte(':')
+    out.push_u64(sub)
+    true
+}
+
+priv fn fm_sgr_attr(
+    mut body: std.bytes.Bytes,
+    sep: bool,
+    prev_on: bool,
+    target_on: bool,
+    on_code: u64,
+    off_code: u64,
+) -> bool {
+    if prev_on == target_on {
+        return sep
+    }
+    if target_on {
+        fm_sgr_num(mut body, sep, on_code)
+    } else {
+        fm_sgr_num(mut body, sep, off_code)
+    }
+}
+
+@derive(Copy)
+priv enum SgrColorSlot {
+    Fg,
+    Bg,
+    Underline,
+}
+
+@derive(Copy)
+priv enum SgrSyntax {
+    /// Semicolon-separated parameters (`38;5;n`, `38;2;r;g;b`).
+    Semicolon,
+    /// Colon-separated subparameters (`38:5:n`, `38:2::r:g:b`).
+    Colon,
+}
+
+/// Append the SGR parameter(s) for `color` in `slot`, prefixing `;` when `sep` is true.
+priv fn push_sgr_color(
+    mut out: std.bytes.Bytes,
+    sep: bool,
+    color: Color,
+    slot: SgrColorSlot,
+    syntax: SgrSyntax,
+) -> bool {
+    let base: u64 = match slot {
+        .Fg => 30,
+        .Bg => 40,
+        .Underline => 50,
+    }
+    match color {
+        .Default => fm_sgr_num(mut out, sep, base + 9),
+        .Indexed(idx) => {
+            let iv = idx.to_u64()
+            if !(slot is .Underline) && iv < 16 {
+                let code = if iv < 8 { base + iv } else { base + 60 + (iv - 8) }
+                return fm_sgr_num(mut out, sep, code)
+            }
+            let _ = fm_sgr_num(mut out, sep, base + 8)
+            match syntax {
+                .Semicolon => out.push_str(";5;"),
+                .Colon => out.push_str(":5:"),
+            }
+            out.push_u64(iv)
+            true
+        }
+        .Rgb { r, g, b } => {
+            let _ = fm_sgr_num(mut out, sep, base + 8)
+            let (head, delim): (str, u8) = match syntax {
+                .Semicolon => (";2;", ';'),
+                .Colon => (":2::", ':'),
+            }
+            out.push_str(head)
+            out.push_u64(r.to_u64())
+            out.push_byte(delim)
+            out.push_u64(g.to_u64())
+            out.push_byte(delim)
+            out.push_u64(b.to_u64())
+            true
+        }
+    }
+}
+
+priv fn fm_emit_sgr_delta(prev: Style, target: Style, mut out: std.bytes.Bytes) {
+    if prev == target {
+        return
+    }
+    if target.is_default() {
+        out.push_str("\x1b[0m")
+        return
+    }
+    let mark: u64 = out.len()
+    out.push_str("\x1b[")
+    let sep: bool = false
+    let pb: bool = prev.has_attr(ATTR_BOLD)
+    let pd: bool = prev.has_attr(ATTR_DIM)
+    let tb: bool = target.has_attr(ATTR_BOLD)
+    let td: bool = target.has_attr(ATTR_DIM)
+    if pb != tb || pd != td {
+        if (pb && !tb) || (pd && !td) {
+            sep = fm_sgr_num(mut out, sep, 22u64)
+            if tb {
+                sep = fm_sgr_num(mut out, sep, 1u64)
+            }
+            if td {
+                sep = fm_sgr_num(mut out, sep, 2u64)
+            }
+        } else {
+            if tb && !pb {
+                sep = fm_sgr_num(mut out, sep, 1u64)
+            }
+            if td && !pd {
+                sep = fm_sgr_num(mut out, sep, 2u64)
+            }
+        }
+    }
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_ITALIC), target.has_attr(ATTR_ITALIC), 3u64, 23u64)
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_BLINK), target.has_attr(ATTR_BLINK), 5u64, 25u64)
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_REVERSE), target.has_attr(ATTR_REVERSE), 7u64, 27u64)
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_HIDDEN), target.has_attr(ATTR_HIDDEN), 8u64, 28u64)
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_STRIKE), target.has_attr(ATTR_STRIKE), 9u64, 29u64)
+    sep = fm_sgr_attr(mut out, sep, prev.has_attr(ATTR_OVERLINE), target.has_attr(ATTR_OVERLINE), 53u64, 55u64)
+    let pu: Underline = prev.underline()
+    let tu: Underline = target.underline()
+    if pu != tu {
+        match tu {
+            .None => { sep = fm_sgr_num(mut out, sep, 24u64) },
+            .Single => { sep = fm_sgr_num(mut out, sep, 4u64) },
+            .Double => { sep = fm_sgr_sub(mut out, sep, 4u64, 2u64) },
+            .Curly => { sep = fm_sgr_sub(mut out, sep, 4u64, 3u64) },
+            .Dotted => { sep = fm_sgr_sub(mut out, sep, 4u64, 4u64) },
+            .Dashed => { sep = fm_sgr_sub(mut out, sep, 4u64, 5u64) },
+        }
+    }
+    if prev.fg() != target.fg() {
+        sep = push_sgr_color(mut out, sep, target.fg(), .Fg, .Semicolon)
+    }
+    if prev.bg() != target.bg() {
+        sep = push_sgr_color(mut out, sep, target.bg(), .Bg, .Semicolon)
+    }
+    if prev.underline_color() != target.underline_color() {
+        sep = push_sgr_color(mut out, sep, target.underline_color(), .Underline, .Semicolon)
+    }
+    if sep {
+        out.push_byte('m')
+    } else {
+        out.truncate(mark)
+    }
+}
+
+priv fn fm_emit_osc8_close(mut out: std.bytes.Bytes) {
+    out.push_str("\x1b]8;;\x1b\\")
+}
+
+/// Strip C0 (`< 0x20`), DEL (`0x7F`), and UTF-8 C1 (`U+0080..=U+009F`) controls before embedding
+/// an OSC 8 parameter or URI into a replay stream.
+priv fn fm_push_osc_safe(mut out: std.bytes.Bytes, s: str) {
+    let data: [u8] = s[0u64..s.len()]
+    let n: u64 = data.len()
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = data[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            i += 1u64
+            seg = i
+        } else if b == 0xC2u8 && i + 1u64 < n && data[i + 1u64] >= 0x80u8 && data[i + 1u64] <= 0x9Fu8 {
+            if i > seg {
+                out.push_str_range(s, seg, i - seg)
+            }
+            i += 2u64
+            seg = i
+        } else {
+            i += 1u64
+        }
+    }
+    if n > seg {
+        out.push_str_range(s, seg, n - seg)
+    }
+}
+
+priv fn fm_emit_osc8_open(mut out: std.bytes.Bytes, id: str, uri: str) {
+    out.push_str("\x1b]8;")
+    if id.len() > 0u64 {
+        out.push_str("id=")
+        fm_push_osc_safe(mut out, id)
+    }
+    out.push_byte(';')
+    fm_push_osc_safe(mut out, uri)
+    out.push_str("\x1b\\")
+}
+
+/// Scan backward from `cols` for a uniform trailing run of background-only cells,
+/// returning `(fill_start, fill_tag, fill_payload)` (`fill_start == cols` when absent).
+priv fn trailing_bg_fill(cells: [u64], cols: u64) -> (u64, u64, u32) {
+    let fill_tag: u64 = 99
+    let fill_payload: u32 = 0
+    let fill_start = cols
+    let scan = cols
+    while scan > 0 {
+        let c = Cell.from_raw(cells[scan - 1])
+        if !fm_bg_cell(c) { break }
+        let tb = c.tag_bits()
+        let pl = c.payload()
+        if fill_start == cols {
+            fill_tag = tb
+            fill_payload = pl
+        } else if tb != fill_tag || pl != fill_payload {
+            break
+        }
+        scan -= 1
+        fill_start = scan
+    }
+    (fill_start, fill_tag, fill_payload)
+}
+
+priv fn trim_vt_trailing(p: Page, cells: [u64], limit: u64) -> u64 {
+    let end = limit
+    while end > 0 && fm_vt_trailing_skip(p, Cell.from_raw(cells[end - 1])) {
+        end -= 1
+    }
+    end
+}
+
+priv fn fm_row_has_content_page(p: Page, loc: RowLoc, cols: u64) -> bool {
+    if std.buf.get<RowMeta>(p.meta, loc.row_in_page.to_u64()).is_wrapped() {
+        return cols > 0
+    }
+    let cells = std.buf.slice<u64>(p.cells, loc.cell_off, loc.cell_off + cols)
+    let (fill_start, _, _) = trailing_bg_fill(cells, cols)
+    if fill_start < cols {
+        return fill_start > 0
+    }
+    trim_vt_trailing(p, cells, cols) > 0
+}
+
+priv fn fm_row_has_content(s: Screen, mut cache: PageReadCache, abs_row: u64) -> bool {
+    if abs_row >= s.pages.total_rows {
+        return false
+    }
+    let loc: RowLoc = s.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    if cm_cache_load(mut cache, s.pages, pid) {
+        fm_row_has_content_page(cache.page, loc, s.cols)
+    } else {
+        fm_row_has_content_page(s.pages.pages[pid], loc, s.cols)
+    }
+}
+
+priv fn fm_set_gc_mode(mut gc_mode: bool, want: bool, mut out: std.bytes.Bytes) {
+    if gc_mode == want {
+        return
+    }
+    if want {
+        out.push_str("\x1b[?2027h")
+    } else {
+        out.push_str("\x1b[?2027l")
+    }
+    gc_mode = want
+}
+
+priv fn fm_set_protected(mut cur: bool, want: bool, mut out: std.bytes.Bytes) {
+    if cur == want {
+        return
+    }
+    out.push_str(if want { "\x1b[1\"q" } else { "\x1b[0\"q" })
+    cur = want
+}
+
+priv fn fm_push_cup(mut out: std.bytes.Bytes, row: u64, col: u64) {
+    out.push_str("\x1b[")
+    out.push_u64(row + 1u64)
+    out.push_byte(';')
+    out.push_u64(col + 1u64)
+    out.push_byte('H')
+}
+
+@derive(Copy, Eq)
+priv struct WideHeadSeed {
+    priv style: Style,
+    priv protected: bool,
+}
+
+priv fn fm_row_wide_head(p: Page, cell_off: u64, cols: u64) -> Option<WideHeadSeed> {
+    if cols == 0u64 {
+        return .None
+    }
+    let c: Cell = fm_cell_at(p, cell_off, cols - 1u64)
+    if c.width_bits() != WIDE_HEAD {
+        return .None
+    }
+    .Some(WideHeadSeed {
+        style: fm_style_at(p, c),
+        protected: c.is_protected(),
+    })
+}
+
+priv fn fm_page_is_narrow_lead_wide(p: Page, cell_off: u64, wh: WideHeadSeed) -> bool {
+    let c: Cell = fm_cell_at(p, cell_off, 0u64)
+    if c.tag_bits() != TAG_GRAPHEME
+        || c.width_bits() != WIDE_PRIMARY
+        || c.is_protected() != wh.protected
+        || fm_style_at(p, c) != wh.style
+    {
+        return false
+    }
+    let sc: [u32] = p.graphemes.get(c.grapheme_index())
+    sc.len() >= 2u64 && ui.tokens.scalar_width(sc[0u64]) == 1u64
+}
+
+/// Return the `WIDE_HEAD` spacer column on wrapped `row - 1` when live `row` starts with a
+/// narrow-leading wide grapheme of matching style and protection.
+priv fn fm_matching_narrow_wide_lead_col(s: Screen, row: u64) -> Option<u64> {
+    if row == 0u64 || s.cols < 2u64 { return .None }
+    let prev_abs: u64 = s.live_abs_row(row - 1u64)
+    let prev_meta: RowMeta = s.row_meta(prev_abs)
+    if !prev_meta.is_wrapped() { return .None }
+    let prev_cols: u64 = line_size_effective_cols(s.cols, prev_meta.line_size())
+    if prev_cols < 2u64 { return .None }
+    let wh_col: u64 = prev_cols - 1u64
+    let wh_cell: Cell = screen_cell(s, prev_abs, wh_col)
+    if wh_cell.width_bits() != WIDE_HEAD { return .None }
+    let wh: WideHeadSeed = WideHeadSeed {
+        style: screen_style(s, prev_abs, wh_col),
+        protected: wh_cell.is_protected(),
+    }
+    let matched = with_screen_row_page(s, s.live_abs_row(row), { p, cell_off =>
+        fm_page_is_narrow_lead_wide(p, cell_off, wh)
+    })
+    if matched { .Some(wh_col) } else { .None }
+}
+
+/// Emit a temporary wide space from the previous row's spacer column so wrapping creates a
+/// `WIDE_HEAD` with `wh`'s style and protection, then return to column 0 for the real leading cell.
+priv fn fm_emit_wide_head_seed(wh: WideHeadSeed, mut out: std.bytes.Bytes) {
+    if !wh.style.is_default() {
+        fm_emit_sgr_delta(Style.default(), wh.style, mut out)
+    }
+    let prot: bool = false
+    fm_set_protected(mut prot, wh.protected, mut out)
+    out.push_str("\u{3000}")
+    fm_set_protected(mut prot, false, mut out)
+    if !wh.style.is_default() {
+        out.push_str("\x1b[0m")
+    }
+    out.push_byte(13u8)
+}
+
+priv fn fm_grapheme_has_nonzero_tail(sc: [u32]) -> bool {
+    let j: u64 = 1u64
+    while j < sc.len() {
+        if ui.tokens.scalar_width(sc[j]) > 0u64 {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn fm_grapheme_unicode_width(sc: [u32]) -> u64 {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sc.len() * 4u64)
+    let j: u64 = 0u64
+    while j < sc.len() {
+        let _ = tmp.push_scalar(sc[j])
+        j += 1u64
+    }
+    let text: str = tmp.to_str() ?? ""
+    if text.len() == 0u64 {
+        return 1u64
+    }
+    ui.tokens.str_width_with(text, .Unicode)
+}
+
+priv fn fm_emit_cell_content(p: Page, c: Cell, at_right_edge: bool, mut gc_mode: bool, mut out: std.bytes.Bytes) {
+    let tb: u64 = c.tag_bits()
+    if tb == TAG_GRAPHEME {
+        let wb: u64 = c.width_bits()
+        let sc: [u32] = p.graphemes.get(c.grapheme_index())
+        if sc.len() > 0u64 {
+            // Keep the leading scalar separate from the preceding cell before joining the rest.
+            fm_set_gc_mode(mut gc_mode, false, mut out)
+            let _ = out.push_scalar(sc[0u64])
+            if sc.len() > 1u64 {
+                // Enable ?2027h for wide graphemes and for narrow clusters containing a nonzero-width
+                // trailing scalar (e.g. Indic conjunct `क्र`) so replay does not split them into extra cells,
+                // while keeping narrow VS16/combining-only clusters under ?2027l so they do not widen.
+                let want_gc: bool = (wb == WIDE_PRIMARY) || fm_grapheme_has_nonzero_tail(sc)
+                let hold_narrow: bool = (wb == WIDE_NARROW) && want_gc && at_right_edge
+                fm_set_gc_mode(mut gc_mode, want_gc, mut out)
+                if hold_narrow {
+                    out.push_str("\x1b[?7l")
+                }
+                let j: u64 = 1u64
+                while j < sc.len() {
+                    let _ = out.push_scalar(sc[j])
+                    j += 1u64
+                }
+                if hold_narrow {
+                    out.push_str("\x1b[?7h")
+                }
+            }
+        }
+    } else if tb == TAG_CODEPOINT {
+        let cp: u32 = c.codepoint()
+        if cp == 0u32 {
+            out.push_byte(32u8)
+        } else if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else {
+            if cp >= 0xA0u32 {
+                fm_set_gc_mode(mut gc_mode, false, mut out)
+            }
+            let _ = out.push_scalar(cp)
+        }
+    } else {
+        out.push_byte(32u8)
+    }
+}
+
+priv fn fm_emit_cell_page(p: Page, cell_off: u64, col: u64, eff_right: u64, mut gc_mode: bool, mut out: std.bytes.Bytes) {
+    let c: Cell = fm_cell_at(p, cell_off, col)
+    let target: Style = fm_style_at(p, c)
+    let lid: u16 = if c.has_hyperlink() {
+        p.links.get_id_for_cell((cell_off + col).to_u32())
+    } else {
+        0u16
+    }
+    let opened_link: bool = false
+    if lid != 0u16 {
+        if p.links.links.get_view(lid.to_u64()) is .Some(hl) {
+            fm_emit_osc8_open(mut out, hl.id, hl.uri)
+            opened_link = true
+        }
+    }
+    if !target.is_default() {
+        fm_emit_sgr_delta(Style.default(), target, mut out)
+    }
+    let protected: bool = false
+    fm_set_protected(mut protected, c.is_protected(), mut out)
+    fm_emit_cell_content(p, c, col >= eff_right, mut gc_mode, mut out)
+    fm_set_protected(mut protected, false, mut out)
+    if opened_link {
+        fm_emit_osc8_close(mut out)
+    }
+    if !target.is_default() {
+        out.push_str("\x1b[0m")
+    }
+}
+
+priv fn fm_emit_cell_at(s: Screen, abs_row: u64, col: u64, eff_right: u64, mut gc_mode: bool, mut out: std.bytes.Bytes) {
+    with_screen_row_page(s, abs_row, { p, cell_off =>
+        fm_emit_cell_page(p, cell_off, col, eff_right, mut gc_mode, mut out)
+    })
+}
+
+priv fn fm_has_custom_margins(s: Screen, modes: Modes) -> bool {
+    s.scroll_top != 0u64 || s.scroll_bottom + 1u64 < s.rows || modes.left_right_margin
+}
+
+priv fn fm_has_custom_lr(s: Screen, modes: Modes) -> bool {
+    modes.left_right_margin && s.scroll_left < s.scroll_right && (s.scroll_left != 0u64 || s.scroll_right + 1u64 < s.cols)
+}
+
+priv fn fm_emit_lr_margins(s: Screen, modes: Modes, mut out: std.bytes.Bytes) {
+    if modes.left_right_margin {
+        out.push_str("\x1b[?69h")
+        if fm_has_custom_lr(s, modes) {
+            out.push_str("\x1b[")
+            out.push_u64(s.scroll_left + 1u64)
+            out.push_byte(';')
+            out.push_u64(s.scroll_right + 1u64)
+            out.push_byte('s')
+        }
+    } else {
+        out.push_str("\x1b[?69l")
+    }
+}
+
+priv fn fm_emit_margins(s: Screen, modes: Modes, mut out: std.bytes.Bytes) {
+    if s.scroll_top < s.scroll_bottom && (s.scroll_top != 0u64 || s.scroll_bottom + 1u64 < s.rows) {
+        out.push_str("\x1b[")
+        out.push_u64(s.scroll_top + 1u64)
+        out.push_byte(';')
+        out.push_u64(s.scroll_bottom + 1u64)
+        out.push_byte('r')
+    }
+    fm_emit_lr_margins(s, modes, mut out)
+}
+
+priv fn fm_push_cup_for(s: Screen, modes: Modes, origin: bool, margins_active: bool, row: u64, col: u64, mut out: std.bytes.Bytes) {
+    let r: u64 = if origin && margins_active && row >= s.scroll_top { row - s.scroll_top } else { row }
+    let left: u64 = if origin && margins_active { s.effective_left(modes) } else { 0u64 }
+    let c: u64 = if origin && margins_active && col >= left { col - left } else { col }
+    fm_push_cup(mut out, r, c)
+}
+
+@derive(Copy, Eq)
+priv enum PendingProbe {
+    None,
+    WideHead,
+    WidePrimary,
+    WideLead,
+}
+
+@derive(Copy, Eq)
+priv struct CursorArm {
+    priv probe: PendingProbe,
+    priv temp_lrmm: bool,
+}
+
+priv fn fm_clamped_saved_row(s: Screen, sv: SavedCursor) -> u64 {
+    let rr: u64 = if sv.row >= s.rows { s.rows - 1u64 } else { sv.row }
+    if sv.origin {
+        if rr < s.scroll_top { s.scroll_top } else if rr > s.scroll_bottom { s.scroll_bottom } else { rr }
+    } else {
+        rr
+    }
+}
+
+priv fn fm_clamped_saved_col(s: Screen, modes: Modes, sv: SavedCursor) -> u64 {
+    let rc: u64 = if sv.col >= s.cols { s.cols - 1u64 } else { sv.col }
+    if sv.origin {
+        let left: u64 = s.effective_left(modes)
+        let right: u64 = s.effective_right(modes)
+        if rc < left { left } else if rc > right { right } else { rc }
+    } else {
+        rc
+    }
+}
+
+/// Move cursor to `(row_in, col_in)` and arm `pending_wrap` when requested.
+/// Uses temporary `DECLRMM` when `pending_wrap` outlived its right margin (`col != eff_right`),
+/// and temporarily probes with a space when `allow_probe` is true and `(row, col)` holds a
+/// `WideHead` spacer, a `WidePrimary` cell straddling `col`, or a narrow-leading wide grapheme
+/// after a matching `WideHead`. Replays that grapheme from the spacer column when safe.
+priv fn fm_position_cursor(
+    s: Screen,
+    modes: Modes,
+    origin: bool,
+    margins_active: bool,
+    row_in: u64,
+    col_in: u64,
+    pending_wrap: bool,
+    allow_probe: bool,
+    mut gc_mode: bool,
+    mut out: std.bytes.Bytes,
+) -> CursorArm {
+    if s.rows == 0u64 || s.cols == 0u64 {
+        return CursorArm { probe: .None, temp_lrmm: false }
+    }
+    let row: u64 = if row_in >= s.rows { s.rows - 1u64 } else { row_in }
+    let col: u64 = if col_in >= s.cols { s.cols - 1u64 } else { col_in }
+    let row_last_c: u64 = if s.has_double_width {
+        screen_clamp_col_dw(s, row, s.cols - 1u64)
+    } else {
+        s.cols - 1u64
+    }
+    let eff_right: u64 = if margins_active && modes.left_right_margin && col <= s.scroll_right {
+        s.scroll_right
+    } else {
+        row_last_c
+    }
+    if eff_right > row_last_c { eff_right = row_last_c }
+    if col > row_last_c { col = row_last_c }
+    if pending_wrap && (col > 0u64 || row_last_c == 0u64) {
+        let custom_lr: bool = margins_active && fm_has_custom_lr(s, modes)
+        let need_temp: bool = col != eff_right
+        let can_temp: bool = need_temp && col > 0u64 && col + 1u64 < s.cols
+            && (allow_probe || !custom_lr)
+        if !need_temp || can_temp {
+            let abs_r: u64 = s.live_abs_row(row)
+            let min_c: u64 = if origin && margins_active && !can_temp { s.effective_left(modes) } else { 0 }
+            let (end_wb, start_c, lead_wb) = with_screen_row_page(s, abs_r, { p, cell_off =>
+                let ewb = fm_cell_at(p, cell_off, col).width_bits()
+                let sc = if ewb == WIDE_TAIL && col > min_c { col - 1 } else { col }
+                let lwb = if sc == col { ewb } else { fm_cell_at(p, cell_off, sc).width_bits() }
+                (ewb, sc, lwb)
+            })
+            let needs_wh: bool = end_wb == WIDE_HEAD && col == row_last_c
+            let needs_wp: bool = end_wb == WIDE_PRIMARY && col + 1u64 < s.cols
+            let straddles_lr: bool = start_c < col && margins_active && modes.left_right_margin
+                && (start_c == s.scroll_right || (start_c < s.scroll_left && col >= s.scroll_left))
+            let need_drop_lr: bool = straddles_lr && !can_temp
+            let can_drop_lr: bool = need_drop_lr && (allow_probe || !custom_lr)
+            // Re-emitting a narrow-leading wide grapheme at column 0 clears the previous row's
+            // WIDE_HEAD spacer; replay it from that spacer column instead so wrapping recreates it.
+            let wl_col: Option<u64> = if start_c == 0u64 && col == 1u64 && end_wb == WIDE_TAIL
+                && lead_wb == WIDE_PRIMARY
+            {
+                fm_matching_narrow_wide_lead_col(s, row)
+            } else {
+                .None
+            }
+            let needs_wl: bool = wl_col is .Some(_)
+            let can_wl: bool = needs_wl && allow_probe
+            let can_direct: bool = !needs_wh && !needs_wp && lead_wb != WIDE_HEAD
+                && !(start_c == col && end_wb == WIDE_TAIL)
+                && (!need_drop_lr || can_drop_lr) && !can_wl
+            let can_wh: bool = needs_wh && allow_probe
+            let can_wp: bool = needs_wp && allow_probe
+            let custom_scroll: bool = s.scroll_top < s.scroll_bottom
+                && (s.scroll_top != 0u64 || s.scroll_bottom + 1u64 < s.rows)
+            let wrap_prev_safe: bool = needs_wl && row_last_c == 1u64
+                && !need_temp && !custom_lr && !need_drop_lr
+                && !(origin && margins_active
+                    && (row - 1u64 < s.scroll_top || row - 1u64 > s.scroll_bottom))
+                && !(margins_active && custom_scroll && row - 1u64 == s.scroll_bottom)
+            if can_direct || can_wh || can_wp || can_wl {
+                if wrap_prev_safe {
+                    if wl_col is .Some(wh_col) {
+                        fm_push_cup_for(s, modes, origin, margins_active, row - 1u64, wh_col, mut out)
+                        fm_emit_cell_at(s, abs_r, 0u64, col, mut gc_mode, mut out)
+                        return CursorArm { probe: .None, temp_lrmm: false }
+                    }
+                }
+                let drop_lr: bool = can_direct && can_drop_lr
+                let use_temp_lr: bool = can_temp || drop_lr
+                let arm_right: u64 = if use_temp_lr { col } else { eff_right }
+                if can_temp || (drop_lr && col + 1u64 < s.cols) {
+                    out.push_str("\x1b[?69h\x1b[1;")
+                    out.push_u64(col + 1u64)
+                    out.push_byte('s')
+                } else if drop_lr {
+                    out.push_str("\x1b[?69l")
+                }
+                let cup_r: u64 = if origin && margins_active && row >= s.scroll_top { row - s.scroll_top } else { row }
+                let cup_left: u64 = if origin && margins_active && !use_temp_lr { s.effective_left(modes) } else { 0u64 }
+                let target_c: u64 = if can_direct { start_c } else { col }
+                let cup_c: u64 = if origin && margins_active && target_c >= cup_left { target_c - cup_left } else { target_c }
+                fm_push_cup(mut out, cup_r, cup_c)
+                if can_direct {
+                    fm_emit_cell_at(s, abs_r, start_c, arm_right, mut gc_mode, mut out)
+                    return CursorArm { probe: .None, temp_lrmm: use_temp_lr }
+                }
+                out.push_byte(32u8)
+                let p: PendingProbe = if can_wl { .WideLead } else if can_wh { .WideHead } else { .WidePrimary }
+                return CursorArm { probe: p, temp_lrmm: use_temp_lr }
+            }
+        }
+    }
+    fm_push_cup_for(s, modes, origin, margins_active, row, col, mut out)
+    CursorArm { probe: .None, temp_lrmm: false }
+}
+
+priv fn fm_repair_probe(
+    s: Screen,
+    modes: Modes,
+    probe: PendingProbe,
+    row_in: u64,
+    col_in: u64,
+    margins_active: bool,
+    custom_margins: bool,
+    temp_lrmm: bool,
+    mut gc_mode: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if s.rows == 0u64 || s.cols == 0u64 {
+        return
+    }
+    let row: u64 = if row_in >= s.rows { s.rows - 1u64 } else { row_in }
+    let col: u64 = if col_in >= s.cols { s.cols - 1u64 } else { col_in }
+    match probe {
+        .None => {
+            if temp_lrmm {
+                out.push_str("\x1b[?69l")
+                if margins_active && modes.left_right_margin {
+                    fm_emit_lr_margins(s, modes, mut out)
+                }
+            }
+        },
+        .WidePrimary => {
+            if col + 1u64 < s.cols {
+                if (margins_active && modes.left_right_margin) || temp_lrmm {
+                    out.push_str("\x1b[?69l")
+                }
+                let abs_r: u64 = s.live_abs_row(row)
+                fm_push_cup(mut out, row, col)
+                fm_emit_cell_at(s, abs_r, col, s.cols - 1u64, mut gc_mode, mut out)
+                if margins_active && modes.left_right_margin {
+                    fm_emit_lr_margins(s, modes, mut out)
+                }
+            } else if temp_lrmm {
+                out.push_str("\x1b[?69l")
+                if margins_active && modes.left_right_margin {
+                    fm_emit_lr_margins(s, modes, mut out)
+                }
+            }
+        },
+        .WideHead | .WideLead => {
+            let has_pair: bool = if probe is .WideLead { row > 0u64 } else { row + 1u64 < s.rows }
+            if has_pair {
+                if (margins_active && custom_margins) || temp_lrmm {
+                    out.push_str("\x1b[r\x1b[?69l")
+                }
+                let wh_row: u64 = if probe is .WideLead { row - 1u64 } else { row }
+                let next_abs: u64 = s.live_abs_row(wh_row + 1u64)
+                let next_c0: Cell = screen_cell(s, next_abs, 0u64)
+                if next_c0.width_bits() == WIDE_PRIMARY {
+                    let wh_col: u64 = if s.has_double_width {
+                        screen_clamp_col_dw(s, wh_row, s.cols - 1u64)
+                    } else {
+                        s.cols - 1u64
+                    }
+                    let wh_abs: u64 = s.live_abs_row(wh_row)
+                    let wh_cell: Cell = screen_cell(s, wh_abs, wh_col)
+                    let wh_style: Style = screen_style(s, wh_abs, wh_col)
+                    fm_push_cup(mut out, wh_row, wh_col)
+                    if wh_cell.is_protected() != next_c0.is_protected()
+                        || wh_style != screen_style(s, next_abs, 0u64)
+                    {
+                        fm_emit_wide_head_seed(
+                            WideHeadSeed { style: wh_style, protected: wh_cell.is_protected() },
+                            mut out,
+                        )
+                    }
+                    fm_emit_cell_at(s, next_abs, 0u64, s.cols - 1u64, mut gc_mode, mut out)
+                }
+                if margins_active && custom_margins {
+                    fm_emit_margins(s, modes, mut out)
+                }
+            } else if temp_lrmm {
+                out.push_str("\x1b[?69l")
+                if margins_active && modes.left_right_margin {
+                    fm_emit_lr_margins(s, modes, mut out)
+                }
+            }
+        },
+    }
+}
+
+priv const FM_FAST_ASCII_MASK: u64 = (CELL_STYLE_MASK << CELL_STYLE_SHIFT)
+    | CELL_HYPERLINK_BIT
+    | CELL_PROTECTED_BIT
+    | (CELL_WIDTH_MASK << CELL_WIDTH_SHIFT)
+    | (CELL_TAG_MASK << CELL_TAG_SHIFT)
+    | 0x00FF_FF80u64
+
+priv fn fm_emit_vt_row_page(
+    p: Page,
+    cell_off: u64,
+    cols: u64,
+    used_cols: u64,
+    screen_row: u64,
+    wrapped: bool,
+    prev_wrapped: bool,
+    seed_bg_tainted: bool,
+    mut gc_mode: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let cells: [u64] = std.buf.slice<u64>(p.cells, cell_off, cell_off + cols)
+    let (fill_start, fill_tag, fill_payload): (u64, u64, u32) = if !wrapped && used_cols >= cols {
+        trailing_bg_fill(cells, cols)
+    } else {
+        (cols, 99, 0)
+    }
+    let use_fill = fill_start < cols
+    let prefix_end: u64 = if use_fill {
+        fill_start
+    } else if wrapped {
+        cols
+    } else {
+        trim_vt_trailing(p, cells, std.num.min(used_cols, cols))
+    }
+    let cur_style: Style = Style.default()
+    let cur_sid: u16 = 0u16
+    let cur_sid_valid: bool = true
+    let cur_lid: u16 = 0u16
+    let cur_protected: bool = false
+    let emitted_any: bool = false
+    let row_bg_tainted: bool = seed_bg_tainted
+    let visual_end: u64 = 0u64
+    let col: u64 = 0u64
+    while col < prefix_end {
+        let raw: u64 = cells[col]
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL || wb == WIDE_HEAD {
+            col += 1u64
+            continue
+        }
+        if cur_sid_valid && cur_lid == 0u16 {
+            let expected: u64 = (cur_sid.to_u64() << CELL_STYLE_SHIFT)
+                | (if cur_protected { CELL_PROTECTED_BIT } else { 0u64 })
+            if ((raw ^ expected) & FM_FAST_ASCII_MASK) == 0u64 {
+                let b0: u8 = (raw & 0x7Fu64).to_u8()
+                if b0 == 0u8 || (b0 >= 0x20u8 && b0 < 0x7Fu8) {
+                    if prev_wrapped && !emitted_any && !(cur_style.bg() is .Default) {
+                        row_bg_tainted = true
+                    }
+                    let rem: u64 = prefix_end - col
+                    let row_sl: [u64] = cells[col..prefix_end]
+                    let written = out.write_spare(rem, { mut w =>
+                        let k: u64 = 0u64
+                        let lim: u64 = row_sl.len()
+                        while k < lim {
+                            let rw: u64 = row_sl[k]
+                            if ((rw ^ expected) & FM_FAST_ASCII_MASK) != 0u64 { break }
+                            let b: u8 = (rw & 0x7Fu64).to_u8()
+                            if b < 0x20u8 {
+                                if b != 0u8 { break }
+                                w.push(32u8)
+                            } else if b == 0x7Fu8 {
+                                break
+                            } else {
+                                w.push(b)
+                            }
+                            k += 1u64
+                        }
+                    })
+                    emitted_any = true
+                    visual_end = col + written
+                    col += written
+                    continue
+                }
+            }
+        }
+        let tb: u64 = c.tag_bits()
+        let is_text_cell: bool = tb == TAG_CODEPOINT || tb == TAG_GRAPHEME
+        let same_style: bool = is_text_cell && cur_sid_valid && c.style_id() == cur_sid
+        let target: Style = if same_style {
+            cur_style
+        } else {
+            fm_style_at(p, c)
+        }
+        if !same_style {
+            if is_text_cell {
+                cur_sid = c.style_id()
+                cur_sid_valid = true
+            } else {
+                cur_sid_valid = false
+            }
+        }
+        let pin_interior: bool = false
+        if tb == TAG_GRAPHEME && wb == WIDE_NARROW && col + 1u64 < cols {
+            let sc: [u32] = p.graphemes.get(c.grapheme_index())
+            pin_interior = sc.len() > 1u64 && fm_grapheme_has_nonzero_tail(sc) && fm_grapheme_unicode_width(sc) >= 2u64
+        }
+        if prev_wrapped && !emitted_any {
+            if pin_interior && col == 0u64 {
+                // Flush the pending autowrap/scroll under the default style before DECSLRM clears pending_wrap.
+                out.push_byte(32u8)
+            } else if !(target.bg() is .Default) {
+                // The first wrapped glyph triggers autowrap/scroll under this cell's background,
+                // filling any newly scrolled bottom row with its BCE color.
+                row_bg_tainted = true
+            }
+        }
+        emitted_any = true
+        let lid: u16 = if c.has_hyperlink() {
+            p.links.get_id_for_cell((cell_off + col).to_u32())
+        } else {
+            0u16
+        }
+        if lid != cur_lid {
+            if cur_lid != 0u16 {
+                fm_emit_osc8_close(mut out)
+            }
+            if lid != 0u16 {
+                if p.links.links.get_view(lid.to_u64()) is .Some(hl) {
+                    fm_emit_osc8_open(mut out, hl.id, hl.uri)
+                }
+            }
+            cur_lid = lid
+        }
+        if !same_style && target != cur_style {
+            fm_emit_sgr_delta(cur_style, target, mut out)
+            cur_style = target
+        }
+        fm_set_protected(mut cur_protected, c.is_protected(), mut out)
+        if pin_interior {
+            if col == 0u64 {
+                // DECSLRM requires left < right, so pin at col 1 and shift left into col 0 via DCH 1.
+                out.push_str("\x1b[?69h\x1b[1;2s")
+                fm_push_cup(mut out, screen_row, 1u64)
+                fm_emit_cell_content(p, c, true, mut gc_mode, mut out)
+                out.push_str("\x1b[?69l")
+                if !(cur_style.bg() is .Default) {
+                    out.push_str("\x1b[49m")
+                    cur_style = Style { bg: ui.tokens.PackedColor.default(), ..cur_style }
+                    cur_sid_valid = false
+                }
+                fm_push_cup(mut out, screen_row, 0u64)
+                out.push_str("\x1b[1P")
+                fm_push_cup(mut out, screen_row, 1u64)
+            } else {
+                out.push_str("\x1b[?69h\x1b[1;")
+                out.push_u64(col + 1u64)
+                out.push_byte('s')
+                fm_push_cup(mut out, screen_row, col)
+                fm_emit_cell_content(p, c, true, mut gc_mode, mut out)
+                out.push_str("\x1b[?69l")
+                fm_push_cup(mut out, screen_row, col + 1u64)
+            }
+        } else {
+            fm_emit_cell_content(p, c, col + 1u64 >= cols, mut gc_mode, mut out)
+        }
+        visual_end = col + if wb == WIDE_PRIMARY { 2u64 } else { 1u64 }
+        col += 1u64
+    }
+    if use_fill {
+        if cur_lid != 0u16 {
+            fm_emit_osc8_close(mut out)
+            cur_lid = 0u16
+        }
+        let fs: Style = fm_fill_style(fill_tag, fill_payload)
+        if fs != cur_style {
+            fm_emit_sgr_delta(cur_style, fs, mut out)
+            cur_style = fs
+        }
+        out.push_str("\x1b[K")
+    } else if !wrapped && row_bg_tainted && visual_end < cols {
+        if cur_lid != 0u16 {
+            fm_emit_osc8_close(mut out)
+            cur_lid = 0u16
+        }
+        if !(cur_style.bg() is .Default) {
+            out.push_str("\x1b[49m")
+            cur_style = Style { bg: ui.tokens.PackedColor.default(), ..cur_style }
+        }
+        out.push_str("\x1b[K")
+    }
+    if cur_lid != 0u16 {
+        fm_emit_osc8_close(mut out)
+    }
+    fm_set_protected(mut cur_protected, false, mut out)
+    if !cur_style.is_default() {
+        out.push_str("\x1b[0m")
+    }
+}
+
+priv fn fm_emit_vt_row_sized(
+    p: Page,
+    cell_off: u64,
+    rm: RowMeta,
+    screen_rows: u64,
+    screen_cols: u64,
+    screen_row: u64,
+    prev_wrapped: bool,
+    prev_wh: Option<WideHeadSeed>,
+    mut gc_mode: bool,
+    mut out: std.bytes.Bytes,
+) -> (bool, Option<WideHeadSeed>) {
+    let row_cols: u64 = screen_cols
+    let row_prev_w: bool = prev_wrapped
+    let w: bool = rm.is_wrapped()
+    if rm.is_double_width() {
+        let sz: LineSize = rm.line_size()
+        row_cols = line_size_effective_cols(screen_cols, sz)
+        if row_prev_w && !(prev_wh is .None) {
+            // Previous row ended on a WIDE_HEAD spacer (no pending_wrap). Step down to pre-size
+            // the target row, then step back to the spacer column so the leading wide glyph wraps
+            // cleanly onto the already-sized row (keeping both WIDE_HEAD and pending_wrap intact).
+            out.push_str("\r\n")
+            out.push_str(line_size_esc_prefix(sz))
+            let starts_wide: bool = row_cols >= 2u64
+                && Cell.from_raw(std.buf.get<u64>(p.cells, cell_off)).width_bits() == WIDE_PRIMARY
+            if starts_wide && screen_rows >= 2u64 {
+                out.push_str("\x1b[A\x1b[")
+                out.push_u64(screen_cols)
+                out.push_byte('G')
+            } else {
+                row_prev_w = false
+            }
+        } else {
+            if row_prev_w {
+                out.push_str(" \r\x1b[2K")
+                row_prev_w = false
+            }
+            out.push_str(line_size_esc_prefix(sz))
+        }
+    }
+    let seed_bg_tainted: bool = false
+    if row_prev_w && row_cols >= 2u64 {
+        if prev_wh is .Some(seed) {
+            let c0: Cell = fm_cell_at(p, cell_off, 0u64)
+            if c0.width_bits() == WIDE_PRIMARY
+                && (seed.protected != c0.is_protected() || seed.style != fm_style_at(p, c0))
+            {
+                fm_emit_wide_head_seed(seed, mut out)
+                seed_bg_tainted = !(seed.style.bg() is .Default)
+                row_prev_w = false
+            }
+        }
+    }
+    let wh: Option<WideHeadSeed> = if w {
+        fm_row_wide_head(p, cell_off, row_cols)
+    } else {
+        .None
+    }
+    fm_emit_vt_row_page(
+        p, cell_off, row_cols, rm.used_cols.to_u64(), screen_row,
+        w, row_prev_w, seed_bg_tainted, mut gc_mode, mut out,
+    )
+    (w, wh)
+}
+
+priv fn fm_vt_screen_into(s: Screen, max_scrollback_rows: u64, modes: Modes, mut out: std.bytes.Bytes) {
+    let sb: u64 = s.scrollback_len()
+    let start: u64 = if sb > max_scrollback_rows { sb - max_scrollback_rows } else { 0u64 }
+    let total: u64 = if s.has_scrollback { s.pages.total_rows } else { s.rows }
+    let rows_n: u64 = if total > start { total - start } else { 0u64 }
+    let est: u64 = rows_n * (s.cols + 16u64)
+    out.reserve(if est > 4_194_304u64 { 4_194_304u64 } else { est })
+    // A fresh terminal begins with DEC mode 2027 (grapheme clustering) enabled.
+    let cache: PageReadCache = cm_cache_new()
+    let gc_mode: bool = true
+    let prev_wrapped: bool = false
+    let prev_wh: Option<WideHeadSeed> = .None
+    let r: u64 = start
+    let screen_row: u64 = 0u64
+    while r < total {
+        let loc: RowLoc = s.pages.locate(r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        let (wrapped, ends_wh): (bool, Option<WideHeadSeed>) = if s.pages.cold_count > 0u64
+            && cm_cache_load(mut cache, s.pages, pid)
+        {
+            let rm: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
+            fm_emit_vt_row_sized(
+                cache.page, loc.cell_off, rm, s.rows, s.cols, screen_row,
+                prev_wrapped, prev_wh, mut gc_mode, mut out,
+            )
+        } else {
+            let rm: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+            fm_emit_vt_row_sized(
+                s.pages.pages[pid], loc.cell_off, rm, s.rows, s.cols, screen_row,
+                prev_wrapped, prev_wh, mut gc_mode, mut out,
+            )
+        }
+        let next_r: u64 = r + 1u64
+        if next_r < total {
+            if !wrapped {
+                out.push_byte(13u8)
+                out.push_byte(10u8)
+                prev_wrapped = false
+                prev_wh = .None
+            } else if !fm_row_has_content(s, mut cache, next_r) {
+                if !(ends_wh is .None) {
+                    out.push_byte(13u8)
+                    out.push_byte(10u8)
+                } else {
+                    // Trigger autowrap so row `r` keeps ROW_WRAP, then clear the continuation row.
+                    out.push_str(" \r\x1b[2K")
+                }
+                prev_wrapped = false
+                prev_wh = .None
+            } else {
+                prev_wrapped = true
+                prev_wh = ends_wh
+            }
+            if screen_row + 1u64 < s.rows {
+                screen_row += 1u64
+            }
+        }
+        r = next_r
+    }
+    let custom_margins: bool = fm_has_custom_margins(s, modes)
+    let sv_outside_margins: bool = if s.saved is .Some(sv_chk) {
+        let m_left: u64 = s.effective_left(modes)
+        let m_right: u64 = s.effective_right(modes)
+        sv_chk.origin && (sv_chk.row < s.scroll_top || sv_chk.row > s.scroll_bottom
+            || sv_chk.col < m_left || sv_chk.col > m_right)
+    } else {
+        false
+    }
+    if !sv_outside_margins {
+        fm_emit_margins(s, modes, mut out)
+    }
+    if s.saved is .Some(sv) {
+        let sv_margins_active: bool = !sv_outside_margins
+        if sv.origin {
+            out.push_str("\x1b[?6h")
+        }
+        let arm: CursorArm = fm_position_cursor(
+            s,
+            modes,
+            sv.origin,
+            sv_margins_active,
+            sv.row,
+            sv.col,
+            sv.pending_wrap,
+            true,
+            mut gc_mode,
+            mut out,
+        )
+        if sv.g0 is .DecSpecial { out.push_str("\x1b(0") }
+        if sv.g1 is .DecSpecial { out.push_str("\x1b)0") }
+        if sv.g2 is .DecSpecial { out.push_str("\x1b*0") }
+        if sv.g3 is .DecSpecial { out.push_str("\x1b+0") }
+        if sv.active_charset is .G1 { out.push_byte(0x0Eu8) }
+        // VT has no non-printing sequence that clears SS2/SS3 without DECSTR (which drops the
+        // saved cursor), so emit sv.single_shift only when live s.single_shift is also set and
+        // will overwrite it below; otherwise keep live single_shift clear instead of leaking it.
+        if s.single_shift is .Some {
+            push_single_shift(mut out, sv.single_shift)
+        }
+        if !sv.style.is_default() {
+            fm_emit_sgr_delta(Style.default(), sv.style, mut out)
+        }
+        let protected: bool = false
+        fm_set_protected(mut protected, sv.protected, mut out)
+        out.push_str("\x1b7")
+        fm_set_protected(mut protected, false, mut out)
+        if !sv.style.is_default() {
+            out.push_str("\x1b[0m")
+        }
+        if sv.active_charset is .G1 { out.push_byte(0x0Fu8) }
+        if sv.g0 is .DecSpecial { out.push_str("\x1b(B") }
+        if sv.g1 is .DecSpecial { out.push_str("\x1b)B") }
+        if sv.g2 is .DecSpecial { out.push_str("\x1b*B") }
+        if sv.g3 is .DecSpecial { out.push_str("\x1b+B") }
+        if sv.origin {
+            out.push_str("\x1b[?6l")
+        }
+        fm_repair_probe(s, modes, arm.probe, sv.row, sv.col, sv_margins_active, custom_margins, arm.temp_lrmm, mut gc_mode, mut out)
+    }
+    if sv_outside_margins {
+        fm_emit_margins(s, modes, mut out)
+    }
+    let cur: Cursor = s.cursor
+    let used_saved_cur: bool = false
+    if s.saved is .Some(sv_match) {
+        if cur.pending_wrap && sv_match.pending_wrap && sv_match.origin == modes.origin && s.rows > 0u64 && s.cols > 0u64 {
+            let sr: u64 = fm_clamped_saved_row(s, sv_match)
+            let sc: u64 = fm_clamped_saved_col(s, modes, sv_match)
+            if sr == cur.row && sc == cur.col {
+                used_saved_cur = true
+            }
+        }
+    }
+    if modes.origin && !used_saved_cur {
+        out.push_str("\x1b[?6h")
+    }
+    let ps: u64 = match cur.shape {
+        .Block => if cur.blink { 1u64 } else { 2u64 },
+        .Underline => if cur.blink { 3u64 } else { 4u64 },
+        .Bar => if cur.blink { 5u64 } else { 6u64 },
+    }
+    out.push_str("\x1b[")
+    out.push_u64(ps)
+    out.push_str(" q")
+    if cur.visible && modes.cursor_visible {
+        out.push_str("\x1b[?25h")
+    } else {
+        out.push_str("\x1b[?25l")
+    }
+    let base_style: Style = Style.default()
+    let base_protected: bool = false
+    if used_saved_cur {
+        out.push_str("\x1b8")
+        if s.saved is .Some(sv_end) {
+            if (sv_end.active_charset is .G1) && !(s.active_charset is .G1) { out.push_byte(0x0Fu8) }
+            if (sv_end.g0 is .DecSpecial) && !(s.g0 is .DecSpecial) { out.push_str("\x1b(B") }
+            if (sv_end.g1 is .DecSpecial) && !(s.g1 is .DecSpecial) { out.push_str("\x1b)B") }
+            if (sv_end.g2 is .DecSpecial) && !(s.g2 is .DecSpecial) { out.push_str("\x1b*B") }
+            if (sv_end.g3 is .DecSpecial) && !(s.g3 is .DecSpecial) { out.push_str("\x1b+B") }
+            base_style = sv_end.style
+            base_protected = sv_end.protected
+        }
+    } else {
+        let custom_lr: bool = fm_has_custom_lr(s, modes)
+        let allow_live_probe: bool = s.saved is .None
+        let arm: CursorArm = fm_position_cursor(s, modes, modes.origin, true, cur.row, cur.col, cur.pending_wrap, allow_live_probe, mut gc_mode, mut out)
+        let needs_sc_wrap: bool = !(arm.probe is .None) || (arm.temp_lrmm && custom_lr)
+        if needs_sc_wrap {
+            out.push_str("\x1b7")
+            if modes.origin {
+                out.push_str("\x1b[?6l")
+            }
+            fm_repair_probe(s, modes, arm.probe, cur.row, cur.col, true, custom_margins, arm.temp_lrmm, mut gc_mode, mut out)
+            out.push_str("\x1b8")
+        } else if arm.temp_lrmm {
+            out.push_str("\x1b[?69l")
+            if modes.left_right_margin {
+                out.push_str("\x1b[?69h")
+            }
+        }
+    }
+    if s.g0 is .DecSpecial { out.push_str("\x1b(0") }
+    if s.g1 is .DecSpecial { out.push_str("\x1b)0") }
+    if s.g2 is .DecSpecial { out.push_str("\x1b*0") }
+    if s.g3 is .DecSpecial { out.push_str("\x1b+0") }
+    if s.active_charset is .G1 { out.push_byte(0x0Eu8) }
+    push_single_shift(mut out, s.single_shift)
+    if s.style != base_style {
+        fm_emit_sgr_delta(base_style, s.style, mut out)
+    }
+    if s.protected_mode is .Iso {
+        out.push_str(if s.protected { "\x1bV" } else { "\x1bV\x1bW" })
+    } else {
+        fm_set_protected(mut base_protected, s.protected, mut out)
+    }
+    if !modes.autowrap {
+        out.push_str("\x1b[?7l")
+    }
+    fm_set_gc_mode(mut gc_mode, modes.grapheme_cluster, mut out)
+}
+
+priv fn push_single_shift(mut out: std.bytes.Bytes, shift: Option<SingleShift>) {
+    match shift {
+        .Some(.G2) => out.push_str("\x1bN"),
+        .Some(.G3) => out.push_str("\x1bO"),
+        .None => (),
+    }
+}
+
+/// Serialize up to `max_scrollback_rows` of scrollback plus the active viewport as replayable VT bytes.
+///
+/// Restores `g0`..`g3`, `active_charset`, and live `single_shift`. A `SavedCursor` with a pending
+/// `single_shift` is preserved only when the live screen also has a pending `single_shift`, because
+/// VT has no non-printing sequence that clears `SS2`/`SS3` without `DECSTR` (which clears `saved`);
+/// callers requiring lossless snapshots (such as `ui.terminal`'s idle-tab detach) should skip
+/// detaching in that state.
+pub fn format_terminal_vt(t: Terminal, max_scrollback_rows: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    fm_vt_screen_into(active_screen(t), max_scrollback_rows, t.modes, mut out)
+    out.into_str() ?? ""
+}
+
+/// Serialize up to `max_scrollback_rows` of scrollback plus the active viewport as plain UTF-8 text.
+pub fn format_terminal_plain(t: Terminal, max_scrollback_rows: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    fm_plain_screen_into(active_screen(t), max_scrollback_rows, mut out)
+    out.into_str() ?? ""
+}

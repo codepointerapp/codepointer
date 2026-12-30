@@ -1,0 +1,155 @@
+/// Regression tests for macOS CADisplayLink targetTimestamp conversion and EV_TICK/EV_RESIZE
+/// frame-clock monotonicity in `pkg/ui/mac/shell_mac.m`.
+namespace ui.mac_display_link_tests
+
+priv fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0u64])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "macOS shell_display_link_ns bounds, CACurrentMediaTime clock domain, and EV_TICK/EV_RESIZE monotonicity" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_mac_dl_ts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let mpath: str = td.join("dl_ts.m")?
+        let bpath: str = td.join("dl_ts.bin")?
+        let m_src: str = ""
+        for line in [
+            "#import <QuartzCore/QuartzCore.h>",
+            "#include <limits.h>",
+            "#include <math.h>",
+            "#include <stdint.h>",
+            "#include <stdio.h>",
+            "#include \"pkg/ui/mac/shell_mac.m\"",
+            "@interface FakeDisplayLink : NSObject",
+            "@property (nonatomic, assign) CFTimeInterval targetTimestamp;",
+            "@end",
+            "@implementation FakeDisplayLink",
+            "@end",
+            "#define CHECK(code, cond) do { if (!(cond)) { fprintf(stderr, \"fail %d\\n\", (code)); return (code); } } while (0)",
+            "static uint64_t g_modal_calls = 0;",
+            "static HostEvent g_modal_last = { 0 };",
+            "static uint64_t g_modal_rc = 1uLL;",
+            "static uint64_t modal_cb(uint64_t host, const HostEvent *ev, uint64_t ctx) {",
+            "    (void)host; (void)ctx; g_modal_calls++; g_modal_last = *ev; return g_modal_rc;",
+            "}",
+            "static int run_checks(void) {",
+            "    mach_timebase_info_data_t tb;",
+            "    CHECK(1, mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer > 0 && tb.denom > 0);",
+            "    uint64_t t0 = mach_absolute_time(); double ca = CACurrentMediaTime(); uint64_t t1 = mach_absolute_time();",
+            "    double ca_lo_ns = ((double)t0 * (double)tb.numer) / (double)tb.denom;",
+            "    double ca_hi_ns = ((double)t1 * (double)tb.numer) / (double)tb.denom;",
+            "    CHECK(2, ca * 1e9 >= ca_lo_ns - 1e4 && ca * 1e9 <= ca_hi_ns + 1e4);",
+            "    const uint64_t now = 1000000000uLL;",
+            "    CHECK(10, shell_display_link_ns((double)NAN, now, 0uLL) == now);",
+            "    CHECK(11, shell_display_link_ns((double)INFINITY, now, 0uLL) == now);",
+            "    CHECK(12, shell_display_link_ns((double)-INFINITY, now, 0uLL) == now);",
+            "    CHECK(13, shell_display_link_ns(0.0, now, 0uLL) == now);",
+            "    CHECK(14, shell_display_link_ns(-0.0, now, 0uLL) == now);",
+            "    CHECK(15, shell_display_link_ns(-1.0, now, 0uLL) == now);",
+            "    CHECK(16, shell_display_link_ns(1e-300, now, 0uLL) == now);",
+            "    CHECK(17, shell_display_link_ns(1e-300, 0uLL, 0uLL) == 0uLL);",
+            "    CHECK(18, shell_display_link_ns(1e300, now, 0uLL) == now);",
+            "    CHECK(19, shell_display_link_ns(0x1p63 / 1e9, now, 0uLL) == now);",
+            "    double hi_s = nextafter(nextafter(0x1p63, 0.0) / 1e9, 0.0);",
+            "    uint64_t hi_ns = (uint64_t)llround(hi_s * 1e9);",
+            "    CHECK(20, shell_display_link_ns(hi_s, hi_ns - 1000uLL, 0uLL) == hi_ns);",
+            "    CHECK(21, shell_display_link_ns(1.008333333, now, 0uLL) == 1008333333uLL);",
+            "    CHECK(22, shell_display_link_ns(1.0, now, 0uLL) == now);",
+            "    CHECK(23, shell_display_link_ns(1.1, now, 0uLL) == 1100000000uLL);",
+            "    CHECK(24, shell_display_link_ns(0.999999999, now, 0uLL) == now);",
+            "    CHECK(25, shell_display_link_ns(1.100000001, now, 0uLL) == now);",
+            "    CHECK(26, shell_display_link_ns(2.0, now, 0uLL) == now);",
+            "    CHECK(27, shell_display_link_ns(1.005, now, 1008333333uLL) == 1008333333uLL);",
+            "    CHECK(28, shell_display_link_ns((double)NAN, now, 1008333333uLL) == 1008333333uLL);",
+            "    CHECK(29, shell_display_link_ns(1.0, UINT64_MAX - 10uLL, 0uLL) == UINT64_MAX - 10uLL);",
+            "    CHECK(30, shell_display_link_ns(1.0, UINT64_MAX - 10uLL, UINT64_MAX) == UINT64_MAX);",
+            "    MacShell *s = calloc(1, sizeof(MacShell)); CHECK(31, s != NULL);",
+            "    CHECK(32, pthread_mutex_init(&s->mu, NULL) == 0 && pthread_cond_init(&s->cv, NULL) == 0);",
+            "    uint64_t h = ui_host_table_alloc(&g_shells, s); CHECK(33, h != 0uLL);",
+            "    s->handle = h; s->headless = true;",
+            "    const uint64_t t_dl = 1008333333uLL;",
+            "    pthread_mutex_lock(&s->mu);",
+            "    CHECK(34, inbox_push_locked(s, (HostEvent){ .kind = 1u, .t_ns = t_dl }));",
+            "    CHECK(35, inbox_push_locked(s, (HostEvent){ .kind = 1u, .t_ns = 1002000000uLL }));",
+            "    CHECK(36, s->inbox[0].t_ns == t_dl && s->last_tick_ns == t_dl);",
+            "    CHECK(37, inbox_push_locked(s, (HostEvent){ .kind = 4u, .t_ns = 1002000000uLL }));",
+            "    CHECK(38, inbox_push_locked(s, (HostEvent){ .kind = 4u, .t_ns = 1006000000uLL }));",
+            "    CHECK(39, inbox_push_locked(s, (HostEvent){ .kind = 1u, .t_ns = 1003000000uLL }));",
+            "    CHECK(40, inbox_push_locked(s, (HostEvent){ .kind = 2u, .a = 1600, .b = 1200, .t_ns = 1004000000uLL }));",
+            "    CHECK(41, inbox_push_locked(s, (HostEvent){ .kind = 2u, .a = 1616, .b = 1216, .t_ns = 1005000000uLL }));",
+            "    HostEvent out[8]; uint64_t n = inbox_drain_locked(s, out, 8);",
+            "    pthread_mutex_unlock(&s->mu);",
+            "    CHECK(42, n == 5uLL && out[0].t_ns == t_dl && out[1].t_ns == 1002000000uLL && out[2].t_ns == 1006000000uLL && out[3].t_ns == t_dl && out[4].t_ns == t_dl && out[4].a == 1616);",
+            "    pthread_mutex_lock(&s->mu);",
+            "    for (uint32_t i = 0; i < INBOX_CAP - 1u; i++) { CHECK(43, inbox_push_locked(s, (HostEvent){ .kind = 7u, .a = 'a', .t_ns = 1000uLL + i })); }",
+            "    CHECK(44, !inbox_push_locked(s, (HostEvent){ .kind = 1u, .t_ns = 9999999999uLL }) && s->last_tick_ns == t_dl);",
+            "    s->inbox_head = s->inbox_tail = 0u;",
+            "    pthread_mutex_unlock(&s->mu);",
+            "    tl_live_poll = (LivePollScope){ .fn = modal_cb, .ctx = 1uLL, .active = true };",
+            "    s->in_live_resize = true;",
+            "    MacShell *b1 = borrow_shell(h); dispatch_live_modal_event(&b1, (HostEvent){ .kind = 1u, .t_ns = 2008333333uLL });",
+            "    MacShell *b2 = borrow_shell(h); dispatch_live_modal_event(&b2, (HostEvent){ .kind = 2u, .t_ns = 2002000000uLL });",
+            "    CHECK(45, g_modal_calls == 2uLL && g_modal_last.kind == 2u && g_modal_last.t_ns == 2008333333uLL);",
+            "    g_modal_rc = 0uLL;",
+            "    MacShell *b3 = borrow_shell(h); dispatch_live_modal_event(&b3, (HostEvent){ .kind = 1u, .t_ns = 2003000000uLL });",
+            "    pthread_mutex_lock(&s->mu); n = inbox_drain_locked(s, out, 8); pthread_mutex_unlock(&s->mu);",
+            "    CHECK(46, n == 1uLL && out[0].t_ns == 2008333333uLL);",
+            "    s->link_running = true; s->in_live_resize = false; g_modal_rc = 1uLL;",
+            "    UiWinDelegate *del = [UiWinDelegate new]; del.shellHandle = h;",
+            "    FakeDisplayLink *fdl = [FakeDisplayLink new];",
+            "    double ca_now = CACurrentMediaTime(); fdl.targetTimestamp = ca_now + 0.050;",
+            "    uint64_t exp_ns = (uint64_t)llround(fdl.targetTimestamp * 1e9);",
+            "    [del onDisplayLink:fdl];",
+            "    pthread_mutex_lock(&s->mu); n = inbox_drain_locked(s, out, 8); uint64_t after_first = s->last_tick_ns; pthread_mutex_unlock(&s->mu);",
+            "    if (@available(macOS 14.0, *)) { CHECK(47, n == 1uLL && out[0].kind == 1u && (out[0].t_ns == exp_ns || shell_now_ns(s) > exp_ns)); }",
+            "    else { CHECK(47, n == 1uLL && out[0].kind == 1u && out[0].t_ns == after_first); }",
+            "    fdl.targetTimestamp = ca_now + 5.0; [del onDisplayLink:fdl];",
+            "    pthread_mutex_lock(&s->mu); n = inbox_drain_locked(s, out, 8); pthread_mutex_unlock(&s->mu);",
+            "    CHECK(48, n == 1uLL && out[0].t_ns >= after_first);",
+            "    s->in_live_resize = true; g_modal_calls = 0uLL;",
+            "    fdl.targetTimestamp = CACurrentMediaTime() + 0.060;",
+            "    uint64_t exp_modal = (uint64_t)llround(fdl.targetTimestamp * 1e9);",
+            "    [del onDisplayLink:fdl];",
+            "    if (@available(macOS 14.0, *)) { CHECK(49, g_modal_calls == 1uLL && (g_modal_last.t_ns == exp_modal || shell_now_ns(s) > exp_modal)); }",
+            "    else { CHECK(49, g_modal_calls == 1uLL); }",
+            "    uint64_t peak = s->last_tick_ns;",
+            "    MacShell *b4 = borrow_shell(h); dispatch_live_modal_event(&b4, (HostEvent){ .kind = 2u, .t_ns = peak - 5000000uLL });",
+            "    CHECK(50, g_modal_calls == 2uLL && g_modal_last.t_ns == peak);",
+            "    s->in_live_resize = false; [del onDisplayLink:nil];",
+            "    pthread_mutex_lock(&s->mu); n = inbox_drain_locked(s, out, 8); pthread_mutex_unlock(&s->mu);",
+            "    CHECK(51, n == 1uLL && out[0].t_ns >= peak);",
+            "    // Interleaved RESIZE@10, TICK@20, RESIZE@30 keeps queued frame timestamps non-decreasing.",
+            "    uint64_t rbase = s->last_tick_ns + 1000uLL;",
+            "    pthread_mutex_lock(&s->mu);",
+            "    CHECK(52, inbox_push_locked(s, (HostEvent){ .kind = 2u, .mods = 0u, .a = 10, .b = 10, .t_ns = rbase }));",
+            "    CHECK(53, inbox_push_locked(s, (HostEvent){ .kind = 1u, .mods = 0u, .t_ns = rbase + 1000uLL }));",
+            "    CHECK(54, inbox_push_locked(s, (HostEvent){ .kind = 2u, .mods = 0u, .a = 20, .b = 20, .t_ns = rbase + 2000uLL }));",
+            "    n = inbox_drain_locked(s, out, 8); pthread_mutex_unlock(&s->mu);",
+            "    CHECK(55, n == 2uLL && out[0].kind == 2u && out[0].a == 20 && out[0].t_ns == rbase + 2000uLL && out[1].kind == 1u && out[1].t_ns == rbase + 2000uLL);",
+            "    tl_live_poll = (LivePollScope){ 0 }; s->link_running = false; del.shellHandle = 0uLL;",
+            "    (void)ui_host_table_close(&g_shells, h, wake_shell_for_close, finish_close_shell_cb);",
+            "    return 0;",
+            "}",
+            "int main(void) { @autoreleasepool { return run_checks(); } }",
+        ] {
+            m_src.push(line)
+            m_src.push("\n")
+        }
+        std.sys.write_text(mpath, m_src)?
+        let built = run([
+            "xcrun", "clang", "-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            "-Wno-nullability-completeness", "-I.", "-Ipkg/ui", "-Ipkg/ui/mac",
+            mpath, "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
+            "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore",
+            "-framework", "CoreText", "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers",
+            "-framework", "Carbon", "-framework", "CoreVideo", "-framework", "IOSurface",
+            "-o", bpath.clone(),
+        ])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}

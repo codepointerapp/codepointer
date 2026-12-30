@@ -1,0 +1,99 @@
+/// `Scene` capacity reservation, growth, and sidecar trimming entry points.
+namespace ui
+
+fn reserve_view<Msg>(mut v: View<Msg>, cap: u64) {
+    ui.engine.reserve_decl(mut v.decl, cap)
+    ui.engine.grow_vec(mut v.msgs, cap)
+    ui.engine.grow_vec(mut v.fields, ui.engine.reserve_floor(cap, 8u64, cap))
+    ui.engine.grow_vec(mut v.field_stops, cap * 8u64)
+    let open_cap = ui.engine.reserve_floor(cap, 64u64, cap)
+    let ord_cap = if open_cap == std.u64.MAX { open_cap } else { open_cap + 1u64 }
+    ui.engine.grow_vec(mut v.open, open_cap)
+    ui.engine.grow_vec(mut v.next_ord, ord_cap)
+    ui.engine.grow_vec(mut v.hover_trail, open_cap)
+    // `v.memo.*` vectors have 0 @budget pushers and stay lazy (allocated only when an app calls `begin_memo`).
+}
+
+/// Reserve room for at least `new_cap` live nodes while keeping springs, timers,
+/// authority rights, focus and accessibility state intact.
+pub fn Scene.reserve<Msg>(mut w: ui.Scene<Msg>, new_cap: u64) {
+    let old_cap = w.slab.shown.ghost_cap
+    if new_cap <= old_cap { return }
+    let later_cap = ui.engine.reserve_floor(new_cap, ui.engine.LATER_RESERVE, new_cap / 2u64)
+    reserve_view(mut w.slab.v, new_cap)
+    reserve_view(mut w.draft, new_cap)
+    ui.engine.reserve_laid(mut w.slab.laid, new_cap)
+    ui.engine.reserve_sizes(mut w.slab.sizes, new_cap)
+    ui.engine.reserve_shown(mut w.slab.shown, new_cap)
+    ui.engine.reserve_shown(mut w.slab.prev, new_cap)
+    ui.engine.grow_vec(mut w.slab.out.hits, new_cap)
+    ui.engine.grow_vec(mut w.slab.out.quads, new_cap * 2u64)
+    ui.engine.grow_vec(mut w.slab.out.runs, new_cap)
+    ui.engine.reserve_ephemera(mut w.eph, new_cap)
+    ui.engine.reserve_tracks(mut w.motion, new_cap)
+    ui.engine.reserve_access(mut w.a11y, new_cap)
+    w.authority.reserve(new_cap + ui.engine.reserve_floor(new_cap, 32u64, new_cap), later_cap)
+    ui.engine.reserve_membership(mut w.members, new_cap)
+    for binding in mut w.bindings {
+        ui.engine.grow_vec(mut binding.msgs, new_cap)
+        ui.engine.grow_vec(mut binding.actions, new_cap)
+        ui.engine.grow_vec(mut binding.keys, ui.engine.reserve_floor(new_cap, 32u64, new_cap))
+    }
+    ui.engine.grow_vec(mut w.later, later_cap)
+    ui.engine.grow_vec(mut w.routing.overlays, new_cap * 2u64)
+    ui.engine.grow_vec(mut w.routing.backdrops, ui.engine.routing_backdrops_cap(new_cap))
+    ui.engine.grow_vec(mut w.routing.scratch.rows, new_cap * 2u64)
+    ui.engine.grow_vec(mut w.routing.scratch.fields, new_cap)
+    ui.engine.grow_vec(mut w.routing.scratch.stops, new_cap * 8u64)
+    ui.engine.reserve_frame_data(mut w.routing.staged, new_cap)
+    ui.engine.reserve_frame_data(mut w.routing.submitted, new_cap)
+    ui.engine.reserve_frame_data(mut w.routing.displayed, new_cap)
+    w.latch.reserve(new_cap * 2u64, new_cap * 8u64)
+    w.sidecars.record_shown_reserve(new_cap)
+}
+
+/// Explicitly shrinks unused or oversized `Tracks`, `MemoBook`, and lazy `Decl`/`Shown` sidecar
+/// buffers back toward what the currently active frame (and any staged draft) needs.
+/// Never runs automatically inside `Scene.step`. Leaves `latch`, `bindings`, `later`,
+/// `authority`, `members`, `eph`, `a11y`, `routing`, `ghost_cap`, and core node columns intact,
+/// and preserves enough rotating-buffer headroom for an immediate warm `Paint` or `Relayout`.
+pub fn Scene.trim<Msg>(mut w: ui.Scene<Msg>) {
+    let ghost_cap = w.slab.shown.ghost_cap
+    ui.engine.trim_tracks(mut w.motion, ghost_cap == 0u64)
+    w.slab.v.trim_memo(false)
+    w.draft.trim_memo(w.staged)
+    ui.engine.trim_sidecars(
+        mut w.slab.v.decl,
+        mut w.draft.decl,
+        w.staged,
+        mut w.slab.shown,
+        mut w.slab.prev,
+        ghost_cap,
+        mut w.sidecars,
+    )
+    trim_field_stop_cache(mut w.field_stop_cache)
+    w.note_trim()
+}
+
+/// Doubles `max(cur, 16)` until it reaches at least `need`.
+priv fn next_window_capacity(cur: u64, need: u64) -> u64 {
+    ui.engine.next_pow2_from(if cur < 16u64 { 16u64 } else { cur }, need)
+}
+
+/// Grows `w` by doubling (starting from 16) when `need` exceeds the current node reservation.
+/// Warm frames (`need <= w.slab.shown.ghost_cap`) perform one check and allocate nothing.
+pub fn Scene.ensure_capacity<Msg>(mut w: ui.Scene<Msg>, need: u64) {
+    let cur = w.slab.shown.ghost_cap
+    if need <= cur { return }
+    w.reserve(next_window_capacity(cur, need))
+}
+
+/// Grows only `authority` and `members` during `refresh_live` so a borrowed `Msg` inside
+/// `dispatch` (`w.bindings` / `w.later`) cannot be invalidated. `build_view` grows the rest.
+fn ensure_membership_capacity(mut authority: ui.authority.ControlRegistry, mut members: ui.engine.Membership, cur: u64, need: u64) {
+    if need <= cur { return }
+    let next = next_window_capacity(cur, need)
+    let later_cap = ui.engine.reserve_floor(next, ui.engine.LATER_RESERVE, next / 2u64)
+    authority.reserve(next + ui.engine.reserve_floor(next, 32u64, next), later_cap)
+    ui.engine.reserve_membership(mut members, next)
+}

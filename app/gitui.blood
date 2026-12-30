@@ -1,0 +1,568 @@
+/// Git in the window (section M13 and Stage G): the panel with the log, tabs with changes, and the
+/// tab to commit in. Every command runs in the background, and `answered` goes on with its result.
+namespace codepointer.gitui
+
+pub struct Panel {
+    pub root: str = ""
+    /// The log is of this file, as a path from the root, or of everything.
+    pub file: str = ""
+    pub title: str = "No repository. Use Git > Log of Project."
+    pub branches: Vec<codepointer.git.Branch> = []
+    pub entries: Vec<codepointer.git.Entry> = []
+    pub graph: Vec<codepointer.git.GraphRow> = []
+    pub lanes: u64 = 1
+    pub hash: str = ""
+    pub details: codepointer.git.Details = codepointer.git.Details {}
+    pub message: codepointer.editor.Editor = codepointer.editor.Editor.view("")
+}
+
+pub struct Checked {
+    pub change: codepointer.git.FileChange
+    pub on: bool = false
+}
+
+pub struct CommitPage {
+    pub root: str = ""
+    pub status: codepointer.git.Status = codepointer.git.Status {}
+    pub files: Vec<Checked> = []
+    pub merging: bool = false
+    pub busy: bool = false
+    pub pushing: bool = false
+    pub amend: bool = false
+    pub force: bool = false
+    pub message: codepointer.editor.Editor = codepointer.editor.Editor.new("")
+    /// The message Amend has loaded.
+    pub amended: str = ""
+    pub result: str = ""
+    pub diff_title: str = "No changes"
+    /// The draft that is on the disk.
+    pub kept: str = ""
+}
+
+pub fn CommitPage.open(root: str) -> CommitPage needs { std.sys.Fs, std.sys.Env } {
+    let draft = codepointer.files.read(codepointer.git.draft_path(root)) ?? ""
+    CommitPage { root: root.clone(), message: codepointer.editor.Editor.new(draft), kept: draft.clone() }
+}
+
+pub fn CommitPage.keep_draft(mut p: CommitPage) needs { std.sys.Fs, std.sys.Env } {
+    let text = p.message.buf.text()
+    if text == p.kept { return }
+    let path = codepointer.git.draft_path(p.root)
+    if text.trim().is_empty() { codepointer.files.remove(path) } else { codepointer.files.write(path, text) catch { _ => return } }
+    p.kept = move text
+}
+
+pub fn CommitPage.checked(p: CommitPage) -> u64 { p.files.count { f => f.on } }
+
+pub fn CommitPage.commit_label(p: CommitPage) -> str {
+    let n = p.checked()
+    if p.amend { "Amend" } else if n == 0 { "Commit" } else { "Commit ${plural(n, "file")}" }
+}
+
+pub fn CommitPage.can_commit(p: CommitPage) -> bool {
+    !p.busy && (p.checked() > 0 || p.amend || p.merging) && !p.message.buf.text().trim().is_empty()
+}
+
+pub fn CommitPage.can_revert(p: CommitPage) -> bool { !p.busy && p.checked() > 0 && p.status.has_commits }
+
+pub fn CommitPage.state(p: CommitPage) -> str {
+    let out = if p.status.branch.is_empty() { "no branch" } else { p.status.branch.clone() }
+    if p.merging { out.push(", merging") }
+    if p.status.ahead > 0 { out.push(", ${plural(p.status.ahead, "commit")} to push") }
+    if p.status.behind > 0 { out.push(", ${p.status.behind} behind") }
+    out.push(if p.status.upstream.is_empty() { " (not published)" } else { " (follows ${p.status.upstream})" })
+    out
+}
+
+fn plural(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+fn first_line(text: str) -> str { if (try text.find("\n")).ok() is .Some(at) { text[..at].clone() } else { text.clone() } }
+
+pub fn short(hash: str) -> str { hash[..std.num.min(hash.len(), 8)].clone() }
+
+// Running
+
+fn run(mut a: codepointer.app.App, root: str, move tag: codepointer.app.Tag, key: str, command: Vec<str>, files: Vec<str> = []) {
+    let request = codepointer.git.request(a.settings.text("git", "binary"), root, command, codepointer.git.input_of(files))
+    let apart = tag is .Pushed { .. }
+    a.wants.push(.Run { tag: move tag, key: key.clone(), request: move request, apart })
+}
+
+/// Finds the repository of the current file, else of the project, and goes on with the command.
+pub fn start(mut a: codepointer.app.App, command: codepointer.app.Command) {
+    let file = a.current_file()
+    let whole = command is .LogProject
+    let project = a.project_root()
+    let folder = if whole && !project.is_empty() { project.clone() } else if !file.is_empty() { codepointer.files.folder_of(file) } else if a.has_tab() && a.tabs[a.current].kind == .Commit {
+        a.tabs[a.current].key.clone()
+    } else { project.clone() }
+    if folder.is_empty() {
+        a.message("Git", "Open a file or a project first.", false)
+        return
+    }
+    run(mut a, folder, .Root { command, file: move file }, "", codepointer.git.root())
+}
+
+fn relative(root: str, file: str) -> str { (try file.strip_prefix("$root/")).ok() ?? "" }
+
+fn root_found(mut a: codepointer.app.App, root: str, command: codepointer.app.Command, file: str) needs { std.sys.Fs, std.sys.Env } {
+    match command {
+        .DiffFile | .RevertFile => run(mut a, root, .FileStatus { root: root.clone(), file: relative(root, file), command }, "", codepointer.git.status())
+        .LogFile | .LogProject | .GitPanel => {
+            a.git.root = root.clone()
+            a.git.file = if command is .LogFile { relative(root, file) } else { "" }
+            a.git_on = true
+            a.focus = .List { id: .Commits }
+            refresh(mut a)
+        }
+        .Commit | .Amend => {
+            let _ = codepointer.tabs.commit(mut a, root)
+            refresh_page(mut a, root)
+            if command is .Amend { set_amend(mut a, true) }
+        }
+        .Stash => run(mut a, root, .Changed { root: root.clone(), title: "Stash", tell: true }, "", ["stash", "push"])
+        .StashPop => run(mut a, root, .Changed { root: root.clone(), title: "Stash Pop", tell: true }, "", ["stash", "pop"])
+        _ => ()
+    }
+}
+
+// The panel
+
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) {
+    if e is .Saved { .. } && a.has_tab() && a.tabs[a.current].kind == .Commit { refresh_page(mut a, a.tabs[a.current].key.clone()) }
+}
+
+pub fn toggle_panel(mut a: codepointer.app.App) {
+    if a.git_on {
+        a.git_on = false
+        a.focus = .Edit { id: .Text }
+    } else if a.git.root.is_empty() && (a.project.is_some() || !a.current_file().is_empty()) { start(mut a, .GitPanel) } else {
+        a.git_on = true
+        refresh(mut a)
+    }
+}
+
+/// Reads the log and the branches again. A hidden panel does not.
+pub fn refresh(mut a: codepointer.app.App) {
+    if !a.git_on || a.git.root.is_empty() { return }
+    let root = a.git.root.clone()
+    let file = a.git.file.clone()
+    a.git.title = "Reading the log..."
+    run(mut a, root, .Log { root: root.clone() }, "log", codepointer.git.log(file))
+    run(mut a, root, .Branches { root: root.clone() }, "branches", codepointer.git.branches())
+}
+
+fn show_log(mut a: codepointer.app.App, output: str) {
+    let old = a.git.hash.clone()
+    a.git.entries = codepointer.git.parse_log(output)
+    a.git.graph = codepointer.git.graph(a.git.entries)
+    let lanes: u64 = 1
+    for r in a.git.graph { lanes = std.num.max(lanes, r.lanes()) }
+    a.git.lanes = std.num.min(lanes, 12)
+    let widest: u64 = 0
+    for e in a.git.entries { widest = std.num.max(widest, e.subject.str_width() + e.author.str_width() + 22) }
+    let n = a.git.entries.len()
+    a.lists[3].set_count(n, widest.to_f32() * 7.5 + a.git.lanes.to_f32() * 12.0)
+    let what = if a.git.file.is_empty() { codepointer.files.name_of(a.git.root) } else { a.git.file.clone() }
+    a.git.title = "$what: ${plural(n, "commit")}${if n == 1000 { " or more" } else { "" }}"
+    a.git.hash = ""
+    if n > 0 {
+        let at = a.git.entries.find_index({ e => e.hash == old }) ?? 0
+        a.lists[3].select(at)
+        select_commit(mut a, at)
+    } else {
+        a.git.details = codepointer.git.Details {}
+        a.git.message = codepointer.editor.Editor.view("")
+        a.lists[4].set_count(0, 0.0)
+    }
+}
+
+pub fn select_commit(mut a: codepointer.app.App, i: u64) {
+    if i >= a.git.entries.len() || a.git.entries[i].hash == a.git.hash { return }
+    let hash = a.git.entries[i].hash.clone()
+    let root = a.git.root.clone()
+    a.git.hash = hash.clone()
+    run(mut a, root, .Details { root: root.clone(), hash: hash.clone() }, "details", codepointer.git.details(hash))
+}
+
+fn show_details(mut a: codepointer.app.App, hash: str, output: str) {
+    if a.git.hash != hash { return }
+    let d = codepointer.git.parse_details(output)
+    a.git.message = codepointer.editor.Editor.view("commit $hash\n${d.author}\n${d.date}\n\n${d.message}")
+    let widest: u64 = 0
+    for f in d.files { widest = std.num.max(widest, f.path.str_width() + 14) }
+    a.lists[4].set_count(d.files.len(), widest.to_f32() * 7.5)
+    a.git.details = move d
+}
+
+/// Shows the changes of the selected commit in a tab: all of them, or those of one file.
+pub fn open_commit(mut a: codepointer.app.App, file: Option<u64>) {
+    let hash = a.git.hash.clone()
+    if hash.is_empty() { return }
+    let names: Vec<str> = []
+    let title = short(hash)
+    if file is .Some(i) {
+        if i >= a.git.details.files.len() { return }
+        names = a.git.details.files[i].names()
+        title = "${codepointer.files.name_of(a.git.details.files[i].path)} ${short(hash)}"
+    }
+    let root = a.git.root.clone()
+    let tag = codepointer.app.Tag.Diff { key: "$root $hash ${std.text.join(names, " ")}", title: move title, tooltip: "Commit $hash in $root" }
+    run(mut a, root, move tag, "diff", codepointer.git.show(hash, names))
+}
+
+// Branches
+
+pub fn switch_branch(mut a: codepointer.app.App, i: u64) {
+    if i >= a.git.branches.len() || a.git.branches[i].current { return }
+    let command = codepointer.git.switch_to(a.git.branches[i], a.git.branches)
+    let root = a.git.root.clone()
+    run(mut a, root, .Changed { root: root.clone(), title: "Switch Branch", tell: false }, "", command)
+}
+
+pub fn create_branch(mut a: codepointer.app.App) {
+    let name = a.input(.Name).trim()
+    // Git checks the rest. A name like an option must not reach it.
+    if name.is_empty() || name.starts_with("-") || name.contains(" ") {
+        a.dialog = .Some(.NewBranch { problem: "This is not a name for a branch." })
+        return
+    }
+    a.dialog = .None
+    let root = a.git.root.clone()
+    run(mut a, root, .Changed { root: root.clone(), title: "New Branch", tell: false }, "", codepointer.git.create_branch(name))
+}
+
+pub fn ask_delete_branch(mut a: codepointer.app.App) {
+    let names: Vec<str> = []
+    for b in a.git.branches { if !b.remote && !b.current { names.push(b.name.clone()) } }
+    if names.is_empty() {
+        a.message("Delete Branch", "There is no other local branch.", false)
+        return
+    }
+    a.lists[7] = codepointer.lists.List {}
+    a.lists[7].set_count(names.len(), 0.0)
+    a.lists[7].select(0)
+    a.dialog = .Some(.DeleteBranch { names: move names, force: false })
+    a.focus = .List { id: .Pick }
+}
+
+pub fn delete_branch(mut a: codepointer.app.App) {
+    let command: Vec<str> = []
+    if a.dialog is .Some(.DeleteBranch { names, force }) && a.lists[7].selected is .Some(i) { command = codepointer.git.delete_branch(names[i], force) }
+    a.dialog = .None
+    if command.is_empty() { return }
+    let root = a.git.root.clone()
+    run(mut a, root, .Changed { root: root.clone(), title: "Delete Branch", tell: false }, "", command)
+}
+
+// Changes of the current file
+
+fn file_status(mut a: codepointer.app.App, root: str, file: str, command: codepointer.app.Command, output: str) {
+    let status = codepointer.git.parse_status(output)
+    let found = status.changes.find_index { c => c.path == file }
+    let .Some(i) = found else {
+        a.message(if command is .DiffFile { "Diff" } else { "Revert" }, "$file has no changes since the last commit.", false)
+        return
+    }
+    let change = status.changes[i].clone()
+    if command is .DiffFile {
+        if change.kind == .Untracked {
+            a.message("Diff", "Git does not know $file yet.", false)
+            return
+        }
+        let tag = codepointer.app.Tag.Diff { key: "$root changes $file", title: "Diff: ${codepointer.files.name_of(file)}", tooltip: "Changes since the last commit: $root/$file" }
+        run(mut a, root, move tag, "diff", codepointer.git.diff(status.has_commits, change.names()))
+    } else { ask_revert(mut a, root, status.has_commits, [change]) }
+}
+
+fn ask_revert(mut a: codepointer.app.App, root: str, has_commits: bool, changes: Vec<codepointer.git.FileChange>) {
+    if !has_commits {
+        a.message("Revert", "There is no commit to go back to.", false)
+        return
+    }
+    let restore: Vec<str> = []
+    let clean: Vec<str> = []
+    for c in changes {
+        if c.kind == .Untracked { clean.push(c.path.clone()) } else { for n in c.names() { restore.push(n.clone()) } }
+    }
+    let gone: Vec<str> = []
+    for c in changes { if c.is_new() { gone.push(c.path.clone()) } }
+    let what = if changes.len() == 1 { changes[0].path.clone() } else { plural(changes.len(), "file") }
+    let text = "Revert $what to the last commit? The changes are lost."
+    if !gone.is_empty() { text.push("\n\nThese new files are deleted:\n${std.text.join(gone[..std.num.min(gone.len(), 12)].to_vec(), "\n")}${if gone.len() > 12 { "\n..." } else { "" }}") }
+    a.ask("Revert", text, "Revert", true, .Revert { root: root.clone(), restore: move restore, clean: move clean })
+}
+
+pub fn revert(mut a: codepointer.app.App, root: str, restore: Vec<str>, clean: Vec<str>) {
+    if !restore.is_empty() { run(mut a, root, .Changed { root: root.clone(), title: "Revert", tell: false }, "", codepointer.git.restore(), restore) }
+    if !clean.is_empty() { run(mut a, root, .Changed { root: root.clone(), title: "Revert", tell: false }, "", codepointer.git.clean(clean)) }
+}
+
+// The commit tab
+
+fn page_at(a: codepointer.app.App, root: str) -> Option<u64> { a.tabs.find_index { t => t.kind == .Commit && t.key == root } }
+
+/// The commit page of the current tab.
+fn current(a: codepointer.app.App) -> Option<u64> { if a.has_tab() && a.tabs[a.current].kind == .Commit { .Some(a.current) } else { .None } }
+
+pub fn refresh_page(mut a: codepointer.app.App, root: str) {
+    if page_at(a, root).is_none() { return }
+    run(mut a, root, .GitDir { root: root.clone() }, "folder $root", ["rev-parse", "--absolute-git-dir"])
+    run(mut a, root, .Status { root: root.clone() }, "status $root", codepointer.git.status())
+}
+
+fn show_status(mut a: codepointer.app.App, root: str, output: str) {
+    let .Some(i) = page_at(a, root) else { return }
+    let status = codepointer.git.parse_status(output)
+    let old = if a.lists[5].selected is .Some(s) { selected_path(a, i, s) } else { "" }
+    let widest: u64 = 0
+    let count = status.changes.len()
+    let selected: u64 = 0
+    if a.tabs[i].kind == .Commit {
+        let files: Vec<Checked> = []
+        for c in status.changes {
+            // A file that is still there keeps its mark; one that is new here gets it.
+            let before = a.tabs[i].page.files.find_index { f => f.change.path == c.path }
+            if c.path == old { selected = files.len() }
+            files.push(Checked { change: c.clone(), on: if before is .Some(b) { a.tabs[i].page.files[b].on } else { false } })
+            widest = std.num.max(widest, c.path.str_width() + 18)
+        }
+        a.tabs[i].page.files = move files
+        a.tabs[i].page.status = move status
+    }
+    a.lists[5].set_count(count, widest.to_f32() * 7.5)
+    if count > 0 { a.lists[5].select(selected) }
+    show_change(mut a, i)
+}
+
+fn selected_path(a: codepointer.app.App, i: u64, row: u64) -> str {
+    if a.tabs[i].kind == .Commit && row < a.tabs[i].page.files.len() { a.tabs[i].page.files[row].change.path.clone() } else { "" }
+}
+
+pub fn change_selected(mut a: codepointer.app.App) { if current(a) is .Some(i) { show_change(mut a, i) } }
+
+/// Shows what has changed in the selected file.
+fn show_change(mut a: codepointer.app.App, i: u64) {
+    let change: Option<codepointer.git.FileChange> = .None
+    let has_commits = true
+    if a.tabs[i].kind == .Commit {
+        if a.lists[5].selected is .Some(s) && s < a.tabs[i].page.files.len() { change = .Some(a.tabs[i].page.files[s].change.clone()) }
+        has_commits = a.tabs[i].page.status.has_commits
+        a.tabs[i].page.diff_title = if change is .Some(c) { "${c.kind.name()}: ${c.path}" } else { "No changes" }
+    }
+    let root = a.tabs[i].key.clone()
+    let .Some(c) = change else {
+        a.tabs[i].ed = codepointer.editor.Editor.view("")
+        return
+    }
+    // A new file has no diff: git compares it with nothing.
+    let command: Vec<str> = if c.kind != .Untracked { codepointer.git.diff(has_commits, c.names()) } else if c.path.ends_with("/") { codepointer.git.untracked(c.path) } else {
+        ["diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", c.path.clone()]
+    }
+    run(mut a, root, .CommitDiff { root: root.clone(), path: c.path.clone() }, "changes $root", command)
+}
+
+fn show_diff(mut a: codepointer.app.App, root: str, path: str, text: str) {
+    let .Some(i) = page_at(a, root) else { return }
+    if a.lists[5].selected is .Some(s) && selected_path(a, i, s) != path { return }
+    a.tabs[i].ed = codepointer.editor.Editor.view(text)
+    a.tabs[i].ed.tints = codepointer.git.diff_tints(text)
+}
+
+pub fn flip_file(mut a: codepointer.app.App, row: u64) {
+    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { if row < a.tabs[i].page.files.len() { a.tabs[i].page.files[row].on = !a.tabs[i].page.files[row].on } } }
+}
+
+pub fn check_all(mut a: codepointer.app.App, on: bool) {
+    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { for n in 0..a.tabs[i].page.files.len() { a.tabs[i].page.files[n].on = on } } }
+}
+
+pub fn open_file(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = current(a) else { return }
+    let path = std.path.join(a.tabs[i].key, selected_path(a, i, row))
+    if codepointer.files.is_file(path) { codepointer.tabs.open(mut a, path) }
+}
+
+pub fn revert_checked(mut a: codepointer.app.App) {
+    let .Some(i) = current(a) else { return }
+    let changes: Vec<codepointer.git.FileChange> = []
+    let has_commits = true
+    if a.tabs[i].kind == .Commit {
+        if !a.tabs[i].page.can_revert() { return }
+        has_commits = a.tabs[i].page.status.has_commits
+        for f in a.tabs[i].page.files { if f.on { changes.push(f.change.clone()) } }
+    }
+    let root = a.tabs[i].key.clone()
+    ask_revert(mut a, root, has_commits, changes)
+}
+
+pub fn set_amend(mut a: codepointer.app.App, on: bool) {
+    let .Some(i) = current(a) else { return }
+    if a.tabs[i].kind == .Commit {
+        if a.tabs[i].page.amend == on { return }
+        a.tabs[i].page.amend = on
+        // The message it loaded goes away with it, unless it was edited.
+        if !on && a.tabs[i].page.message.buf.text() == a.tabs[i].page.amended { a.tabs[i].page.message.set_text("") }
+    }
+    let root = a.tabs[i].key.clone()
+    if on { run(mut a, root, .LastMessage { root: root.clone() }, "message", codepointer.git.last_message()) }
+}
+
+pub fn toggle_amend(mut a: codepointer.app.App) {
+    let .Some(i) = current(a) else { return }
+    let on = if a.tabs[i].kind == .Commit { a.tabs[i].page.amend } else { false }
+    set_amend(mut a, !on)
+}
+
+pub fn toggle_force(mut a: codepointer.app.App) {
+    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.force = !a.tabs[i].page.force } }
+}
+
+/// Commits the checked files, as they are on the disk.
+pub fn commit(mut a: codepointer.app.App) {
+    let .Some(i) = current(a) else { return }
+    let names: Vec<str> = []
+    let new: Vec<str> = []
+    let text = ""
+    let amend = false
+    let merging = false
+    if a.tabs[i].kind == .Commit {
+        if !a.tabs[i].page.can_commit() { return }
+        for f in a.tabs[i].page.files {
+            if !f.on { continue }
+            for n in f.change.names() { names.push(n.clone()) }
+            if f.change.kind == .Untracked { new.push(f.change.path.clone()) }
+        }
+        text = a.tabs[i].page.message.buf.text()
+        amend = a.tabs[i].page.amend
+        merging = a.tabs[i].page.merging
+        a.tabs[i].page.busy = true
+        a.tabs[i].page.result = ""
+    }
+    let root = a.tabs[i].key.clone()
+    // Git commits a merge as a whole, so there the files are staged first.
+    let add = if merging { names.clone() } else { move new }
+    if add.is_empty() { commit_files(mut a, root, names, text, amend, merging) } else {
+        run(mut a, root, .Added { root: root.clone(), files: names.clone(), text: text.clone(), amend, merging }, "", codepointer.git.add(!merging), add)
+    }
+}
+
+fn commit_files(mut a: codepointer.app.App, root: str, files: Vec<str>, text: str, amend: bool, merging: bool) {
+    run(mut a, root, .Committed { root: root.clone(), text: text.clone() }, "", codepointer.git.commit(text, amend, !merging), if merging { [] } else { files.clone() })
+}
+
+pub fn ask_push(mut a: codepointer.app.App) {
+    let .Some(i) = current(a) else { return }
+    let root = a.tabs[i].key.clone()
+    let question = ""
+    let force = false
+    if a.tabs[i].kind == .Commit {
+        if a.tabs[i].page.pushing { return }
+        force = a.tabs[i].page.force
+        if !a.tabs[i].page.status.branch.is_empty() {
+            question = if a.tabs[i].page.status.upstream.is_empty() { "Publish the branch ${a.tabs[i].page.status.branch}?" } else { "Push ${a.tabs[i].page.status.branch} to ${a.tabs[i].page.status.upstream}?" }
+            if force { question.push("\n\nCommits on the server that are not in this branch are lost. Those that were not fetched are kept.") }
+        }
+    }
+    if question.is_empty() { a.message("Push", "No branch is checked out.", true) } else { a.ask("Push", question, "Push", force, .Push { root: move root }) }
+}
+
+pub fn push(mut a: codepointer.app.App, root: str) {
+    let .Some(i) = page_at(a, root) else { return }
+    let force = false
+    if a.tabs[i].kind == .Commit {
+        a.tabs[i].page.pushing = true
+        a.tabs[i].page.result = ""
+        force = a.tabs[i].page.force
+    }
+    run(mut a, root, .Pushed { root: root.clone() }, "", codepointer.git.push(force))
+}
+
+/// Tells the result of a commit or a push, and looks at the repository again.
+fn finish(mut a: codepointer.app.App, root: str, title: str, o: codepointer.proc.Outcome) {
+    let text = o.message()
+    a.say("$title: ${if text.is_empty() { "done" } else { text.clone() }}")
+    if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.result = if o.ok() { "$title: ${if text.is_empty() { "done" } else { first_line(text) }}" } else { "$title failed" } } }
+    if !o.ok() { a.message(title, if text.is_empty() { "Git gave no reason." } else { text }, true) }
+    refresh_page(mut a, root)
+    if a.git.root == root { refresh(mut a) }
+}
+
+// Answers
+
+pub fn answered(mut a: codepointer.app.App, move tag: codepointer.app.Tag, o: codepointer.proc.Outcome) needs { std.sys.Fs, std.sys.Env } {
+    match tag {
+        .Ignore => ()
+        .Programs { root } => if o.ok() { codepointer.projects.programs_found(mut a, root, o.output) }
+        .Root { command, file } => {
+            if o.ok() { root_found(mut a, o.output.trim(), command, file) } else { a.message("Git", o.message(), true) }
+        }
+        .GitDir { root } => {
+            if !o.ok() { return }
+            let folder = o.output.trim()
+            let merging = codepointer.files.is_file(std.path.join(folder, "MERGE_HEAD")) || codepointer.files.is_file(std.path.join(folder, "CHERRY_PICK_HEAD"))
+            if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.merging = merging } }
+        }
+        .Status { root } => {
+            if o.ok() { show_status(mut a, root, o.output) } else if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.result = first_line(o.message()) } }
+        }
+        .FileStatus { root, file, command } => if o.ok() { file_status(mut a, root, file, command, o.output) } else { a.message("Git", o.message(), true) }
+        .Diff { key, title, tooltip } => {
+            if !o.ok() && !o.truncated { a.message("Diff", o.message(), true) } else {
+                codepointer.tabs.view(mut a, key, title, tooltip, "${o.output}${if o.truncated { "\n(cut)\n" } else { "" }}")
+            }
+        }
+        // Comparing with nothing gives the code 1 when there is a difference.
+        .CommitDiff { root, path } => show_diff(mut a, root, path, if o.output.is_empty() { o.message() } else { o.output.clone() })
+        .Log { root } => {
+            if a.git.root != root { return }
+            // A repository without a commit has no log, and says so as an error.
+            show_log(mut a, if o.ok() { o.output.clone() } else { "" })
+            if !o.ok() { a.git.title = first_line(o.message()) }
+        }
+        .Branches { root } => if a.git.root == root { a.git.branches = codepointer.git.parse_branches(o.output) }
+        .Details { root, hash } => if a.git.root == root && o.ok() { show_details(mut a, hash, o.output) }
+        .LastMessage { root } => {
+            if page_at(a, root) is .Some(i) && o.ok() {
+                if a.tabs[i].kind == .Commit {
+                    if a.tabs[i].page.amend && a.tabs[i].page.message.buf.text().trim().is_empty() {
+                        a.tabs[i].page.amended = o.output.trim_end()
+                        a.tabs[i].page.message.set_text(a.tabs[i].page.amended)
+                    }
+                }
+            }
+        }
+        .Added { root, files, text, amend, merging } => {
+            if o.ok() { commit_files(mut a, root, files, text, amend, merging) } else {
+                if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.busy = false } }
+                finish(mut a, root, "Commit", o)
+            }
+        }
+        .Committed { root, text } => {
+            if page_at(a, root) is .Some(i) {
+                if a.tabs[i].kind == .Commit {
+                    a.tabs[i].page.busy = false
+                    if o.ok() {
+                        a.tabs[i].page.amend = false
+                        for n in 0..a.tabs[i].page.files.len() { a.tabs[i].page.files[n].on = false }
+                        if a.tabs[i].page.message.buf.text() == text { a.tabs[i].page.message.set_text("") }
+                    }
+                }
+            }
+            finish(mut a, root, "Commit", o)
+        }
+        .Pushed { root } => {
+            if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.pushing = false } }
+            finish(mut a, root, "Push", o)
+        }
+        .Changed { root, title, tell } => {
+            codepointer.tabs.follow_disk(mut a)
+            if a.project_on { codepointer.projects.list_files(mut a) }
+            finish(mut a, root, title, o)
+            if tell && o.ok() {
+                let text = o.message()
+                a.message(title, if text.is_empty() { "Git gave no answer." } else { text }, false)
+            }
+        }
+    }
+}

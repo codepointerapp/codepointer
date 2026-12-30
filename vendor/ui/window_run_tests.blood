@@ -1,0 +1,528 @@
+/// Focused tests for `Window.present_offscreen` and `Window.font_metrics` (plus `txa_host_reply`
+/// validation): closed/headless behavior, parity with `Window.flush_offscreen` across frame kinds
+/// and `active` flags (without setting `PRESENT_SYNC_TX` or clearing pending onscreen submits),
+/// zero-allocation `font_metrics` decoding, and live headless host checks when available.
+namespace ui.engine
+
+priv fn synthetic_window(handle: u64) -> ui.Window {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    sh.core.handle = handle
+    sh.core.gpu.plan.device_gen = handle
+    sh
+}
+
+test "txa_host_reply accepts only four valid finite slots without heap allocation" {
+    let good: [f32; 4] = [12.5, 3.5, 2.0, 9.0]
+    let tight: [f32; 4] = [10.0, 0.0, 0.0, 0.0]
+    let short_slots: [f32; 3] = [12.5, 3.5, 2.0]
+    let zero_ascent: [f32; 4] = [0.0, 3.0, 0.0, 9.0]
+    let neg_ascent: [f32; 4] = [-1.0, 3.0, 0.0, 9.0]
+    let neg_descent: [f32; 4] = [12.0, -0.5, 0.0, 9.0]
+    let neg_leading: [f32; 4] = [12.0, 3.0, -0.25, 9.0]
+    let neg_cap: [f32; 4] = [12.0, 3.0, 0.0, -1.0]
+    let nan_val: f32 = 0.0 / 0.0
+    let inf_val: f32 = 1.0 / 0.0
+    let nan_ascent: [f32; 4] = [nan_val, 3.0, 0.0, 9.0]
+    let nan_leading: [f32; 4] = [12.0, 3.0, nan_val, 9.0]
+    let inf_cap: [f32; 4] = [12.0, 3.0, 0.0, inf_val]
+    let ninf_descent: [f32; 4] = [12.0, 0.0 - inf_val, 0.0, 9.0]
+
+    let a0 = std.perf.heap_allocs()
+    assert txa_host_reply(4u64, good) == Option.Some(ui.FontMetrics { ascent: 12.5, descent: 3.5, leading: 2.0, cap_height: 9.0 })
+    assert txa_host_reply(4u64, tight) == Option.Some(ui.FontMetrics { ascent: 10.0, descent: 0.0, leading: 0.0, cap_height: 0.0 })
+    assert txa_host_reply(0u64, good) is Option.None
+    assert txa_host_reply(3u64, good) is Option.None
+    assert txa_host_reply(5u64, good) is Option.None
+    assert txa_host_reply(4u64, short_slots) is Option.None
+    assert txa_host_reply(4u64, zero_ascent) is Option.None
+    assert txa_host_reply(4u64, neg_ascent) is Option.None
+    assert txa_host_reply(4u64, neg_descent) is Option.None
+    assert txa_host_reply(4u64, neg_leading) is Option.None
+    assert txa_host_reply(4u64, neg_cap) is Option.None
+    assert txa_host_reply(4u64, nan_ascent) is Option.None
+    assert txa_host_reply(4u64, nan_leading) is Option.None
+    assert txa_host_reply(4u64, inf_cap) is Option.None
+    assert txa_host_reply(4u64, ninf_descent) is Option.None
+    assert std.perf.heap_allocs() == a0
+}
+
+priv fn run_hidden_noop_draw(_s: u8, mut _v: ui.View<ui.window_run_tests.Msg>) {}
+
+test "RunDriver remaps and invalidates on EV_HIDDEN and retains host_hidden when set_visible fails" {
+    provide { ui.WindowHost, LiveMeasureTextHost } {
+        let empty = HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let w = ui.Scene.open<ui.window_run_tests.Msg>(16, 200.0, 100.0)
+        let _ = w.step_with(0u8, mut sh, ui.OutlineText {}, run_hidden_noop_draw)
+        assert w.pending is .Idle
+
+        // EV_HIDDEN triggers remap + invalidate and yields .Draw once the host accepts.
+        let d = RunDriver { ev: std.buf.filled<HostEvent>(32u64, empty), poll_n: 1u64 }
+        d.ev.set(0u64, HostEvent { kind: ui.EV_HIDDEN, mods: 0u32, a: 0, b: 0, t_ns: 10u64 })
+        let (d2, p2) = run_advance(move d, mut sh, mut w, 0u64, false)
+        assert p2 is .Draw && !d2.host_hidden
+        d2.abort(mut w)
+
+        // Rejected set_visible (unknown handle 42 returns 0) keeps host_hidden without invalidating.
+        let sh_rej = synthetic_window(42u64)
+        let w_rej = ui.Scene.open<ui.window_run_tests.Msg>(16, 200.0, 100.0)
+        let _ = w_rej.step_with(0u8, mut sh_rej, ui.OutlineText {}, run_hidden_noop_draw)
+        assert w_rej.pending is .Idle
+        let d3 = RunDriver { ev: std.buf.filled<HostEvent>(32u64, empty), poll_n: 1u64, host_hidden: true }
+        d3.ev.set(0u64, HostEvent { kind: EV_QUIT, mods: 0u32, a: 0, b: 0, t_ns: 20u64 })
+        let (d4, p4) = run_advance(move d3, mut sh_rej, mut w_rej, 0u64, true)
+        assert p4 is .Done && d4.host_hidden && (w_rej.pending is .Idle)
+    }
+}
+
+namespace ui.window_run_tests
+
+@derive(Eq, Copy)
+enum Msg { Noop }
+
+@derive(Copy)
+struct SurfaceApp {
+    pad_left: f32 = 12.0
+}
+
+priv fn surface_app_draw(s: SurfaceApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: s.pad_left, top: 8.0, right: 0.0, bottom: 0.0 } })
+    v.col("root", ui.Box { gap: 6.0, style: st }, |mut v| {
+        v.text("label", "hello offscreen", ui.StyleId.none())
+        v.surface("embed", 7u32, ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Fixed { pt: 64.0 })
+    })
+}
+
+priv fn assert_offscreen_parity(mut a: ui.Window, mut b: ui.Window, deterministic: bool) needs { ui.WindowHost } {
+    let app_a = SurfaceApp {}
+    let app_b = SurfaceApp {}
+    let wa = ui.Scene.open<Msg>(64u64, 320.0, 200.0)
+    let wb = ui.Scene.open<Msg>(64u64, 320.0, 200.0)
+    wa.prefer(.Instant)
+    wb.prefer(.Instant)
+    let text = ui.OutlineText {}
+
+    // 1. Initial Rebuild with a newly placed surface: offscreen must set PRESENT_OFFSCREEN,
+    //    omit PRESENT_SYNC_TX, clear pending_offscreen, and preserve pending_onscreen + sync_surfaces.
+    let ka0 = wa.step_with(app_a, mut a, text, surface_app_draw)
+    let kb0 = wb.step_with(app_b, mut b, text, surface_app_draw)
+    assert !(ka0 is ui.engine.FrameKind.Idle) && wa.surfaces_changed()
+    assert a.has_pending_offscreen() && a.has_pending_submit() && a.core.pending_onscreen.sync_surfaces
+    assert b.has_pending_offscreen() && b.has_pending_submit() && b.core.pending_onscreen.sync_surfaces
+
+    let ra0 = a.present_offscreen(mut wa, ka0, false)
+    let rb0 = b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), kb0, false)
+    assert ra0 == a.last_gpu_us && rb0 == b.last_gpu_us
+    if deterministic { assert ra0 == rb0 }
+    assert a.last_tris == b.last_tris && a.last_icons == b.last_icons && a.last_strokes == b.last_strokes
+    assert a.core.last_present_flags == b.core.last_present_flags
+    assert (a.core.last_present_flags & ui.PRESENT_OFFSCREEN) != 0u64
+    assert (a.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+    assert (a.core.last_present_flags & 1u64) == 0u64
+    assert (a.core.last_present_flags & 6u64) == 6u64
+    assert !a.has_pending_offscreen() && !b.has_pending_offscreen()
+    assert a.has_pending_submit() && b.has_pending_submit()
+    assert a.core.pending_onscreen.sync_surfaces && b.core.pending_onscreen.sync_surfaces
+
+    // 2. Paint frame with active = true: forward kind bits (2) and active bit (1).
+    wa.pending = ui.engine.FrameKind.Paint
+    wb.pending = ui.engine.FrameKind.Paint
+    let ka1 = wa.step_with(app_a, mut a, text, surface_app_draw)
+    let kb1 = wb.step_with(app_b, mut b, text, surface_app_draw)
+    assert ka1 is ui.engine.FrameKind.Paint && kb1 is ui.engine.FrameKind.Paint
+    let ra1 = a.present_offscreen(mut wa, ka1, true)
+    let rb1 = b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), kb1, true)
+    assert ra1 == a.last_gpu_us && rb1 == b.last_gpu_us
+    if deterministic { assert ra1 == rb1 }
+    assert a.core.last_present_flags == b.core.last_present_flags
+    assert (a.core.last_present_flags & ui.PRESENT_OFFSCREEN) != 0u64
+    assert (a.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+    assert (a.core.last_present_flags & 1u64) == 1u64
+    assert (a.core.last_present_flags & 6u64) == 2u64
+    assert !a.has_pending_offscreen() && a.has_pending_submit()
+    assert a.core.pending_onscreen.sync_surfaces
+
+    // 3. Idle step with active = false: forward kind bits (0), active bit (0).
+    let ka2 = wa.step_with(app_a, mut a, text, surface_app_draw)
+    let kb2 = wb.step_with(app_b, mut b, text, surface_app_draw)
+    assert ka2 is ui.engine.FrameKind.Idle && kb2 is ui.engine.FrameKind.Idle
+    let ra2 = a.present_offscreen(mut wa, ka2, false)
+    let rb2 = b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), kb2, false)
+    assert ra2 == a.last_gpu_us && rb2 == b.last_gpu_us
+    if deterministic { assert ra2 == rb2 }
+
+    // 3b. When backed by a live offscreen target, pixel readback is byte-identical.
+    let sz = a.pixel_size()
+    assert sz == b.pixel_size()
+    if !sz.is_empty() {
+        let total = sz.byte_len()
+        let pa: buf<u8> = std.buf.filled<u8>(total, 0u8)
+        let pb: buf<u8> = std.buf.filled<u8>(total, 0u8)
+        let ga = {
+            let da: [u8] = std.buf.slice_u8_mut(mut pa, 0u64, total)
+            a.read_pixels(mut da)
+        }
+        let gb = {
+            let db: [u8] = std.buf.slice_u8_mut(mut pb, 0u64, total)
+            b.read_pixels(mut db)
+        }
+        assert ga == total && gb == total
+        for i in 0u64..total {
+            assert pa.get(i) == pb.get(i)
+        }
+    }
+    assert a.core.last_present_flags == b.core.last_present_flags
+    assert (a.core.last_present_flags & ui.PRESENT_OFFSCREEN) != 0u64
+    assert (a.core.last_present_flags & ui.PRESENT_SYNC_TX) == 0u64
+    assert (a.core.last_present_flags & 7u64) == 0u64
+
+    // 4. Subsequent onscreen present still drains the preserved sync_surfaces Rebuild.
+    let _ = a.present(mut wa, ka2, false)
+    let _ = b.present(mut wb, kb2, false)
+    assert !a.has_pending_submit() && !b.has_pending_submit()
+    assert a.core.last_present_flags == b.core.last_present_flags
+    assert (a.core.last_present_flags & ui.PRESENT_SYNC_TX) != 0u64
+    assert (a.core.last_present_flags & ui.PRESENT_OFFSCREEN) == 0u64
+}
+
+test "Window.present_offscreen on a headless window returns 0 and preserves pending submit state" {
+    provide { ui.WindowHost } {
+        let a = ui.Window.headless(ui.tokens.Theme.Dark)
+        let b = ui.Window.headless(ui.tokens.Theme.Dark)
+        let app = SurfaceApp {}
+        let wa = ui.Scene.open<Msg>(64u64, 320.0, 200.0)
+        let wb = ui.Scene.open<Msg>(64u64, 320.0, 200.0)
+        wa.prefer(.Instant)
+        wb.prefer(.Instant)
+        let text = ui.OutlineText {}
+
+        let ka = wa.step_with(app, mut a, text, surface_app_draw)
+        let kb = wb.step_with(app, mut b, text, surface_app_draw)
+        assert a.has_pending_offscreen() && a.has_pending_submit()
+
+        assert a.present_offscreen(mut wa, ka, false) == 0u64
+        assert b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), kb, false) == 0u64
+        assert a.present_offscreen(mut wa, ui.engine.FrameKind.Paint, true) == 0u64
+        assert b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Paint, true) == 0u64
+        assert a.present_offscreen(mut wa, ui.engine.FrameKind.Idle, false) == 0u64
+        assert b.flush_offscreen(wb.slab.v.decl.bytes.view_of(), ui.engine.FrameKind.Idle, false) == 0u64
+
+        assert a.has_pending_offscreen() && b.has_pending_offscreen()
+        assert a.has_pending_submit() && b.has_pending_submit()
+        assert a.core.pending_onscreen.sync_surfaces && b.core.pending_onscreen.sync_surfaces
+        assert a.core.last_present_flags == 0u64 && b.core.last_present_flags == 0u64
+    }
+}
+
+test "Window.present_offscreen matches Window.flush_offscreen across frame kinds and active flags" {
+    provide { ui.WindowHost } {
+        let ran = false
+        if !ui.host_capabilities().is_empty() {
+            let a = ui.Window.open(320.0, 200.0, "present-off-a", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            let b = ui.Window.open(320.0, 200.0, "present-off-b", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            defer a.close()
+            defer b.close()
+            if a.is_open() && b.is_open() {
+                assert_offscreen_parity(mut a, mut b, false)
+                ran = true
+            }
+        }
+        if !ran {
+            // Stub or unavailable native host: exercise full flush_with_flags with deterministic 0 return.
+            let a = ui.engine.synthetic_window(42u64)
+            let b = ui.engine.synthetic_window(43u64)
+            assert_offscreen_parity(mut a, mut b, true)
+            ran = true
+        }
+        assert ran
+    }
+}
+
+test "Window.font_metrics returns None for closed, invalid-size, and declining hosts with zero allocs" {
+    provide { ui.WindowHost } {
+        let nan_val: f32 = 0.0 / 0.0
+        let inf_val: f32 = 1.0 / 0.0
+        let bad_sizes: [f32; 6] = [0.0, -0.0, -4.0, nan_val, inf_val, 0.0 - inf_val]
+
+        let closed = ui.Window.headless(ui.tokens.Theme.Dark)
+        let synthetic = ui.engine.synthetic_window(42u64)
+
+        let a0 = std.perf.heap_allocs()
+        assert closed.font_metrics(13.0, ui.FACE_REGULAR) is Option.None
+        assert closed.font_metrics(24.0, ui.FACE_USER) is Option.None
+        for sz in bad_sizes {
+            assert closed.font_metrics(sz, ui.FACE_REGULAR) is Option.None
+            assert synthetic.font_metrics(sz, ui.FACE_BOLD) is Option.None
+        }
+        // Unknown handle / stub host declines cleanly with 0 slots -> None.
+        assert synthetic.font_metrics(13.0, ui.FACE_REGULAR) is Option.None
+        assert synthetic.font_metrics(16.0, ui.FACE_MONO) is Option.None
+        assert std.perf.heap_allocs() == a0
+
+        // On platforms with a live headless host, match WindowHost.font_metrics directly.
+        if !ui.host_capabilities().is_empty() {
+            let sh = ui.Window.open(160.0, 120.0, "font-metrics", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            defer sh.close()
+            if sh.is_open() {
+                let raw: [f32; 4] = [0.0; 4]
+                let got = ui.WindowHost.font_metrics(sh.host_handle(), 13.0, ui.FACE_REGULAR.to_u64(), mut raw)
+                let a1 = std.perf.heap_allocs()
+                let res = sh.font_metrics(13.0, ui.FACE_REGULAR)
+                for sz in bad_sizes {
+                    assert sh.font_metrics(sz, ui.FACE_REGULAR) is Option.None
+                }
+                assert std.perf.heap_allocs() == a1
+                if got == ui.FONT_METRICS_LEN {
+                    let expected = ui.FontMetrics {
+                        ascent: raw[0u64],
+                        descent: raw[1u64],
+                        leading: raw[2u64],
+                        cap_height: raw[3u64],
+                    }
+                    assert res == Option.Some(expected) && expected.valid()
+                } else {
+                    assert res is Option.None
+                }
+                sh.close()
+                assert sh.font_metrics(13.0, ui.FACE_REGULAR) is Option.None
+            }
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum ActiveTickMsg {
+    Fade
+    ScheduleLater
+    Fired
+}
+
+@derive(Copy)
+priv struct ActiveTickState {
+    priv fired: u64 = 0u64
+}
+
+priv fn active_scene_draw(_state: ActiveTickState, mut v: ui.View<ActiveTickMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        let style = v.style(ui.Style { bg: .Some(ui.Theme.dark().surface), opacity: 1.0 })
+        v.col("panel", ui.Box { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 24.0 }, style }, |mut _v| {})
+    })
+}
+
+priv fn active_scene_on(mut state: ActiveTickState, move msg: ActiveTickMsg, move cmds: ui.Cmds<ActiveTickMsg>) -> ui.Cmds<ActiveTickMsg> {
+    match msg {
+        .Fade => {
+            let panel = ui.key("root").child("panel")
+            cmds.animate(panel, ui.Prop.Alpha, 0.0, motion.SNAP)
+        }
+        .ScheduleLater => cmds.after(std.time.millis(500), .Fired)
+        .Fired => { state.fired = state.fired + 1u64 }
+    }
+    cmds
+}
+
+priv fn dispatch_modal_event(
+    mut pool: ui.LiveRelayoutPool,
+    mut sh: ui.Window,
+    mut w: ui.Scene<ActiveTickMsg>,
+    wake_timers: bool,
+    event: ui.engine.HostEvent,
+) -> u64 needs { ui.WindowHost, std.test.Asserts } {
+    let handle = sh.host_handle()
+    assert pool.park(mut sh, mut w, wake_timers, 2u64)
+    let handled = ui.live_relayout_dispatch(handle, event, pool.box_id())
+    pool.unpark_last(mut sh, mut w)
+    handled
+}
+
+priv fn modal_resize_event(width: i32, height: i32, t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: width * 16, b: height * 16, t_ns }
+}
+
+priv fn modal_tick_event(t_ns: u64) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns }
+}
+
+test "live relayout preserves app-requested active ticks across EV_RESIZE and EV_TICK" {
+    provide { ui.WindowHost } {
+        let state = ActiveTickState {}
+        let sh = ui.engine.synthetic_window(401u64)
+        let w = ui.Scene.open<ActiveTickMsg>(32u64, 320.0, 200.0)
+        let pool = ui.LiveRelayoutPool.empty()
+        defer pool.close()
+
+        let init_kind = w.step_with(state, mut sh, ui.OutlineText {}, active_scene_draw)
+        assert !(init_kind is ui.engine.FrameKind.Idle)
+        assert !w.wants_frame()
+        let _ = sh.present(mut w, init_kind, true)
+        assert (sh.core.last_present_flags & 1u64) == 1u64
+        assert sh.needs_active_disarm(false)
+
+        // Offscreen inactive submits must not clear app-requested ticks.
+        let _ = sh.present_offscreen(mut w, .Paint, false)
+        assert sh.needs_active_disarm(false)
+
+        // Modal EV_RESIZE on a static scene keeps bit 0 armed.
+        let frames_before = w.frames
+        let resize_handled = dispatch_modal_event(mut pool, mut sh, mut w, true, modal_resize_event(360, 240, 1_000u64))
+        assert resize_handled == 1u64
+        assert w.frames == frames_before + 1u64
+        assert (sh.core.last_present_flags & 1u64) == 1u64
+        assert sh.needs_active_disarm(false)
+        assert w.pending is ui.engine.FrameKind.Paint
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, active_scene_draw)
+        let _ = sh.present(mut w, .Paint, true)
+
+        // Modal idle EV_TICK yields to the caller without disarming for either wake_timers mode.
+        let tick_wake = dispatch_modal_event(mut pool, mut sh, mut w, true, modal_tick_event(2_000u64))
+        assert tick_wake == 0u64
+        assert w.pending is ui.engine.FrameKind.Idle
+        assert sh.needs_active_disarm(false)
+        let tick_nowake = dispatch_modal_event(mut pool, mut sh, mut w, false, modal_tick_event(3_000u64))
+        assert tick_nowake == 0u64
+        assert sh.needs_active_disarm(false)
+
+        // Pending Cmds.after with wake_timers = false also yields without disarming app ticks.
+        ui.dispatch_with(mut w, mut state, .ScheduleLater, active_scene_draw, active_scene_on)
+        let timer_kind = w.step_with(state, mut sh, ui.OutlineText {}, active_scene_draw)
+        assert w.later.len() == 1u64
+        if !(timer_kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, timer_kind, true)
+        }
+        let tick_timer = dispatch_modal_event(mut pool, mut sh, mut w, false, modal_tick_event(4_000u64))
+        assert tick_timer == 0u64
+        assert sh.needs_active_disarm(false)
+
+        // Drain the timer and verify explicit active: false disarms and stays inactive on resize.
+        w.input_with(mut state, ui.Input.Tick { now_ns: 600_000_000u64 }, active_scene_draw, active_scene_on)
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, active_scene_draw)
+        assert state.fired == 1u64
+        assert !w.wants_frame()
+        let _ = sh.present(mut w, .Paint, false)
+        assert (sh.core.last_present_flags & 1u64) == 0u64
+        assert !sh.needs_active_disarm(false)
+
+        // Offscreen active submits must not arm app-requested ticks.
+        let _ = sh.present_offscreen(mut w, .Paint, true)
+        assert !sh.needs_active_disarm(false)
+        let idle_resize = dispatch_modal_event(mut pool, mut sh, mut w, true, modal_resize_event(400, 260, 601_000_000u64))
+        assert idle_resize == 1u64
+        assert w.pending is ui.engine.FrameKind.Idle
+        assert (sh.core.last_present_flags & 1u64) == 0u64
+        assert !sh.needs_active_disarm(false)
+
+        // flush and flush_sync are also caller-driven onscreen presents.
+        let _ = sh.flush_sync(w.slab.v.decl.bytes.view_of(), .Paint, true)
+        let sync_resize = dispatch_modal_event(mut pool, mut sh, mut w, true, modal_resize_event(420, 260, 602_000_000u64))
+        assert sync_resize == 1u64
+        assert (sh.core.last_present_flags & 1u64) == 1u64
+        assert sh.needs_active_disarm(false)
+
+        let _ = sh.flush(w.slab.v.decl.bytes.view_of(), .Paint, false)
+        assert !sh.needs_active_disarm(false)
+        let _ = sh.flush(w.slab.v.decl.bytes.view_of(), .Paint, true)
+        let flush_resize = dispatch_modal_event(mut pool, mut sh, mut w, true, modal_resize_event(440, 260, 603_000_000u64))
+        assert flush_resize == 1u64
+        assert (sh.core.last_present_flags & 1u64) == 1u64
+        assert sh.needs_active_disarm(false)
+
+        // Real headless Window.poll_window roundtrip when a native host is available.
+        if !ui.host_capabilities().is_empty() {
+            let live_sh = ui.Window.open(320.0, 200.0, "active-ticks", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            defer live_sh.close()
+            if live_sh.is_open() {
+                let live_w = ui.Scene.open<ActiveTickMsg>(32u64, 320.0, 200.0)
+                let live_init = live_w.step_with(state, mut live_sh, ui.OutlineText {}, active_scene_draw)
+                let _ = live_sh.present(mut live_w, live_init, true)
+                assert live_sh.needs_active_disarm(false)
+                let live_frames = live_w.frames
+                assert live_sh.post_event(ui.engine.EV_RESIZE, 0u32, 380 * 16, 220 * 16)
+                let events: [ui.engine.HostEvent; 8] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 8]
+                let polled = live_sh.poll_window(0u64, mut events, mut live_w, ui.OutlineText {})
+                assert polled == 0u64
+                assert live_w.frames == live_frames + 1u64
+                assert (live_sh.core.last_present_flags & 1u64) == 1u64
+                assert live_sh.needs_active_disarm(false)
+                let live_next = live_w.step_with(state, mut live_sh, ui.OutlineText {}, active_scene_draw)
+                assert !(live_next is ui.engine.FrameKind.Idle)
+                let _ = live_sh.present(mut live_w, live_next, live_w.wants_frame())
+                assert !live_sh.needs_active_disarm(false)
+                let _ = live_sh.present(mut live_w, .Paint, true)
+                assert live_sh.poll_window(0u64, mut events, mut live_w, ui.OutlineText {}) == 0u64
+                assert live_w.pending is ui.engine.FrameKind.Idle
+                live_sh.close()
+                assert !live_sh.needs_active_disarm(false)
+            }
+        }
+    }
+}
+
+test "live relayout disarms finished scene-driven animation ticks while keeping app ticks" {
+    provide { ui.WindowHost } {
+        let pool = ui.LiveRelayoutPool.empty()
+        defer pool.close()
+
+        // Managed scene-driven present (ui.run / ui.app.Runner via flush_with_anim) disarms
+        // as soon as the scene animation finishes inside live relayout.
+        let managed_state = ActiveTickState {}
+        let managed_sh = ui.engine.synthetic_window(402u64)
+        let managed_w = ui.Scene.open<ActiveTickMsg>(32u64, 320.0, 200.0)
+        let _ = managed_w.step_with(managed_state, mut managed_sh, ui.OutlineText {}, active_scene_draw)
+        ui.dispatch_with(mut managed_w, mut managed_state, .Fade, active_scene_draw, active_scene_on)
+        let anim_kind = managed_w.step_with(managed_state, mut managed_sh, ui.OutlineText {}, active_scene_draw)
+        assert managed_w.wants_frame_now()
+        let _ = managed_sh.flush_with_anim(managed_w.slab.v.decl.bytes.view_of(), anim_kind, true, true, 0u64)
+        assert managed_sh.needs_active_disarm(false)
+
+        let mid = dispatch_modal_event(mut pool, mut managed_sh, mut managed_w, true, modal_resize_event(340, 210, 1_000u64))
+        assert mid == 1u64
+        assert managed_w.wants_frame_now()
+        assert (managed_sh.core.last_present_flags & 1u64) == 1u64
+
+        let settled = dispatch_modal_event(mut pool, mut managed_sh, mut managed_w, true, modal_resize_event(360, 220, 10_000_000_000u64))
+        assert settled == 1u64
+        assert !managed_w.wants_frame_now()
+        assert managed_w.pending is ui.engine.FrameKind.Idle
+        assert (managed_sh.core.last_present_flags & 1u64) == 0u64
+        assert !managed_sh.needs_active_disarm(false)
+
+        // A managed window still marked active when already idle disarms on modal EV_TICK.
+        let _ = managed_sh.flush_with_anim(managed_w.slab.v.decl.bytes.view_of(), .Paint, true, false, 0u64)
+        assert managed_sh.needs_active_disarm(false)
+        let idle_tick = dispatch_modal_event(mut pool, mut managed_sh, mut managed_w, true, modal_tick_event(10_001_000_000u64))
+        assert idle_tick == 1u64
+        assert (managed_sh.core.last_present_flags & 1u64) == 0u64
+        assert !managed_sh.needs_active_disarm(false)
+
+        // App-driven Window.present(..., true) stays armed even when a concurrent scene animation
+        // finishes on the modal resize frame, until superseded by a managed or inactive present.
+        let app_state = ActiveTickState {}
+        let app_sh = ui.engine.synthetic_window(403u64)
+        let app_w = ui.Scene.open<ActiveTickMsg>(32u64, 320.0, 200.0)
+        let _ = app_w.step_with(app_state, mut app_sh, ui.OutlineText {}, active_scene_draw)
+        ui.dispatch_with(mut app_w, mut app_state, .Fade, active_scene_draw, active_scene_on)
+        let app_anim_kind = app_w.step_with(app_state, mut app_sh, ui.OutlineText {}, active_scene_draw)
+        assert app_w.wants_frame_now()
+        let _ = app_sh.present(mut app_w, app_anim_kind, true)
+        assert app_sh.needs_active_disarm(false)
+
+        let app_settled = dispatch_modal_event(mut pool, mut app_sh, mut app_w, true, modal_resize_event(360, 220, 10_000_000_000u64))
+        assert app_settled == 1u64
+        assert !app_w.motion.busy(app_w.shown_ns)
+        assert (app_sh.core.last_present_flags & 1u64) == 1u64
+        assert app_sh.needs_active_disarm(false)
+
+        let next_kind = app_w.step_with(app_state, mut app_sh, ui.OutlineText {}, active_scene_draw)
+        assert !(next_kind is ui.engine.FrameKind.Idle)
+        assert !app_w.wants_frame()
+        let _ = app_sh.present(mut app_w, next_kind, app_w.wants_frame())
+        assert !app_sh.needs_active_disarm(false)
+
+        let _ = app_sh.present(mut app_w, .Paint, true)
+        let _ = app_sh.flush_with_anim(app_w.slab.v.decl.bytes.view_of(), .Paint, true, false, 0u64)
+        let superseded = dispatch_modal_event(mut pool, mut app_sh, mut app_w, true, modal_resize_event(380, 220, 10_002_000_000u64))
+        assert superseded == 1u64
+        assert (app_sh.core.last_present_flags & 1u64) == 0u64
+        assert !app_sh.needs_active_disarm(false)
+    }
+}

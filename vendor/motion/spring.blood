@@ -1,0 +1,444 @@
+/// The closed-form spring for every damping regime. A `Segment` is one
+/// absolute stretch of motion: it starts at `(x0, v0)` and heads for `target`, and `pose(seg, t)`
+/// is a pure function of the `t` seconds since it started, so a frame never depends on how many
+/// frames came before it and any `t` can be sampled in any order. A retarget is a new segment from
+/// the current pose (`retarget_at`), which keeps position and velocity exact.
+///
+/// It lives in `motion` beside `Spring` and the tokens so every library that animates
+/// (`motion`, `ui`, terminal apps, games, WASM) can depend downward on one pure-Blood package.
+namespace motion
+
+/// Where a sprung value is (`x`) and how fast it moves (`v`, units a second).
+@derive(Copy)
+pub struct Pose { pub x: f32, pub v: f32 }
+
+/// A segment's offset from its target as a closed form in `t`, one variant per damping regime.
+@derive(Copy)
+pub enum Form {
+    /// Already at the target and still.
+    Rest,
+    /// Underdamped: offset `e^(-decay t) (x_cos cos omega t + x_sin sin omega t)`, velocity
+    /// `e^(-decay t) (v_cos cos omega t + v_sin sin omega t)`.
+    Under { decay: f32, omega: f32, x_cos: f32, x_sin: f32, v_cos: f32, v_sin: f32 },
+    /// Critically damped: offset `(x_const + x_lin t) e^(-decay t)`, velocity
+    /// `(v_const + v_lin t) e^(-decay t)`.
+    Critical { decay: f32, x_const: f32, x_lin: f32, v_const: f32, v_lin: f32 },
+    /// Overdamped: offset `x_slow e^(slow t) + x_fast e^(fast t)`; `slow` and `fast` are the two
+    /// negative roots, `slow` the nearer zero.
+    Over { slow: f32, fast: f32, x_slow: f32, x_fast: f32 },
+}
+
+/// One spring segment: it left `(x0, v0)` toward `target`, and `form` is the offset's closed form.
+@derive(Copy)
+pub struct Segment { pub target: f32, pub x0: f32, pub v0: f32, pub form: Form }
+
+priv fn rest_segment(at: f32) -> Segment {
+    let x: f32 = if std.f32.is_finite(at) { at } else { 0.0 }
+    Segment { target: x, x0: x, v0: 0.0, form: Form.Rest }
+}
+
+priv fn finite_pose(x: f32, v: f32, fallback: f32) -> Pose {
+    if std.f32.is_finite(x) && std.f32.is_finite(v) {
+        Pose { x, v }
+    } else {
+        Pose { x: fallback, v: 0.0 }
+    }
+}
+
+/// Clamped C2 quintic taper weight `(1 - u)^3 (1 + 3u + 6u^2)` for `u in [0, 1)`.
+@inline
+priv fn taper_weight(u: f32) -> f32 {
+    let om: f32 = 1.0 - u
+    let s_raw: f32 = om * om * om * (1.0 + u * (3.0 + 6.0 * u))
+    if s_raw > 1.0 { 1.0 } else { s_raw }
+}
+
+/// C2 quintic settle taper over `(SETTLE_TAPER_START, MAX_SETTLE)`: zero value, slope, and
+/// curvature error at `SETTLE_TAPER_START` (leaving `t <= SETTLE_TAPER_START` bit-identical),
+/// landing smoothly at `(target, 0.0)` at `MAX_SETTLE` with zero pop for `0.999`-bounce springs.
+priv fn taper_pose(dx: f32, v: f32, target: f32, t: f32) -> Pose {
+    if !(t > SETTLE_TAPER_START) {
+        finite_pose(target + dx, v, target)
+    } else {
+        let span: f32 = MAX_SETTLE - SETTLE_TAPER_START
+        let u: f32 = (t - SETTLE_TAPER_START) / span
+        if !(u < 1.0) {
+            Pose { x: target, v: 0.0 }
+        } else {
+            let u2: f32 = u * u
+            let om: f32 = 1.0 - u
+            let s: f32 = taper_weight(u)
+            let ds: f32 = -(30.0 * u2 * om * om) / span
+            finite_pose(target + s * dx, s * v + ds * dx, target)
+        }
+    }
+}
+
+/// The segment of spring `s` leaving `x0` with velocity `v0` toward `target`. Critical when
+/// `|zeta - 1| < 1e-4`. Non-finite inputs or duration snap immediately to `Form.Rest`.
+pub fn segment(s: Spring, x0: f32, v0: f32, target: f32) -> Segment {
+    let safe_target: f32 = if std.f32.is_finite(target) {
+        target
+    } else if std.f32.is_finite(x0) {
+        x0
+    } else {
+        0.0
+    }
+    if !std.f32.is_finite(s.duration) || !std.f32.is_finite(x0) || !std.f32.is_finite(v0) || !std.f32.is_finite(target) {
+        return rest_segment(safe_target)
+    }
+    let a: f32 = x0 - target
+    let w: f32 = omega(s)
+    let z: f32 = zeta(s)
+    if !std.f32.is_finite(a) || !(w > 0.0) || !std.f32.is_finite(w) || !(z > 0.0) || !std.f32.is_finite(z) {
+        return rest_segment(safe_target)
+    }
+    let form: Form = if a == 0.0 && v0 == 0.0 {
+        Form.Rest
+    } else if (z - 1.0).abs() < 0.000_1 {
+        let b: f32 = v0 + w * a
+        let vl: f32 = -(w * b)
+        // Store v0 directly: b - w * a == v0 avoids cancellation when |w * a| >> |v0|.
+        if std.f32.is_finite(b) && std.f32.is_finite(vl) {
+            Form.Critical { decay: w, x_const: a, x_lin: b, v_const: v0, v_lin: vl }
+        } else {
+            return rest_segment(safe_target)
+        }
+    } else if z < 1.0 {
+        let sigma: f32 = z * w
+        let wd: f32 = w * (1.0 - z * z).sqrt()
+        if !(sigma > 0.0) || !(wd > 0.0) { return rest_segment(safe_target); }
+        let b: f32 = (v0 + sigma * a) / wd
+        let vs: f32 = -(a * wd) - sigma * b
+        // Store v0 directly: b * wd - sigma * a == v0 avoids cancellation.
+        if std.f32.is_finite(b) && std.f32.is_finite(vs) {
+            Form.Under { decay: sigma, omega: wd, x_cos: a, x_sin: b, v_cos: v0, v_sin: vs }
+        } else {
+            return rest_segment(safe_target)
+        }
+    } else {
+        let root: f32 = (z * z - 1.0).sqrt()
+        let sum: f32 = z + root
+        // Rationalized form avoids catastrophic cancellation in `z - sqrt(z^2 - 1)` at high zeta.
+        let slow: f32 = -w / sum
+        let fast: f32 = -(w * sum)
+        let gap: f32 = slow - fast
+        if !(slow < 0.0) || !(gap > 0.0) || !std.f32.is_finite(fast) {
+            return rest_segment(safe_target)
+        }
+        let x_slow: f32 = (v0 - fast * a) / gap
+        // Direct formula avoids catastrophic cancellation in `a - x_slow` when `x_slow ≈ a` at high zeta.
+        let x_fast: f32 = (slow * a - v0) / gap
+        if std.f32.is_finite(x_slow) && std.f32.is_finite(x_fast) && std.f32.is_finite(x_slow * slow) && std.f32.is_finite(x_fast * fast) {
+            Form.Over { slow, fast, x_slow, x_fast }
+        } else {
+            return rest_segment(safe_target)
+        }
+    }
+    Segment { target, x0, v0, form }
+}
+
+/// The pose `t` seconds into `seg`. At `t <= 0` (or `NaN`) it is `(x0, v0)`, so a retarget never
+/// jumps and a clock that runs backwards cannot grow the pose; across `(SETTLE_TAPER_START,
+/// MAX_SETTLE)` a C2 quintic envelope lands smoothly at `(target, 0.0)`, and at `t >= MAX_SETTLE`
+/// (including `+Inf`) or once the exponential decays to `0.0`, it returns `(target, 0.0)`.
+pub fn pose(seg: Segment, t: f32) -> Pose {
+    let safe_target: f32 = if std.f32.is_finite(seg.target) { seg.target } else { 0.0 }
+    if !(t > 0.0) {
+        finite_pose(seg.x0, seg.v0, safe_target)
+    } else if !(t < MAX_SETTLE) {
+        Pose { x: safe_target, v: 0.0 }
+    } else {
+        match seg.form {
+            Form.Rest => Pose { x: safe_target, v: 0.0 },
+            Form.Under { decay, omega, x_cos, x_sin, v_cos, v_sin } => {
+                let e: f32 = (-(decay * t)).exp()
+                if !(e > 0.0) || !std.f32.is_finite(e) {
+                    Pose { x: safe_target, v: 0.0 }
+                } else {
+                    let s: f32 = (omega * t).sin()
+                    let c: f32 = (omega * t).cos()
+                    taper_pose(scaled_osc(x_cos, c, x_sin, s, e), scaled_osc(v_cos, c, v_sin, s, e), safe_target, t)
+                }
+            },
+            Form.Critical { decay, x_const, x_lin, v_const, v_lin } => {
+                let e: f32 = (-(decay * t)).exp()
+                if !(e > 0.0) || !std.f32.is_finite(e) {
+                    Pose { x: safe_target, v: 0.0 }
+                } else {
+                    let v: f32 = scaled_lin(v_const, v_lin, t, e)
+                    let u: f64 = decay.to_f64() * t.to_f64()
+                    if !(t > SETTLE_TAPER_START) && decay > 0.0 && u < 1.0 && matches_critical_start(seg, decay, x_const, x_lin) {
+                        finite_pose(critical_pos_small_u(seg.x0, seg.v0, safe_target, t, u), v, safe_target)
+                    } else {
+                        taper_pose(scaled_lin(x_const, x_lin, t, e), v, safe_target, t)
+                    }
+                }
+            },
+            Form.Over { slow, fast, x_slow, x_fast } => {
+                let e1: f32 = (slow * t).exp()
+                let e2: f32 = (fast * t).exp()
+                let dx1: f32 = if e1 > 0.0 && std.f32.is_finite(e1) { x_slow * e1 } else { 0.0 }
+                let dx2: f32 = if e2 > 0.0 && std.f32.is_finite(e2) { x_fast * e2 } else { 0.0 }
+                let dv1: f32 = dx1 * slow
+                let dv2: f32 = dx2 * fast
+                taper_pose(dx1 + dx2, dv1 + dv2, safe_target, t)
+            },
+        }
+    }
+}
+
+/// The pose `t` seconds after leaving `x0` with velocity `v0` toward
+/// `target`, exact in every regime. Allocation-free; build the `segment` once to sample it often.
+pub fn sample(s: Spring, x0: f32, v0: f32, target: f32, t: f32) -> Pose {
+    pose(segment(s, x0, v0, target), t)
+}
+
+/// A new segment toward `target` from where `seg` is `t` seconds in, keeping its exact position
+/// and velocity.
+pub fn retarget_at(s: Spring, seg: Segment, t: f32, target: f32) -> Segment {
+    let p: Pose = pose(seg, t)
+    segment(s, p.x, p.v, target)
+}
+
+/// Whether `seg`'s stored critical position coefficients match `segment()`'s `(x0, v0, target)`.
+/// Directly constructed `Segment` values with custom coefficients keep the `x_const`/`x_lin` path.
+@inline
+priv fn matches_critical_start(seg: Segment, decay: f32, x_const: f32, x_lin: f32) -> bool {
+    std.f32.is_finite(seg.target)
+        && std.f32.is_finite(seg.x0)
+        && std.f32.is_finite(seg.v0)
+        && std.f32.is_finite(x_const)
+        && std.f32.is_finite(x_lin)
+        && x_const == seg.x0 - seg.target
+        && x_lin == seg.v0 + decay * x_const
+}
+
+/// `1 - (1 + u) * exp(-u)` for `u in [0, 1)`, avoiding cancellation near `u = 0`.
+@inline
+priv fn critical_step(u: f64, e: f64) -> f64 {
+    if u < 1.0e-2 {
+        // Alternating Taylor series sum_{k>=2} (-1)^k (k - 1) / k! * u^k;
+        // alternating-series remainder is < u^6 / 2880 relative to u^2 / 2 (< 4e-16 at u = 1e-2).
+        u * u * (0.5 - u * (1.0 / 3.0 - u * (0.125 - u * (1.0 / 30.0 - u * (1.0 / 144.0 - u / 840.0)))))
+    } else {
+        -(std.f64.expm1(-u) + u * e)
+    }
+}
+
+/// Critically damped position for `u = decay * t < 1` anchored at `x0` in `f64`, so `x0` is not
+/// lost when `|target| >> |x0|` rounds `x0 - target` in `f32`.
+@inline
+priv fn critical_pos_small_u(x0: f32, v0: f32, target: f32, t: f32, u: f64) -> f32 {
+    let x0_f: f64 = x0.to_f64()
+    let e: f64 = std.f64.exp(-u)
+    let phi: f64 = critical_step(u, e)
+    let dx: f64 = (target.to_f64() - x0_f) * phi + v0.to_f64() * t.to_f64() * e
+    (x0_f + dx).to_f32()
+}
+
+@inline
+priv fn scaled_lin(a: f32, b: f32, u: f32, e: f32) -> f32 {
+    ((a.to_f64() + b.to_f64() * u.to_f64()) * e.to_f64()).to_f32()
+}
+
+@inline
+priv fn scaled_hypot(a: f32, b: f32, e: f32) -> f32 {
+    (std.f64.hypot(a.to_f64(), b.to_f64()) * e.to_f64()).to_f32()
+}
+
+@inline
+priv fn scaled_osc(a: f32, c: f32, b: f32, s: f32, e: f32) -> f32 {
+    let sum: f32 = a * c + b * s
+    if std.f32.is_finite(sum) { e * sum } else { (a * e) * c + (b * e) * s }
+}
+
+priv const W_LO_SCALE: f64 = 0.999999940395355224609375 // 1 - 2^-24 (bounds f32 w * u round-down)
+priv const EXP_UPPER_PAD: f64 = 1.00000095367431640625  // 1 + 2^-20 (bounds f32 exp + f64 rounding)
+priv const SUB_EXP_PAD: f64 = 2.80259692864963414185e-45 // 2^-148 (2 subnormal f32 ULPs)
+priv const EXP_ZERO_CUTOFF: f64 = 105.0                  // exp(-105) < 0.18 * 2^-149 -> 0.0 in f32
+
+@inline
+priv fn fmax_nan_f64(x: f64, y: f64) -> f64 {
+    if x != x { x } else if y != y || y > x { y } else { x }
+}
+
+/// Rounds a non-negative `f64` upward to `f32` (requires `!(x < 0.0)`).
+@inline
+priv fn f64_to_f32_up(x: f64) -> f32 {
+    let r: f32 = x.to_f32()
+    if std.f32.is_finite(r) && r.to_f64() < x {
+        std.f32.from_bits(r.to_bits() + 1u32)
+    } else {
+        r
+    }
+}
+
+priv fn critical_mag_f64(a: f32, b: f32, w_lo: f64, u: f64) -> f64 {
+    let e: f64 = std.f64.exp(-(w_lo * u))
+    if !(e > 0.0) { return 0.0; }
+    ((a.to_f64() + b.to_f64() * u).abs() * e) * EXP_UPPER_PAD
+}
+
+/// Conservative upper bound on `|scaled_lin(a, b, u, e)|` for all finite `f32` `u >= t >= 0`
+/// (with finite `a`, `b`, and `w > 0`) and any `f32` exponential `e = exp(-fl32(w * u))` whose
+/// error stays within `1 + 2^-20` relative plus `2^-148` additive subnormal (flushing to `0.0`
+/// above `105`). Splits `e <= exp(-w_lo * u) * (1 + 2^-20) + 2^-148`, maximizing the smooth
+/// exponential term at `t` or `1 / w_lo - a / b` and the convex `|a + b * u|` subnormal term at
+/// the endpoints of `[t, 105 / w_lo]`.
+priv fn critical_tail(a: f32, b: f32, w: f32, t: f32) -> f32 {
+    if !(w > 0.0) {
+        return if a == 0.0 && b == 0.0 { 0.0 } else { 1.0 / 0.0 };
+    }
+    if !std.f32.is_finite(w) {
+        return if t > 0.0 { 0.0 } else if std.f32.is_finite(a) { a.abs() } else { 1.0 / 0.0 };
+    }
+    let w_lo: f64 = w.to_f64() * W_LO_SCALE
+    let tf: f64 = t.to_f64()
+    if !(w_lo * tf <= EXP_ZERO_CUTOFF) { return 0.0; }
+    let t1_at_t: f64 = critical_mag_f64(a, b, w_lo, tf)
+    let ext: f64 = if b == 0.0 { -1.0 } else { 1.0 / w_lo - a.to_f64() / b.to_f64() }
+    let t1_at_ext: f64 = if std.f64.is_finite(ext) && ext > tf { critical_mag_f64(a, b, w_lo, ext) } else { 0.0 }
+    let t1: f64 = fmax_nan_f64(t1_at_t, t1_at_ext)
+    let u_max: f64 = (EXP_ZERO_CUTOFF / w_lo) * EXP_UPPER_PAD
+    let lin_t: f64 = (a.to_f64() + b.to_f64() * tf).abs()
+    let lin_end: f64 = (a.to_f64() + b.to_f64() * u_max).abs()
+    let t2: f64 = fmax_nan_f64(lin_t, lin_end) * SUB_EXP_PAD
+    f64_to_f32_up((t1 + t2) * EXP_UPPER_PAD)
+}
+
+/// Raw untapered upper envelopes `(E_x(t), E_v(t))` of `|x_raw(u) - target|` and `|v_raw(u)|` for
+/// all `u >= t`.
+priv fn raw_envelopes(seg: Segment, t: f32) -> (f32, f32) {
+    match seg.form {
+        Form.Rest => (0.0, 0.0),
+        Form.Under { decay, omega: _, x_cos, x_sin, v_cos, v_sin } => {
+            if !(decay >= 0.0) {
+                (1.0 / 0.0, 1.0 / 0.0)
+            } else if !std.f32.is_finite(decay) {
+                if t > 0.0 { (0.0, 0.0) } else { (scaled_hypot(x_cos, x_sin, 1.0), scaled_hypot(v_cos, v_sin, 1.0)) }
+            } else {
+                let e: f32 = (-(decay * t)).exp()
+                if !(e > 0.0) { (0.0, 0.0) } else { (scaled_hypot(x_cos, x_sin, e), scaled_hypot(v_cos, v_sin, e)) }
+            }
+        },
+        Form.Critical { decay, x_const, x_lin, v_const, v_lin } => {
+            (critical_tail(x_const, x_lin, decay, t), critical_tail(v_const, v_lin, decay, t))
+        },
+        Form.Over { slow, fast, x_slow, x_fast } => {
+            if !(slow <= 0.0) || !(fast <= 0.0) {
+                (1.0 / 0.0, 1.0 / 0.0)
+            } else {
+                let e1: f32 = if !std.f32.is_finite(slow) { if t > 0.0 { 0.0 } else { 1.0 } } else { (slow * t).exp() }
+                let e2: f32 = if !std.f32.is_finite(fast) { if t > 0.0 { 0.0 } else { 1.0 } } else { (fast * t).exp() }
+                let p1: f32 = if e1 > 0.0 { x_slow.abs() * e1 } else { 0.0 }
+                let p2: f32 = if e2 > 0.0 { x_fast.abs() * e2 } else { 0.0 }
+                let v1: f32 = if p1 == 0.0 { 0.0 } else { p1 * slow.abs() }
+                let v2: f32 = if p2 == 0.0 { 0.0 } else { p2 * fast.abs() };
+                (p1 + p2, v1 + v2)
+            }
+        },
+    }
+}
+
+/// Upper bound on `|s * v_raw + ds * dx|` across the settle taper window from `tau >= SETTLE_TAPER_START`.
+@inline
+priv fn taper_speed_within_env(tau: f32, ex: f32, ev_raw: f32, ev: f32) -> bool {
+    if !(tau < MAX_SETTLE) { return true; }
+    let span: f32 = MAX_SETTLE - SETTLE_TAPER_START
+    let u: f32 = if tau > SETTLE_TAPER_START { (tau - SETTLE_TAPER_START) / span } else { 0.0 }
+    let u2: f32 = u * u
+    let om: f32 = 1.0 - u
+    let s: f32 = taper_weight(u)
+    let ds_max: f32 = if u > 0.5 {
+        (30.0 * u2 * om * om) / span
+    } else {
+        1.875 / span
+    }
+    s * ev_raw + ds_max * ex <= ev
+}
+
+/// Whether the offset stays within `ep` and the speed within `ev` from `t` seconds on: the
+/// envelopes, plus the settle taper's derivative envelope so `pose` never exceeds `ev` in `[3..4s)`.
+priv fn settled_from_cached(seg: Segment, t: f32, ep: f32, ev: f32, mut taper_state: u8) -> bool {
+    let (ex, ev_raw) = raw_envelopes(seg, t)
+    if !(ex <= ep && ev_raw <= ev) { return false; }
+    if t > SETTLE_TAPER_START {
+        taper_speed_within_env(t, ex, ev_raw, ev)
+    } else {
+        if taper_state == 0u8 {
+            let (ex3, ev3) = raw_envelopes(seg, SETTLE_TAPER_START)
+            taper_state = if taper_speed_within_env(SETTLE_TAPER_START, ex3, ev3, ev) { 2u8 } else { 1u8 }
+        }
+        taper_state == 2u8
+    }
+}
+
+/// The time `form`'s envelope takes to shrink by `e`: the bracket `settle_within` doubles from.
+/// A segment at rest is settled at once, so its scale is never read.
+priv fn time_scale(form: Form) -> f32 {
+    match form {
+        Form.Rest => 0.0,
+        Form.Under { decay, omega: _, x_cos: _, x_sin: _, v_cos: _, v_sin: _ } => 1.0 / decay,
+        Form.Critical { decay, x_const: _, x_lin: _, v_const: _, v_lin: _ } => 1.0 / decay,
+        Form.Over { slow, fast: _, x_slow: _, x_fast: _ } => -1.0 / slow,
+    }
+}
+
+/// Start of the C2 quintic settle taper window (`3.0..4.0` s) before `MAX_SETTLE`.
+priv const SETTLE_TAPER_START: f32 = 3.0;
+
+/// The longest any segment may take to settle, in seconds. Extreme bounce/damping and tiny
+/// residual tolerances smoothly taper to rest at this bounded horizon rather than spinning for
+/// two minutes or snapping discontinuously.
+pub const MAX_SETTLE: f32 = 4.0;
+
+/// Seconds into `seg` after which its offset stays within `ep` and its speed within `ev` (units a
+/// second), capped at MAX_SETTLE. An upper bracket doubles from the regime's time scale, then 32
+/// bisections shrink it, so the answer is an upper bound. About 70 `x.exp()` calls: call it when
+/// a segment starts, never once a frame.
+pub fn settle_within(seg: Segment, ep: f32, ev: f32) -> f32 {
+    if seg.form is Form.Rest {
+        0.0
+    } else if !(ep > 0.0) || !(ev > 0.0) {
+        MAX_SETTLE
+    } else {
+        let taper_state: u8 = 0u8
+        if settled_from_cached(seg, 0.0, ep, ev, mut taper_state) {
+            0.0
+        } else {
+            let scale: f32 = time_scale(seg.form)
+            let start_h: f32 = if std.f32.is_finite(scale) && scale > 0.001 {
+                if scale < MAX_SETTLE { scale } else { MAX_SETTLE }
+            } else {
+                0.001
+            }
+            let hi: f32 = loop (h: f32 = start_h) {
+                if h >= MAX_SETTLE { break MAX_SETTLE } else if settled_from_cached(seg, h, ep, ev, mut taper_state) { break h } else { continue(h * 2.0) }
+            }
+            if hi >= MAX_SETTLE && !settled_from_cached(seg, MAX_SETTLE, ep, ev, mut taper_state) {
+                MAX_SETTLE
+            } else {
+                loop (lo: f32 = 0.0, h: f32 = hi, i: u64 = 0) {
+                    if i == 32 {
+                        break h
+                    } else {
+                        let mid: f32 = 0.5 * (lo + h)
+                        if settled_from_cached(seg, mid, ep, ev, mut taper_state) { continue(lo, mid, i + 1) } else { continue(mid, h, i + 1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `settle_within` with thresholds `eps` in position and `10 eps` a second in speed.
+pub fn settle_after(seg: Segment, eps: f32) -> f32 {
+    settle_within(seg, eps, eps * 10.0)
+}
+
+/// Seconds until a unit step (0 to 1 from rest) on `s` stays within
+/// `eps` in position and `10 eps` a second in speed.
+pub fn settling(s: Spring, eps: f32) -> f32 {
+    settle_after(segment(s, 0.0, 0.0, 1.0), eps)
+}

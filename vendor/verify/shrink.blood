@@ -1,0 +1,290 @@
+namespace verify
+
+/// Identity-locked heuristic shrinking: one failing tape walks down strictly in ShortLex order
+/// (shorter length first, then lexicographically smaller draws) to the smallest witness found by
+/// its phased pass schedule that still fails the same way and contains no out-of-width draws under
+/// `StrictReplay`. Because the 1-by-1 boundary scan skips slots above `std.tape.ShrinkCursor`'s internal scan limit (64), finishing
+/// the schedule (`exhausted == false`) does not certify global ShortLex minimality on non-monotone
+/// predicates; `exhausted` specifically reports that the replay budget ran out first. A candidate
+/// that fails a different bug is harvested into `secondary`, never adopted; a candidate that stops
+/// failing or sets `std.Tape.rejected` is refused outright.
+pub trait Judge {
+    /// Runs one trial against `tr`. Implementations may draw via `Trial.pick`, or move the
+    /// underlying `std.Tape` out with `Trial.take_tape` and return it with `Trial.put_tape` before
+    /// returning (so `rejected`, `bad`, and `at` stay authoritative for rejection, strict-replay
+    /// drift detection, and shrinking). Record step frames via `Trial.record_span` /
+    /// `Trial.record_spans` so shrinking can delete or swap whole steps, and check
+    /// `Trial.draw_limit_hit()` cooperatively in variable-width or large step loops.
+    fn run(j: Self, mut tr: Trial) -> Check;
+}
+
+/// The draws of the smallest failing tape, owned for a report or a `bt1_` token.
+priv fn cursor_best_draws(c: std.tape.ShrinkCursor) -> Vec<u64> {
+    std.tape.ShrinkCursor.best(c).draws.clone()
+}
+
+/// Records a different bug once.
+priv fn note_id(mut ids: Vec<FailureId>, move id: FailureId) {
+    if !has_id(ids, id) { ids.push(id) }
+}
+
+/// One model trial's step frames as marked spans: deleting a frame steps the step count at slot 0
+/// down, exactly as `std.Tape.mark` does for a collection element, and the chunk pass steps it
+/// down by the frames it removes in one candidate.
+priv fn frames_spans(frames: Vec<StepFrame>) -> Vec<std.tape.Span> {
+    let out: Vec<std.tape.Span> = std.Vec.with_capacity<std.tape.Span>(frames.len())
+    for i: u64 in 0..frames.len() {
+        out.push(std.tape.Span { len_slot: 0, start: frames[i].start, end: frames[i].end })
+    }
+    out
+}
+
+priv struct ShrinkOut {
+    priv shrunk: Shrunk,
+    priv steps: u64,
+    priv detail: str,
+    priv has_hit: bool,
+    priv tape_error: bool = false,
+}
+
+/// A replay that actually failed. Its own draws and marks, not the candidate's predicted
+/// spans, become the next baseline if the cursor accepts it.
+priv struct ShrinkHit {
+    priv hit: FailureHit,
+    priv tape: std.Tape,
+    priv frames: Vec<StepFrame>,
+}
+
+/// Outcome of one candidate replay inside `shrink_fixpoint`.
+priv enum JudgeStep {
+    Skip,
+    Hit(ShrinkHit),
+    /// External budget was already spent before starting the offered replay; refund the offer.
+    StopBeforeReplay,
+    /// External budget ran out during the replay; keep the started replay charged.
+    Stop,
+    TapeError,
+}
+
+/// Inline the one trial call so `simulate` can use its second-class body directly. Each candidate
+/// costs one replay at offer; every width repair or EOF zero-extension retry must buy another
+/// before retrying.
+@inline
+priv fn shrink_fixpoint(
+    move cursor: std.tape.ShrinkCursor,
+    lock: FailureId,
+    replay: |Vec<u64>, u64, u64, mut JudgeStep| -> (),
+) -> ShrinkOut {
+    let c = cursor
+    let frames: Vec<StepFrame> = []
+    let steps: u64 = 0
+    let detail: str = ""
+    let has_hit: bool = false
+    let tape_error: bool = false
+    let budget_stopped: bool = false
+    let secondary: Vec<FailureId> = []
+    let seed_max_planned: u64 = 0u64
+    loop {
+        if tape_error || budget_stopped { break }
+        let .Some(candidate) = std.tape.ShrinkCursor.next_candidate(mut c) else { break }
+        let draws = candidate.draws
+        let stage = std.tape.ShrinkCursor.stage(c)
+        let at_seed = stage is .Seed
+        let at_reframe = stage is .Reframe
+        let draw_limit = std.tape.ShrinkCursor.best(c).draws.len()
+        let max_planned = if at_seed || at_reframe { 0 } else { seed_max_planned }
+        loop {
+            let got: JudgeStep = .Skip
+            replay(draws, draw_limit, max_planned, mut got)
+            let run: ShrinkHit = match move got {
+                .Hit(r) => r,
+                .Skip => {
+                    std.tape.ShrinkCursor.record_reject(mut c)
+                    break
+                },
+                .StopBeforeReplay => {
+                    budget_stopped = true
+                    std.tape.ShrinkCursor.cancel_pending(mut c)
+                    break
+                },
+                .Stop => {
+                    budget_stopped = true
+                    std.tape.ShrinkCursor.record_reject(mut c)
+                    std.tape.ShrinkCursor.trim_tail(mut c)
+                    break
+                },
+                .TapeError => {
+                    tape_error = true
+                    std.tape.ShrinkCursor.record_reject(mut c)
+                    break
+                },
+            }
+            let ShrinkHit { hit, tape, frames: hit_frames } = move run
+            let bad: Option<std.tape.Drift> = tape.bad
+            if hit.id != lock {
+                // Only harvest secondary failure IDs from exact, drift-free replays.
+                if bad is .None { note_id(mut secondary, hit.id) }
+                std.tape.ShrinkCursor.record_reject(mut c)
+                break
+            }
+            if bad is .Some(drift) {
+                if std.tape.ShrinkCursor.repair_drift(mut c, drift, mut draws, tape.draws.view_of()) {
+                    continue
+                }
+                std.tape.ShrinkCursor.record_reject(mut c)
+                break
+            }
+            if std.tape.ShrinkCursor.record_tape(mut c, move tape) {
+                steps = step_count_of(hit_frames, hit.at)
+                detail = move hit.detail
+                frames = move hit_frames
+                has_hit = true
+            }
+            break
+        }
+        if at_seed && seed_max_planned == 0u64 {
+            // Bound non-seed `st.planned` from recorded step frames when available (independent of
+            // draw count, preventing quadratic work on multi-draw-per-step judges). For frameless
+            // judges fall back to clamped `steps` or `best.draws.len()`.
+            let best_frames: u64 = frames.len()
+            let cur_draws = std.tape.ShrinkCursor.best(c).draws.len()
+            let base: u64 = if best_frames > 0u64 {
+                best_frames
+            } else if steps > 0u64 {
+                std.num.min<u64>(steps, cur_draws)
+            } else {
+                cur_draws
+            }
+            seed_max_planned = base.saturating_add(1u64)
+            c.set_max_planned(.Some(seed_max_planned))
+        }
+    }
+    let stats = std.tape.ShrinkCursor.stats(c)
+    let internal_error: Option<str> = if tape_error { Option.Some(TAPE_MISSING_DETAIL.clone()) } else { Option.None }
+    ShrinkOut {
+        shrunk: Shrunk { draws: cursor_best_draws(c), frames, replays: stats.steps, stopped: stats.exhausted || tape_error || budget_stopped, secondary, internal_error },
+        steps,
+        detail,
+        has_hit,
+        tape_error,
+    }
+}
+
+/// Non-zero strict-replay draw ceiling matching `std.Tape.set_draw_limit` (where `0` disables
+/// bounding), so empty witnesses still stop after at most one EOF draw instead of spinning forever.
+priv fn strict_draw_ceiling(limit: u64) -> u64 {
+    if limit > 0u64 { limit } else { 1u64 }
+}
+
+/// Builds a strict replay tape for `draws` with the non-zero cooperative draw ceiling for `limit`.
+priv fn strict_replay_bounded(draws: Vec<u64>, limit: u64) -> std.Tape {
+    let t: std.Tape = std.Tape.replaying_strict(draws)
+    t.set_draw_limit(strict_draw_ceiling(limit))
+    t
+}
+
+/// Formats the refusal diagnostic when strict replay hits its cooperative draw limit.
+priv fn strict_draw_limit_msg(limit: u64) -> str {
+    "replay exceeded recorded draw limit (${limit})"
+}
+
+/// Returns a refusal diagnostic when strict replay `t` hit its cooperative draw limit for `limit`
+/// or drifted from its recorded draws via `std.tape.check_exact`.
+priv fn strict_replay_drift(t: std.Tape, limit: u64) -> Option<str> {
+    if t.draw_limit_triggered {
+        .Some(strict_draw_limit_msg(limit))
+    } else {
+        std.tape.check_exact(t)
+    }
+}
+
+priv fn begin_judge_trial(draws: Vec<u64>, max_steps: u64, max_draws: u64, max_planned: u64) -> Option<Trial> {
+    let tr: Trial = trial_replaying_strict(draws, max_steps)
+    trial_set_draw_limit(mut tr, strict_draw_ceiling(max_draws))
+    // Never mutate `tr.planned`: doing so can trigger a synthetic failure (e.g. `tr.planned == 3`)
+    // that ordinary strict replay does not reproduce. Instead reject non-seed candidates whose
+    // unmodified `tr.planned` exceeds `max_planned` so custom judges looping `0..tr.planned()`
+    // without calling `tr.draw_limit_hit()` cannot spin or OOM.
+    if max_planned > 0u64 && tr.planned > max_planned {
+        return .None
+    }
+    return .Some(tr)
+}
+
+priv fn finish_judge_trial(mut tr: Trial, suite: str, max_draws: u64, move chk: Check) -> JudgeStep {
+    let limit_hit: bool = tr.draw_limit_triggered
+    match trial_finish(mut tr, suite, chk) {
+        TrialOutcome.TapeError => JudgeStep.TapeError,
+        TrialOutcome.Passed { .. } | TrialOutcome.Rejected { .. } => JudgeStep.Skip,
+        TrialOutcome.Failed { tape, hit, frames, .. } => {
+            if limit_hit || tape.draw_limit_triggered || tape.at > max_draws {
+                return JudgeStep.Skip
+            }
+            // Keep the returned `std.Tape` authoritative (including `draws`, `at`, `rejected`, and
+            // any EOF/width drift in `bad`) so `shrink_fixpoint` cannot drift from what `Judge.run`
+            // actually read or rejected.
+            let t: std.Tape = tape
+            t.spans = frames_spans(frames)
+            JudgeStep.Hit(ShrinkHit { hit, tape: t, frames })
+        },
+    }
+}
+
+priv fn judge_hit<J: Judge>(judge: J, suite: str, max_steps: u64, max_draws: u64, max_planned: u64, draws: Vec<u64>) -> JudgeStep {
+    let .Some(tr) = begin_judge_trial(draws, max_steps, max_draws, max_planned) else {
+        return .Skip
+    }
+    let chk: Check = Judge.run(judge, mut tr)
+    finish_judge_trial(mut tr, suite, max_draws, move chk)
+}
+
+priv fn framed_shrink_cursor(move draws: Vec<u64>, budget: u64, max_steps: u64) -> std.tape.ShrinkCursor {
+    std.tape.ShrinkCursor.for_frames(std.Tape.replaying_strict(draws), budget, max_steps)
+}
+
+priv fn shrink_inner<J: Judge>(judge: J, lock: FailureId, max_steps: u64, budget: u64, move draws: Vec<u64>) -> ShrinkOut {
+    let suite: str = lock.suite_name() ?? ""
+    let c = framed_shrink_cursor(move draws, budget, max_steps)
+    shrink_fixpoint(c, lock, |xs: Vec<u64>, max_draws: u64, max_planned: u64, mut out: JudgeStep| {
+        out = judge_hit<J>(judge, suite, max_steps, max_draws, max_planned, xs)
+    })
+}
+
+/// Shrinks one failing tape under its failure's id, strictly reducing by ShortLex order, respecting
+/// `std.Tape.rejected`, and normalizing any out-of-width draws so the final tape replays strictly.
+/// At most `budget` replays are spent.
+pub fn shrink<J: Judge>(judge: J, lock: FailureId, max_steps: u64, budget: u64, move draws: Vec<u64>) -> Shrunk {
+    shrink_inner<J>(judge, lock, max_steps, budget, draws).shrunk
+}
+
+priv fn tape_used_draws(t: std.Tape) -> Vec<u64> {
+    t.used_draws()
+}
+
+priv fn step_count_of(frames: Vec<StepFrame>, hit_at: u64) -> u64 {
+    if frames.len() > 0 { frames.len() } else if hit_at > 0 { hit_at.saturating_add(1u64) } else { 0 }
+}
+
+priv fn shrink_tape_fn(
+    suite: str,
+    lock: FailureId,
+    trial_seed: u64,
+    budget: u64,
+    move draws: Vec<u64>,
+    body: |mut std.Tape, mut ReachTracker| -> Check from {},
+) -> ShrinkOut {
+    let c = std.tape.ShrinkCursor.new(std.Tape.replaying_strict(draws), budget)
+    shrink_fixpoint(c, lock, |xs: Vec<u64>, max_draws: u64, _max_planned: u64, mut out: JudgeStep| {
+        // Never inherit the candidate's read cursor or marks, even on a drift retry.
+        let tape = strict_replay_bounded(xs, max_draws)
+        let rt = ReachTracker.new()
+        std.tasks.fiber_seed(trial_seed)
+        let chk = body(mut tape, mut rt)
+        if !tape.rejected && !tape.draw_limit_triggered && tape.at <= max_draws {
+            if resolve_check_hit(suite, chk, rt) is .Some((id, detail)) {
+                if tape.at < tape.draws.len() { tape.draws.truncate(tape.at) }
+                out = JudgeStep.Hit(ShrinkHit { hit: FailureHit { at: 0, id, detail }, tape, frames: [] })
+            }
+        }
+    })
+}

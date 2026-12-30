@@ -1,0 +1,668 @@
+/// Direct unit tests for OSC 133 `PromptMarks` storage, eviction, remap, and navigation.
+namespace vt
+
+priv fn mk_mark(raw_row_id: u64, abs_row: u64, col: u64, phase: PromptPhase) -> PromptMark {
+    PromptMark {
+        row_id: RowId.new(raw_row_id),
+        abs_row,
+        col,
+        phase,
+    }
+}
+
+priv fn mk_opt_target(abs_row: u64, col: u64, raw_row_id: u64) -> Option<MarkTarget> {
+    .Some(MarkTarget {
+        abs_row,
+        col,
+        row_id: RowId.new(raw_row_id),
+    })
+}
+
+priv fn mk_phase_for(i: u64) -> PromptPhase {
+    let kind: u64 = i % 3u64
+    if kind == 0u64 {
+        .Prompt
+    } else if kind == 1u64 {
+        .Input
+    } else {
+        .Output { exit_code: .None }
+    }
+}
+
+priv fn mk_first_mark(m: PromptMarks) -> PromptMark {
+    if m.get(0u64) is .Some(v) {
+        v
+    } else {
+        assert false
+        mk_mark(0u64, 0u64, 0u64, .Prompt)
+    }
+}
+
+priv fn mk_last_mark(m: PromptMarks) -> PromptMark {
+    let n: u64 = m.len()
+    let got: Option<PromptMark> = if n > 0u64 { m.get(n - 1u64) } else { .None }
+    if got is .Some(v) {
+        v
+    } else {
+        assert false
+        mk_mark(0u64, 0u64, 0u64, .Prompt)
+    }
+}
+
+priv fn mk_mark_at(m: PromptMarks, idx: u64) -> PromptMark {
+    if m.get(idx) is .Some(v) {
+        v
+    } else {
+        assert false
+        mk_mark(0u64, 0u64, 0u64, .Prompt)
+    }
+}
+
+priv fn mk_missing(m: PromptMarks, idx: u64) {
+    match m.get(idx) {
+        .Some(_) => { assert false },
+        .None => {},
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mk_new_zero_alloc() -> bool {
+    let m: PromptMarks = PromptMarks.new()
+    m.len() == 0u64
+}
+
+test "PromptMarks new is empty, clears, and allocates no heap" {
+    assert mk_new_zero_alloc()
+    let m: PromptMarks = PromptMarks.new()
+    assert m.len() == 0u64
+    mk_missing(m, 0u64)
+    m.record(mk_mark(1u64, 4u64, 2u64, .Prompt))
+    assert m.len() == 1u64
+    assert mk_first_mark(m).abs_row == 4u64
+    m.clear()
+    assert m.len() == 0u64
+    mk_missing(m, 0u64)
+}
+
+test "PromptMarks record keeps order and caps at MAX_PROMPT_MARKS" {
+    let m: PromptMarks = PromptMarks.new()
+    let i: u64 = 0u64
+    while i < (MAX_PROMPT_MARKS + 37u64) {
+        m.record(mk_mark(100u64 + i, i, i % 11u64, mk_phase_for(i)))
+        i += 1u64
+    }
+    assert m.len() == MAX_PROMPT_MARKS
+    mk_missing(m, MAX_PROMPT_MARKS)
+    let first: PromptMark = mk_first_mark(m)
+    assert first.abs_row == 37u64
+    assert first.col == 37u64 % 11u64
+    assert first.row_id.raw() == 137u64
+    assert first.phase == mk_phase_for(37u64)
+    let second: PromptMark = mk_mark_at(m, 1u64)
+    assert second.abs_row == 38u64
+    let last: PromptMark = mk_last_mark(m)
+    assert last.abs_row == 2036u64
+    assert last.col == 2036u64 % 11u64
+    assert last.row_id.raw() == 2136u64
+    assert last.phase == mk_phase_for(2036u64)
+}
+
+test "PromptMarks evict_before shifts survivors and drops old marks" {
+    let m: PromptMarks = PromptMarks.new()
+    m.evict_before(5u64)
+    assert m.len() == 0u64
+
+    m.record(mk_mark(10u64, 0u64, 0u64, .Prompt))
+    m.record(mk_mark(11u64, 1u64, 0u64, .Input))
+    m.record(mk_mark(12u64, 2u64, 3u64, .Output { exit_code: .Some(7i32) }))
+    m.record(mk_mark(15u64, 5u64, 4u64, .Prompt))
+    m.record(mk_mark(17u64, 7u64, 1u64, .Input))
+
+    m.evict_before(0u64)
+    assert m.len() == 5u64
+    assert mk_first_mark(m).abs_row == 0u64
+
+    m.evict_before(3u64)
+    assert m.len() == 2u64
+    let a: PromptMark = mk_mark_at(m, 0u64)
+    let b: PromptMark = mk_mark_at(m, 1u64)
+    assert a.abs_row == 2u64 && a.col == 4u64 && a.row_id.raw() == 15u64
+    assert a.phase is .Prompt
+    assert b.abs_row == 4u64 && b.col == 1u64 && b.row_id.raw() == 17u64
+    assert b.phase is .Input
+    mk_missing(m, 2u64)
+
+    m.evict_before(4u64)
+    assert m.len() == 1u64
+    let c: PromptMark = mk_first_mark(m)
+    assert c.abs_row == 0u64 && c.col == 1u64 && c.row_id.raw() == 17u64
+
+    m.evict_before(1u64)
+    assert m.len() == 0u64
+    m.evict_before(9u64)
+    assert m.len() == 0u64
+
+    let exact: PromptMarks = PromptMarks.new()
+    exact.record(mk_mark(20u64, 6u64, 2u64, .Prompt))
+    exact.record(mk_mark(21u64, 8u64, 5u64, .Output { exit_code: .None }))
+    exact.evict_before(6u64)
+    assert exact.len() == 2u64
+    let e0: PromptMark = mk_mark_at(exact, 0u64)
+    let e1: PromptMark = mk_mark_at(exact, 1u64)
+    assert e0.abs_row == 0u64 && e0.phase is .Prompt
+    assert e1.abs_row == 2u64 && e1.col == 5u64
+    assert e1.phase == PromptPhase.Output { exit_code: .None }
+}
+
+test "PromptMarks remap updates targets and drops None while preserving phase" {
+    let m: PromptMarks = PromptMarks.new()
+    let no_targets: [Option<MarkTarget>] = []
+    m.remap(no_targets)
+    assert m.len() == 0u64
+
+    m.record(mk_mark(1u64, 10u64, 2u64, .Prompt))
+    m.record(mk_mark(2u64, 11u64, 3u64, .Input))
+    m.record(mk_mark(3u64, 12u64, 4u64, .Output { exit_code: .Some(3i32) }))
+
+    let all: [Option<MarkTarget>] = [
+        mk_opt_target(100u64, 0u64, 501u64),
+        mk_opt_target(101u64, 1u64, 502u64),
+        mk_opt_target(102u64, 2u64, 503u64),
+    ]
+    m.remap(all)
+    assert m.len() == 3u64
+    let r0: PromptMark = mk_mark_at(m, 0u64)
+    let r1: PromptMark = mk_mark_at(m, 1u64)
+    let r2: PromptMark = mk_mark_at(m, 2u64)
+    assert r0.abs_row == 100u64 && r0.col == 0u64 && r0.row_id.raw() == 501u64
+    assert r0.phase is .Prompt
+    assert r1.abs_row == 101u64 && r1.col == 1u64 && r1.row_id.raw() == 502u64
+    assert r1.phase is .Input
+    assert r2.abs_row == 102u64 && r2.col == 2u64 && r2.row_id.raw() == 503u64
+    assert r2.phase == PromptPhase.Output { exit_code: .Some(3i32) }
+
+    let drop_mid: [Option<MarkTarget>] = [
+        mk_opt_target(200u64, 9u64, 601u64),
+        .None,
+        mk_opt_target(202u64, 8u64, 603u64),
+    ]
+    m.remap(drop_mid)
+    assert m.len() == 2u64
+    let d0: PromptMark = mk_mark_at(m, 0u64)
+    let d1: PromptMark = mk_mark_at(m, 1u64)
+    assert d0.abs_row == 200u64 && d0.col == 9u64 && d0.row_id.raw() == 601u64
+    assert d0.phase is .Prompt
+    assert d1.abs_row == 202u64 && d1.col == 8u64 && d1.row_id.raw() == 603u64
+    assert d1.phase == PromptPhase.Output { exit_code: .Some(3i32) }
+    mk_missing(m, 2u64)
+
+    let drop_first: [Option<MarkTarget>] = [
+        .None,
+        mk_opt_target(303u64, 7u64, 703u64),
+    ]
+    m.remap(drop_first)
+    assert m.len() == 1u64
+    let s0: PromptMark = mk_first_mark(m)
+    assert s0.abs_row == 303u64 && s0.col == 7u64 && s0.row_id.raw() == 703u64
+    assert s0.phase == PromptPhase.Output { exit_code: .Some(3i32) }
+
+    let add_third: PromptMarks = PromptMarks.new()
+    add_third.record(mk_mark(5u64, 1u64, 0u64, .Prompt))
+    add_third.record(mk_mark(6u64, 2u64, 0u64, .Input))
+    add_third.record(mk_mark(7u64, 3u64, 0u64, .Output { exit_code: .None }))
+    let shorter: [Option<MarkTarget>] = [mk_opt_target(55u64, 4u64, 801u64)]
+    add_third.remap(shorter)
+    assert add_third.len() == 1u64
+    let sh0: PromptMark = mk_first_mark(add_third)
+    assert sh0.abs_row == 55u64 && sh0.col == 4u64 && sh0.row_id.raw() == 801u64
+    assert sh0.phase is .Prompt
+
+    let empty_targets: [Option<MarkTarget>] = []
+    add_third.remap(empty_targets)
+    assert add_third.len() == 0u64
+    mk_missing(add_third, 0u64)
+}
+
+test "PromptMarks get, prev_prompt, and next_prompt navigate Prompt marks strictly" {
+    let m: PromptMarks = PromptMarks.new()
+    assert m.prev_prompt(0u64) is .None
+    assert m.next_prompt(0u64) is .None
+
+    m.record(mk_mark(1u64, 0u64, 0u64, .Prompt))
+    m.record(mk_mark(2u64, 2u64, 0u64, .Input))
+    m.record(mk_mark(3u64, 4u64, 3u64, .Prompt))
+    m.record(mk_mark(4u64, 4u64, 5u64, .Output { exit_code: .Some(0i32) }))
+    m.record(mk_mark(5u64, 4u64, 1u64, .Prompt))
+    m.record(mk_mark(6u64, 4u64, 2u64, .Output { exit_code: .None }))
+    m.record(mk_mark(7u64, 6u64, 0u64, .Prompt))
+
+    mk_missing(m, 7u64)
+    let g: PromptMark = mk_mark_at(m, 2u64)
+    assert g.abs_row == 4u64 && g.col == 1u64 && g.row_id.raw() == 5u64 && g.phase is .Prompt
+    let g4: PromptMark = mk_mark_at(m, 4u64)
+    assert g4.abs_row == 4u64 && g4.col == 3u64 && g4.row_id.raw() == 3u64 && g4.phase is .Prompt
+
+    assert m.prev_prompt(0u64) is .None
+    assert m.prev_prompt(4u64) == .Some(0u64)
+    assert m.prev_prompt(5u64) == .Some(4u64)
+    assert m.prev_prompt(6u64) == .Some(4u64)
+    assert m.prev_prompt(7u64) == .Some(6u64)
+    assert m.prev_prompt(8u64) == .Some(6u64)
+    assert m.prev_prompt(100u64) == .Some(6u64)
+
+    assert m.next_prompt(0u64) == .Some(4u64)
+    assert m.next_prompt(3u64) == .Some(4u64)
+    assert m.next_prompt(4u64) == .Some(6u64)
+    assert m.next_prompt(5u64) == .Some(6u64)
+    assert m.next_prompt(6u64) is .None
+    assert m.next_prompt(7u64) is .None
+    assert m.next_prompt(100u64) is .None
+
+    let non_prompt_only: PromptMarks = PromptMarks.new()
+    non_prompt_only.record(mk_mark(1u64, 2u64, 0u64, .Input))
+    non_prompt_only.record(mk_mark(2u64, 4u64, 0u64, .Output { exit_code: .None }))
+    assert non_prompt_only.prev_prompt(10u64) is .None
+    assert non_prompt_only.next_prompt(0u64) is .None
+}
+
+test "PromptMarks record after evict and remap keeps chronological order" {
+    let m: PromptMarks = PromptMarks.new()
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let phase: PromptPhase = if i % 2u64 == 0u64 {
+            .Prompt
+        } else {
+            .Input
+        }
+        m.record(mk_mark(1u64 + i, i, i, phase))
+        i += 1u64
+    }
+    m.evict_before(10u64)
+    assert m.len() == 10u64
+    assert mk_first_mark(m).abs_row == 0u64
+    m.record(mk_mark(99u64, 10u64, 10u64, .Prompt))
+    assert m.len() == 11u64
+    assert mk_last_mark(m).abs_row == 10u64
+    assert m.prev_prompt(10u64) == .Some(8u64)
+    assert m.next_prompt(8u64) == .Some(10u64)
+
+    let targets: [Option<MarkTarget>] = [
+        mk_opt_target(50u64, 0u64, 900u64),
+        .None,
+        mk_opt_target(52u64, 2u64, 902u64),
+        .None,
+        mk_opt_target(54u64, 4u64, 904u64),
+        .None,
+        mk_opt_target(56u64, 6u64, 906u64),
+        .None,
+        mk_opt_target(58u64, 8u64, 908u64),
+        .None,
+        mk_opt_target(60u64, 10u64, 910u64),
+    ]
+    m.remap(targets)
+    assert m.len() == 6u64
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let e: PromptMark = mk_mark_at(m, k)
+        assert e.abs_row == 50u64 + k * 2u64
+        assert e.col == k * 2u64
+        assert e.row_id.raw() == 900u64 + k * 2u64
+        k += 1u64
+    }
+    assert m.len() == 6u64
+}
+test "PromptMarks stays sorted after backward CUP, Ctrl-L redraw, and evicts oldest seq" {
+    let m: PromptMarks = PromptMarks.new()
+    m.record(mk_mark(1u64, 4u64, 0u64, .Prompt))
+    m.record(mk_mark(2u64, 2u64, 0u64, .Prompt))
+    assert m.len() == 2u64
+    assert mk_mark_at(m, 0u64).abs_row == 2u64
+    assert mk_mark_at(m, 1u64).abs_row == 4u64
+    assert m.prev_prompt(5u64) == .Some(4u64)
+    assert m.prev_prompt(3u64) == .Some(2u64)
+    assert m.prev_prompt(2u64) is .None
+    assert m.next_prompt(0u64) == .Some(2u64)
+    assert m.next_prompt(3u64) == .Some(4u64)
+    assert m.next_prompt(4u64) is .None
+
+    // Ctrl-L redraw at row 100 replaces same-kind mark in place; distinct phase is preserved.
+    let cl: PromptMarks = PromptMarks.new()
+    cl.record(mk_mark(10u64, 100u64, 0u64, .Prompt))
+    cl.record(mk_mark(11u64, 100u64, 0u64, .Input))
+    cl.record(mk_mark(12u64, 110u64, 0u64, .Prompt))
+    cl.record(mk_mark(13u64, 120u64, 0u64, .Prompt))
+    cl.record(mk_mark(14u64, 100u64, 0u64, .Prompt))
+    assert cl.len() == 4u64
+    assert mk_mark_at(cl, 0u64).abs_row == 100u64 && (mk_mark_at(cl, 0u64).phase is .Input)
+    assert mk_mark_at(cl, 1u64).abs_row == 100u64 && (mk_mark_at(cl, 1u64).phase is .Prompt)
+    assert mk_mark_at(cl, 1u64).row_id.raw() == 14u64
+    assert cl.prev_prompt(110u64) == .Some(100u64)
+    assert cl.next_prompt(100u64) == .Some(110u64)
+
+    // Eviction past MAX_PROMPT_MARKS drops chronologically oldest seq, not smallest coordinate.
+    let cap: PromptMarks = PromptMarks.new()
+    cap.record(mk_mark(1u64, 5000u64, 0u64, .Prompt))
+    cap.record(mk_mark(2u64, 2u64, 0u64, .Prompt))
+    let i: u64 = 0u64
+    while i < (MAX_PROMPT_MARKS - 2u64) {
+        cap.record(mk_mark(100u64 + i, 10u64 + i, 0u64, .Input))
+        i += 1u64
+    }
+    assert cap.len() == MAX_PROMPT_MARKS
+    cap.record(mk_mark(9999u64, 6000u64, 0u64, .Prompt))
+    assert cap.len() == MAX_PROMPT_MARKS
+    assert mk_first_mark(cap).abs_row == 2u64
+    assert mk_last_mark(cap).abs_row == 6000u64
+    assert cap.prev_prompt(6000u64) == .Some(2u64)
+
+    // remap re-sorts when targets reorder entries.
+    let rm: PromptMarks = PromptMarks.new()
+    rm.record(mk_mark(1u64, 1u64, 0u64, .Prompt))
+    rm.record(mk_mark(2u64, 2u64, 0u64, .Prompt))
+    let rev: [Option<MarkTarget>] = [mk_opt_target(20u64, 0u64, 1u64), mk_opt_target(5u64, 0u64, 2u64)]
+    rm.remap(rev)
+    assert mk_mark_at(rm, 0u64).abs_row == 5u64 && mk_mark_at(rm, 1u64).abs_row == 20u64
+    assert rm.prev_prompt(10u64) == .Some(5u64)
+}
+
+test "PromptMarks out-of-order insert at cap evicts oldest seq and mono self-heals" {
+    let m: PromptMarks = PromptMarks.new()
+    let i: u64 = 0u64
+    while i < MAX_PROMPT_MARKS {
+        m.record(mk_mark(1000u64 + i, i, 0u64, .Prompt))
+        i += 1u64
+    }
+    assert m.len() == MAX_PROMPT_MARKS
+
+    // Out-of-order middle insert evicts the chronologically oldest entry (row 0, seq 1).
+    m.record(mk_mark(9000u64, 500u64, 1u64, .Input))
+    assert m.len() == MAX_PROMPT_MARKS
+    assert mk_first_mark(m).abs_row == 1u64
+    assert mk_last_mark(m).abs_row == 1999u64
+    let placed: PromptMark = mk_mark_at(m, 500u64)
+    assert placed.abs_row == 500u64 && placed.col == 1u64
+    assert placed.row_id.raw() == 9000u64 && (placed.phase is .Input)
+
+    // Ascending appends keep evicting min-seq entries and heal the monotonic fast path.
+    let j: u64 = 0u64
+    while j < (MAX_PROMPT_MARKS - 1u64) {
+        m.record(mk_mark(20000u64 + j, 10000u64 + j, 0u64, .Prompt))
+        j += 1u64
+    }
+    assert m.len() == MAX_PROMPT_MARKS
+    let head_before: PromptMark = mk_first_mark(m)
+    assert head_before.abs_row == 500u64 && head_before.col == 1u64
+    assert head_before.row_id.raw() == 9000u64
+    assert mk_last_mark(m).abs_row == 11998u64
+
+    // One more append evicts the now-oldest inserted mark on the healed O(1) path.
+    m.record(mk_mark(30000u64, 11999u64, 0u64, .Prompt))
+    assert m.len() == MAX_PROMPT_MARKS
+    assert mk_first_mark(m).abs_row == 10000u64
+    assert mk_last_mark(m).abs_row == 11999u64
+    let a: PromptMark = mk_mark_at(m, 0u64)
+    let b: PromptMark = mk_mark_at(m, 1u64)
+    let z: PromptMark = mk_mark_at(m, MAX_PROMPT_MARKS - 2u64)
+    let y: PromptMark = mk_mark_at(m, MAX_PROMPT_MARKS - 1u64)
+    assert a.abs_row < b.abs_row && z.abs_row < y.abs_row
+    assert m.next_prompt(10000u64) == .Some(10001u64)
+    assert m.prev_prompt(10001u64) == .Some(10000u64)
+}
+
+test "PromptMarks same-position D then A appends in order and kind replacement moves to run end" {
+    let m: PromptMarks = PromptMarks.new()
+    m.record(mk_mark(1u64, 7u64, 3u64, .Output { exit_code: .Some(0i32) }))
+    m.record(mk_mark(2u64, 7u64, 3u64, .Prompt))
+    assert m.len() == 2u64
+    let a0: PromptMark = mk_mark_at(m, 0u64)
+    let a1: PromptMark = mk_mark_at(m, 1u64)
+    assert a0.phase == PromptPhase.Output { exit_code: .Some(0i32) }
+    assert a0.row_id.raw() == 1u64 && a0.abs_row == 7u64 && a0.col == 3u64
+    assert (a1.phase is .Prompt) && a1.row_id.raw() == 2u64
+
+    // A distinct kind at the same position appends after the equal-position run.
+    m.record(mk_mark(3u64, 7u64, 3u64, .Input))
+    assert m.len() == 3u64
+    assert mk_mark_at(m, 2u64).phase is .Input
+
+    // Re-recording an existing kind moves it to the end of its equal-position run.
+    m.record(mk_mark(4u64, 7u64, 3u64, .Output { exit_code: .None }))
+    assert m.len() == 3u64
+    let b0: PromptMark = mk_mark_at(m, 0u64)
+    let b1: PromptMark = mk_mark_at(m, 1u64)
+    let b2: PromptMark = mk_mark_at(m, 2u64)
+    assert (b0.phase is .Prompt) && b0.row_id.raw() == 2u64
+    assert (b1.phase is .Input) && b1.row_id.raw() == 3u64
+    assert b2.phase == PromptPhase.Output { exit_code: .None } && b2.row_id.raw() == 4u64
+    assert b0.abs_row == 7u64 && b1.abs_row == 7u64 && b2.abs_row == 7u64
+    assert b0.col == 3u64 && b1.col == 3u64 && b2.col == 3u64
+}
+
+test "PromptMarks ring wraps across 5000 appends with evict_before, remap, and suffix shift" {
+    let m: PromptMarks = PromptMarks.new()
+    let i: u64 = 0u64
+    while i < 5200u64 {
+        m.record(mk_mark(1000u64 + i, i, i % 7u64, mk_phase_for(i)))
+        i += 1u64
+    }
+    assert m.len() == MAX_PROMPT_MARKS
+    let f: PromptMark = mk_first_mark(m)
+    let l: PromptMark = mk_last_mark(m)
+    assert f.abs_row == 3200u64 && f.row_id.raw() == 4200u64
+    assert f.col == 3200u64 % 7u64 && f.phase == mk_phase_for(3200u64)
+    assert l.abs_row == 5199u64 && l.row_id.raw() == 6199u64
+    assert l.phase == mk_phase_for(5199u64)
+    let mid: PromptMark = mk_mark_at(m, 1000u64)
+    assert mid.abs_row == 4200u64 && mid.row_id.raw() == 5200u64
+    assert mid.phase == mk_phase_for(4200u64)
+
+    // evict_before drops the wrapped prefix by advancing head, then shifts survivors.
+    m.evict_before(3300u64)
+    assert m.len() == 1900u64
+    let e0: PromptMark = mk_first_mark(m)
+    let e1: PromptMark = mk_mark_at(m, 1u64)
+    let el: PromptMark = mk_last_mark(m)
+    assert e0.abs_row == 0u64 && e0.row_id.raw() == 4300u64
+    assert e0.col == 3300u64 % 7u64 && e0.phase == mk_phase_for(3300u64)
+    assert e1.abs_row == 1u64 && e1.row_id.raw() == 4301u64
+    assert el.abs_row == 1899u64 && el.row_id.raw() == 6199u64
+
+    // Ascending append after evict_before keeps order and writes through the wrapped tail.
+    m.record(mk_mark(8000u64, 5000u64, 0u64, .Prompt))
+    assert m.len() == 1901u64
+    assert mk_last_mark(m).abs_row == 5000u64 && mk_last_mark(m).row_id.raw() == 8000u64
+
+    // Reordering remap on the wrapped ring re-sorts by (abs_row, col, seq).
+    let targets: Vec<Option<MarkTarget>> = Vec.with_capacity(1901u64)
+    let k: u64 = 0u64
+    while k < 1901u64 {
+        if k == 0u64 {
+            targets.push(mk_opt_target(5u64, 0u64, 9000u64))
+        } else if k == 1u64 {
+            targets.push(mk_opt_target(1u64, 0u64, 9001u64))
+        } else {
+            targets.push(mk_opt_target(100u64 + k, 0u64, 9000u64 + k))
+        }
+        k += 1u64
+    }
+    let target_slice: [Option<MarkTarget>] = targets[0u64..targets.len()]
+    m.remap(target_slice)
+    assert m.len() == 1901u64
+    let r0: PromptMark = mk_mark_at(m, 0u64)
+    let r1: PromptMark = mk_mark_at(m, 1u64)
+    let rl: PromptMark = mk_last_mark(m)
+    assert r0.abs_row == 1u64 && r0.row_id.raw() == 9001u64 && (r0.phase is .Input)
+    assert r1.abs_row == 5u64 && r1.row_id.raw() == 9000u64 && (r1.phase is .Prompt)
+    assert rl.abs_row == 2000u64 && rl.row_id.raw() == 10900u64
+    assert rl.phase is .Prompt
+
+    // mk_shift_suffix_down on a wrapped ring refreshes row_ids and drops out-of-range tail.
+    let s: Screen = Screen.new(2100u64, 8u64, 0u64, false, 1u64)
+    let sm: PromptMarks = PromptMarks.new()
+    let si: u64 = 0u64
+    while si < 2100u64 {
+        sm.record(mk_mark(1u64 + si, si, 0u64, .Prompt))
+        si += 1u64
+    }
+    assert sm.len() == MAX_PROMPT_MARKS
+    assert mk_first_mark(sm).abs_row == 100u64
+    assert mk_last_mark(sm).abs_row == 2099u64
+    mk_shift_suffix_down(mut sm, 1000u64, 5u64, s.pages)
+    assert sm.len() == 1995u64
+    assert mk_first_mark(sm).abs_row == 100u64
+    let shifted: PromptMark = mk_mark_at(sm, 900u64)
+    assert shifted.abs_row == 1005u64
+    assert shifted.row_id == s.row_meta(1005u64).row_id()
+    let sml: PromptMark = mk_last_mark(sm)
+    assert sml.abs_row == 2099u64
+    assert sml.row_id == s.row_meta(2099u64).row_id()
+    sm.record(mk_mark(5555u64, 3000u64, 0u64, .Prompt))
+    assert sm.len() == 1996u64
+    assert mk_last_mark(sm).abs_row == 3000u64
+    assert mk_first_mark(sm).abs_row == 100u64
+}
+
+test "PromptMarks associates exit codes chronologically across out-of-order columns, overwrites, remap, and clear" {
+    let m = PromptMarks.new()
+    // Leading D before any prompt is ignored.
+    m.record(mk_mark(1, 0, 0, .Output { exit_code: .Some(9) }))
+    assert m.exit_code_at(0) is .None
+    assert m.exit_code_at(99) is .None
+    assert m.sequence_at(99) is .None
+
+    // A at (0, 0), C at (1, 0), D;7 at (1, 1), then CR + A at (1, 0) sorting before D;7.
+    m.record(mk_mark(1, 0, 0, .Prompt))
+    m.record(mk_mark(2, 1, 0, .Output { exit_code: .None }))
+    m.record(mk_mark(2, 1, 1, .Output { exit_code: .Some(7) }))
+    m.record(mk_mark(2, 1, 0, .Prompt))
+
+    // Sorted order: (0,0) Output, (0,0) Prompt, (1,0) Output, (1,0) Prompt, (1,1) Output.
+    assert m.len() == 5
+    assert m.exit_code_at(0) is .None
+    assert m.exit_code_at(1) == .Some(7)
+    assert m.exit_code_at(2) is .None
+    assert m.exit_code_at(3) is .None
+    assert m.exit_code_at(4) is .None
+    let .Some(seq_p0) = m.sequence_at(1) else { assert false; return }
+    let .Some(seq_p1) = m.sequence_at(3) else { assert false; return }
+    let .Some(seq_d) = m.sequence_at(4) else { assert false; return }
+    assert seq_p0 < seq_d && seq_d < seq_p1
+
+    // Overwriting D;7 at (1, 1) with C (.Output { .None }) does not erase row 0's exit code.
+    m.record(mk_mark(2, 1, 1, .Output { exit_code: .None }))
+    assert m.exit_code_at(1) == .Some(7)
+
+    // Reordering via remap keeps exit_code_at paired with its Prompt entry.
+    let targets: [Option<MarkTarget>] = [
+        .None,
+        mk_opt_target(10, 0, 100),
+        .None,
+        mk_opt_target(5, 0, 101),
+        .None,
+    ]
+    m.remap(targets)
+    assert m.len() == 2
+    assert m.exit_code_at(0) is .None
+    assert m.exit_code_at(1) == .Some(7)
+
+    // Clear drops prior prompt/exit-code entries; a subsequent orphan D stays unattached.
+    m.clear()
+    m.record(mk_mark(3, 0, 0, .Output { exit_code: .Some(1) }))
+    assert m.exit_code_at(0) is .None
+}
+
+test "record_prompt_exit_code clears stale last_prompt_seq and handles mono and non-mono rings" {
+    let m = PromptMarks.new()
+    m.record(mk_mark(1, 0, 0, .Prompt))
+    m.record(mk_mark(2, 5, 0, .Input))
+    assert m.last_prompt_seq != 0
+
+    // Partial eviction leaves count > 0; the next D misses and clears last_prompt_seq.
+    m.evict_before(2)
+    assert m.len() == 1
+    m.record(mk_mark(3, 4, 0, .Output { exit_code: .Some(9) }))
+    assert m.last_prompt_seq == 0
+    assert m.exit_code_at(0) is .None && m.exit_code_at(1) is .None
+
+    // Full eviction and full remap clear last_prompt_seq immediately when count reaches 0.
+    m.record(mk_mark(4, 6, 0, .Prompt))
+    assert m.last_prompt_seq != 0
+    m.evict_before(10)
+    assert m.len() == 0 && m.last_prompt_seq == 0
+
+    m.record(mk_mark(5, 1, 0, .Prompt))
+    let drop_all: [Option<MarkTarget>] = [.None]
+    m.remap(drop_all)
+    assert m.len() == 0 && m.last_prompt_seq == 0
+
+    // Partial remap dropping only the prompt clears last_prompt_seq on the next D miss.
+    m.record(mk_mark(6, 1, 0, .Prompt))
+    m.record(mk_mark(7, 2, 0, .Input))
+    let drop_prompt: [Option<MarkTarget>] = [.None, mk_opt_target(2, 0, 7)]
+    m.remap(drop_prompt)
+    m.record(mk_mark(8, 3, 0, .Output { exit_code: .Some(4) }))
+    assert m.last_prompt_seq == 0
+
+    // Truncating every entry via mk_shift_suffix_down clears last_prompt_seq immediately.
+    let pages = PageList.new(4, 8, 0, false, 1)
+    m.clear()
+    m.record(mk_mark(9, 2, 0, .Prompt))
+    mk_shift_suffix_down(mut m, 0, 4, pages)
+    assert m.len() == 0 && m.last_prompt_seq == 0
+
+    // Capacity eviction of the tracked prompt clears last_prompt_seq, and mono binary search
+    // finds a prompt stored past the physical wrap boundary (2048-slot backing buffer).
+    m.clear()
+    m.record(mk_mark(10, 0, 0, .Prompt))
+    let wrap_inputs = MAX_PROMPT_MARKS + 64
+    for i in 0..wrap_inputs {
+        m.record(mk_mark(11 + i, 1 + i, 0, .Input))
+    }
+    assert m.head >= 65 && mk_phys(m, m.len() - 1) < m.head
+    assert m.mono && m.last_prompt_seq == 0
+    let prompt_row = wrap_inputs + 10
+    m.record(mk_mark(9000, prompt_row, 0, .Prompt))
+    m.record(mk_mark(9001, prompt_row + 1, 0, .Input))
+    m.record(mk_mark(9002, prompt_row + 2, 0, .Output { exit_code: .Some(12) }))
+    assert m.mono && mk_phys(m, m.len() - 3) < m.head
+    assert m.exit_code_at(m.len() - 3) == .Some(12)
+
+    // Non-mono ring (backward prompt at row 0) resolves and updates the cached hint on repeat D.
+    m.record(mk_mark(9003, 0, 0, .Prompt))
+    assert !m.mono
+    m.record(mk_mark(9004, prompt_row + 3, 0, .Output { exit_code: .Some(3) }))
+    assert m.exit_code_at(0) == .Some(3) && m.last_prompt_hint == 0
+    m.record(mk_mark(9005, prompt_row + 4, 0, .Output { exit_code: .Some(5) }))
+    assert m.exit_code_at(0) == .Some(5)
+    assert m.last_prompt_seq != 0
+}
+
+test "PromptMarks skips sequence 0 and stays non-mono across u64 rollover eviction" {
+    let m = PromptMarks.new()
+    m.next_seq = std.u64.MAX
+    m.record(mk_mark(1, 0, 0, .Input))
+    assert m.sequence_at(0) == .Some(std.u64.MAX) && m.next_seq == 1
+    m.record(mk_mark(2, 1, 0, .Prompt))
+    assert m.sequence_at(1) == .Some(1) && m.last_prompt_seq == 1 && !m.mono
+    m.record(mk_mark(3, 2, 0, .Output { exit_code: .Some(11) }))
+    assert m.exit_code_at(1) == .Some(11)
+
+    // Full ring ending at u64.MAX: appending seq 1 breaks mono; appending seq 2 evicts the wrapped
+    // tail (seq 1), temporarily restoring mono on the surviving high sequences, so append_mark must
+    // compare seq 2 against the post-eviction tail (u64.MAX) and keep mono false.
+    m.clear()
+    m.next_seq = std.u64.MAX - MAX_PROMPT_MARKS + 1
+    for i in 0..MAX_PROMPT_MARKS {
+        m.record(mk_mark(10 + i, i, 0, .Input))
+    }
+    assert m.mono && m.sequence_at(m.len() - 1) == .Some(std.u64.MAX) && m.next_seq == 1
+    m.record(mk_mark(5000, MAX_PROMPT_MARKS, 0, .Input))
+    assert !m.mono && m.sequence_at(m.len() - 1) == .Some(1)
+    m.record(mk_mark(5001, MAX_PROMPT_MARKS + 1, 0, .Prompt))
+    assert !m.mono && m.last_prompt_seq == 2 && m.sequence_at(m.len() - 1) == .Some(2)
+    // Free one slot so the Output mark does not evict the wrapped prompt; lookup must still find it.
+    m.evict_before(2)
+    assert m.len() == MAX_PROMPT_MARKS - 1 && !m.mono
+    m.record(mk_mark(5002, MAX_PROMPT_MARKS + 2, 0, .Output { exit_code: .Some(17) }))
+    assert m.exit_code_at(m.len() - 2) == .Some(17) && m.last_prompt_seq == 2
+}

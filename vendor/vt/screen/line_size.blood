@@ -1,0 +1,192 @@
+/// VT100 double-width and double-height line attributes (`DECDHL`, `DECDWL`, `DECSWL`).
+///
+/// Packs each row's `LineSize` into bits `5..=6` of `RowMeta.flags: u16` (leaving bits `0..=4`
+/// for `ROW_WRAP`, `ROW_HAS_GRAPHEME`, `ROW_HAS_HYPERLINK`, `ROW_STYLED`, and `ROW_HAS_WIDE`, and
+/// bits `7..=15` free) with zero extra per-row storage or heap allocation.
+namespace vt
+
+/// Bit offset of the 2-bit `LineSize` field inside `RowMeta.flags`.
+pub const ROW_SIZE_SHIFT: u16 = 5u16
+
+/// Bit mask covering the 2-bit `LineSize` field (bits `5..=6`, `0x0060`) inside `RowMeta.flags`.
+pub const ROW_SIZE_MASK: u16 = 3u16 << 5u16
+
+/// Per-row VT100 character width/height attribute (`ESC # 3` / `4` / `5` / `6`).
+@derive(Copy, Eq, Hash, Show)
+pub enum LineSize {
+    Single,
+    DoubleWidth,
+    DoubleHeightTop,
+    DoubleHeightBottom,
+}
+
+/// Encode `sz` as a 2-bit integer in `0..=3`.
+@inline(always)
+pub fn LineSize.to_bits(sz: LineSize) -> u16 {
+    match sz {
+        .Single => 0u16,
+        .DoubleWidth => 1u16,
+        .DoubleHeightTop => 2u16,
+        .DoubleHeightBottom => 3u16,
+    }
+}
+
+/// Decode a 2-bit `LineSize` value (any value outside `1..=3` maps to `.Single`).
+@inline(always)
+pub fn LineSize.from_bits(bits: u16) -> LineSize {
+    match bits {
+        1u16 => .DoubleWidth,
+        2u16 => .DoubleHeightTop,
+        3u16 => .DoubleHeightBottom,
+        _ => .Single,
+    }
+}
+
+/// Return `true` when `sz` renders glyphs at double column width (`DECDWL` or `DECDHL`).
+@inline(always)
+pub fn LineSize.is_double_width(sz: LineSize) -> bool {
+    !(sz is .Single)
+}
+
+/// Decode the `LineSize` stored in `m.flags`.
+@inline(always)
+pub fn RowMeta.line_size(m: RowMeta) -> LineSize {
+    LineSize.from_bits((m.flags >> ROW_SIZE_SHIFT) & 3u16)
+}
+
+/// Return `true` when `m.flags` carries a double-width or double-height `LineSize`.
+@inline(always)
+pub fn RowMeta.is_double_width(m: RowMeta) -> bool {
+    (m.flags & ROW_SIZE_MASK) != 0u16
+}
+
+/// Return `flags` with its `ROW_SIZE_MASK` bits replaced by `sz`, preserving all other bits.
+@inline(always)
+priv fn row_flags_with_size(flags: u16, sz: LineSize) -> u16 {
+    (flags & ~ROW_SIZE_MASK) | (sz.to_bits() << ROW_SIZE_SHIFT)
+}
+
+/// Usable cell-column count for a row of physical width `cols` and line attribute `sz`.
+@inline(always)
+pub fn line_size_effective_cols(cols: u64, sz: LineSize) -> u64 {
+    if sz is .Single {
+        cols
+    } else if cols <= 1u64 {
+        1u64
+    } else {
+        cols >> 1u64
+    }
+}
+
+/// Parse the final byte of an `ESC # <final>` sequence (`3`/`4`/`5`/`6`) into a `LineSize`.
+priv fn line_size_from_esc_hash(final_b: u8) -> Option<LineSize> {
+    match final_b {
+        '3' => .Some(.DoubleHeightTop),
+        '4' => .Some(.DoubleHeightBottom),
+        '5' => .Some(.Single),
+        '6' => .Some(.DoubleWidth),
+        _ => .None,
+    }
+}
+
+/// Return the VT100 escape prefix that sets `sz` (empty for `.Single`).
+priv fn line_size_esc_prefix(sz: LineSize) -> str {
+    match sz {
+        .Single => "",
+        .DoubleWidth => "\x1b#6",
+        .DoubleHeightTop => "\x1b#3",
+        .DoubleHeightBottom => "\x1b#4",
+    }
+}
+
+/// Return the `LineSize` of live row `row` on `s`, or `.Single` if `row >= s.rows`.
+priv fn screen_row_line_size(s: Screen, row: u64) -> LineSize {
+    if row >= s.rows {
+        return .Single
+    }
+    s.row_meta(s.live_abs_row(row)).line_size()
+}
+
+/// Return the effective usable column count of live row `row` on `s`.
+priv fn screen_row_effective_cols(s: Screen, row: u64) -> u64 {
+    line_size_effective_cols(s.cols, screen_row_line_size(s, row))
+}
+
+/// Clamp column `col` to the last usable column of live row `row` on `s`.
+@cold
+priv fn screen_clamp_col_dw(s: Screen, row: u64, col: u64) -> u64 {
+    let eff: u64 = screen_row_effective_cols(s, row)
+    let max_c: u64 = if eff > 0u64 { eff - 1u64 } else { 0u64 }
+    if col > max_c { max_c } else { col }
+}
+
+/// Apply `sz` to `s`'s current cursor row.
+///
+/// For double-width attributes, truncates `[eff..s.cols)` to blank default cells (unbinding
+/// hyperlinks and clearing any wide glyph straddling `eff - 1`/`eff`), clears `ROW_WRAP` and
+/// `pending_wrap`, clamps `cursor.col` to `eff - 1`, and shrinks `used_cols`. Switching an
+/// already-`.Single` row to `.Single` is a no-op and does not bump `RowMeta.gen`.
+priv fn screen_set_line_size(mut s: Screen, sz: LineSize) {
+    let row: u64 = s.cursor.row
+    if row >= s.rows {
+        return
+    }
+    let loc: RowLoc = s.cursor_row_loc()
+    let pid: u64 = loc.page_id.to_u64()
+    let rip: u64 = loc.row_in_page.to_u64()
+    let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+    let old_sz: LineSize = meta.line_size()
+    if sz == old_sz && !sz.is_double_width() {
+        return
+    }
+    let new_flags: u16 = meta.flags
+    let used: u64 = meta.used_cols.to_u64()
+    if sz.is_double_width() {
+        s.has_double_width = true
+        let eff: u64 = line_size_effective_cols(s.cols, sz)
+        if eff < s.cols {
+            let split_wide: bool = false
+            if (meta.flags & ROW_HAS_WIDE) != 0u16 {
+                let edge_raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + eff)
+                split_wide = Cell.from_raw(edge_raw).width_bits() == WIDE_TAIL
+            }
+            if split_wide && eff == 1u64 {
+                let c0: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off)
+                if Cell.from_raw(c0).width_bits() == WIDE_PRIMARY {
+                    clear_prev_wide_head(mut s, row)
+                }
+            }
+            clear_range_overlaps(mut s, loc, eff, s.cols)
+            if split_wide {
+                // `clear_range_overlaps` fills the split `WIDE_PRIMARY` at `eff - 1` using
+                // `cached_erase_raw` and may set `ROW_STYLED`; keep truncation blank (non-BCE).
+                std.buf.set<u64>(mut s.pages.pages[pid].cells, loc.cell_off + eff - 1u64, 0u64)
+            }
+            fill_u64_range(mut s.pages.pages[pid].cells, loc.cell_off + eff, s.cols - eff, 0u64)
+            if used > eff {
+                used = eff
+            }
+            while used > 0u64 && std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + used - 1u64) == 0u64 {
+                used -= 1u64
+            }
+        }
+        new_flags = new_flags & ~ROW_WRAP
+        if s.cursor.col >= eff {
+            s.cursor.col = eff - 1u64
+        }
+        s.cursor.pending_wrap = false
+    }
+    std.buf.set<RowMeta>(mut s.pages.pages[pid].meta, rip, RowMeta {
+        id: meta.id,
+        gen: wrap_add_u32(meta.gen, 1u32),
+        flags: row_flags_with_size(new_flags, sz),
+        used_cols: used.to_u16(),
+    })
+    screen_set_live_dirty_bit(mut s, row)
+    s.generation = wrap_add_u64(s.generation, 1u64)
+}
+
+/// Return the `LineSize` of visible viewport row `row` on the active screen, honoring `scroll_offset`.
+pub fn Terminal.row_line_size(t: Terminal, row: u64) -> LineSize {
+    active_viewport_meta(t, row).line_size()
+}

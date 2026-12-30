@@ -1,0 +1,3468 @@
+/// Pure-Blood Kitty graphics protocol engine (`caps: []`, zero FFI, zero `unsafe`).
+///
+/// Implements command parsing, base64 + optional zlib payload decoding, PNG IHDR probing
+/// (storing compressed `.Png` bytes without depending on `pkg/image`), bounded multi-chunk
+/// reassembly, FIFO byte-budget eviction, absolute/virtual/relative placements, all 11
+/// Kitty delete modes (lowercase retain / uppercase free), and eager-RGBA animation
+/// frames, control, and composition.
+namespace vt
+
+/// Default maximum total pixel/frame payload bytes retained by `KittyGraphicsStore` (64 MiB).
+pub const KITTY_DEFAULT_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Hard upper bound on pixels (`width * height`) per transmitted image or frame (64M pixels).
+pub const KITTY_MAX_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum number of frames per image including the root frame.
+pub const KITTY_MAX_FRAMES: u64 = 1024u64
+
+/// Maximum buffered base64 bytes accepted across a single chunked (`m=1`) transmission (32 MiB).
+pub const KITTY_MAX_CHUNK_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+/// Maximum concurrent Kitty placements stored per `KittyGraphicsStore`.
+pub const KITTY_MAX_PLACEMENTS: u64 = 32_768u64
+
+priv const KG_DEFAULT_GAP_MS: i32 = 40i32
+/// Maximum relative-placement parent links (matches Kitty `PARENT_DEPTH_LIMIT` and Ghostty `parent_chain_limit`).
+priv const KG_PARENT_DEPTH_LIMIT: u64 = 8
+
+/// Primary action selected by the `a=` key (`t` when omitted).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyAction {
+    Transmit,
+    TransmitAndDisplay,
+    Query,
+    Place,
+    Delete,
+    Frame,
+    Animate,
+    Compose,
+}
+
+/// Wire pixel/container format selected by `f=` (`24`, `32`, `100`; `0` aliases `32`).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyFormat {
+    Rgb24,
+    Rgba32,
+    Png,
+}
+
+/// Transmission medium selected by `t=` (`d`, `f`, `t`, `s`). `Direct` executes inline;
+/// non-direct media pause for host loading in `Terminal.feed_until_kitty_transfer`.
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyMedium {
+    Direct,
+    File,
+    TempFile,
+    SharedMem,
+}
+
+/// Deletion selector parsed from `d=` on `a=d` (`a/A, i/I, n/N, c/C, f/F, p/P, q/Q, r/R, x/X, y/Y, z/Z`).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyDeleteTarget {
+    All,
+    ById,
+    ByNumber,
+    AtCursor,
+    Frames,
+    AtCell,
+    AtCellZ,
+    ByRange,
+    ByCol,
+    ByRow,
+    ByZIndex,
+}
+
+/// Deletion selector paired with whether an uppercase code requests freeing unreferenced images.
+@derive(Copy, Eq, Hash, Show)
+pub struct KittyDeleteSpec {
+    pub target: KittyDeleteTarget,
+    pub free_data: bool,
+}
+
+/// Pixel composition mode for animation frame loading (`X=0|1` on `a=f`) and compose (`C=0|1` on `a=c`).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyComposition {
+    AlphaBlend,
+    Overwrite,
+}
+
+/// Animation playback state set by `s=1|2|3` on `a=a`.
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyAnimState {
+    Stopped,
+    Loading,
+    Running,
+}
+
+/// Reply suppression mode set by `q=0|1|2` (values `> 2` also map to `Silent`).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyQuiet {
+    All,
+    ErrorsOnly,
+    Silent,
+}
+
+/// Parsed Kitty graphics APC command (`ESC _ G <control>;<payload> ST`, slice starting after `G`).
+///
+/// Key mapping follows `graphics_command.zig`:
+/// - `a=f`: `s/v` -> `width/height`, `x/y` -> `src_x/src_y`, `c` -> `base_frame`, `r` -> `edit_frame`,
+///   `z` -> `gap_ms`, `X` -> `composition`, `Y` -> `bg_rgba`.
+/// - `a=a`: `s` -> `anim_state`, `v` -> `loops`, `r` -> `edit_frame`, `z` -> `gap_ms`, `c` -> `root_frame`.
+/// - `a=c`: `c` -> `base_frame` (dest), `r` -> `edit_frame` (src), `w/h` -> `src_w/src_h`,
+///   `x/y` -> `src_x/src_y` (dest offset), `X/Y` -> `cell_x_off/cell_y_off` (src offset), `C` -> `composition`.
+/// - `a=d`: `x/y` -> `src_x/src_y`, `z` -> `z_index`, `r` -> `edit_frame`.
+@derive(Eq, Hash, Show)
+pub struct KittyCommand {
+    pub action: KittyAction,
+    pub format: KittyFormat,
+    pub format_unknown: bool,
+    pub medium: KittyMedium,
+    pub zlib: bool,
+    pub more: bool,
+    pub quiet: KittyQuiet,
+    pub image_id: u32,
+    pub image_number: u32,
+    pub placement_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x_off: u32,
+    pub cell_y_off: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub no_cursor_move: bool,
+    pub is_virtual: bool,
+    pub z_index: i32,
+    pub delete: KittyDeleteSpec,
+    pub parent_image_id: u32,
+    pub parent_placement_id: u32,
+    pub rel_col: i32,
+    pub rel_row: i32,
+    pub data_size: u64,
+    pub data_offset: u64,
+    pub base_frame: u32,
+    pub edit_frame: u32,
+    pub root_frame: u32,
+    pub gap_ms: i32,
+    pub bg_rgba: u32,
+    pub composition: KittyComposition,
+    pub anim_state: Option<KittyAnimState>,
+    pub loops: Option<u32>,
+    pub has_format: bool,
+    pub has_zlib: bool,
+    pub has_delete: bool,
+    pub payload_start: u64,
+}
+
+/// Owned pixel or compressed PNG payload for an image root frame or animation frame.
+pub enum KittyImageData {
+    Rgb(std.bytes.Bytes),
+    Rgba(std.bytes.Bytes),
+    Png { width: u32, height: u32, bytes: std.bytes.Bytes },
+}
+
+/// One extra animation frame (`number` is 1-based, starting at `2`; root frame is `1`).
+pub struct KittyFrame {
+    pub number: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub gap_ms: i32,
+    pub base_frame: u32,
+    pub composition: KittyComposition,
+    pub bg_rgba: u32,
+    pub data: KittyImageData,
+    pub data_gen: u64,
+}
+
+/// Stored Kitty image plus its animation frames and playback state.
+pub struct KittyImage {
+    pub id: u32,
+    pub number: u32,
+    pub width: u32,
+    pub height: u32,
+    pub root: KittyImageData,
+    pub root_gen: u64,
+    pub root_gap_ms: i32,
+    pub frames: Vec<KittyFrame>,
+    pub anim_state: KittyAnimState,
+    pub anim_gen: u64,
+    pub loops: u32,
+    pub current_frame: u32,
+    pub byte_size: u64,
+}
+
+/// Positioning anchor for a `KittyPlacement`.
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyPlacementAnchor {
+    Absolute { row_id: RowId, abs_row: u64, col: u32 },
+    Virtual,
+    Relative { parent_image_id: u32, parent_placement_id: u32, offset_col: i32, offset_row: i32 },
+}
+
+/// One active placement of a stored `KittyImage` on either the primary or alternate screen.
+@derive(Eq, Hash, Show)
+pub struct KittyPlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub alt_screen: bool,
+    pub anchor: KittyPlacementAnchor,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub cell_x_off: u32,
+    pub cell_y_off: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub req_cols: u32,
+    pub req_rows: u32,
+    pub z_index: i32,
+}
+
+/// Structured terminal-to-application APC response.
+pub struct KittyReply {
+    pub image_id: u32,
+    pub image_number: u32,
+    pub placement_id: u32,
+    pub frame: u32,
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+}
+
+/// Outcome of executing one Kitty graphics APC payload against a `KittyGraphicsStore`.
+pub struct KittyExecResult {
+    pub reply: Option<std.bytes.Bytes>,
+    pub cursor_dx: u32,
+    pub cursor_dy: u32,
+    pub dirty: bool,
+}
+
+/// Failure reported by a host loader when fulfilling a non-direct Kitty transfer (`t=f`, `t=t`, `t=s`).
+@derive(Copy, Eq, Hash, Show)
+pub enum KittyTransferError {
+    Unsupported,
+    NotFound,
+    AccessDenied,
+    TooLarge,
+    InvalidPath,
+    InvalidOffset,
+    IoFailed,
+}
+
+/// Decoded request for an external Kitty graphics payload (`t=f`, `t=t`, or `t=s`).
+@derive(Eq, Show)
+pub struct KittyTransferRequest {
+    pub medium: KittyMedium,
+    pub path: str,
+    pub offset: u64,
+    pub size: u64,
+    pub max_bytes: u64,
+    pub is_query: bool,
+}
+
+/// Result of `Terminal.feed_until_kitty_transfer`.
+@derive(Eq, Show)
+pub struct KittyFeedStep {
+    pub consumed: u64,
+    pub request: Option<KittyTransferRequest>,
+}
+
+priv struct KgPendingTransfer {
+    priv cmd: KittyCommand,
+    priv cursor_col: u32,
+    priv abs_row: u64,
+    priv row_id: RowId,
+    priv alt_screen: bool,
+    priv grid: GridSize,
+    priv pixel_size: Option<PixelSize>,
+}
+
+priv enum KgExternalPrep {
+    PassThrough,
+    Immediate(KittyExecResult),
+    Pending { pending: KgPendingTransfer, request: KittyTransferRequest },
+}
+
+/// Bounded pure-Blood Kitty graphics store (zero heap allocations when empty).
+/// `images` are shared across primary and alternate screens in ascending insertion/replacement
+/// order so index `0` is oldest for FIFO eviction; `placements` are keyed per `alt_screen`.
+pub struct KittyGraphicsStore {
+    pub images: Vec<KittyImage>,
+    pub placements: Vec<KittyPlacement>,
+    pub max_bytes: u64,
+    priv used: u64,
+    priv next_id: u32,
+    priv completed_loops: Vec<u32>,
+    priv rev: u64,
+    priv next_gen: u64,
+    priv has_pending: bool,
+    priv pending_cmd: KittyCommand,
+    priv pending_buf: std.bytes.Bytes,
+}
+
+@derive(Copy, Eq, Show)
+priv enum KgError {
+    UnsupportedMedium,
+    InvalidFormat,
+    InvalidBase64,
+    MissingDims,
+    DimsTooLarge,
+    DecompressSize,
+    InvalidZlib,
+    LengthMismatch,
+    InvalidPng,
+    NoSpace,
+    NotFound,
+    MissingId,
+    VirtualRelative,
+    ParentNotFound,
+    SelfParent,
+    ParentCycle,
+    ParentTooDeep,
+    AncestorNotFound,
+    TooManyFrames,
+    BaseFrameNotFound,
+    FrameNotFound,
+    SrcOutOfBounds,
+    DstOutOfBounds,
+    ComposeOverlap,
+    PngComposeUnsupported,
+    ChunkTooLarge,
+    ChunkMismatch,
+    MalformedContinuation,
+    AccessDenied,
+    PayloadTooLarge,
+    InvalidPath,
+    InvalidOffset,
+    IoFailed,
+}
+
+priv struct KgKv {
+    priv values: [u32; 52] = [0; 52],
+    priv present: u64 = 0,
+    priv val_z: i32 = 0,
+    priv val_h: i32 = 0,
+    priv val_v: i32 = 0,
+}
+
+@derive(Copy)
+priv struct KgCont {
+    priv more: bool = false,
+    priv is_delete: bool = false,
+    priv has_quiet: bool = false,
+    priv quiet: KittyQuiet = .All,
+    priv image_id: u32 = 0,
+    priv image_number: u32 = 0,
+    priv payload_start: u64,
+}
+
+priv struct KgDecoded {
+    priv width: u32,
+    priv height: u32,
+    priv data: KittyImageData,
+    priv byte_size: u64,
+}
+
+@derive(Copy)
+priv struct KgOutcome {
+    priv reply_id: u32 = 0,
+    priv reply_number: u32 = 0,
+    priv frame: u32 = 0,
+    priv cursor_dx: u32 = 0,
+    priv cursor_dy: u32 = 0,
+    priv dirty: bool = false,
+}
+
+@derive(Copy)
+priv struct KittyPlaceSite {
+    priv cursor_row: u32 = 0,
+    priv cursor_col: u32,
+    priv abs_row: u64,
+    priv row_id: RowId,
+    priv alt_screen: bool,
+    priv grid: GridSize,
+    priv pixel_size: Option<PixelSize>,
+}
+
+priv fn kg_err_code(e: KgError) -> str {
+    match e {
+        .UnsupportedMedium | .PngComposeUnsupported => "ENOTSUP",
+        .NoSpace | .TooManyFrames => "ENOSPC",
+        .NotFound | .BaseFrameNotFound | .FrameNotFound | .AncestorNotFound => "ENOENT",
+        .ParentNotFound => "ENOPARENT",
+        .ChunkTooLarge | .PayloadTooLarge => "EFBIG",
+        .AccessDenied => "EACCES",
+        .IoFailed => "EIO",
+        .ParentCycle => "ECYCLE",
+        .ParentTooDeep => "ETOODEEP",
+        .InvalidFormat | .InvalidBase64 | .MissingDims | .DimsTooLarge
+        | .DecompressSize | .InvalidZlib | .LengthMismatch | .InvalidPng
+        | .MissingId | .VirtualRelative | .SelfParent | .SrcOutOfBounds
+        | .DstOutOfBounds | .ComposeOverlap | .ChunkMismatch
+        | .MalformedContinuation | .InvalidPath | .InvalidOffset => "EINVAL",
+    }
+}
+
+priv fn kg_err_message(e: KgError) -> str {
+    match e {
+        .UnsupportedMedium => "unsupported transmission medium",
+        .InvalidFormat => "unsupported image format",
+        .InvalidBase64 => "invalid base64 payload",
+        .MissingDims => "missing image dimensions",
+        .DimsTooLarge => "image dimensions too large",
+        .DecompressSize => "decompressed size mismatch",
+        .InvalidZlib => "invalid zlib payload",
+        .LengthMismatch => "pixel data length mismatch",
+        .InvalidPng => "invalid png header",
+        .NoSpace => "image exceeds storage limit",
+        .NotFound => "image not found",
+        .MissingId => "missing image id or number",
+        .VirtualRelative => "virtual placement cannot be relative",
+        .ParentNotFound => "parent placement not found",
+        .SelfParent => "placement cannot be its own parent",
+        .ParentCycle => "relative placement cycle",
+        .ParentTooDeep => "relative placement parent chain too deep",
+        .AncestorNotFound => "relative placement ancestor not found",
+        .TooManyFrames => "too many animation frames",
+        .BaseFrameNotFound => "base frame not found",
+        .FrameNotFound => "frame not found",
+        .SrcOutOfBounds => "source rectangle out of bounds",
+        .DstOutOfBounds => "destination rectangle out of bounds",
+        .ComposeOverlap => "source and destination rectangles overlap",
+        .PngComposeUnsupported => "cannot compose png frame",
+        .ChunkTooLarge => "chunked payload exceeds limit",
+        .ChunkMismatch => "continuation image id mismatch",
+        .MalformedContinuation => "malformed continuation chunk",
+        .AccessDenied => "access denied",
+        .PayloadTooLarge => "external payload exceeds limit",
+        .InvalidPath => "invalid transfer path",
+        .InvalidOffset => "invalid transfer offset",
+        .IoFailed => "failed to read transfer payload",
+    }
+}
+
+priv fn kg_transfer_err_to_kg(e: KittyTransferError) -> KgError {
+    match e {
+        .Unsupported => .UnsupportedMedium,
+        .NotFound => .NotFound,
+        .AccessDenied => .AccessDenied,
+        .TooLarge => .PayloadTooLarge,
+        .InvalidPath => .InvalidPath,
+        .InvalidOffset => .InvalidOffset,
+        .IoFailed => .IoFailed,
+    }
+}
+
+priv fn kg_default_command() -> KittyCommand {
+    KittyCommand {
+        action: .Transmit,
+        format: .Rgba32,
+        format_unknown: false,
+        medium: .Direct,
+        zlib: false,
+        more: false,
+        quiet: .All,
+        image_id: 0u32,
+        image_number: 0u32,
+        placement_id: 0u32,
+        width: 0u32,
+        height: 0u32,
+        src_x: 0u32,
+        src_y: 0u32,
+        src_w: 0u32,
+        src_h: 0u32,
+        cell_x_off: 0u32,
+        cell_y_off: 0u32,
+        cols: 0u32,
+        rows: 0u32,
+        no_cursor_move: false,
+        is_virtual: false,
+        z_index: 0i32,
+        delete: KittyDeleteSpec { target: .All, free_data: false },
+        parent_image_id: 0u32,
+        parent_placement_id: 0u32,
+        rel_col: 0i32,
+        rel_row: 0i32,
+        data_size: 0u64,
+        data_offset: 0u64,
+        base_frame: 0u32,
+        edit_frame: 0u32,
+        root_frame: 0u32,
+        gap_ms: 0i32,
+        bg_rgba: 0u32,
+        composition: .AlphaBlend,
+        anim_state: .None,
+        loops: .None,
+        has_format: false,
+        has_zlib: false,
+        has_delete: false,
+        payload_start: 0u64,
+    }
+}
+
+priv fn kg_empty_result() -> KittyExecResult {
+    KittyExecResult {
+        reply: .None,
+        cursor_dx: 0u32,
+        cursor_dy: 0u32,
+        dirty: false,
+    }
+}
+
+@inline(always)
+priv fn kg_chunk_limit(max_bytes: u64) -> u64 {
+    if max_bytes < KITTY_MAX_CHUNK_BYTES { max_bytes } else { KITTY_MAX_CHUNK_BYTES }
+}
+
+@inline(always)
+priv fn payload_byte_limit(max_bytes: u64, is_query: bool) -> u64 {
+    if is_query { kg_chunk_limit(max_bytes) } else { max_bytes }
+}
+
+@inline(always)
+priv fn kg_quiet_from_u32(v: u32) -> KittyQuiet {
+    match v {
+        0u32 => .All,
+        1u32 => .ErrorsOnly,
+        _ => .Silent,
+    }
+}
+
+@inline(always)
+priv fn kg_is_transmission_action(a: KittyAction) -> bool {
+    a is .Transmit || a is .TransmitAndDisplay || a is .Query || a is .Frame
+}
+
+@inline(always)
+priv fn kg_kv_index(k: u8) -> Option<u64> {
+    if k >= 'a' && k <= 'z' {
+        .Some((k - 'a').to_u64())
+    } else if k >= 'A' && k <= 'Z' {
+        .Some(26u64 + (k - 'A').to_u64())
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+priv fn kg_kv_get(kv: KgKv, k: u8) -> Option<u32> {
+    let idx = kg_kv_index(k)?
+    let one: u64 = 1
+    if (kv.present & (one << idx)) != 0 { .Some(kv.values[idx]) } else { .None }
+}
+
+@inline(always)
+priv fn kg_kv_has(kv: KgKv, k: u8) -> bool {
+    kg_kv_get(kv, k) is .Some(_)
+}
+
+@inline(always)
+priv fn kg_kv_u32_or(kv: KgKv, k: u8, fallback: u32) -> u32 {
+    kg_kv_get(kv, k).unwrap_or(fallback)
+}
+
+priv fn kg_is_u32_key(k: u8) -> bool {
+    match k {
+        'f' | 'm' | 'q' | 'i' | 'I' | 'p' | 's' | 'v' | 'x' | 'y' | 'w'
+        | 'h' | 'X' | 'Y' | 'c' | 'r' | 'C' | 'U' | 'P' | 'Q' | 'S' | 'O' => true,
+        _ => false,
+    }
+}
+
+priv fn kg_parse_delete_spec(ch: u8) -> Option<KittyDeleteSpec> {
+    let free_data = ch >= 'A' && ch <= 'Z'
+    let lower = if free_data { ch + 32 } else { ch }
+    let target: KittyDeleteTarget = match lower {
+        'a' => .All,
+        'i' => .ById,
+        'n' => .ByNumber,
+        'c' => .AtCursor,
+        'f' => .Frames,
+        'p' => .AtCell,
+        'q' => .AtCellZ,
+        'r' => .ByRange,
+        'x' => .ByCol,
+        'y' => .ByRow,
+        'z' => .ByZIndex,
+        _ => return .None,
+    }
+    .Some(KittyDeleteSpec { target, free_data })
+}
+
+/// Parse one `k=v` entry starting at `pos` inside `raw[..semi]`, returning `(key, val_start, comma)`.
+priv fn parse_kitty_kv_pair(raw: [u8], pos: u64, semi: u64) -> Option<(u8, u64, u64)> {
+    let comma = std.bytes.find_byte(raw, pos, semi, ',')
+    if comma == pos { return .None }
+    let eq = std.bytes.find_byte(raw, pos, comma, '=')
+    if eq != pos + 1 || eq + 1 >= comma { return .None }
+    .Some((raw[pos], eq + 1, comma))
+}
+
+priv fn kg_apply_display_keys(mut cmd: KittyCommand, kv: KgKv) {
+    cmd.src_x = kg_kv_u32_or(kv, 'x', 0u32)
+    cmd.src_y = kg_kv_u32_or(kv, 'y', 0u32)
+    cmd.src_w = kg_kv_u32_or(kv, 'w', 0u32)
+    cmd.src_h = kg_kv_u32_or(kv, 'h', 0u32)
+    cmd.cell_x_off = kg_kv_u32_or(kv, 'X', 0u32)
+    cmd.cell_y_off = kg_kv_u32_or(kv, 'Y', 0u32)
+    cmd.cols = kg_kv_u32_or(kv, 'c', 0u32)
+    cmd.rows = kg_kv_u32_or(kv, 'r', 0u32)
+    cmd.no_cursor_move = kg_kv_u32_or(kv, 'C', 0u32) == 1u32
+    cmd.is_virtual = kg_kv_u32_or(kv, 'U', 0u32) != 0u32
+    if kg_kv_has(kv, 'z') { cmd.z_index = kv.val_z }
+    cmd.parent_image_id = kg_kv_u32_or(kv, 'P', 0u32)
+    cmd.parent_placement_id = kg_kv_u32_or(kv, 'Q', 0u32)
+    if kg_kv_has(kv, 'H') { cmd.rel_col = kv.val_h }
+    if kg_kv_has(kv, 'V') { cmd.rel_row = kv.val_v }
+}
+
+/// Parses a Kitty graphics APC command starting immediately after `ESC _ G`.
+///
+/// Strictly rejects empty input without `;`, malformed `k=v` pairs, integer overflow on known
+/// numeric keys, unknown `a=`, `t=`, `o=`, or `d=` (on `a=d`) values, and simultaneous
+/// non-zero `i=` and `I=`. Unknown `f=` integers set `format_unknown` so execution replies
+/// `EINVAL` carrying `i=`/`I=`. Unknown single-letter ASCII keys (such as `N=`) are ignored.
+pub fn kitty_parse_command(raw: [u8]) -> Option<KittyCommand> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let semi: u64 = std.bytes.find_byte(raw, 0u64, n, ';')
+    let payload_start: u64 = if semi < n { semi + 1u64 } else { n }
+    let kv = KgKv {}
+    if semi > 0 {
+        let pos: u64 = 0
+        while pos <= semi {
+            let (key, val_start, comma) = parse_kitty_kv_pair(raw, pos, semi)?
+            let idx = kg_kv_index(key)?
+            let val = raw[val_start..comma]
+            if key == 'a' || key == 't' || key == 'o' || key == 'd' {
+                if val.len() != 1u64 { return .None }
+                kv.values[idx] = val[0u64].to_u32()
+                kv.present |= 1u64 << idx
+            } else if key == 'z' || key == 'H' || key == 'V' {
+                let sv = parse_ascii_i32(val)?
+                if key == 'z' {
+                    kv.val_z = sv
+                } else if key == 'H' {
+                    kv.val_h = sv
+                } else {
+                    kv.val_v = sv
+                }
+                kv.present |= 1u64 << idx
+            } else if kg_is_u32_key(key) {
+                kv.values[idx] = parse_ascii_u32(val)?
+                kv.present |= 1u64 << idx
+            }
+            if comma == semi { break }
+            pos = comma + 1u64
+        }
+    }
+
+    let cmd: KittyCommand = kg_default_command()
+    cmd.payload_start = payload_start
+
+    if kg_kv_get(kv, 'a') is .Some(av) {
+        cmd.action = match av.to_u8() {
+            't' => .Transmit,
+            'T' => .TransmitAndDisplay,
+            'q' => .Query,
+            'p' => .Place,
+            'd' => .Delete,
+            'f' => .Frame,
+            'a' => .Animate,
+            'c' => .Compose,
+            _ => return .None,
+        }
+    }
+
+    if kg_kv_get(kv, 'f') is .Some(fv) {
+        cmd.has_format = true
+        cmd.format = match fv {
+            0u32 => .Rgba32,
+            24u32 => .Rgb24,
+            32u32 => .Rgba32,
+            100u32 => .Png,
+            _ => {
+                cmd.format_unknown = true
+                .Rgba32
+            },
+        }
+    }
+
+    if kg_kv_get(kv, 't') is .Some(tv) {
+        cmd.medium = match tv.to_u8() {
+            'd' => .Direct,
+            'f' => .File,
+            't' => .TempFile,
+            's' => .SharedMem,
+            _ => return .None,
+        }
+    }
+
+    if kg_kv_get(kv, 'o') is .Some(ov) {
+        if ov.to_u8() != 'z' { return .None }
+        cmd.zlib = true
+        cmd.has_zlib = true
+    }
+
+    if kg_kv_get(kv, 'q') is .Some(qv) {
+        cmd.quiet = kg_quiet_from_u32(qv)
+    }
+
+    cmd.image_id = kg_kv_u32_or(kv, 'i', 0u32)
+    cmd.image_number = kg_kv_u32_or(kv, 'I', 0u32)
+    if cmd.image_id != 0u32 && cmd.image_number != 0u32 {
+        return .None
+    }
+    cmd.placement_id = kg_kv_u32_or(kv, 'p', 0u32)
+    cmd.data_size = kg_kv_u32_or(kv, 'S', 0u32).to_u64()
+    cmd.data_offset = kg_kv_u32_or(kv, 'O', 0u32).to_u64()
+
+    // Per Kitty and Ghostty, `m` is ignored on non-direct media and non-transmission actions.
+    if cmd.medium is .Direct && kg_is_transmission_action(cmd.action) {
+        if kg_kv_get(kv, 'm') is .Some(mv) {
+            cmd.more = mv > 0u32
+        }
+    }
+
+    match cmd.action {
+        .Transmit | .Query => {
+            cmd.width = kg_kv_u32_or(kv, 's', 0)
+            cmd.height = kg_kv_u32_or(kv, 'v', 0)
+        },
+        .TransmitAndDisplay => {
+            cmd.width = kg_kv_u32_or(kv, 's', 0u32)
+            cmd.height = kg_kv_u32_or(kv, 'v', 0u32)
+            kg_apply_display_keys(mut cmd, kv)
+        },
+        .Place => {
+            kg_apply_display_keys(mut cmd, kv)
+        },
+        .Delete => {
+            if kg_kv_get(kv, 'd') is .Some(dv) {
+                cmd.has_delete = true
+                cmd.delete = kg_parse_delete_spec(dv.to_u8())?
+            }
+            cmd.src_x = kg_kv_u32_or(kv, 'x', 0u32)
+            cmd.src_y = kg_kv_u32_or(kv, 'y', 0u32)
+            if kg_kv_has(kv, 'z') { cmd.z_index = kv.val_z }
+            cmd.edit_frame = kg_kv_u32_or(kv, 'r', 0u32)
+        },
+        .Frame => {
+            cmd.width = kg_kv_u32_or(kv, 's', 0u32)
+            cmd.height = kg_kv_u32_or(kv, 'v', 0u32)
+            cmd.src_x = kg_kv_u32_or(kv, 'x', 0u32)
+            cmd.src_y = kg_kv_u32_or(kv, 'y', 0u32)
+            cmd.base_frame = kg_kv_u32_or(kv, 'c', 0u32)
+            cmd.edit_frame = kg_kv_u32_or(kv, 'r', 0u32)
+            if kg_kv_has(kv, 'z') { cmd.gap_ms = kv.val_z }
+            cmd.composition = if kg_kv_u32_or(kv, 'X', 0u32) == 1u32 { .Overwrite } else { .AlphaBlend }
+            cmd.bg_rgba = kg_kv_u32_or(kv, 'Y', 0u32)
+        },
+        .Animate => {
+            if kg_kv_get(kv, 's') is .Some(sv) {
+                cmd.anim_state = match sv {
+                    1u32 => .Some(.Stopped),
+                    2u32 => .Some(.Loading),
+                    3u32 => .Some(.Running),
+                    _ => .None,
+                }
+            }
+            if kg_kv_get(kv, 'v') is .Some(lv) {
+                cmd.loops = if lv > 0u32 { .Some(lv) } else { .None }
+            }
+            cmd.edit_frame = kg_kv_u32_or(kv, 'r', 0u32)
+            if kg_kv_has(kv, 'z') { cmd.gap_ms = kv.val_z }
+            cmd.root_frame = kg_kv_u32_or(kv, 'c', 0u32)
+        },
+        .Compose => {
+            cmd.base_frame = kg_kv_u32_or(kv, 'c', 0u32)
+            cmd.edit_frame = kg_kv_u32_or(kv, 'r', 0u32)
+            cmd.src_w = kg_kv_u32_or(kv, 'w', 0u32)
+            cmd.src_h = kg_kv_u32_or(kv, 'h', 0u32)
+            cmd.src_x = kg_kv_u32_or(kv, 'x', 0u32)
+            cmd.src_y = kg_kv_u32_or(kv, 'y', 0u32)
+            cmd.cell_x_off = kg_kv_u32_or(kv, 'X', 0u32)
+            cmd.cell_y_off = kg_kv_u32_or(kv, 'Y', 0u32)
+            cmd.composition = if kg_kv_u32_or(kv, 'C', 0u32) == 0u32 { .AlphaBlend } else { .Overwrite }
+        },
+    }
+
+    .Some(cmd)
+}
+
+priv fn kg_parse_continuation(raw: [u8]) -> Option<KgCont> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let semi: u64 = std.bytes.find_byte(raw, 0u64, n, ';')
+    let payload_start: u64 = if semi < n { semi + 1u64 } else { n }
+    let out = KgCont { payload_start }
+    if semi > 0 {
+        let pos: u64 = 0
+        while pos <= semi {
+            let (key, val_start, comma) = parse_kitty_kv_pair(raw, pos, semi)?
+            let val = raw[val_start..comma]
+            if key == 'a' {
+                out.is_delete = val.len() == 1u64 && val[0u64] == 'd'
+            } else if key == 'm' {
+                out.more = parse_ascii_u32(val)? > 0
+            } else if key == 'q' {
+                let qv = parse_ascii_u32(val)?
+                out.has_quiet = true
+                out.quiet = kg_quiet_from_u32(qv)
+            } else if key == 'i' {
+                out.image_id = parse_ascii_u32(val)?
+            } else if key == 'I' {
+                out.image_number = parse_ascii_u32(val)?
+            }
+            if comma == semi { break }
+            pos = comma + 1u64
+        }
+    }
+    if out.image_id != 0u32 && out.image_number != 0u32 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Validates the 8-byte PNG signature and leading `IHDR` header, returning non-zero `(width, height)`.
+pub fn kitty_parse_png_dims(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1a\n") { return .None }
+    if std.bytes.load_u32_be(bytes, 8) < 13 || !std.bytes.eq(bytes[12..16], b"IHDR") {
+        return .None
+    }
+    let w: u32 = std.bytes.load_u32_be(bytes, 16u64)
+    let h: u32 = std.bytes.load_u32_be(bytes, 20u64)
+    if w == 0u32 || h == 0u32 { return .None }
+    .Some((w, h))
+}
+
+/// Encodes `r` as `\x1b_G[i=...][,I=...][,p=...][,r=...];(OK|CODE[:MESSAGE])\x1b\\`,
+/// returning an empty buffer when both `image_id` and `image_number` are zero.
+pub fn kitty_format_reply(r: KittyReply) -> std.bytes.Bytes {
+    if r.image_id == 0u32 && r.image_number == 0u32 {
+        return std.bytes.Bytes.new()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("\x1b_G")
+    let fields: [(u8, u32); 4] = [('i', r.image_id), ('I', r.image_number), ('p', r.placement_id), ('r', r.frame)]
+    let prior = false
+    for (key, value) in fields {
+        if value != 0 {
+            if prior { out.push_byte(',') }
+            out.push_byte(key)
+            out.push_byte('=')
+            out.push_u64(value.to_u64())
+            prior = true
+        }
+    }
+    out.push_byte(';')
+    if r.ok {
+        out.push_str("OK")
+    } else {
+        out.push_str(r.code)
+        if r.message.len() > 0u64 {
+            out.push_byte(':')
+            out.push_str(r.message)
+        }
+    }
+    out.push_str("\x1b\\")
+    out
+}
+
+priv fn kg_should_reply(quiet: KittyQuiet, ok: bool, image_id: u32, image_number: u32) -> bool {
+    match quiet {
+        .Silent => return false,
+        .ErrorsOnly => { if ok { return false } },
+        .All => {},
+    }
+    image_id != 0u32 || image_number != 0u32
+}
+
+priv fn build_kitty_result(quiet: KittyQuiet, spec: KittyReply, outcome: KgOutcome) -> KittyExecResult {
+    let reply: Option<std.bytes.Bytes> = if kg_should_reply(quiet, spec.ok, spec.image_id, spec.image_number) {
+        .Some(kitty_format_reply(spec))
+    } else {
+        .None
+    }
+    KittyExecResult {
+        reply: move reply,
+        cursor_dx: outcome.cursor_dx,
+        cursor_dy: outcome.cursor_dy,
+        dirty: outcome.dirty,
+    }
+}
+
+priv fn kg_make_ok_result(cmd: KittyCommand, outcome: KgOutcome) -> KittyExecResult {
+    let spec = KittyReply {
+        image_id: outcome.reply_id,
+        image_number: outcome.reply_number,
+        placement_id: cmd.placement_id,
+        frame: outcome.frame,
+        ok: true,
+        code: "OK",
+        message: "",
+    }
+    build_kitty_result(cmd.quiet, spec, outcome)
+}
+
+priv fn kg_make_err_result(cmd: KittyCommand, err: KgError) -> KittyExecResult {
+    let spec = KittyReply {
+        image_id: cmd.image_id,
+        image_number: cmd.image_number,
+        placement_id: cmd.placement_id,
+        frame: 0,
+        ok: false,
+        code: kg_err_code(err),
+        message: kg_err_message(err),
+    }
+    build_kitty_result(cmd.quiet, spec, KgOutcome {})
+}
+
+priv fn kg_base64_check_padding(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let eq: u64 = std.bytes.find_byte(raw, 0u64, n, '=')
+    if eq < n {
+        let pad: u64 = n - eq
+        if pad > 2u64 || eq == 0u64 || ((eq & 3u64) + pad) != 4u64 {
+            return false
+        }
+        let i: u64 = eq + 1u64
+        while i < n {
+            if raw[i] != '=' { return false }
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Copy `raw` without bytes `>= 0x80`, given the first non-ASCII offset `first < raw.len()`.
+priv fn strip_non_ascii_from(raw: [u8], first: u64) -> std.bytes.Bytes {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n - 1)
+    if first > 0 {
+        out.push_bytes(raw[0..first])
+    }
+    let i = first + 1
+    while i < n {
+        let next = std.bytes.find_non_ascii(raw, i, n)
+        if next > i {
+            out.push_bytes(raw[i..next])
+        }
+        if next >= n { break }
+        i = next + 1
+    }
+    out
+}
+
+priv fn decode_ascii_base64(ascii: [u8]) -> Option<Vec<u8>> {
+    if ascii.len() == 0 { return .Some(Vec.new<u8>()) }
+    if !kg_base64_check_padding(ascii) { return .None }
+    try {
+        .Some(std.enc.base64_decode_vec_with(ascii, .Standard, .Lenient)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Decode a Kitty base64 payload, ignoring non-ASCII bytes (`>= 0x80`) that a tty may echo
+/// inside an APC sequence while still rejecting invalid ASCII bytes and malformed padding.
+priv fn decode_kitty_base64(raw: [u8]) -> Option<Vec<u8>> {
+    let n = raw.len()
+    if n == 0 { return .Some(Vec.new<u8>()) }
+    let first = std.bytes.find_non_ascii(raw, 0, n)
+    if first == n {
+        return decode_ascii_base64(raw)
+    }
+    let filtered = strip_non_ascii_from(raw, first)
+    decode_ascii_base64(filtered.view_of())
+}
+
+priv fn kg_base64_decode(raw: [u8]) -> Vec<u8> fails { KgError } {
+    match decode_kitty_base64(raw) {
+        .Some(decoded) => decoded,
+        .None => fail .InvalidBase64,
+    }
+}
+
+priv fn kg_base64_valid(raw: [u8]) -> bool {
+    decode_kitty_base64(raw) is .Some(_)
+}
+
+priv fn kg_inflate_zlib(input: [u8], max_out: u64, oom_is_nospc: bool) -> Vec<u8> fails { KgError } {
+    try {
+        std.compress.deflate.inflate_zlib(
+            input,
+            std.compress.deflate.Options { max_out },
+        )?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => {
+            if oom_is_nospc { fail .NoSpace } else { fail .DecompressSize }
+        },
+        std.compress.deflate.Error.Malformed => fail .InvalidZlib,
+        std.compress.deflate.Error.Truncated => fail .InvalidZlib,
+        std.compress.deflate.Error.ChecksumMismatch => fail .InvalidZlib,
+        std.compress.deflate.Error.BlockLimit => fail .InvalidZlib,
+        std.compress.deflate.Error.UnsupportedDictionary => fail .InvalidZlib,
+    }
+}
+
+priv fn kg_png_charged_bytes(width: u32, height: u32, raw_len: u64) -> u64 {
+    std.num.max(raw_len, (width.to_u64() * height.to_u64()).saturating_mul(4))
+}
+
+priv fn kg_decode_raw_payload(
+    cmd: KittyCommand,
+    move decoded_in: Vec<u8>,
+    max_bytes: u64,
+    is_query: bool,
+) -> KgDecoded fails { KgError } {
+    if cmd.format_unknown {
+        fail .InvalidFormat
+    }
+    let decoded: Vec<u8> = move decoded_in
+    // External uncompressed raw transfers without an explicit `S=` may include trailing bytes
+    // (for example macOS `shm_open` `fstat` rounding up to the VM page size).
+    let allow_trailing: bool = !(cmd.medium is .Direct) && !cmd.zlib && cmd.data_size == 0u64
+    let limit: u64 = payload_byte_limit(max_bytes, is_query)
+    match cmd.format {
+        .Rgb24 | .Rgba32 => {
+            if cmd.width == 0 || cmd.height == 0 { fail .MissingDims }
+            let pixels = cmd.width.to_u64() * cmd.height.to_u64()
+            if pixels > KITTY_MAX_PIXELS { fail .DimsTooLarge }
+            let is_rgb = cmd.format is .Rgb24
+            let expected = pixels * (if is_rgb { 3 } else { 4 })
+            if expected > limit { fail .NoSpace }
+            if cmd.zlib {
+                let inflated = kg_inflate_zlib(decoded.view_of(), expected, false)?
+                decoded = move inflated
+            }
+            if allow_trailing && decoded.len() > expected {
+                decoded.truncate(expected)
+            }
+            if decoded.len() != expected { fail .LengthMismatch }
+            let bytes = std.bytes.Bytes.from_vec(move decoded)
+            let data: KittyImageData = if is_rgb { .Rgb(move bytes) } else { .Rgba(move bytes) }
+            KgDecoded { width: cmd.width, height: cmd.height, data: move data, byte_size: expected }
+        },
+        .Png => {
+            if cmd.zlib {
+                let oom_nospc: bool = max_bytes < KITTY_MAX_CHUNK_BYTES
+                let inflated: Vec<u8> = kg_inflate_zlib(decoded.view_of(), limit, oom_nospc)?
+                decoded = move inflated
+            }
+            let (pw, ph): (u32, u32) = match kitty_parse_png_dims(decoded.view_of()) {
+                .Some(dims) => dims,
+                .None => fail .InvalidPng,
+            }
+            if pw.to_u64() * ph.to_u64() > KITTY_MAX_PIXELS { fail .DimsTooLarge }
+            let byte_size: u64 = kg_png_charged_bytes(pw, ph, decoded.len())
+            if decoded.len() > limit || byte_size > max_bytes { fail .NoSpace }
+            let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move decoded)
+            KgDecoded {
+                width: pw,
+                height: ph,
+                data: .Png { width: pw, height: ph, bytes: move bytes },
+                byte_size,
+            }
+        },
+    }
+}
+
+priv fn decode_kitty_payload_bytes(cmd: KittyCommand, move payload: KgPayload) -> Vec<u8> fails { KgError } {
+    match move payload {
+        .Base64 { data } => {
+            if !(cmd.medium is .Direct) { fail .UnsupportedMedium }
+            if cmd.format_unknown { fail .InvalidFormat }
+            kg_base64_decode(data)?
+        },
+        .Raw { bytes } => bytes,
+    }
+}
+
+priv fn kg_decode_frame_raw_payload(
+    cmd: KittyCommand,
+    move decoded_in: Vec<u8>,
+    max_bytes: u64,
+) -> KgDecoded fails { KgError } {
+    if cmd.format_unknown {
+        fail .InvalidFormat
+    }
+    if decoded_in.len() == 0 && cmd.width == 0 && cmd.height == 0 && !(cmd.format is .Png) {
+        return KgDecoded { width: 0, height: 0, data: .Rgba(std.bytes.Bytes.new()), byte_size: 0 }
+    }
+    kg_decode_raw_payload(cmd, move decoded_in, max_bytes, false)?
+}
+
+priv fn kg_data_len(d: KittyImageData) -> u64 {
+    match d {
+        .Rgb(b) | .Rgba(b) => b.len(),
+        .Png { width, height, bytes } => kg_png_charged_bytes(width, height, bytes.len()),
+    }
+}
+
+@inline(always)
+priv fn image_frame_data(img: KittyImage, frame_num: u32) -> view KittyImageData from { img } {
+    if frame_num == 1 { img.root } else { img.frames[(frame_num - 2).to_u64()].data }
+}
+
+@inline(always)
+priv fn kg_normalize_gap(gap_ms: i32) -> i32 {
+    if gap_ms < 0 { 0 } else { gap_ms }
+}
+
+priv fn set_image_frame_gap(mut img: KittyImage, frame_num: u32, gap_ms: i32) {
+    let ngap = kg_normalize_gap(gap_ms)
+    if frame_num == 1 {
+        img.root_gap_ms = ngap
+    } else {
+        img.frames[(frame_num - 2).to_u64()].gap_ms = ngap
+    }
+}
+
+priv fn kg_frame_gap(img: KittyImage, frame_num: u32) -> i32 {
+    if frame_num == 1 { img.root_gap_ms } else { img.frames[(frame_num - 2).to_u64()].gap_ms }
+}
+
+priv fn kg_clone_bytes(src: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn kg_rgb_to_rgba(src: [u8]) -> std.bytes.Bytes {
+    let pixels: u64 = src.len() / 3u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels * 4u64)
+    let i: u64 = 0u64
+    while i < pixels {
+        let s: u64 = i * 3u64
+        out.push_byte(src[s])
+        out.push_byte(src[s + 1u64])
+        out.push_byte(src[s + 2u64])
+        out.push_byte(255u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn kg_data_clone_rgba(d: KittyImageData) -> std.bytes.Bytes fails { KgError } {
+    match d {
+        .Rgba(b) => kg_clone_bytes(b.view_of()),
+        .Rgb(b) => kg_rgb_to_rgba(b.view_of()),
+        .Png { .. } => fail .PngComposeUnsupported,
+    }
+}
+
+priv fn kg_data_into_rgba_raw(move d: KittyImageData) -> std.bytes.Bytes {
+    match move d {
+        .Rgba(b) => b,
+        .Rgb(b) => kg_rgb_to_rgba(b.view_of()),
+        .Png { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+priv fn kg_img_frame_clone_rgba(img: KittyImage, frame_num: u32) -> std.bytes.Bytes fails { KgError } {
+    kg_data_clone_rgba(image_frame_data(img, frame_num))?
+}
+
+priv fn kg_fill_rgba(pixels: u64, bg_rgba: u32) -> std.bytes.Bytes {
+    let total: u64 = pixels * 4u64
+    if bg_rgba == 0u32 {
+        return std.bytes.Bytes.zeroed(total)
+    }
+    let r: u8 = ((bg_rgba >> 24u32) & 0xFFu32).to_u8()
+    let g: u8 = ((bg_rgba >> 16u32) & 0xFFu32).to_u8()
+    let b: u8 = ((bg_rgba >> 8u32) & 0xFFu32).to_u8()
+    let a: u8 = (bg_rgba & 0xFFu32).to_u8()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0u64
+    while i < pixels {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+        i += 1u64
+    }
+    out
+}
+
+priv fn kg_compose_row(
+    mut dst: std.bytes.Bytes,
+    dst_off: u64,
+    src: [u8],
+    src_off: u64,
+    pixels: u64,
+    mode: KittyComposition,
+) {
+    if pixels == 0u64 { return }
+    match mode {
+        .Overwrite => {
+            dst.copy_from_slice(dst_off, src, src_off, pixels * 4u64)
+        },
+        .AlphaBlend => {
+            let i: u64 = 0u64
+            while i < pixels {
+                let di: u64 = dst_off + i * 4u64
+                let si: u64 = src_off + i * 4u64
+                let sa: u64 = src[si + 3u64].to_u64()
+                if sa == 255u64 {
+                    dst.set(di, src[si])
+                    dst.set(di + 1u64, src[si + 1u64])
+                    dst.set(di + 2u64, src[si + 2u64])
+                    dst.set(di + 3u64, 255u8)
+                } else if sa > 0u64 {
+                    let da: u64 = dst.byte(di + 3u64).to_u64()
+                    if da == 0u64 {
+                        dst.set(di, src[si])
+                        dst.set(di + 1u64, src[si + 1u64])
+                        dst.set(di + 2u64, src[si + 2u64])
+                        dst.set(di + 3u64, src[si + 3u64])
+                    } else {
+                        let inv_sa: u64 = 255u64 - sa
+                        let da_s: u64 = da * inv_sa
+                        let sa_w: u64 = sa * 255u64
+                        let out_a_255: u64 = sa_w + da_s
+                        let half: u64 = out_a_255 / 2u64
+                        let out_r: u64 = (src[si].to_u64() * sa_w + dst.byte(di).to_u64() * da_s + half) / out_a_255
+                        let out_g: u64 = (src[si + 1u64].to_u64() * sa_w + dst.byte(di + 1u64).to_u64() * da_s + half) / out_a_255
+                        let out_b: u64 = (src[si + 2u64].to_u64() * sa_w + dst.byte(di + 2u64).to_u64() * da_s + half) / out_a_255
+                        let out_a: u64 = (out_a_255 + 127u64) / 255u64
+                        dst.set(di, (if out_r > 255u64 { 255u64 } else { out_r }).to_u8())
+                        dst.set(di + 1u64, (if out_g > 255u64 { 255u64 } else { out_g }).to_u8())
+                        dst.set(di + 2u64, (if out_b > 255u64 { 255u64 } else { out_b }).to_u8())
+                        dst.set(di + 3u64, (if out_a > 255u64 { 255u64 } else { out_a }).to_u8())
+                    }
+                }
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn compose_rgba_subrect(
+    mut dst: std.bytes.Bytes,
+    dst_stride: u32,
+    src: [u8],
+    src_stride: u32,
+    src_x: u32,
+    src_y: u32,
+    dst_x: u32,
+    dst_y: u32,
+    rw: u32,
+    rh: u32,
+    mode: KittyComposition,
+) {
+    let dw = dst_stride.to_u64()
+    let sw = src_stride.to_u64()
+    let width = rw.to_u64()
+    for row in 0..rh.to_u64() {
+        let dst_off = ((dst_y.to_u64() + row) * dw + dst_x.to_u64()) * 4
+        let src_off = ((src_y.to_u64() + row) * sw + src_x.to_u64()) * 4
+        kg_compose_row(mut dst, dst_off, src, src_off, width, mode)
+    }
+}
+
+priv fn kg_compose_rect(
+    mut dst: std.bytes.Bytes,
+    dst_width: u32,
+    dst_height: u32,
+    src: [u8],
+    src_width: u32,
+    src_height: u32,
+    x: u32,
+    y: u32,
+    mode: KittyComposition,
+) {
+    if src_width == 0 || src_height == 0 || x >= dst_width || y >= dst_height { return }
+    let rw = std.num.min(src_width, dst_width - x)
+    let rh = std.num.min(src_height, dst_height - y)
+    compose_rgba_subrect(mut dst, dst_width, src, src_width, 0, 0, x, y, rw, rh, mode)
+}
+
+priv fn kg_take_frame_data(mut frames: Vec<KittyFrame>, fi: u64) -> KittyImageData {
+    std.mem.replace<KittyImageData>(mut frames[fi].data, .Rgba(std.bytes.Bytes.new()))
+}
+
+priv fn kg_take_img_frame(mut st: KittyGraphicsStore, idx: u64, frame_num: u32) -> KittyImageData {
+    if frame_num == 1u32 {
+        std.mem.replace<KittyImageData>(mut st.images[idx].root, .Rgba(std.bytes.Bytes.new()))
+    } else {
+        kg_take_frame_data(mut st.images[idx].frames, (frame_num - 2u32).to_u64())
+    }
+}
+
+@inline(always)
+priv fn kg_next_gen(mut st: KittyGraphicsStore) -> u64 {
+    let g: u64 = st.next_gen
+    let n: u64 = g.wrapping_add(1u64)
+    st.next_gen = if n == 0u64 { 1u64 } else { n }
+    g
+}
+
+priv fn kg_put_img_frame(mut st: KittyGraphicsStore, idx: u64, frame_num: u32, move data: KittyImageData) {
+    let gen: u64 = kg_next_gen(mut st)
+    if frame_num == 1u32 {
+        st.images[idx].root = move data
+        st.images[idx].root_gen = gen
+    } else {
+        let fi: u64 = (frame_num - 2u32).to_u64()
+        st.images[idx].frames[fi].data = move data
+        st.images[idx].frames[fi].data_gen = gen
+    }
+}
+
+priv fn kg_sub_image_bytes(mut st: KittyGraphicsStore, idx: u64, delta: u64) {
+    st.images[idx].byte_size = st.images[idx].byte_size.saturating_sub(delta)
+    st.used = st.used.saturating_sub(delta)
+}
+
+priv fn kg_has_any_placement(st: KittyGraphicsStore, image_id: u32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = st.placements.len()
+    while i < n {
+        if st.placements[i].image_id == image_id { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Lookup key for a placement on one screen (`placement_id == 0` is the wildcard `Q=0` bucket).
+@derive(Copy)
+priv struct KgPlacementKey {
+    priv alt_screen: bool,
+    priv image_id: u32,
+    priv placement_id: u32,
+}
+
+@inline
+priv fn KgPlacementKey.matches(key: KgPlacementKey, p: KittyPlacement) -> bool {
+    p.alt_screen == key.alt_screen
+        && p.image_id == key.image_id
+        && (key.placement_id == 0 || p.placement_id == key.placement_id)
+}
+
+@inline
+priv fn KgPlacementKey.parent_of(p: KittyPlacement) -> Option<KgPlacementKey> {
+    match p.anchor {
+        .Relative { parent_image_id, parent_placement_id, .. } => .Some(KgPlacementKey {
+            alt_screen: p.alt_screen,
+            image_id: parent_image_id,
+            placement_id: parent_placement_id,
+        }),
+        .Absolute { .. } | .Virtual => .None,
+    }
+}
+
+/// Packs `(image_id, placement_id)` into one `u64`; `alt_screen` is intentionally omitted because
+/// callers dispatch into a per-screen `KgScreenLinks`.
+@inline
+priv fn KgPlacementKey.packed(key: KgPlacementKey) -> u64 {
+    (key.image_id.to_u64() << 32) | key.placement_id.to_u64()
+}
+
+/// One matching placement index plus its own resolved slot in the same screen's `KgScreenLinks`
+/// (`.None` when the placement is a non-relative root), so ancestor walks follow indices directly.
+@derive(Copy)
+priv struct KgParentHit {
+    priv idx: u64,
+    priv next_slot: Option<u64>,
+}
+
+/// First two strictly ascending placement indices matching one referenced `(image_id, placement_id)`.
+/// Two indices suffice for first-non-self lookup even when `pub placements` holds duplicate keys.
+@derive(Copy)
+priv enum KgParentHits {
+    Empty,
+    One(KgParentHit),
+    Two(KgParentHit, KgParentHit),
+}
+
+@inline
+priv fn KgParentHits.first_other(hits: KgParentHits, self_idx: u64) -> Option<KgParentHit> {
+    match hits {
+        .Empty => .None,
+        .One(a) => if a.idx != self_idx { .Some(a) } else { .None },
+        .Two(a, b) => if a.idx != self_idx { .Some(a) } else { .Some(b) },
+    }
+}
+
+/// Sorted `u64`-packed `(image_id, placement_id)` parent index for one screen, holding only the
+/// distinct keys referenced by included `.Relative` placements on that screen.
+priv struct KgScreenLinks {
+    priv keys: Vec<u64>,
+    priv hits: Vec<KgParentHits>,
+    priv has_exact: bool,
+    priv has_wildcard: bool,
+    /// Referenced keys in `hits` with fewer than two recorded matches.
+    priv unfilled: u64,
+}
+
+priv fn KgScreenLinks.empty() -> KgScreenLinks {
+    KgScreenLinks {
+        keys: Vec.new(),
+        hits: Vec.new(),
+        has_exact: false,
+        has_wildcard: false,
+        unfilled: 0,
+    }
+}
+
+@inline
+priv fn KgScreenLinks.push_key(mut tbl: KgScreenLinks, key: KgPlacementKey) {
+    if key.placement_id == 0 {
+        tbl.has_wildcard = true
+    } else {
+        tbl.has_exact = true
+    }
+    let packed = key.packed()
+    if tbl.keys.len() == 0 || tbl.keys[tbl.keys.len() - 1] != packed {
+        tbl.keys.push(packed)
+    }
+}
+
+priv fn KgScreenLinks.finalize_keys(mut tbl: KgScreenLinks) {
+    if tbl.keys.len() == 0 { return }
+    tbl.keys.sort_unstable()
+    tbl.keys.dedup()
+    tbl.unfilled = tbl.keys.len()
+    tbl.hits = Vec.filled(tbl.unfilled, .Empty)
+}
+
+/// Inline binary search over sorted `u64` keys (avoids the non-inlined `std.slice.partition_point`
+/// closure call on the per-placement probe loop).
+@inline
+priv fn KgScreenLinks.key_slot(tbl: KgScreenLinks, packed: u64) -> Option<u64> {
+    let keys = tbl.keys.view_of()
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if keys[mid] < packed {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < keys.len() && keys[lo] == packed { .Some(lo) } else { .None }
+}
+
+@inline
+priv fn KgScreenLinks.record_one(mut tbl: KgScreenLinks, packed: u64, idx: u64) {
+    let .Some(k) = tbl.key_slot(packed) else { return }
+    let hit = KgParentHit { idx, next_slot: .None }
+    match tbl.hits[k] {
+        .Empty => { tbl.hits[k] = .One(hit) },
+        .One(a) => {
+            tbl.hits[k] = .Two(a, hit)
+            tbl.unfilled -= 1
+        },
+        .Two(_, _) => {},
+    }
+}
+
+@inline
+priv fn KgScreenLinks.record(mut tbl: KgScreenLinks, p: KittyPlacement, idx: u64) {
+    if tbl.has_exact && p.placement_id != 0 {
+        let exact = KgPlacementKey { alt_screen: p.alt_screen, image_id: p.image_id, placement_id: p.placement_id }
+        tbl.record_one(exact.packed(), idx)
+    }
+    if tbl.has_wildcard {
+        let wildcard = KgPlacementKey { alt_screen: p.alt_screen, image_id: p.image_id, placement_id: 0 }
+        tbl.record_one(wildcard.packed(), idx)
+    }
+}
+
+/// Resolves `hit`'s own parent key to its slot in `tbl.keys`. For a pure `include` predicate,
+/// every included `.Relative` hit's parent key was inserted in pass 1 (even if unmatched, where
+/// its `hits` entry stays `.Empty`), so `.None` marks only non-relative roots.
+@inline
+priv fn KgScreenLinks.link_hit(tbl: KgScreenLinks, placements: [KittyPlacement], hit: KgParentHit) -> KgParentHit {
+    KgParentHit {
+        idx: hit.idx,
+        next_slot: match KgPlacementKey.parent_of(placements[hit.idx]) {
+            .Some(key) => tbl.key_slot(key.packed()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn KgScreenLinks.link_all(mut tbl: KgScreenLinks, placements: [KittyPlacement]) {
+    for k in 0..tbl.hits.len() {
+        match tbl.hits[k] {
+            .Empty => {},
+            .One(a) => { tbl.hits[k] = .One(tbl.link_hit(placements, a)) },
+            .Two(a, b) => { tbl.hits[k] = .Two(tbl.link_hit(placements, a), tbl.link_hit(placements, b)) },
+        }
+    }
+}
+
+@inline
+priv fn KgScreenLinks.walk_from(
+    tbl: KgScreenLinks,
+    first_packed: u64,
+    start_idx: u64,
+    stop_idx: Option<u64>,
+) -> Option<u64> {
+    let .Some(first_slot) = tbl.key_slot(first_packed) else {
+        return .None
+    }
+    let cur = start_idx
+    let slot = first_slot
+    let steps: u64 = 0
+    loop {
+        if steps == KG_PARENT_DEPTH_LIMIT {
+            return .None
+        }
+        let .Some(hit) = tbl.hits[slot].first_other(cur) else {
+            return .None
+        }
+        steps += 1
+        if stop_idx == .Some(hit.idx) {
+            return .Some(steps)
+        }
+        let .Some(next_slot) = hit.next_slot else {
+            return if stop_idx is .None { .Some(steps) } else { .None }
+        }
+        cur = hit.idx
+        slot = next_slot
+    }
+}
+
+@inline
+priv fn KgScreenLinks.origin_from(
+    tbl: KgScreenLinks,
+    placements: [KittyPlacement],
+    first_packed: u64,
+    start_idx: u64,
+    initial_row_offset: i64,
+    initial_col_offset: i64,
+) -> Option<(u64, u32, i64, i64)> {
+    let .Some(first_slot) = tbl.key_slot(first_packed) else {
+        return .None
+    }
+    let cur = start_idx
+    let slot = first_slot
+    let row_offset = initial_row_offset
+    let col_offset = initial_col_offset
+    let steps: u64 = 0
+    loop {
+        if steps == KG_PARENT_DEPTH_LIMIT {
+            return .None
+        }
+        let .Some(hit) = tbl.hits[slot].first_other(cur) else {
+            return .None
+        }
+        steps += 1
+        match placements[hit.idx].anchor {
+            .Absolute { abs_row, col, .. } => {
+                return .Some((abs_row, col, row_offset, col_offset))
+            },
+            .Virtual => return .None,
+            .Relative { offset_col, offset_row, .. } => {
+                // At most KG_PARENT_DEPTH_LIMIT + 1 i32 offsets are summed, so i64 cannot overflow.
+                row_offset += offset_row.to_i64()
+                col_offset += offset_col.to_i64()
+                let .Some(next_slot) = hit.next_slot else {
+                    return .None
+                }
+                cur = hit.idx
+                slot = next_slot
+            },
+        }
+    }
+}
+
+@inline
+priv fn KgScreenLinks.min_chain_owner(
+    tbl: KgScreenLinks,
+    first_packed: u64,
+    start_idx: u64,
+    owner: [u64],
+    first_placed: u64,
+) -> u64 {
+    let .Some(first_slot) = tbl.key_slot(first_packed) else {
+        return first_placed
+    }
+    let cur = start_idx
+    let slot = first_slot
+    let at = owner[start_idx]
+    let steps: u64 = 0
+    loop {
+        if steps == KG_PARENT_DEPTH_LIMIT {
+            return first_placed
+        }
+        let .Some(hit) = tbl.hits[slot].first_other(cur) else {
+            return first_placed
+        }
+        if owner[hit.idx] < at { at = owner[hit.idx] }
+        steps += 1
+        let .Some(next_slot) = hit.next_slot else {
+            return at
+        }
+        cur = hit.idx
+        slot = next_slot
+    }
+}
+
+/// Per-screen parent index of only the distinct parent keys referenced by included `.Relative`
+/// placements, implementing the same first-non-self rule as `KittyGraphicsStore.find_placement`.
+priv struct KgParentLinks {
+    priv primary: KgScreenLinks,
+    priv alt: KgScreenLinks,
+}
+
+/// Returns `.None` without allocating when no included placement is `.Relative`.
+/// `include` must be pure (consistent across both scans of `placements`).
+priv fn KgParentLinks.resolve(
+    placements: [KittyPlacement],
+    include: (u64, KittyPlacement) -> bool,
+) -> Option<KgParentLinks> {
+    let n = placements.len()
+    let primary = KgScreenLinks.empty()
+    let alt = KgScreenLinks.empty()
+    for i in 0..n {
+        let p = placements[i]
+        if KgPlacementKey.parent_of(p) is .Some(key) {
+            if include(i, p) {
+                if key.alt_screen {
+                    alt.push_key(key)
+                } else {
+                    primary.push_key(key)
+                }
+            }
+        }
+    }
+    if primary.keys.len() == 0 && alt.keys.len() == 0 {
+        return .None
+    }
+    primary.finalize_keys()
+    alt.finalize_keys()
+    for i in 0..n {
+        let p = placements[i]
+        let screen_unfilled = if p.alt_screen { alt.unfilled } else { primary.unfilled }
+        if screen_unfilled > 0 && include(i, p) {
+            if p.alt_screen {
+                alt.record(p, i)
+            } else {
+                primary.record(p, i)
+            }
+            if primary.unfilled == 0 && alt.unfilled == 0 {
+                break
+            }
+        }
+    }
+    primary.link_all(placements)
+    alt.link_all(placements)
+    .Some(KgParentLinks { primary: move primary, alt: move alt })
+}
+
+/// Walks at most `KG_PARENT_DEPTH_LIMIT` parent links from `start_idx` (which must have been
+/// included when `links` was resolved against `placements`). Returns `.Some(steps)` when the walk
+/// hits `stop_idx` (after `1..=KG_PARENT_DEPTH_LIMIT` hops when `.Some(_)`) or a non-relative root
+/// (`0..=KG_PARENT_DEPTH_LIMIT` hops when `.None`), and `.None` otherwise.
+priv fn KgParentLinks.walk_depth(
+    links: KgParentLinks,
+    placements: [KittyPlacement],
+    start_idx: u64,
+    stop_idx: Option<u64>,
+) -> Option<u64> {
+    let .Some(first_key) = KgPlacementKey.parent_of(placements[start_idx]) else {
+        return if stop_idx is .None { .Some(0) } else { .None }
+    }
+    let packed = first_key.packed()
+    if first_key.alt_screen {
+        links.alt.walk_from(packed, start_idx, stop_idx)
+    } else {
+        links.primary.walk_from(packed, start_idx, stop_idx)
+    }
+}
+
+/// Resolves `placements[start_idx]` through at most `KG_PARENT_DEPTH_LIMIT` parent links to its
+/// `.Absolute` root `(abs_row, col)` plus accumulated signed `(row_offset, col_offset)` in cells.
+/// Returns `.None` for `.Virtual` anchors or ancestors, missing parents, cycles, and deep chains.
+priv fn KgParentLinks.resolve_origin(
+    links: KgParentLinks,
+    placements: [KittyPlacement],
+    start_idx: u64,
+) -> Option<(u64, u32, i64, i64)> {
+    let p = placements[start_idx]
+    match p.anchor {
+        .Absolute { abs_row, col, .. } => .Some((abs_row, col, 0, 0)),
+        .Virtual => .None,
+        .Relative { parent_image_id, parent_placement_id, offset_col, offset_row } => {
+            let key = KgPlacementKey {
+                alt_screen: p.alt_screen,
+                image_id: parent_image_id,
+                placement_id: parent_placement_id,
+            }
+            let packed = key.packed()
+            let row_offset = offset_row.to_i64()
+            let col_offset = offset_col.to_i64()
+            if p.alt_screen {
+                links.alt.origin_from(placements, packed, start_idx, row_offset, col_offset)
+            } else {
+                links.primary.origin_from(placements, packed, start_idx, row_offset, col_offset)
+            }
+        },
+    }
+}
+
+/// Returns whether `start_idx`'s active parent chain reaches an unremoved non-relative root within
+/// `KG_PARENT_DEPTH_LIMIT` hops without crossing any `true` entry in `removed`.
+@inline
+priv fn KgScreenLinks.chain_survives(
+    tbl: KgScreenLinks,
+    first_packed: u64,
+    start_idx: u64,
+    removed: [bool],
+) -> bool {
+    let .Some(first_slot) = tbl.key_slot(first_packed) else {
+        return false
+    }
+    let cur = start_idx
+    let slot = first_slot
+    let steps: u64 = 0
+    loop {
+        if steps == KG_PARENT_DEPTH_LIMIT {
+            return false
+        }
+        let .Some(hit) = tbl.hits[slot].first_other(cur) else {
+            return false
+        }
+        if removed[hit.idx] {
+            return false
+        }
+        steps += 1
+        let .Some(next_slot) = hit.next_slot else {
+            return true
+        }
+        cur = hit.idx
+        slot = next_slot
+    }
+}
+
+/// Marks every unremoved `.Relative` placement on `alt_screen` whose active parent chain (resolved
+/// before removal) hits a `removed` ancestor or fails to reach a non-relative root within
+/// `KG_PARENT_DEPTH_LIMIT` hops. Updating `removed` in place is sound because any ancestor marked
+/// earlier already hit a removed node or failed to reach a root within the depth limit.
+priv fn KgParentLinks.mark_active_descendants(
+    links: KgParentLinks,
+    placements: [KittyPlacement],
+    alt_screen: bool,
+    mut removed: Vec<bool>,
+) {
+    for i in 0..placements.len() {
+        if !removed[i] && placements[i].alt_screen == alt_screen {
+            if KgPlacementKey.parent_of(placements[i]) is .Some(key) {
+                let packed = key.packed()
+                let survives = if alt_screen {
+                    links.alt.chain_survives(packed, i, removed.view_of())
+                } else {
+                    links.primary.chain_survives(packed, i, removed.view_of())
+                }
+                if !survives {
+                    removed[i] = true
+                }
+            }
+        }
+    }
+}
+
+priv fn kg_apply_placement_removals(
+    mut st: KittyGraphicsStore,
+    mut removed: Vec<bool>,
+    mut affected: Vec<u32>,
+    track_affected: bool,
+) -> bool {
+    let n = st.placements.len()
+    if n == 0 { return false }
+    // Resolve every surviving placement's first-non-self parent once among `!removed` entries
+    // and keep only placements reaching a root within `KG_PARENT_DEPTH_LIMIT` links. Dropping
+    // cycles and deep chains preserves the depth bound across `Q=0` fallback; a `Q=0` child
+    // whose active parent is cascade-removed in this batch drops with that parent rather than
+    // re-probing later siblings, and compacting surviving entries preserves every survivor's
+    // first-non-self parent.
+    let placements = st.placements.view_of()
+    if KgParentLinks.resolve(placements, { i, _ => !removed[i] }) is .Some(links) {
+        for i in 0..n {
+            if !removed[i] && links.walk_depth(placements, i, .None) is .None {
+                removed[i] = true
+            }
+        }
+    }
+    let write: u64 = 0
+    let any = false
+    for i in 0..n {
+        let p = st.placements[i]
+        if removed[i] {
+            any = true
+            if track_affected {
+                affected.push(p.image_id)
+            }
+        } else {
+            st.placements[write] = p
+            write += 1
+        }
+    }
+    st.placements.truncate(write)
+    any
+}
+
+priv fn KittyGraphicsStore.compact_images(mut st: KittyGraphicsStore, remove: (u64, u32) -> bool) -> bool {
+    let n = st.images.len()
+    let write: u64 = 0
+    for i in 0..n {
+        if remove(i, st.images[i].id) {
+            st.used = st.used.saturating_sub(st.images[i].byte_size)
+        } else {
+            if write != i {
+                st.images.swap(write, i)
+                st.completed_loops[write] = st.completed_loops[i]
+            }
+            write += 1
+        }
+    }
+    st.images.truncate(write)
+    st.completed_loops.truncate(write)
+    write != n
+}
+
+priv fn kg_sorted_has_id(ids: [u32], id: u32) -> bool {
+    let i = ids.partition_point({ x => x < id })
+    i < ids.len() && ids[i] == id
+}
+
+priv fn kg_drop_image_record(mut st: KittyGraphicsStore, idx: u64) -> u32 {
+    let id = st.images[idx].id
+    st.used = st.used.saturating_sub(st.images[idx].byte_size)
+    let _ = st.images.try_remove(idx)
+    let _ = st.completed_loops.try_remove(idx)
+    id
+}
+
+priv fn kg_remove_image_at(mut st: KittyGraphicsStore, idx: u64) {
+    let id = kg_drop_image_record(mut st, idx)
+    let n = st.placements.len()
+    let removed = Vec.with_capacity<bool>(n)
+    let any = false
+    for i in 0..n {
+        let hit = st.placements[i].image_id == id
+        removed.push(hit)
+        if hit { any = true }
+    }
+    if any {
+        let affected = Vec.new<u32>()
+        let _ = kg_apply_placement_removals(mut st, mut removed, mut affected, false)
+    }
+}
+
+/// The FIFO slot at which each placement and image would disappear if eviction continued
+/// through every image except `keep_id`. `n = images.len()` means never. A whole-image victim
+/// removes every candidate for its parent keys, so each surviving wildcard still resolves to
+/// the same first non-self parent. A valid placement therefore dies with the earliest victim
+/// on its original chain; an invalid one dies on the first victim with any placements. An
+/// image with placements is reclaimed at their *last* loss, before choosing the next victim.
+priv fn KittyGraphicsStore.eviction_slots(st: KittyGraphicsStore, keep_id: u32, links: KgParentLinks) -> (Vec<u64>, Vec<u64>) {
+    let n = st.images.len()
+    let p = st.placements.len()
+    let by_image = Vec.with_capacity<(u32, u64)>(p)
+    for i in 0..p {
+        by_image.push((st.placements[i].image_id, i))
+    }
+    by_image.sort_unstable()
+
+    let owner = Vec.filled<u64>(p, n)
+    let image_at = Vec.with_capacity<u64>(n)
+    let first_placed = n
+    for i in 0..n {
+        let id = st.images[i].id
+        if id == keep_id {
+            image_at.push(n)
+            continue
+        }
+        let j = by_image.view_of().partition_point({ entry => entry.0 < id })
+        if j == p || by_image[j].0 != id {
+            image_at.push(i)
+            continue
+        }
+        if i < first_placed { first_placed = i }
+        image_at.push(0)
+        while j < p && by_image[j].0 == id {
+            owner[by_image[j].1] = i
+            j += 1
+        }
+    }
+
+    let owner_view = owner.view_of()
+    let placement_at = Vec.with_capacity<u64>(p)
+    for i in 0..p {
+        let at = match KgPlacementKey.parent_of(st.placements[i]) {
+            .None => owner[i],
+            .Some(first_key) => {
+                let packed = first_key.packed()
+                if first_key.alt_screen {
+                    links.alt.min_chain_owner(packed, i, owner_view, first_placed)
+                } else {
+                    links.primary.min_chain_owner(packed, i, owner_view, first_placed)
+                }
+            },
+        }
+        placement_at.push(at)
+        let img = owner[i]
+        if img < n && at > image_at[img] {
+            image_at[img] = at
+        }
+    }
+    (move image_at, move placement_at)
+}
+
+priv fn kg_evict_except(mut st: KittyGraphicsStore, keep_id: u32, extra: u64) fails { KgError } {
+    if extra > st.max_bytes { fail .NoSpace }
+    let allowed = st.max_bytes - extra
+    if st.used <= allowed { return }
+    let needed = st.used - allowed
+    let remaining = needed
+    let n = st.images.len()
+    let cutoff: u64 = 0
+    while cutoff < n && remaining > 0 {
+        if st.images[cutoff].id != keep_id {
+            remaining = remaining.saturating_sub(st.images[cutoff].byte_size)
+        }
+        cutoff += 1
+    }
+
+    // Without a placed victim or without relative placements, there can be no orphan refunds.
+    // In particular, evicting unplaced roots must not resolve an unrelated placement graph.
+    let p = st.placements.len()
+    let cascade: Option<KgParentLinks> = if p == 0 {
+        .None
+    } else {
+        let victims = Vec.with_capacity<u32>(cutoff)
+        for i in 0..cutoff {
+            let id = st.images[i].id
+            if id != keep_id { victims.push(id) }
+        }
+        victims.sort_unstable()
+        let removed = Vec.with_capacity<bool>(p)
+        let any = false
+        for i in 0..p {
+            let placement = st.placements[i]
+            let hit = kg_sorted_has_id(victims.view_of(), placement.image_id)
+            removed.push(hit)
+            if hit { any = true }
+        }
+        if any {
+            let links = KgParentLinks.resolve(st.placements.view_of(), { _, _ => true })
+            if links is .None {
+                let affected = Vec.new<u32>()
+                let _ = kg_apply_placement_removals(mut st, mut removed, mut affected, false)
+            }
+            move links
+        } else {
+            .None
+        }
+    }
+    if cascade is .Some(links) {
+        let (image_at, placement_at) = st.eviction_slots(keep_id, links)
+        let refunds = Vec.filled<u64>(n, 0)
+        for i in 0..n {
+            let at = image_at[i]
+            if at < n {
+                refunds[at] = refunds[at].saturating_add(st.images[i].byte_size)
+            }
+        }
+        remaining = needed
+        cutoff = 0
+        while cutoff < n && remaining > 0 {
+            remaining = remaining.saturating_sub(refunds[cutoff])
+            cutoff += 1
+        }
+        let write: u64 = 0
+        for i in 0..st.placements.len() {
+            if placement_at[i] >= cutoff {
+                if write != i { st.placements[write] = st.placements[i] }
+                write += 1
+            }
+        }
+        st.placements.truncate(write)
+        let _ = st.compact_images({ i, _ => image_at[i] < cutoff })
+    } else {
+        let _ = st.compact_images({ i, id => i < cutoff && id != keep_id })
+    }
+    if remaining > 0 { fail .NoSpace }
+}
+
+priv fn kg_resolve_image(st: KittyGraphicsStore, image_id: u32, image_number: u32) -> u64 fails { KgError } {
+    if image_id != 0 {
+        return kg_require_image_idx(st, image_id)?
+    }
+    if image_number != 0 {
+        let .Some(id) = st.find_by_number(image_number) else { fail .NotFound }
+        return kg_require_image_idx(st, id)?
+    }
+    fail .MissingId
+}
+
+priv fn kg_require_image_idx(st: KittyGraphicsStore, image_id: u32) -> u64 fails { KgError } {
+    if st.get_image(image_id) is .Some(idx) {
+        idx
+    } else {
+        fail .NotFound
+    }
+}
+
+priv fn kg_promote_frame_to_rgba(
+    mut st: KittyGraphicsStore,
+    target_id: u32,
+    frame_num: u32,
+) -> u64 fails { KgError } {
+    let idx: u64 = kg_require_image_idx(st, target_id)?
+    let rgb_len: u64 = match image_frame_data(st.images[idx], frame_num) {
+        .Rgba(_) => return idx,
+        .Rgb(b) => b.len(),
+        .Png => fail .PngComposeUnsupported,
+    }
+    let extra: u64 = rgb_len / 3u64
+    if extra > st.max_bytes || st.images[idx].byte_size > st.max_bytes - extra {
+        fail .NoSpace
+    }
+    kg_evict_except(mut st, target_id, extra)?
+    idx = kg_require_image_idx(st, target_id)?
+    let old: KittyImageData = kg_take_img_frame(mut st, idx, frame_num)
+    let rgba: std.bytes.Bytes = kg_data_into_rgba_raw(move old)
+    kg_put_img_frame(mut st, idx, frame_num, .Rgba(move rgba))
+    st.images[idx].byte_size += extra
+    st.used += extra
+    idx
+}
+
+priv fn kg_alloc_image_id(mut st: KittyGraphicsStore) -> u32 {
+    let start: u32 = if st.next_id == 0u32 { 1u32 } else { st.next_id }
+    let reserved: u32 = if st.has_pending { st.pending_cmd.image_id } else { 0u32 }
+    let cand: u32 = start
+    if start == reserved || st.get_image(start) is .Some(_) {
+        // At most n image IDs and one pending ID can be occupied. Mark only that many
+        // candidates plus one, in cyclic order from start; rebuild from the public vector.
+        let ring = std.u32.MAX.to_u64()
+        let n = st.images.len()
+        let span = std.num.min(ring, n.saturating_add(if reserved == 0 { 1u64 } else { 2u64 }))
+        let occupied = Vec.filled((span + 63) / 64, 0u64)
+        for i in 0..=n {
+            let id = if i == n { reserved } else { st.images[i].id }
+            if id != 0 {
+                let offset = (id.to_u64() + ring - start.to_u64()) % ring
+                if offset < span {
+                    let word = offset >> 6
+                    occupied[word] = occupied[word] | (1u64 << (offset & 63))
+                }
+            }
+        }
+        for i in 0..occupied.len() {
+            let free = ~occupied[i]
+            if free != 0 {
+                let offset = (i << 6) | free.trailing_zeros()
+                if offset < span {
+                    cand = ((start.to_u64() - 1 + offset) % ring + 1).to_u32()
+                }
+                break
+            }
+        }
+        // Exhausting the entire nonzero ID space leaves cand at start, as before.
+    }
+    st.next_id = if cand == std.u32.MAX { 1u32 } else { cand + 1u32 }
+    cand
+}
+
+priv fn kg_ceil_div_u32(num: u32, den: u64) -> u32 {
+    if num == 0u32 || den == 0u64 { return 0u32 }
+    let q: u64 = (num.to_u64() - 1u64) / den + 1u64
+    if q > std.u32.MAX.to_u64() { std.u32.MAX } else { q.to_u32() }
+}
+
+priv fn kg_ceil_scale_u32(
+    given: u32,
+    given_cell: u64,
+    other_src: u32,
+    given_src: u32,
+    other_cell: u64,
+) -> u32 {
+    if given == 0u32 || given_cell == 0u64 || other_src == 0u32 || given_src == 0u32 || other_cell == 0u64 {
+        return 0u32
+    }
+    let given_px: u64 = given.to_u64() * given_cell
+    let num: std.u64.Wide = std.u64.mul_wide(given_px, other_src.to_u64())
+    let den: u64 = given_src.to_u64() * other_cell
+    if num.hi >= den {
+        return std.u32.MAX
+    }
+    try {
+        let (q, rem): (u64, u64) = std.u64.div_rem_wide(num, den)?
+        let res: u64 = if rem > 0u64 {
+            if q == std.u64.MAX { std.u64.MAX } else { q + 1u64 }
+        } else {
+            q
+        }
+        if res > std.u32.MAX.to_u64() { std.u32.MAX } else { res.to_u32() }
+    } catch {
+        std.DivByZero { .. } => 0u32,
+        std.Overflow { .. } => std.u32.MAX,
+    }
+}
+
+/// Returns the first placement matching `key` (`key.placement_id == 0` matches any placement of
+/// `key.image_id`), optionally skipping `exclude_idx`.
+priv fn KittyGraphicsStore.find_placement(
+    st: KittyGraphicsStore,
+    key: KgPlacementKey,
+    exclude_idx: Option<u64>,
+) -> Option<u64> {
+    for i in 0..st.placements.len() {
+        if exclude_idx != .Some(i) && key.matches(st.placements[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Validates the ancestor chain starting at `start_idx` (link 1 of the candidate relative
+/// placement) and returns its link count (`1..=KG_PARENT_DEPTH_LIMIT`). Each ancestor hop excludes
+/// `cur_idx` to match first-non-self wildcard resolution. Rejects direct self-parent
+/// (`SelfParent` -> `EINVAL`), cycles up to `KG_PARENT_DEPTH_LIMIT` links (`ParentCycle` ->
+/// `ECYCLE`), deeper chains (`ParentTooDeep` -> `ETOODEEP`), and missing ancestors
+/// (`AncestorNotFound` -> `ENOENT`). An unrelated ancestor cycle injected directly into
+/// `pub placements` (not encountering the candidate named placement within `KG_PARENT_DEPTH_LIMIT`
+/// links) stops at `KG_PARENT_DEPTH_LIMIT` with `ParentTooDeep`; encountering the candidate within
+/// that limit reports `SelfParent` or `ParentCycle` first.
+priv fn kg_validate_parent_chain(
+    st: KittyGraphicsStore,
+    start_idx: u64,
+    child_image_id: u32,
+    child_placement_id: u32,
+) -> u64 fails { KgError } {
+    let cur_idx = start_idx
+    let depth: u64 = 1
+    loop {
+        match st.placements.get_view(cur_idx) {
+            .Some(anc) => {
+                if child_placement_id != 0
+                    && anc.image_id == child_image_id
+                    && anc.placement_id == child_placement_id
+                {
+                    if depth == 1 {
+                        fail .SelfParent
+                    }
+                    fail .ParentCycle
+                }
+                let .Some(key) = KgPlacementKey.parent_of(anc) else {
+                    return depth
+                }
+                if depth == KG_PARENT_DEPTH_LIMIT {
+                    fail .ParentTooDeep
+                }
+                cur_idx = match st.find_placement(key, .Some(cur_idx)) {
+                    .Some(next_idx) => next_idx,
+                    .None => fail .AncestorNotFound,
+                }
+                depth += 1
+            },
+            .None => fail .AncestorNotFound,
+        }
+    }
+}
+
+/// Returns whether replacing `root_idx` in place at depth `anc_depth` (`1..=KG_PARENT_DEPTH_LIMIT`)
+/// keeps every placement resolving through `root_idx` within `KG_PARENT_DEPTH_LIMIT` links.
+/// Checking up to `KG_PARENT_DEPTH_LIMIT` upward steps per node is exact even if a deeper path
+/// existed, because its prefix node at distance `KG_PARENT_DEPTH_LIMIT - anc_depth + 1` is also
+/// visited.
+priv fn KittyGraphicsStore.descendants_fit(
+    st: KittyGraphicsStore,
+    root_idx: u64,
+    anc_depth: u64,
+) -> bool {
+    let placements = st.placements.view_of()
+    let root = placements[root_idx]
+    let alt_screen = root.alt_screen
+    let has_child = for i in 0..placements.len() {
+        if i != root_idx {
+            if KgPlacementKey.parent_of(placements[i]) is .Some(key) {
+                if key.matches(root) {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !has_child {
+        return true
+    }
+    let .Some(links) = KgParentLinks.resolve(placements, { _, p => p.alt_screen == alt_screen }) else {
+        return true
+    }
+    for i in 0..placements.len() {
+        if i != root_idx && placements[i].alt_screen == alt_screen {
+            if links.walk_depth(placements, i, .Some(root_idx)) is .Some(steps) {
+                if anc_depth + steps > KG_PARENT_DEPTH_LIMIT {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn kg_place_image(
+    mut st: KittyGraphicsStore,
+    image_id: u32,
+    img_w: u32,
+    img_h: u32,
+    cmd: KittyCommand,
+    site: KittyPlaceSite,
+) -> (u32, u32) fails { KgError } {
+    if cmd.is_virtual && cmd.parent_image_id != 0 {
+        fail .VirtualRelative
+    }
+    let alt_screen = site.alt_screen
+    let replace_idx: Option<u64> = if cmd.placement_id != 0 {
+        st.find_placement(KgPlacementKey { alt_screen, image_id, placement_id: cmd.placement_id }, .None)
+    } else {
+        .None
+    }
+    let anchor: KittyPlacementAnchor = if cmd.is_virtual {
+        .Virtual
+    } else if cmd.parent_image_id != 0 {
+        let parent_key = KgPlacementKey {
+            alt_screen,
+            image_id: cmd.parent_image_id,
+            placement_id: cmd.parent_placement_id,
+        }
+        let parent_idx = match st.find_placement(parent_key, .None) {
+            .Some(pi) => pi,
+            .None => fail .ParentNotFound,
+        }
+        let anc_depth = kg_validate_parent_chain(st, parent_idx, image_id, cmd.placement_id)?
+        if replace_idx is .Some(ri) {
+            if !st.descendants_fit(ri, anc_depth) {
+                fail .ParentTooDeep
+            }
+        }
+        .Relative {
+            parent_image_id: cmd.parent_image_id,
+            parent_placement_id: cmd.parent_placement_id,
+            offset_col: cmd.rel_col,
+            offset_row: cmd.rel_row,
+        }
+    } else {
+        .Absolute { row_id: site.row_id, abs_row: site.abs_row, col: site.cursor_col }
+    }
+
+    let avail_w = img_w.saturating_sub(cmd.src_x)
+    let src_w = if cmd.src_w > 0 && cmd.src_w < avail_w { cmd.src_w } else { avail_w }
+    let avail_h = img_h.saturating_sub(cmd.src_y)
+    let src_h = if cmd.src_h > 0 && cmd.src_h < avail_h { cmd.src_h } else { avail_h }
+
+    let cell_w: u64 = 0
+    let cell_h: u64 = 0
+    if site.pixel_size is .Some(ps) {
+        if site.grid.cols > 0 && ps.width > 0 {
+            cell_w = std.num.max(1, ps.width.to_u64() / site.grid.cols)
+        }
+        if site.grid.rows > 0 && ps.height > 0 {
+            cell_h = std.num.max(1, ps.height.to_u64() / site.grid.rows)
+        }
+    }
+
+    let disp_cols: u32 = if !cmd.is_virtual && cmd.cols == 0u32 && cmd.rows > 0u32 {
+        kg_ceil_scale_u32(cmd.rows, cell_h, src_w, src_h, cell_w)
+    } else if cmd.cols > 0u32 {
+        cmd.cols
+    } else {
+        kg_ceil_div_u32(src_w, cell_w)
+    }
+    let disp_rows: u32 = if !cmd.is_virtual && cmd.cols > 0u32 && cmd.rows == 0u32 {
+        kg_ceil_scale_u32(cmd.cols, cell_w, src_h, src_w, cell_h)
+    } else if cmd.rows > 0u32 {
+        cmd.rows
+    } else {
+        kg_ceil_div_u32(src_h, cell_h)
+    }
+
+    let placement: KittyPlacement = KittyPlacement {
+        image_id,
+        placement_id: cmd.placement_id,
+        alt_screen,
+        anchor,
+        src_x: cmd.src_x,
+        src_y: cmd.src_y,
+        src_w,
+        src_h,
+        cell_x_off: cmd.cell_x_off,
+        cell_y_off: cmd.cell_y_off,
+        cols: disp_cols,
+        rows: disp_rows,
+        req_cols: cmd.cols,
+        req_rows: cmd.rows,
+        z_index: cmd.z_index,
+    }
+
+    if replace_idx is .Some(ri) {
+        st.placements[ri] = placement
+    } else {
+        if st.placements.len() >= KITTY_MAX_PLACEMENTS {
+            fail .NoSpace
+        }
+        st.placements.push(placement)
+    }
+
+    if !cmd.no_cursor_move && !cmd.is_virtual && cmd.parent_image_id == 0u32 {
+        (disp_cols, disp_rows)
+    } else {
+        (0u32, 0u32)
+    }
+}
+
+priv fn kg_exec_transmit_decoded(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    move dec: KgDecoded,
+    display: bool,
+    site: KittyPlaceSite,
+) -> KgOutcome fails { KgError } {
+    let KgDecoded { width, height, data, byte_size } = move dec
+    if byte_size > st.max_bytes {
+        fail .NoSpace
+    }
+    let id: u32 = if cmd.image_id != 0u32 {
+        if st.get_image(cmd.image_id) is .Some(old_idx) {
+            kg_remove_image_at(mut st, old_idx)
+        }
+        cmd.image_id
+    } else {
+        kg_alloc_image_id(mut st)
+    }
+    let rgen: u64 = kg_next_gen(mut st)
+    let agen: u64 = kg_next_gen(mut st)
+    let img: KittyImage = KittyImage {
+        id,
+        number: cmd.image_number,
+        width,
+        height,
+        root: move data,
+        root_gen: rgen,
+        root_gap_ms: 0i32,
+        frames: Vec.new<KittyFrame>(),
+        anim_state: .Stopped,
+        anim_gen: agen,
+        loops: 0u32,
+        current_frame: 1u32,
+        byte_size,
+    }
+    st.images.push(move img)
+    st.completed_loops.push(0u32)
+    // Charge `st.used` only after `kg_evict_except(mut st, id, byte_size)` so `st.used`
+    // stays bounded by `st.max_bytes` (avoiding `u64` overflow near `std.u64.MAX`).
+    // `kg_place_image` neither reads `st.used` nor drops images, and `keep_id = id` protects
+    // the uncharged new record during eviction.
+    let placed: Result<(u32, u32), KgError> = if display {
+        try kg_place_image(mut st, id, width, height, cmd, site)
+    } else {
+        .Ok((0, 0))
+    }
+    kg_evict_except(mut st, id, byte_size)?
+    st.used += byte_size
+    let (dx, dy) = match placed {
+        .Ok(d) => d,
+        .Err(err) => fail err,
+    }
+    let reply_id = if cmd.image_id != 0 || cmd.image_number != 0 { id } else { 0 }
+    KgOutcome { reply_id, reply_number: cmd.image_number, cursor_dx: dx, cursor_dy: dy, dirty: true }
+}
+
+priv fn kg_exec_place(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    site: KittyPlaceSite,
+) -> KgOutcome fails { KgError } {
+    let idx = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
+    let id = st.images[idx].id
+    let (dx, dy) = kg_place_image(mut st, id, st.images[idx].width, st.images[idx].height, cmd, site)?
+    KgOutcome { reply_id: id, reply_number: cmd.image_number, cursor_dx: dx, cursor_dy: dy, dirty: true }
+}
+
+priv fn kg_delete_image_frames(mut st: KittyGraphicsStore, idx: u64, frame: u32, free_cap: bool) -> bool {
+    let n: u64 = st.images[idx].frames.len()
+    if n == 0u64 || frame == 1u32 { return false }
+    if frame >= 2u32 {
+        let fi: u64 = (frame - 2u32).to_u64()
+        if fi >= n { return false }
+        let sz = kg_data_len(st.images[idx].frames[fi].data)
+        let _ = st.images[idx].frames.try_remove(fi)
+        kg_sub_image_bytes(mut st, idx, sz)
+        let rem: u64 = st.images[idx].frames.len()
+        let k: u64 = fi
+        while k < rem {
+            st.images[idx].frames[k].number = (k + 2u64).to_u32()
+            k += 1u64
+        }
+        let total: u32 = (1u64 + rem).to_u32()
+        if st.images[idx].current_frame > total {
+            st.images[idx].current_frame = 1u32
+        }
+        if rem == 0u64 {
+            st.images[idx].anim_state = .Stopped
+            st.completed_loops[idx] = 0u32
+        }
+        st.images[idx].anim_gen = kg_next_gen(mut st)
+        return true
+    }
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += kg_data_len(st.images[idx].frames[i].data)
+        i += 1u64
+    }
+    if free_cap {
+        st.images[idx].frames = Vec.new<KittyFrame>()
+    } else {
+        st.images[idx].frames.clear()
+    }
+    kg_sub_image_bytes(mut st, idx, sum)
+    st.images[idx].current_frame = 1u32
+    st.images[idx].anim_state = .Stopped
+    st.images[idx].anim_gen = kg_next_gen(mut st)
+    st.completed_loops[idx] = 0u32
+    true
+}
+
+/// Returns whether the half-open span `[base + offset, base + offset + extent)` intersects
+/// `[from, to)` in exact integer arithmetic without overflow or underflow.
+@inline
+priv fn kg_shifted_span_overlaps(
+    base: u64,
+    offset: i64,
+    extent: u64,
+    from: u64,
+    to: u64,
+) -> bool {
+    if from >= to || extent == 0 {
+        return false
+    }
+    if offset >= 0 {
+        let shift = offset.to_u64()
+        if base >= to || shift >= to - base {
+            return false
+        }
+        let start = base + shift
+        return start > from || extent > from - start
+    }
+    let negative = (-(offset + 1)).to_u64() + 1
+    if base >= negative {
+        let start = base - negative
+        return start < to && (start > from || extent > from - start)
+    }
+    let below_zero = negative - base
+    extent > below_zero && extent - below_zero > from
+}
+
+/// Returns whether `placements[idx]` resolves to an `.Absolute` origin whose cell span intersects
+/// rows `[row_from, row_to)` and, when `col_range` is `.Some((col_from, col_to))`, those columns.
+priv fn kg_placement_overlaps(
+    placements: [KittyPlacement],
+    idx: u64,
+    parent_links: Option<KgParentLinks>,
+    row_from: u64,
+    row_to: u64,
+    col_range: Option<(u64, u64)>,
+) -> bool {
+    if row_to <= row_from {
+        return false
+    }
+    if col_range is .Some((col_from, col_to)) {
+        if col_to <= col_from {
+            return false
+        }
+    }
+    let p = placements[idx]
+    let origin: Option<(u64, u32, i64, i64)> = match p.anchor {
+        .Absolute { abs_row, col, .. } => .Some((abs_row, col, 0, 0)),
+        .Virtual => .None,
+        .Relative => match parent_links {
+            .Some(links) => links.resolve_origin(placements, idx),
+            .None => .None,
+        },
+    }
+    let .Some((base_row, base_col, row_offset, col_offset)) = origin else {
+        return false
+    }
+    let height: u64 = if p.rows > 0 { p.rows.to_u64() } else { 1 }
+    if !kg_shifted_span_overlaps(base_row, row_offset, height, row_from, row_to) {
+        return false
+    }
+    match col_range {
+        .None => true,
+        .Some((col_from, col_to)) => {
+            let width: u64 = if p.cols > 0 { p.cols.to_u64() } else { 1 }
+            kg_shifted_span_overlaps(base_col.to_u64(), col_offset, width, col_from, col_to)
+        },
+    }
+}
+
+priv fn kg_exec_delete(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    cursor_row: u32,
+    cursor_col: u32,
+    abs_row: u64,
+    alt_screen: bool,
+    grid: GridSize,
+) -> KgOutcome {
+    let target: KittyDeleteTarget = cmd.delete.target
+    let free_data: bool = cmd.delete.free_data
+    let dirty: bool = false
+
+    if target is .Frames {
+        if cmd.image_id != 0 || cmd.image_number != 0 {
+            if (try kg_resolve_image(st, cmd.image_id, cmd.image_number)) is .Ok(idx) {
+                dirty = kg_delete_image_frames(mut st, idx, cmd.edit_frame, free_data)
+            }
+        } else {
+            for i in 0..st.images.len() {
+                if kg_delete_image_frames(mut st, i, cmd.edit_frame, free_data) {
+                    dirty = true
+                }
+            }
+        }
+        return KgOutcome { dirty }
+    }
+
+    let number_id: u32 = if target is .ByNumber && cmd.image_number != 0 {
+        st.find_by_number(cmd.image_number).unwrap_or(0)
+    } else {
+        0
+    }
+    let top_abs_row = abs_row.saturating_sub(cursor_row.to_u64())
+    let live_top_abs: u64 = if alt_screen { 0 } else { top_abs_row }
+    let live_bottom_abs = live_top_abs.saturating_add(grid.rows)
+    let tx: u64 = if cmd.src_x > 0u32 { (cmd.src_x - 1u32).to_u64() } else { 0u64 }
+    let ty: u64 = if cmd.src_y > 0u32 { (cmd.src_y - 1u32).to_u64() } else { 0u64 }
+    let target_abs: u64 = top_abs_row.saturating_add(ty)
+    let col_bottom_abs: u64 = if grid.rows == 0u64 { std.u64.MAX } else { top_abs_row.saturating_add(grid.rows) }
+    let cursor_col_u64: u64 = cursor_col.to_u64()
+    let affected: Vec<u32> = Vec.new<u32>()
+    let n: u64 = st.placements.len()
+    if n > 0 {
+        let placements = st.placements.view_of()
+        let needs_parent_links = match target {
+            .All => live_bottom_abs > live_top_abs && grid.cols > 0,
+            .AtCursor | .AtCell | .AtCellZ | .ByCol | .ByRow => true,
+            _ => false,
+        }
+        let parent_links: Option<KgParentLinks> = if needs_parent_links {
+            KgParentLinks.resolve(placements, { _, p => p.alt_screen == alt_screen })
+        } else {
+            .None
+        }
+        let removed: Vec<bool> = Vec.with_capacity<bool>(n)
+        let any_hit: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            let p: KittyPlacement = placements[i]
+            let hit: bool = if p.alt_screen != alt_screen {
+                false
+            } else {
+                match target {
+                    .All => kg_placement_overlaps(placements, i, parent_links, live_top_abs, live_bottom_abs, .Some((0, grid.cols))),
+                    .ById => cmd.image_id != 0u32
+                        && p.image_id == cmd.image_id
+                        && (cmd.placement_id == 0u32 || p.placement_id == cmd.placement_id),
+                    .ByNumber => number_id != 0u32
+                        && p.image_id == number_id
+                        && (cmd.placement_id == 0u32 || p.placement_id == cmd.placement_id),
+                    .AtCursor => kg_placement_overlaps(placements, i, parent_links, abs_row, abs_row.saturating_add(1), .Some((cursor_col_u64, cursor_col_u64 + 1))),
+                    .AtCell => kg_placement_overlaps(placements, i, parent_links, target_abs, target_abs.saturating_add(1), .Some((tx, tx + 1))),
+                    .AtCellZ => p.z_index == cmd.z_index && kg_placement_overlaps(placements, i, parent_links, target_abs, target_abs.saturating_add(1), .Some((tx, tx + 1))),
+                    .ByRange => p.image_id >= cmd.src_x && p.image_id <= cmd.src_y,
+                    .ByCol => kg_placement_overlaps(placements, i, parent_links, top_abs_row, col_bottom_abs, .Some((tx, tx + 1))),
+                    .ByRow => kg_placement_overlaps(placements, i, parent_links, target_abs, target_abs.saturating_add(1), .None),
+                    .ByZIndex => !(p.anchor is .Virtual) && p.z_index == cmd.z_index,
+                    .Frames => false,
+                }
+            }
+            removed.push(hit)
+            if hit { any_hit = true }
+            i += 1u64
+        }
+        if any_hit {
+            // Cascade `.All` along each placement's active parent chain in one pass instead of
+            // re-anchoring `Q=0` or duplicate-key children onto surviving siblings, so no survivor
+            // shifts onto a live row and deletion stays O(N log N).
+            if target is .All {
+                if parent_links is .Some(links) {
+                    links.mark_active_descendants(placements, alt_screen, mut removed)
+                }
+            }
+            let track_affected = free_data && !(target is .All)
+            if kg_apply_placement_removals(mut st, mut removed, mut affected, track_affected) {
+                dirty = true
+            }
+        }
+    }
+
+    if free_data && !st.images.is_empty() {
+        let explicit_id = match target {
+            .ById => cmd.image_id,
+            .ByNumber => number_id,
+            _ => 0,
+        }
+        if affected.len() == 0 && explicit_id != 0 {
+            if !kg_has_any_placement(st, explicit_id) {
+                if st.get_image(explicit_id) is .Some(idx) {
+                    let _ = kg_drop_image_record(mut st, idx)
+                    dirty = true
+                }
+            }
+        } else if affected.len() > 0 || target is .All
+            || (target is .ByRange && cmd.src_x <= cmd.src_y && cmd.src_y != 0) {
+            let placed = Vec.with_capacity<u32>(st.placements.len())
+            for i in 0..st.placements.len() {
+                placed.push(st.placements[i].image_id)
+            }
+            placed.sort_unstable()
+            affected.sort_unstable()
+            let freed = st.compact_images({ _, id =>
+                let selected = match target {
+                    .All => true,
+                    .ByRange => id >= cmd.src_x && id <= cmd.src_y,
+                    .ById | .ByNumber => explicit_id != 0 && id == explicit_id,
+                    _ => false,
+                }
+                (selected || kg_sorted_has_id(affected.view_of(), id))
+                    && !kg_sorted_has_id(placed.view_of(), id)
+            })
+            if freed { dirty = true }
+        }
+    }
+
+    KgOutcome { dirty }
+}
+
+priv fn kg_exec_frame_decoded(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    move dec: KgDecoded,
+) -> KgOutcome fails { KgError } {
+    let KgDecoded { width: fw, height: fh, data: fdata, byte_size: fbytes } = move dec
+    let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
+    let target_id: u32 = st.images[idx].id
+    let iw: u32 = st.images[idx].width
+    let ih: u32 = st.images[idx].height
+    let total: u32 = (1u64 + st.images[idx].frames.len()).to_u32()
+
+    if cmd.edit_frame >= 1 && cmd.edit_frame <= total {
+        if fdata is .Png || image_frame_data(st.images[idx], cmd.edit_frame) is .Png {
+            fail .PngComposeUnsupported
+        }
+        let src_rgba = kg_data_into_rgba_raw(move fdata)
+        idx = kg_promote_frame_to_rgba(mut st, target_id, cmd.edit_frame)?
+        let dst_data = kg_take_img_frame(mut st, idx, cmd.edit_frame)
+        let dst_rgba = kg_data_into_rgba_raw(move dst_data)
+        kg_compose_rect(mut dst_rgba, iw, ih, src_rgba.view_of(), fw, fh, cmd.src_x, cmd.src_y, cmd.composition)
+        kg_put_img_frame(mut st, idx, cmd.edit_frame, .Rgba(move dst_rgba))
+        if cmd.gap_ms != 0 {
+            set_image_frame_gap(mut st.images[idx], cmd.edit_frame, cmd.gap_ms)
+            st.images[idx].anim_gen = kg_next_gen(mut st)
+        }
+        return KgOutcome { reply_id: target_id, reply_number: cmd.image_number, frame: cmd.edit_frame, dirty: true }
+    }
+
+    if 1 + st.images[idx].frames.len() >= KITTY_MAX_FRAMES {
+        fail .TooManyFrames
+    }
+    let gap = if cmd.gap_ms == 0 { KG_DEFAULT_GAP_MS } else { kg_normalize_gap(cmd.gap_ms) }
+
+    let (frame_data, frame_bytes): (KittyImageData, u64) = if fdata is .Png {
+        if cmd.base_frame != 0
+            || cmd.src_x != 0
+            || cmd.src_y != 0
+            || cmd.bg_rgba != 0
+            || !(cmd.composition is .AlphaBlend)
+            || fw != iw
+            || fh != ih
+        {
+            fail .PngComposeUnsupported
+        }
+        if fbytes > st.max_bytes || st.images[idx].byte_size > st.max_bytes - fbytes {
+            fail .NoSpace
+        }
+        kg_evict_except(mut st, target_id, fbytes)?
+        idx = kg_require_image_idx(st, target_id)?
+        (move fdata, fbytes)
+    } else {
+        let pixels = iw.to_u64() * ih.to_u64()
+        if pixels > KITTY_MAX_PIXELS { fail .DimsTooLarge }
+        let canvas_bytes = pixels * 4
+        if canvas_bytes > st.max_bytes || st.images[idx].byte_size > st.max_bytes - canvas_bytes {
+            fail .NoSpace
+        }
+        if cmd.base_frame > total { fail .BaseFrameNotFound }
+        if cmd.base_frame >= 1 && image_frame_data(st.images[idx], cmd.base_frame) is .Png {
+            fail .PngComposeUnsupported
+        }
+        let src_rgba = kg_data_into_rgba_raw(move fdata)
+        kg_evict_except(mut st, target_id, canvas_bytes)?
+        idx = kg_require_image_idx(st, target_id)?
+        let canvas = if cmd.base_frame >= 1 {
+            kg_img_frame_clone_rgba(st.images[idx], cmd.base_frame)?
+        } else {
+            kg_fill_rgba(pixels, cmd.bg_rgba)
+        }
+        kg_compose_rect(mut canvas, iw, ih, src_rgba.view_of(), fw, fh, cmd.src_x, cmd.src_y, cmd.composition)
+        (.Rgba(move canvas), canvas_bytes)
+    }
+    let num = (st.images[idx].frames.len() + 2).to_u32()
+    let fgen = kg_next_gen(mut st)
+    st.images[idx].frames.push(KittyFrame {
+        number: num,
+        width: iw,
+        height: ih,
+        x: cmd.src_x,
+        y: cmd.src_y,
+        gap_ms: gap,
+        base_frame: cmd.base_frame,
+        composition: cmd.composition,
+        bg_rgba: cmd.bg_rgba,
+        data: move frame_data,
+        data_gen: fgen,
+    })
+    st.images[idx].anim_gen = kg_next_gen(mut st)
+    st.images[idx].byte_size += frame_bytes
+    st.used += frame_bytes
+    KgOutcome { reply_id: target_id, reply_number: cmd.image_number, frame: num, dirty: true }
+}
+
+priv fn kg_exec_animate(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgError } {
+    let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
+    let id: u32 = st.images[idx].id
+    let total: u32 = (1u64 + st.images[idx].frames.len()).to_u32()
+
+    if cmd.edit_frame >= 1 && cmd.edit_frame <= total && cmd.gap_ms != 0 {
+        set_image_frame_gap(mut st.images[idx], cmd.edit_frame, cmd.gap_ms)
+    }
+    if cmd.loops is .Some(lv) {
+        if lv > 0u32 {
+            st.images[idx].loops = lv - 1u32
+            st.completed_loops[idx] = 0u32
+        }
+    }
+    if cmd.anim_state is .Some(ns) {
+        st.images[idx].anim_state = ns
+        if ns is .Stopped || ns is .Running {
+            st.completed_loops[idx] = 0u32
+        }
+    }
+    if cmd.root_frame >= 1u32 && cmd.root_frame <= total {
+        st.images[idx].current_frame = cmd.root_frame
+    }
+    st.images[idx].anim_gen = kg_next_gen(mut st)
+    KgOutcome { reply_id: id, reply_number: cmd.image_number, dirty: true }
+}
+
+priv fn kg_exec_compose(mut st: KittyGraphicsStore, cmd: KittyCommand) -> KgOutcome fails { KgError } {
+    let idx: u64 = kg_resolve_image(st, cmd.image_id, cmd.image_number)?
+    let target_id: u32 = st.images[idx].id
+    let iw: u32 = st.images[idx].width
+    let ih: u32 = st.images[idx].height
+    let total: u32 = (1u64 + st.images[idx].frames.len()).to_u32()
+    let src_frame: u32 = cmd.edit_frame
+    let dst_frame: u32 = cmd.base_frame
+    if src_frame < 1u32 || src_frame > total || dst_frame < 1u32 || dst_frame > total {
+        fail .FrameNotFound
+    }
+    let rw: u32 = if cmd.src_w > 0u32 { cmd.src_w } else { iw }
+    let rh: u32 = if cmd.src_h > 0u32 { cmd.src_h } else { ih }
+    let src_x: u32 = cmd.cell_x_off
+    let src_y: u32 = cmd.cell_y_off
+    let dst_x: u32 = cmd.src_x
+    let dst_y: u32 = cmd.src_y
+    if src_x.to_u64() + rw.to_u64() > iw.to_u64() || src_y.to_u64() + rh.to_u64() > ih.to_u64() {
+        fail .SrcOutOfBounds
+    }
+    if dst_x.to_u64() + rw.to_u64() > iw.to_u64() || dst_y.to_u64() + rh.to_u64() > ih.to_u64() {
+        fail .DstOutOfBounds
+    }
+    if src_frame == dst_frame {
+        let sx: u64 = src_x.to_u64()
+        let sy: u64 = src_y.to_u64()
+        let dx: u64 = dst_x.to_u64()
+        let dy: u64 = dst_y.to_u64()
+        let w64: u64 = rw.to_u64()
+        let h64: u64 = rh.to_u64()
+        if sx < dx + w64 && dx < sx + w64 && sy < dy + h64 && dy < sy + h64 {
+            fail .ComposeOverlap
+        }
+    }
+    if image_frame_data(st.images[idx], src_frame) is .Png || image_frame_data(st.images[idx], dst_frame) is .Png {
+        fail .PngComposeUnsupported
+    }
+    idx = kg_promote_frame_to_rgba(mut st, target_id, dst_frame)?
+    let src_rgba = kg_img_frame_clone_rgba(st.images[idx], src_frame)?
+    let dst_data = kg_take_img_frame(mut st, idx, dst_frame)
+    let dst_rgba = kg_data_into_rgba_raw(move dst_data)
+    compose_rgba_subrect(mut dst_rgba, iw, src_rgba.view_of(), iw, src_x, src_y, dst_x, dst_y, rw, rh, cmd.composition)
+    kg_put_img_frame(mut st, idx, dst_frame, .Rgba(move dst_rgba))
+    KgOutcome { reply_id: target_id, reply_number: cmd.image_number, dirty: true }
+}
+
+priv enum KgPayload {
+    Base64 { data: [u8] },
+    Raw { bytes: Vec<u8> },
+}
+
+priv fn kg_dispatch_inner(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    move payload: KgPayload,
+    site: KittyPlaceSite,
+) -> KgOutcome fails { KgError } {
+    if !kg_is_transmission_action(cmd.action) {
+        match payload {
+            .Base64 { data } => if !kg_base64_valid(data) { fail .InvalidBase64 },
+            .Raw => fail .UnsupportedMedium,
+        }
+    }
+    match cmd.action {
+        .Query | .Transmit | .TransmitAndDisplay => {
+            let is_query = cmd.action is .Query
+            let raw = decode_kitty_payload_bytes(cmd, move payload)?
+            let dec = kg_decode_raw_payload(cmd, move raw, st.max_bytes, is_query)?
+            if is_query {
+                KgOutcome { reply_id: cmd.image_id, reply_number: cmd.image_number }
+            } else {
+                kg_exec_transmit_decoded(mut st, cmd, move dec, cmd.action is .TransmitAndDisplay, site)?
+            }
+        },
+        .Place => kg_exec_place(mut st, cmd, site)?,
+        .Delete => kg_exec_delete(mut st, cmd, site.cursor_row, site.cursor_col, site.abs_row, site.alt_screen, site.grid),
+        .Frame => {
+            let raw = decode_kitty_payload_bytes(cmd, move payload)?
+            let dec = kg_decode_frame_raw_payload(cmd, move raw, st.max_bytes)?
+            kg_exec_frame_decoded(mut st, cmd, move dec)?
+        },
+        .Animate => kg_exec_animate(mut st, cmd)?,
+        .Compose => kg_exec_compose(mut st, cmd)?,
+    }
+}
+
+priv fn kg_finish_dispatch_rev(
+    mut st: KittyGraphicsStore,
+    before_imgs: u64,
+    before_pls: u64,
+    before_used: u64,
+    before_gen: u64,
+    dirty: bool,
+) {
+    if dirty || st.next_gen != before_gen || st.images.len() != before_imgs || st.placements.len() != before_pls || st.used != before_used {
+        st.rev += 1u64
+    }
+}
+
+priv fn kg_dispatch(
+    mut st: KittyGraphicsStore,
+    cmd: KittyCommand,
+    move payload: KgPayload,
+    site: KittyPlaceSite,
+) -> KittyExecResult {
+    let before_imgs = st.images.len()
+    let before_pls = st.placements.len()
+    let before_used = st.used
+    let before_gen = st.next_gen
+    try {
+        let outcome = kg_dispatch_inner(mut st, cmd, move payload, site)?
+        kg_finish_dispatch_rev(mut st, before_imgs, before_pls, before_used, before_gen, outcome.dirty)
+        kg_make_ok_result(cmd, outcome)
+    } catch {
+        err => {
+            kg_finish_dispatch_rev(mut st, before_imgs, before_pls, before_used, before_gen, false)
+            kg_make_err_result(cmd, err)
+        },
+    }
+}
+
+priv fn kg_decode_transfer_path(raw_b64: [u8]) -> str fails { KgError } {
+    if raw_b64.len() == 0u64 || raw_b64.len() > 8192u64 {
+        fail .InvalidPath
+    }
+    let decoded: Vec<u8> = kg_base64_decode(raw_b64)?
+    let dec_view: [u8] = decoded.view_of()
+    let dec_len: u64 = dec_view.len()
+    if dec_len == 0u64 || dec_len > 4096u64 {
+        fail .InvalidPath
+    }
+    if std.bytes.find_byte(dec_view, 0u64, dec_len, 0u8) < dec_len {
+        fail .InvalidPath
+    }
+    try {
+        std.bytes.to_str(dec_view)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+}
+
+priv fn kg_try_prepare_external(
+    st: KittyGraphicsStore,
+    payload: [u8],
+    cursor_col: u32,
+    abs_row: u64,
+    row_id: RowId,
+    alt_screen: bool,
+    grid: GridSize,
+    pixel_size: Option<PixelSize>,
+) -> KgExternalPrep {
+    if st.has_pending {
+        return .PassThrough
+    }
+    let cmd: KittyCommand = match kitty_parse_command(payload) {
+        .Some(c) => c,
+        .None => return .PassThrough,
+    }
+    if (cmd.medium is .Direct) || !kg_is_transmission_action(cmd.action) {
+        return .PassThrough
+    }
+    if cmd.format_unknown {
+        return .Immediate(kg_make_err_result(cmd, .InvalidFormat))
+    }
+    let req_size: u64 = cmd.data_size
+    if req_size == 0u64 && !cmd.zlib && cmd.width > 0u32 && cmd.height > 0u32 {
+        let bpp: u64 = match cmd.format {
+            .Rgb24 => 3u64,
+            .Rgba32 => 4u64,
+            .Png => 0u64,
+        }
+        if bpp > 0u64 {
+            let pixels: u64 = cmd.width.to_u64() * cmd.height.to_u64()
+            if pixels > KITTY_MAX_PIXELS {
+                return .Immediate(kg_make_err_result(cmd, .DimsTooLarge))
+            }
+            req_size = pixels * bpp
+        }
+    }
+    let raw_b64: [u8] = payload[cmd.payload_start..payload.len()]
+    let path: str = try {
+        kg_decode_transfer_path(raw_b64)?
+    } catch {
+        err => return .Immediate(kg_make_err_result(cmd, err)),
+    }
+    let is_query: bool = cmd.action is .Query
+    let max_bytes: u64 = payload_byte_limit(st.max_bytes, is_query)
+    let request: KittyTransferRequest = KittyTransferRequest {
+        medium: cmd.medium,
+        path: move path,
+        offset: cmd.data_offset,
+        size: req_size,
+        max_bytes,
+        is_query,
+    }
+    let pending: KgPendingTransfer = KgPendingTransfer {
+        cmd,
+        cursor_col,
+        abs_row,
+        row_id,
+        alt_screen,
+        grid,
+        pixel_size,
+    }
+    .Pending { pending, request: move request }
+}
+
+priv fn kg_complete_external(
+    mut st: KittyGraphicsStore,
+    pending: KgPendingTransfer,
+    move payload: Result<Vec<u8>, KittyTransferError>,
+) -> KittyExecResult {
+    let cmd: KittyCommand = pending.cmd
+    match move payload {
+        .Err(err) => kg_make_err_result(cmd, kg_transfer_err_to_kg(err)),
+        .Ok(bytes) => kg_dispatch(
+            mut st,
+            cmd,
+            .Raw { bytes: move bytes },
+            KittyPlaceSite {
+                cursor_col: pending.cursor_col,
+                abs_row: pending.abs_row,
+                row_id: pending.row_id,
+                alt_screen: pending.alt_screen,
+                grid: pending.grid,
+                pixel_size: pending.pixel_size,
+            },
+        ),
+    }
+}
+
+priv fn kg_clear_pending(mut st: KittyGraphicsStore) {
+    st.has_pending = false
+    st.pending_cmd = kg_default_command()
+    st.pending_buf = std.bytes.Bytes.new()
+}
+
+priv fn fail_pending_kitty(mut st: KittyGraphicsStore, err: KgError) -> KittyExecResult {
+    let cmd = st.pending_cmd
+    kg_clear_pending(mut st)
+    kg_make_err_result(cmd, err)
+}
+
+/// Creates an empty `KittyGraphicsStore` capped at `KITTY_DEFAULT_MAX_BYTES` (zero heap allocations).
+pub fn KittyGraphicsStore.new() -> KittyGraphicsStore {
+    KittyGraphicsStore.with_limit(KITTY_DEFAULT_MAX_BYTES)
+}
+
+/// Creates an empty `KittyGraphicsStore` capped at `max_bytes` (zero heap allocations).
+pub fn KittyGraphicsStore.with_limit(max_bytes: u64) -> KittyGraphicsStore {
+    KittyGraphicsStore {
+        images: Vec.new<KittyImage>(),
+        placements: Vec.new<KittyPlacement>(),
+        max_bytes,
+        used: 0u64,
+        next_id: 1u32,
+        completed_loops: Vec.new<u32>(),
+        rev: 0u64,
+        next_gen: 1u64,
+        has_pending: false,
+        pending_cmd: kg_default_command(),
+        pending_buf: std.bytes.Bytes.new(),
+    }
+}
+
+/// Executes one Kitty graphics APC payload (bytes immediately after `ESC _ G`).
+pub fn KittyGraphicsStore.execute(
+    mut st: KittyGraphicsStore,
+    payload: [u8],
+    cursor_row: u32,
+    cursor_col: u32,
+    abs_row: u64,
+    row_id: RowId,
+    alt_screen: bool,
+    grid: GridSize,
+    pixel_size: Option<PixelSize>,
+) -> KittyExecResult {
+    let site = KittyPlaceSite { cursor_row, cursor_col, abs_row, row_id, alt_screen, grid, pixel_size }
+    if st.has_pending {
+        let .Some(cont) = kg_parse_continuation(payload) else {
+            return fail_pending_kitty(mut st, .MalformedContinuation)
+        }
+        if cont.is_delete {
+            if kitty_parse_command(payload) is .Some(del_cmd) && del_cmd.action is .Delete {
+                let del_b64 = payload[del_cmd.payload_start..payload.len()]
+                if !kg_base64_valid(del_b64) {
+                    return kg_make_err_result(del_cmd, .InvalidBase64)
+                }
+                kg_clear_pending(mut st)
+                return kg_dispatch(mut st, del_cmd, .Base64 { data: payload[0..0] }, site)
+            }
+            kg_clear_pending(mut st)
+            return kg_empty_result()
+        }
+        if cont.has_quiet {
+            st.pending_cmd.quiet = cont.quiet
+        }
+        let id_bad = cont.image_id != 0
+            && st.pending_cmd.image_id != 0
+            && cont.image_id != st.pending_cmd.image_id
+        let num_bad = cont.image_number != 0
+            && st.pending_cmd.image_number != 0
+            && cont.image_number != st.pending_cmd.image_number
+        if id_bad || num_bad {
+            return fail_pending_kitty(mut st, .ChunkMismatch)
+        }
+        let chunk = payload[cont.payload_start..payload.len()]
+        let limit = kg_chunk_limit(st.max_bytes)
+        if chunk.len() > limit || st.pending_buf.len() > limit - chunk.len() {
+            return fail_pending_kitty(mut st, .ChunkTooLarge)
+        }
+        st.pending_buf.push_bytes(chunk)
+        if cont.more {
+            return kg_empty_result()
+        }
+        let cmd = st.pending_cmd
+        let buf = std.mem.replace<std.bytes.Bytes>(mut st.pending_buf, std.bytes.Bytes.new())
+        st.has_pending = false
+        st.pending_cmd = kg_default_command()
+        return kg_dispatch(mut st, cmd, .Base64 { data: buf.view_of() }, site)
+    }
+
+    let .Some(cmd) = kitty_parse_command(payload) else { return kg_empty_result() }
+    let raw_b64 = payload[cmd.payload_start..payload.len()]
+    if cmd.more && kg_is_transmission_action(cmd.action) {
+        if raw_b64.len() > kg_chunk_limit(st.max_bytes) {
+            return kg_make_err_result(cmd, .ChunkTooLarge)
+        }
+        st.pending_cmd = cmd
+        st.pending_buf = kg_clone_bytes(raw_b64)
+        st.has_pending = true
+        return kg_empty_result()
+    }
+    kg_dispatch(mut st, cmd, .Base64 { data: raw_b64 }, site)
+}
+
+/// Stores and places a decoded RGBA8888 image (such as a DEC Sixel bitmap) without emitting a
+/// Kitty APC reply or disturbing any in-progress chunked Kitty transmission.
+///
+/// Allocated images share this store's image ID space (skipping any pending chunked Kitty
+/// explicit `image_id`) and FIFO eviction queue with Kitty images, so subsequent Kitty explicit-ID
+/// replacements or deletions apply uniformly. Honors `st.max_bytes` and `KITTY_MAX_PLACEMENTS`;
+/// if validation fails or the store has no room, the store is left unchanged and an empty result
+/// is returned.
+pub fn KittyGraphicsStore.place_rgba(
+    mut st: KittyGraphicsStore,
+    width: u32,
+    height: u32,
+    move rgba: Vec<u8>,
+    cursor_col: u32,
+    abs_row: u64,
+    row_id: RowId,
+    alt_screen: bool,
+    grid: GridSize,
+    pixel_size: Option<PixelSize>,
+) -> KittyExecResult {
+    if st.placements.len() >= KITTY_MAX_PLACEMENTS {
+        return kg_empty_result()
+    }
+    let cmd = KittyCommand {
+        action: .TransmitAndDisplay,
+        format: .Rgba32,
+        quiet: .Silent,
+        width,
+        height,
+        ..kg_default_command()
+    }
+    let site = KittyPlaceSite { cursor_col, abs_row, row_id, alt_screen, grid, pixel_size }
+    kg_dispatch(mut st, cmd, .Raw { bytes: move rgba }, site)
+}
+
+/// Monotonic revision incremented on any image, placement, or animation-frame mutation.
+@inline(always)
+pub fn KittyGraphicsStore.revision(st: KittyGraphicsStore) -> u64 {
+    st.rev
+}
+
+/// Returns `true` when an incomplete multi-chunk (`m=1`) transmission is buffered in `st`.
+@inline(always)
+pub fn KittyGraphicsStore.has_pending_transmission(st: KittyGraphicsStore) -> bool {
+    st.has_pending
+}
+
+/// Number of currently stored images.
+@inline(always)
+pub fn KittyGraphicsStore.image_count(st: KittyGraphicsStore) -> u64 {
+    st.images.len()
+}
+
+/// Number of currently stored placements across both screens.
+@inline(always)
+pub fn KittyGraphicsStore.placement_count(st: KittyGraphicsStore) -> u64 {
+    st.placements.len()
+}
+
+/// Total payload bytes across all stored images and animation frames.
+@inline(always)
+pub fn KittyGraphicsStore.used_bytes(st: KittyGraphicsStore) -> u64 {
+    st.used
+}
+
+/// Returns the index in `st.images` of the image with `id`, or `.None` if absent.
+pub fn KittyGraphicsStore.get_image(st: KittyGraphicsStore, id: u32) -> Option<u64> {
+    if id == 0u32 { return .None }
+    let i: u64 = 0u64
+    let n: u64 = st.images.len()
+    while i < n {
+        if st.images[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the image ID of the newest image carrying `number == num`, or `.None` if absent.
+pub fn KittyGraphicsStore.find_by_number(st: KittyGraphicsStore, num: u32) -> Option<u32> {
+    if num == 0u32 { return .None }
+    let i: u64 = st.images.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.images[i].number == num { return .Some(st.images[i].id) }
+    }
+    .None
+}
+
+/// Returns all placements on `alt_screen` sorted by ascending `(z_index, image_id, placement_id)`.
+pub fn KittyGraphicsStore.placements_sorted(st: KittyGraphicsStore, alt_screen: bool) -> Vec<KittyPlacement> {
+    let out: Vec<KittyPlacement> = Vec.new<KittyPlacement>()
+    let i: u64 = 0u64
+    let n: u64 = st.placements.len()
+    while i < n {
+        let p: KittyPlacement = st.placements[i]
+        if p.alt_screen == alt_screen {
+            out.push(p)
+        }
+        i += 1u64
+    }
+    out.sort_by({ a, b =>
+        if a.z_index < b.z_index { .Less }
+        else if a.z_index > b.z_index { .Greater }
+        else if a.image_id < b.image_id { .Less }
+        else if a.image_id > b.image_id { .Greater }
+        else if a.placement_id < b.placement_id { .Less }
+        else if a.placement_id > b.placement_id { .Greater }
+        else { .Equal }
+    })
+    out
+}
+
+/// Removes all placements belonging to `alt_screen`, preserving stored images and the other screen.
+pub fn KittyGraphicsStore.clear_screen(mut st: KittyGraphicsStore, alt_screen: bool) {
+    let n: u64 = st.placements.len()
+    let write: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let p: KittyPlacement = st.placements[i]
+        if p.alt_screen != alt_screen {
+            st.placements[write] = p
+            write += 1u64
+        }
+        i += 1u64
+    }
+    if write != n {
+        st.placements.truncate(write)
+        st.rev += 1u64
+    }
+}
+
+/// Removes placements intersecting the live screen on `alt_screen` (matching `a=d,d=a`) and
+/// cascades to their active `.Relative` descendants, keeping scrollback-only and `.Virtual`
+/// placements, stored image data, and any pending chunked transmission intact. Returns `true`
+/// and bumps `st.rev` only when at least one placement was removed.
+priv fn kg_clear_visible(
+    mut st: KittyGraphicsStore,
+    live_top_abs: u64,
+    alt_screen: bool,
+    grid: GridSize,
+) -> bool {
+    if st.placements.is_empty() || grid.rows == 0 || grid.cols == 0 {
+        return false
+    }
+    let cmd = KittyCommand {
+        action: .Delete,
+        delete: KittyDeleteSpec { target: .All, free_data: false },
+        ..kg_default_command()
+    }
+    let outcome = kg_exec_delete(mut st, cmd, 0, 0, live_top_abs, alt_screen, grid)
+    if outcome.dirty {
+        st.rev += 1
+    }
+    outcome.dirty
+}
+
+/// Drops all images, placements, and pending chunk state.
+pub fn KittyGraphicsStore.clear_all(mut st: KittyGraphicsStore) {
+    if st.images.len() > 0u64 || st.placements.len() > 0u64 {
+        st.rev += 1u64
+    }
+    st.images.clear()
+    st.placements.clear()
+    st.completed_loops.clear()
+    st.used = 0u64
+    st.next_id = 1u32
+    kg_clear_pending(mut st)
+}
+
+/// Removes primary-screen `.Absolute` placements with `abs_row < min_abs_row` and cascades
+/// removal to primary-screen `.Relative` descendants whose parent was removed, keeping
+/// virtual, surviving relative, alternate-screen placements, and stored images intact.
+pub fn KittyGraphicsStore.prune_before_abs_row(mut st: KittyGraphicsStore, min_abs_row: u64) {
+    prune_absolute_placements(mut st, false, min_abs_row, .None)
+}
+
+/// Collects `(placement_idx, abs_row, col)` for every `.Absolute` placement on `alt_screen`.
+/// Allocates no heap memory when `st` holds no placements.
+pub fn KittyGraphicsStore.collect_absolute_anchors(st: KittyGraphicsStore, alt_screen: bool) -> Vec<(u64, u64, u32)> {
+    let out: Vec<(u64, u64, u32)> = Vec.new<(u64, u64, u32)>()
+    let n: u64 = st.placements.len()
+    if n == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < n {
+        let p: KittyPlacement = st.placements[i]
+        if p.alt_screen == alt_screen {
+            match p.anchor {
+                .Absolute { abs_row, col, .. } => { out.push((i, abs_row, col)) },
+                .Virtual | .Relative { .. } => {},
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Applies remapped `.Absolute` anchor coordinates on `alt_screen` and removes entries with
+/// `alive[k] == false`, cascading removal to `.Relative` descendants while preserving stored images.
+/// Allocates no heap memory when `st` holds no placements or no entries are removed.
+pub fn KittyGraphicsStore.apply_remapped_anchors(
+    mut st: KittyGraphicsStore,
+    alt_screen: bool,
+    placement_indices: [u64],
+    new_abs_rows: [u64],
+    new_row_ids: [RowId],
+    new_cols: [u32],
+    alive: [bool],
+) {
+    let n: u64 = st.placements.len()
+    let m: u64 = placement_indices.len()
+    if new_abs_rows.len() < m { m = new_abs_rows.len() }
+    if new_row_ids.len() < m { m = new_row_ids.len() }
+    if new_cols.len() < m { m = new_cols.len() }
+    if alive.len() < m { m = alive.len() }
+    if n == 0u64 || m == 0u64 { return }
+    let removed: Vec<bool> = Vec.new<bool>()
+    let any_removed: bool = false
+    let any_moved: bool = false
+    let k: u64 = 0u64
+    while k < m {
+        let idx: u64 = placement_indices[k]
+        if idx < n {
+            if st.placements[idx].alt_screen == alt_screen && (st.placements[idx].anchor is .Absolute { .. }) {
+                if alive[k] {
+                    st.placements[idx].anchor = .Absolute {
+                        row_id: new_row_ids[k],
+                        abs_row: new_abs_rows[k],
+                        col: new_cols[k],
+                    }
+                    any_moved = true
+                } else {
+                    if !any_removed {
+                        removed = Vec.filled<bool>(n, false)
+                        any_removed = true
+                    }
+                    removed[idx] = true
+                }
+            }
+        }
+        k += 1u64
+    }
+    if any_removed {
+        let affected: Vec<u32> = Vec.new<u32>()
+        let _ = kg_apply_placement_removals(mut st, mut removed, mut affected, false)
+        st.rev += 1u64
+    } else if any_moved {
+        st.rev += 1u64
+    }
+}
+
+/// Removes `.Absolute` placements on `alt_screen` with `abs_row < min_abs_row` or
+/// `col >= max_cols`, cascading removal to `.Relative` descendants while keeping virtual,
+/// surviving relative, other-screen placements, and stored images intact.
+/// Allocates no heap memory when `st` holds no placements or nothing is removed.
+pub fn KittyGraphicsStore.remap_crop_pad(
+    mut st: KittyGraphicsStore,
+    alt_screen: bool,
+    min_abs_row: u64,
+    max_cols: u32,
+) {
+    prune_absolute_placements(mut st, alt_screen, min_abs_row, .Some(max_cols))
+}
+
+priv fn prune_absolute_placements(
+    mut st: KittyGraphicsStore,
+    alt_screen: bool,
+    min_abs_row: u64,
+    max_cols: Option<u32>,
+) {
+    let n = st.placements.len()
+    if n == 0 { return }
+    let removed = Vec.new<bool>()
+    let any = false
+    for i in 0..n {
+        let p = st.placements[i]
+        let drop_it = p.alt_screen == alt_screen && match p.anchor {
+            .Absolute { abs_row, col, .. } => {
+                abs_row < min_abs_row || (max_cols is .Some(limit) && col >= limit)
+            },
+            .Virtual | .Relative => false,
+        }
+        if drop_it {
+            if !any {
+                removed = Vec.filled<bool>(n, false)
+                any = true
+            }
+            removed[i] = true
+        }
+    }
+    if !any { return }
+    let affected = Vec.new<u32>()
+    if kg_apply_placement_removals(mut st, mut removed, mut affected, false) {
+        st.rev += 1
+    }
+}
+
+/// Advances `current_frame` to the next non-gapless (`gap_ms > 0`) frame when `image_id` is
+/// `.Running` or `.Loading`, returning the new 1-based frame number. In `.Loading` mode,
+/// playback parks on the last frame instead of wrapping or counting a loop.
+pub fn KittyGraphicsStore.advance_frame(mut st: KittyGraphicsStore, image_id: u32) -> Option<u32> {
+    st.advance_frame_at(st.get_image(image_id)?)
+}
+
+/// Same as `advance_frame`, addressed directly by index into `st.images` to avoid linear lookup.
+pub fn KittyGraphicsStore.advance_frame_at(mut st: KittyGraphicsStore, idx: u64) -> Option<u32> {
+    if idx >= st.images.len() {
+        return .None
+    }
+    let state: KittyAnimState = st.images[idx].anim_state
+    if state is .Stopped {
+        return .None
+    }
+    let extra: u64 = st.images[idx].frames.len()
+    if extra == 0u64 {
+        return .None
+    }
+    let total: u32 = (1u64 + extra).to_u32()
+    let cur: u32 = if st.images[idx].current_frame >= 1u32 && st.images[idx].current_frame <= total {
+        st.images[idx].current_frame
+    } else {
+        1u32
+    }
+    let is_loading: bool = state is .Loading
+    let max_loops: u32 = st.images[idx].loops
+    let cand: u32 = cur
+    let wrapped: bool = false
+    let step: u32 = 0u32
+    while step < total {
+        if cand < total {
+            cand += 1u32
+        } else {
+            if is_loading {
+                return .None
+            }
+            cand = 1u32
+            wrapped = true
+        }
+        if kg_frame_gap(st.images[idx], cand) > 0i32 {
+            if wrapped && max_loops > 0u32 {
+                let done: u32 = st.completed_loops[idx] + 1u32
+                st.completed_loops[idx] = done
+                if done >= max_loops {
+                    st.images[idx].anim_state = .Stopped
+                    st.images[idx].anim_gen = kg_next_gen(mut st)
+                    st.rev += 1u64
+                    return .None
+                }
+            }
+            st.images[idx].current_frame = cand
+            st.rev += 1u64
+            return .Some(cand)
+        }
+        step += 1u32
+    }
+    .None
+}

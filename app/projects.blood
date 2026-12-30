@@ -1,0 +1,430 @@
+/// The active project: its files, Quick Open, Find in Files, and building and running it.
+namespace codepointer.projects
+
+/// How long one slice of reading folders or searching takes, so the window stays quick.
+const SLICE_NS: u64 = 8_000_000
+
+/// A row of the search results: a file, or one of its matches.
+@derive(Copy)
+pub struct HitRow {
+    pub file: u64
+    pub hit: Option<u64> = .None
+}
+
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) needs { std.sys.Fs, std.sys.Env } {
+    if e is .Saved { path } && a.project is .Some(i) {
+        // The project file, or a file of the build system, was edited here.
+        if codepointer.files.folder_of(path) == a.projects[i].saved.root { reload(mut a) }
+    }
+}
+
+// Opening
+
+pub fn add(mut a: codepointer.app.App, saved: codepointer.settings.SavedProject) needs { std.sys.Fs, std.sys.Env } {
+    if !codepointer.files.is_dir(saved.root) {
+        a.say("Not restored, missing: ${saved.root}")
+        return
+    }
+    let found = codepointer.project.load(saved.root)
+    found.0.cpus = a.cpus
+    a.projects.push(codepointer.app.OpenProject { saved: saved.clone(), project: found.0.clone(), stamp: codepointer.project.stamp(saved.root), walk: codepointer.project.Walk.new(saved.root, codepointer.project.Filters {}, true) })
+    if !found.1.is_empty() {
+        a.say("${saved.root}: ${found.1}")
+        a.message("Project", "The project file is not used.\n\n${found.1}", true)
+    }
+}
+
+pub fn open(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let root = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    if a.projects.find_index({ p => p.saved.root == root }) is .Some(i) { activate(mut a, i) } else {
+        let before = a.projects.len()
+        add(mut a, codepointer.settings.SavedProject { root: root.clone() })
+        if a.projects.len() == before {
+            a.message("Open Project", "There is no folder $root.", true)
+            return
+        }
+        a.say("Project $root")
+        activate(mut a, before)
+    }
+}
+
+pub fn activate(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } {
+    if i >= a.projects.len() { return }
+    a.project = .Some(i)
+    a.project_on = true
+    let p = a.projects[i].clone()
+    a.set_input(.Show, p.saved.show ?? p.project.show ?? "")
+    a.set_input(.Hide, p.saved.hide ?? p.project.hide ?? codepointer.project.DEFAULT_HIDE.clone())
+    a.set_input(.Folder, p.saved.root)
+    a.lists[0] = codepointer.lists.List {}
+    list_files(mut a)
+    ask_programs(mut a)
+    a.event(.ProjectShown)
+}
+
+/// Its terminals stay: a program does not end because the panel shows another project.
+pub fn close(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    a.projects.remove(i) catch { _ => return }
+    if a.projects.is_empty() {
+        a.project = .None
+        a.project_on = false
+        a.lists[0] = codepointer.lists.List {}
+    } else { activate(mut a, std.num.min(i, a.projects.len() - 1)) }
+}
+
+/// Reads the project again when its files have changed.
+pub fn reload(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    let root = a.projects[i].saved.root.clone()
+    let stamp = codepointer.project.stamp(root)
+    if stamp == a.projects[i].stamp { return }
+    a.projects[i].stamp = move stamp
+    let found = codepointer.project.load(root)
+    found.0.cpus = a.cpus
+    a.projects[i].project = found.0.clone()
+    if !found.1.is_empty() { a.message("Project", "The project file is not used.\n\n${found.1}", true) }
+    list_files(mut a)
+    ask_programs(mut a)
+}
+
+// The files
+
+/// Starts reading the folders again. Nobody waits for it: `work` does it in slices.
+pub fn list_files(mut a: codepointer.app.App) {
+    let .Some(i) = a.project else { return }
+    let hide = a.projects[i].project.filters(.Some(""), a.projects[i].saved.hide)
+    a.projects[i].walk = codepointer.project.Walk.new(a.projects[i].saved.root, move hide, true)
+    a.projects[i].walking = true
+}
+
+/// Shows the files that the Show filter lets through.
+fn show_files(mut a: codepointer.app.App) {
+    let .Some(i) = a.project else { return }
+    let f = a.projects[i].project.filters(a.projects[i].saved.show, .Some(""))
+    let out: Vec<str> = []
+    let widest: u64 = 0
+    for path in a.projects[i].all {
+        if !f.shows(path) { continue }
+        widest = std.num.max(widest, path.str_width())
+        out.push(path.clone())
+    }
+    let old = if a.lists[0].selected is .Some(s) && s < a.projects[i].files.len() { a.projects[i].files[s].clone() } else { "" }
+    a.lists[0].set_count(out.len(), widest.to_f32() * 7.5)
+    a.lists[0].selected = if old.is_empty() { .None } else { out.find_index { p => p == old } }
+    a.projects[i].files = move out
+}
+
+pub fn filter_changed(mut a: codepointer.app.App, show: bool) {
+    let .Some(i) = a.project else { return }
+    if show {
+        a.projects[i].saved.show = .Some(a.input(.Show))
+        show_files(mut a)
+    } else {
+        a.projects[i].saved.hide = .Some(a.input(.Hide))
+        list_files(mut a)
+    }
+}
+
+pub fn open_row(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    if row >= a.projects[i].files.len() { return }
+    let path = std.path.join(a.projects[i].saved.root, a.projects[i].files[row])
+    codepointer.tabs.open(mut a, path)
+}
+
+pub fn quick_open(mut a: codepointer.app.App) {
+    if a.project is .None {
+        a.message("Quick Open", "Open a project first: Quick Open lists the files of the project.", false)
+        return
+    }
+    a.set_input(.Quick, "")
+    a.lists[7] = codepointer.lists.List {}
+    a.dialog = .Some(.Quick { found: [] })
+    a.focus_input(.Quick)
+    quick_changed(mut a)
+}
+
+pub fn quick_changed(mut a: codepointer.app.App) {
+    let .Some(i) = a.project else { return }
+    let found = codepointer.fuzzy.filter(a.projects[i].all, a.input(.Quick), 100)
+    a.lists[7].set_count(found.len(), 0.0)
+    a.lists[7].top = 0.0
+    if !found.is_empty() { a.lists[7].select(0) }
+    a.dialog = .Some(.Quick { found: move found })
+}
+
+// Find in Files
+
+pub fn toggle_search(mut a: codepointer.app.App) needs { std.sys.Env } {
+    if a.bottom is .Some(.Search) {
+        a.bottom = .None
+        a.focus = .Edit { id: .Text }
+        return
+    }
+    if a.input(.Folder).is_empty() { a.set_input(.Folder, codepointer.files.home()) }
+    let selected = if a.has_tab() { a.tabs[a.current].ed.selected() } else { "" }
+    if !selected.is_empty() && !selected.contains("\n") { a.set_input(.Pattern, selected) }
+    a.bottom = .Some(.Search)
+    a.focus_input(.Pattern)
+}
+
+/// Starts a search, or stops the one that runs.
+pub fn search(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    if !a.finder.query.done {
+        a.finder.query.done = true
+        a.finder.status = "Stopped: ${a.finder.query.hits.len()} matches in ${a.finder.query.files.len()} files"
+        return
+    }
+    a.settings.set_raw("search", "include", a.input(.Include))
+    a.settings.set_raw("search", "exclude", a.input(.Exclude))
+    let q = codepointer.search.Query {
+        root: a.input(.Folder).trim()
+        pattern: a.input(.Pattern)
+        include: a.input(.Include)
+        exclude: a.input(.Exclude)
+        case_sensitive: a.settings.bool("search", "case_sensitive")
+        whole_words: a.settings.bool("search", "whole_words")
+        regex: a.settings.bool("search", "regex")
+    }
+    a.finder = codepointer.app.Finder {}
+    a.lists[1] = codepointer.lists.List {}
+    match codepointer.search.Search.start(move q) {
+        .Ok(s) => {
+            a.finder.query = s.clone()
+            a.finder.status = "Searching..."
+        }
+        .Err(e) => a.finder.status = e.clone()
+    }
+}
+
+/// Adds the matches found since the last time to the rows.
+fn show_hits(mut a: codepointer.app.App) {
+    let collapse = a.settings.bool("search", "collapse")
+    if a.finder.query.started() {
+        let last: Option<u64> = if a.finder.counted > 0 { .Some(a.finder.query.hits[a.finder.counted - 1].file) } else { .None }
+        let rows: Vec<HitRow> = []
+        let widest = a.finder.widest
+        for n in a.finder.counted..a.finder.query.hits.len() {
+            let h = a.finder.query.hits[n]
+            if last != .Some(h.file) {
+                rows.push(HitRow { file: h.file })
+                widest = std.num.max(widest, a.finder.query.files[h.file].str_width())
+                last = .Some(h.file)
+            }
+            if !collapse {
+                rows.push(HitRow { file: h.file, hit: .Some(n) })
+                widest = std.num.max(widest, h.text.str_width() + 10)
+            }
+        }
+        a.finder.counted = a.finder.query.hits.len()
+        a.finder.widest = widest
+        a.finder.status = if !a.finder.query.done { "Searching... ${a.finder.query.hits.len()} in ${a.finder.query.files.len()}" } else {
+            "${a.finder.query.hits.len()} matches in ${a.finder.query.files.len()} files${if a.finder.query.limited { ", and more" } else { "" }}"
+        }
+        a.finder.rows.append_move(move rows)
+    }
+    a.lists[1].set_count(a.finder.rows.len(), a.finder.widest.to_f32() * 8.0)
+}
+
+pub fn search_option(mut a: codepointer.app.App, key: str) {
+    a.settings.set_bool("search", key, !a.settings.bool("search", key))
+    if key == "collapse" {
+        a.finder.rows.clear()
+        a.finder.counted = 0
+        show_hits(mut a)
+    }
+}
+
+pub fn open_hit(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env } {
+    if row >= a.finder.rows.len() { return }
+    let r = a.finder.rows[row]
+    let path = ""
+    let at: (u64, u64, u64) = (0, 0, 0)
+    if a.finder.query.started() {
+        path = std.path.join(a.finder.query.root(), a.finder.query.files[r.file])
+        if r.hit is .Some(h) { at = (a.finder.query.hits[h].line, a.finder.query.hits[h].from, a.finder.query.hits[h].to) } else {
+            // The row of a file goes to its first match.
+            if a.finder.query.hits.find_index({ h => h.file == r.file }) is .Some(h) { at = (a.finder.query.hits[h].line, a.finder.query.hits[h].from, a.finder.query.hits[h].to) }
+        }
+    }
+    codepointer.tabs.open_at(mut a, path, at.0, at.1, at.2)
+}
+
+// Work in slices
+
+pub fn has_work(a: codepointer.app.App) -> bool {
+    if !a.finder.query.done { return true }
+    // The files are for the panel and for Quick Open. Without them nothing is read.
+    if a.project is .Some(i) && a.projects[i].walking { return a.project_on || a.dialog is .Some(.Quick { .. }) }
+    false
+}
+
+pub fn work(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    let until = std.perf.now_ns() + SLICE_NS
+    let searching = false
+    if !a.finder.query.done {
+        a.finder.query.step(until)
+        searching = true
+    }
+    if searching {
+        show_hits(mut a)
+        return
+    }
+    let .Some(i) = a.project else { return }
+    while !a.projects[i].walk.done && std.perf.now_ns() < until { a.projects[i].walk.step() }
+    if !a.projects[i].walk.done { return }
+    let files = a.projects[i].walk.files.clone()
+    files.sort()
+    a.projects[i].all = move files
+    a.projects[i].walking = false
+    show_files(mut a)
+    if a.dialog is .Some(.Quick { .. }) { quick_changed(mut a) }
+}
+
+// Building and running (section 6.2 and Stage J)
+
+pub fn chosen_task(p: codepointer.app.OpenProject) -> Option<u64> { p.project.task(p.saved.task ?? "") }
+
+pub fn chosen_program(p: codepointer.app.OpenProject) -> Option<u64> { p.project.executable(p.saved.executable ?? "") }
+
+/// The Build or Run button: starts the chosen one, or stops what runs.
+pub fn build_or_stop(mut a: codepointer.app.App, role: codepointer.app.Role) needs { std.sys.Fs, std.sys.Env } {
+    if a.is_running(role) {
+        codepointer.term.stop(mut a, role)
+        return
+    }
+    let .Some(i) = a.project else { return }
+    let chosen = if role == .Build { chosen_task(a.projects[i]) } else { chosen_program(a.projects[i]) }
+    if chosen is .Some(n) { start(mut a, role, n) }
+}
+
+/// Runs a task or a program, which is the chosen one from now on.
+pub fn start(mut a: codepointer.app.App, role: codepointer.app.Role, n: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    let p = a.projects[i].project.clone()
+    let line = if role == .Build {
+        if n >= p.tasks.len() { return }
+        a.projects[i].saved.task = .Some(p.tasks[n].name.clone())
+        p.task_command(n)
+    } else {
+        if n >= p.executables.len() { return }
+        a.projects[i].saved.executable = .Some(p.executables[n].name.clone())
+        p.executable_command(n)
+    }
+    match line {
+        .Ok(command) => launch(mut a, role, command)
+        .Err(e) => a.message(if role == .Build { "Build" } else { "Run" }, e, true)
+    }
+}
+
+pub fn launch(mut a: codepointer.app.App, role: codepointer.app.Role, line: codepointer.project.CommandLine) needs { std.sys.Fs, std.sys.Env } {
+    if a.is_running(role) {
+        a.ask("Start", "Something is still running there. Stop it and start this?\n\n${line.text}", "Stop and Start", false, .Restart { role, line: line.clone() })
+        return
+    }
+    if a.settings.bool("build", "save_before_task") && !codepointer.tabs.save_all(mut a) { return }
+    if role == .Build {
+        a.issues = codepointer.app.Issues {}
+        a.lists[2] = codepointer.lists.List {}
+        if a.project is .Some(i) { a.projects[i].status = "${line.text}: running" }
+    }
+    codepointer.term.run(mut a, role, line)
+}
+
+pub fn run_script(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    if codepointer.project.script_command(a.current_file()) is .Some(line) { launch(mut a, .Run, line) }
+}
+
+/// Asks the build system of a detected project which programs it makes.
+pub fn ask_programs(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    let .Some(i) = a.project else { return }
+    if !a.enabled(.Build) { return }
+    if a.projects[i].project.executables_question() is .Some(q) {
+        let root = a.projects[i].saved.root.clone()
+        let request = codepointer.proc.Request { program: q.program.clone(), args: q.args.clone(), dir: q.dir.clone() }
+        a.wants.push(.Run { tag: .Programs { root: root.clone() }, key: "programs $root", request: move request, apart: false })
+    } else { a.projects[i].project.find_executables("") }
+}
+
+pub fn programs_found(mut a: codepointer.app.App, root: str, answer: str) needs { std.sys.Fs } {
+    if a.projects.find_index({ p => p.saved.root == root }) is .Some(i) { a.projects[i].project.find_executables(answer) }
+}
+
+/// The task in a terminal has ended.
+pub fn ended(mut a: codepointer.app.App, line: codepointer.project.CommandLine, code: Option<u64>, seconds: u64) needs { std.sys.Fs, std.sys.Env } {
+    read_issues(mut a, true)
+    let how = if code is .Some(c) { if c == 0 { "done" } else { "failed with code $c" } } else { "stopped" }
+    let found = codepointer.issues.summary(a.issues.all)
+    let result = "$how in $seconds s${if found.is_empty() { "" } else { ", $found" }}"
+    a.say("${line.text}: $result")
+    // The panel is narrow, so it tells only the result.
+    if a.project is .Some(i) { a.projects[i].status = "Last build: $result" }
+    if code is .Some(c) && c > 0 && codepointer.issues.count(a.issues.all, .Error) > 0 { a.bottom = .Some(.Issues) }
+    if code == .Some(0) { ask_programs(mut a) }
+    if a.project_on { list_files(mut a) }
+}
+
+/// Reads the output of the task again, at most once a second while it runs.
+pub fn read_issues(mut a: codepointer.app.App, now: bool) needs { std.sys.Fs } {
+    if !a.issues.dirty || (!now && std.perf.now_ns() < a.issues.next) { return }
+    let .Some(t) = a.terms.find_index({ t => t.id == a.issues.term }) else { return }
+    a.issues.dirty = false
+    a.issues.next = std.perf.now_ns() + 1_000_000_000
+    let folders: Vec<str> = []
+    if a.terms[t].line is .Some(line) { folders.push(line.dir.clone()) }
+    if a.project is .Some(i) {
+        folders.push(a.projects[i].saved.root.clone())
+        folders.push(a.projects[i].project.build_dir())
+    }
+    let all: Vec<codepointer.issues.Issue> = []
+    if a.decoder is .Some(d) { all = d.decode(a.terms[t].plain, folders) }
+    let widest: u64 = 0
+    for e in all { widest = std.num.max(widest, e.message.str_width() + e.file.str_width() + 20) }
+    a.lists[2].set_count(all.len(), widest.to_f32() * 8.0)
+    a.issues.all = move all
+}
+
+pub fn open_issue(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env } {
+    if row >= a.issues.all.len() { return }
+    let e = a.issues.all[row].clone()
+    codepointer.term.scroll_to_line(mut a, a.issues.term, e.output_line)
+    if codepointer.files.is_file(e.file) { codepointer.tabs.open_at(mut a, e.file, e.line, e.column, e.column) }
+}
+
+pub fn edit_project(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    let root = a.projects[i].saved.root.clone()
+    let path = if codepointer.project.project_file(root) is .Some(found) { found.clone() } else {
+        a.projects[i].project.write_file() catch { e => {
+            a.message("Project", "Not written: ${codepointer.files.why(e)}", true)
+            return
+        } }
+    }
+    codepointer.tabs.open(mut a, path)
+    reload(mut a)
+}
+
+pub fn delete_build(mut a: codepointer.app.App) needs { std.sys.Fs } {
+    let .Some(i) = a.project else { return }
+    let .Some(folder) = a.projects[i].project.build_dir_to_clear() else {
+        a.message("Delete Build Folder", "There is no build folder inside the project.", false)
+        return
+    }
+    if a.is_running(.Build) || a.is_running(.Run) {
+        a.message("Delete Build Folder", "Something of the project is still running. Stop it first.", false)
+        return
+    }
+    a.ask("Delete Build Folder", "Delete this folder and everything in it?\n\n$folder", "Delete", true, .DeleteFolder { path: folder.clone() })
+}
+
+/// After the question. The folder is looked at once more: it may be another one by now.
+pub fn delete_folder(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.project else { return }
+    if a.projects[i].project.build_dir_to_clear() != .Some(path.clone()) { return }
+    let text = "The build folder is deleted."
+    std.sys.Fs.remove_tree(path) catch { e => text = "The build folder is not deleted: ${codepointer.files.why(e)}" }
+    a.say(text)
+    a.projects[i].status = text.clone()
+    list_files(mut a)
+}

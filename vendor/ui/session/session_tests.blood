@@ -1,0 +1,162 @@
+namespace ui.session_tests
+
+@derive(Copy, Eq, Show)
+priv enum Msg { A, B, Stop }
+
+test "Wakeup.join picks earliest deadline and Now dominates" {
+    assert ui.Wakeup.join(.Idle, .Idle) is .Idle
+    assert ui.Wakeup.join(.Idle, .At { deadline_ns: 50u64 }) == .At { deadline_ns: 50u64 }
+    assert ui.Wakeup.join(.At { deadline_ns: 50u64 }, .Idle) == .At { deadline_ns: 50u64 }
+    assert ui.Wakeup.join(.At { deadline_ns: 90u64 }, .At { deadline_ns: 40u64 }) == .At { deadline_ns: 40u64 }
+    assert ui.Wakeup.join(.At { deadline_ns: 40u64 }, .At { deadline_ns: 90u64 }) == .At { deadline_ns: 40u64 }
+    assert ui.Wakeup.join(.Now, .At { deadline_ns: 1u64 }) is .Now
+    assert ui.Wakeup.join(.Idle, .Now) is .Now
+}
+
+test "Wakeup.wait_ms rounds up, clamps to idle_ms, and avoids overflow" {
+    assert ui.Wakeup.wait_ms(.Now, 100u64, 16u64) == 0u64
+    assert ui.Wakeup.wait_ms(.Idle, 100u64, 42u64) == 42u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 100u64 }, 100u64, 16u64) == 0u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 99u64 }, 100u64, 16u64) == 0u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 101u64 }, 100u64, 16u64) == 1u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 2_000_000u64 }, 1_000_000u64, 16u64) == 1u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 2_000_001u64 }, 1_000_000u64, 16u64) == 2u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 999_000_000u64 }, 0u64, 16u64) == 16u64
+    assert ui.Wakeup.wait_ms(.At { deadline_ns: 18446744073709551615u64 }, 0u64, 25u64) == 25u64
+}
+
+test "Session.open starts dirty, enforces monotonic ticks, and drains queued cmds FIFO" {
+    let s = ui.Session.open_in<Msg>(7u64, 32u64, 320.0, 200.0)
+    assert s.window == 7u64
+    assert s.dirty && s.has_work() && !s.quit()
+    assert s.wakeup() is .Now
+    s.dirty = false
+    s.scene.pending = .Idle
+    assert !s.has_work()
+    assert s.wakeup() is .Idle
+
+    s.scene.now_ns = 1_000_000u64
+    let old_tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: 999_999u64 }
+    let eq_tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: 1_000_000u64 }
+    let key_old = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 0, b: 0, t_ns: 500u64 }
+    assert !s.accepts_tick(old_tick)
+    assert s.accepts_tick(eq_tick)
+    assert s.accepts_tick(key_old)
+
+    s.scene.staged = true
+    let floor = s.cmd_floor()
+    let cmds = s.take_cmds()
+    assert !s.scene.staged
+    cmds.send(.A)
+    cmds.send(.B)
+    cmds.after(std.time.millis(5i64), .Stop)
+    cmds.quit()
+    s.queue_cmds(move cmds)
+    assert s.dirty
+    assert s.next_send(floor) == .Some(.A)
+    assert s.next_send(floor) == .Some(.B)
+    assert s.next_send(floor) is .None
+    assert s.quit()
+    s.dirty = false
+    s.scene.pending = .Idle
+    assert s.wakeup() == .At { deadline_ns: 6_000_000u64 }
+
+    s.invalidate()
+    assert s.dirty && (s.wakeup() is .Now)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_session_zero_alloc(
+    mut idle_session: ui.Session<Msg>,
+    mut timed_session: ui.Session<Msg>,
+) {
+    assert ui.Wakeup.join(.Idle, .Idle) is .Idle
+    assert ui.Wakeup.join(.Idle, .At(50)) == .At(50)
+    assert ui.Wakeup.join(.At(50), .Idle) == .At(50)
+    assert ui.Wakeup.join(.At(90), .At(40)) == .At(40)
+    assert ui.Wakeup.join(.At(40), .At(90)) == .At(40)
+    assert ui.Wakeup.join(.At(10), .Now) is .Now
+    assert ui.Wakeup.join(.Now, .At(1)) is .Now
+    assert ui.Wakeup.join(.Idle, .Now) is .Now
+
+    assert ui.Wakeup.wait_ms(.Now, 100, 16) == 0
+    assert ui.Wakeup.wait_ms(.Idle, 100, 42) == 42
+    assert ui.Wakeup.wait_ms(.At(100), 100, 16) == 0
+    assert ui.Wakeup.wait_ms(.At(99), 100, 16) == 0
+    assert ui.Wakeup.wait_ms(.At(101), 100, 16) == 1
+    assert ui.Wakeup.wait_ms(.At(2_000_000), 1_000_000, 16) == 1
+    assert ui.Wakeup.wait_ms(.At(2_000_001), 1_000_000, 16) == 2
+    assert ui.Wakeup.wait_ms(.At(999_000_000), 0, 16) == 16
+    assert ui.Wakeup.wait_ms(.At(std.u64.MAX), 0, 25) == 25
+
+    assert idle_session.has_work()
+    assert idle_session.wakeup() is .Now
+    assert !idle_session.quit()
+    assert idle_session.cmd_floor() == 0
+    assert idle_session.now_ns() == 0
+    idle_session.dirty = false
+    idle_session.scene.pending = .Idle
+    assert !idle_session.has_work()
+    assert idle_session.wakeup() is .Idle
+    idle_session.scene.staged = true
+    assert idle_session.has_work()
+    idle_session.scene.staged = false
+    idle_session.scene.pending = .Paint
+    assert idle_session.has_work()
+    assert idle_session.wakeup() is .Now
+    idle_session.invalidate()
+    assert idle_session.dirty
+    assert idle_session.has_work()
+    assert idle_session.wakeup() is .Now
+
+    assert timed_session.quit()
+    assert timed_session.cmd_floor() == 1
+    assert timed_session.now_ns() == 0
+    timed_session.sync_clock(0)
+    assert timed_session.now_ns() == 0
+    timed_session.sync_clock(1_000_000)
+    assert timed_session.now_ns() == 1_000_000
+    timed_session.sync_clock(500_000)
+    assert timed_session.now_ns() == 1_000_000
+    timed_session.sync_clock(2_000_000)
+    assert timed_session.now_ns() == 2_000_000
+    timed_session.dirty = false
+    timed_session.scene.pending = .Idle
+    assert !timed_session.has_work()
+    assert timed_session.wakeup() == .At(6_000_000)
+
+    let old_tick = ui.engine.HostEvent {
+        kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 1_999_999
+    }
+    let equal_tick = ui.engine.HostEvent {
+        kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 2_000_000
+    }
+    let next_tick = ui.engine.HostEvent {
+        kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 2_000_001
+    }
+    let old_key = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY, mods: 0, a: 0, b: 0, t_ns: 500
+    }
+    assert !timed_session.accepts_tick(old_tick)
+    assert timed_session.accepts_tick(equal_tick)
+    assert timed_session.accepts_tick(next_tick)
+    assert timed_session.accepts_tick(old_key)
+
+    timed_session.invalidate()
+    assert timed_session.dirty
+    assert timed_session.wakeup() is .Now
+}
+
+test "session and wakeup helpers perform zero heap allocations" {
+    let idle_session = ui.Session.open_in<Msg>(7, 16, 320.0, 200.0)
+    let timed_session = ui.Session.open_in<Msg>(8, 16, 320.0, 200.0)
+    let floor = timed_session.cmd_floor()
+    let commands = timed_session.take_cmds()
+    commands.after(std.time.millis(5), .Stop)
+    commands.quit()
+    commands.send(.A)
+    commands.send(.B)
+    timed_session.queue_cmds(move commands)
+    assert timed_session.next_send(floor) == .Some(.A)
+    exercise_session_zero_alloc(mut idle_session, mut timed_session)
+}

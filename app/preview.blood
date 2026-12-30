@@ -1,0 +1,230 @@
+/// What the preview beside a text shows (section M8): a page for Markdown, a tree for data.
+namespace codepointer.preview
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Markdown, Json, Toml }
+
+pub fn kind_of(path: str) -> Option<Kind> {
+    match (std.path.extension(path) ?? "").ascii_lower_str() {
+        "md" | "markdown" => .Some(.Markdown)
+        "json" => .Some(.Json)
+        "toml" | "ini" => .Some(.Toml)
+        _ => .None
+    }
+}
+
+// Data
+
+/// A row of the tree. The rows below it follow it, with a larger depth.
+pub struct Node {
+    /// Stays the same while the text is edited, so what was opened stays open.
+    pub path: str
+    pub text: str
+    pub depth: u64
+    pub branch: bool = false
+}
+
+const OPEN_LEVELS: u64 = 2
+const VALUE: u64 = 200
+
+fn below(path: str, key: str) -> str { "$path/${key.replace("~", "~0").replace("/", "~1")}" }
+
+fn cut(text: str) -> str { if text.len() <= VALUE { text.clone() } else { "${text[..text.floor_char_boundary(VALUE)]}…" } }
+
+fn problem(text: str) -> Vec<Node> { [Node { path: "error", text: text.clone(), depth: 0 }] }
+
+pub fn tree(kind: Kind, text: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    if kind is .Json {
+        match codepointer.json.parse(text) {
+            .Ok(j) => json_rows(mut out, "(root)", j, "", 0)
+            .Err(e) => return problem("Invalid JSON: ${e.message} at line ${e.line}")
+        }
+        return out
+    }
+    let value = toml.parse(text) catch { e => return problem("Invalid TOML: ${e.msg.replace("\n", ", ")} at line ${e.line}") }
+    toml_rows(mut out, "(root)", value, "", 0)
+    out
+}
+
+fn json_rows(mut out: Vec<Node>, label: str, j: codepointer.json.Json, path: str, depth: u64) {
+    match j {
+        .Object { members } => {
+            out.push(Node { path: path.clone(), text: "$label {${members.len()}}", depth, branch: !members.is_empty() })
+            for m in members { json_rows(mut out, m.key, m.value, below(path, m.key), depth + 1) }
+        }
+        .List { items } => {
+            out.push(Node { path: path.clone(), text: "$label [${items.len()}]", depth, branch: !items.is_empty() })
+            for i in 0..items.len() { json_rows(mut out, "[$i]", items[i], below(path, "$i"), depth + 1) }
+        }
+        _ => out.push(Node { path: path.clone(), text: cut("$label: ${j.write(0)}"), depth })
+    }
+}
+
+fn toml_rows(mut out: Vec<Node>, label: str, v: toml.Value, path: str, depth: u64) {
+    match v {
+        .Table { entries } => {
+            out.push(Node { path: path.clone(), text: "$label {${entries.len()}}", depth, branch: !entries.is_empty() })
+            for e in entries { toml_rows(mut out, e.key, e.value, below(path, e.key), depth + 1) }
+        }
+        .Array { items } => {
+            out.push(Node { path: path.clone(), text: "$label [${items.len()}]", depth, branch: !items.is_empty() })
+            for i in 0..items.len() { toml_rows(mut out, "[$i]", items[i], below(path, "$i"), depth + 1) }
+        }
+        .Str { v: t } => out.push(Node { path: path.clone(), text: cut("$label: ${codepointer.json.quote(t)}"), depth })
+        .Int { v: n } => out.push(Node { path: path.clone(), text: "$label: $n", depth })
+        .Float { v: n } => out.push(Node { path: path.clone(), text: "$label: $n", depth })
+        .Bool { v: b } => out.push(Node { path: path.clone(), text: "$label: $b", depth })
+        .DateTime { raw, .. } => out.push(Node { path: path.clone(), text: "$label: $raw", depth })
+    }
+}
+
+/// Whether a branch is open: the first levels are, until the user says otherwise.
+pub fn is_open(n: Node, flipped: Map<str, bool>) -> bool { n.branch && (n.depth < OPEN_LEVELS) != flipped.contains(n.path) }
+
+/// The indexes of the rows that are not in a closed branch.
+pub fn visible(nodes: Vec<Node>, flipped: Map<str, bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let closed: Option<u64> = .None
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if closed is .Some(depth) {
+            if n.depth > depth { continue }
+            closed = .None
+        }
+        out.push(i)
+        if n.branch && !is_open(n, flipped) { closed = .Some(n.depth) }
+    }
+    out
+}
+
+// Markdown
+
+/// A piece of text with one look.
+pub struct Run {
+    pub text: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub code: bool = false
+    pub strike: bool = false
+    pub link: bool = false
+}
+
+pub enum Look {
+    Plain
+    Heading { level: u64 }
+    Code
+    Rule
+    /// One row of a table: its cells, the share of the width of each, and whether it is the header.
+    Row { cells: Vec<Vec<Run>>, header: bool }
+}
+
+pub struct Block {
+    pub look: Look = Look.Plain
+    pub runs: Vec<Run> = []
+    /// How many quotes and lists it is in.
+    pub quotes: u64 = 0
+    pub lists: u64 = 0
+    /// What stands before it, such as "•" or "3.".
+    pub marker: str = ""
+}
+
+fn lossy(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// What the text read so far is in.
+struct Styles {
+    out: Vec<Run> = []
+    bold: u64 = 0
+    italic: u64 = 0
+    strike: u64 = 0
+    link: bool = false
+    image: bool = false
+}
+
+fn Styles.add(mut s: Styles, text: str, code: bool, link: bool) {
+    s.out.push(Run { text: text.clone(), code, bold: s.bold > 0, italic: s.italic > 0 || s.image, strike: s.strike > 0, link: s.link || link })
+}
+
+fn Styles.take(mut s: Styles, e: md.Inline) {
+    match e {
+        .Text { text } => s.add(lossy(text), false, false)
+        .Code { text } => s.add(lossy(text), true, false)
+        .Autolink { text, .. } => s.add(lossy(text), false, true)
+        .Break { kind } => s.add(if kind is .Hard { "\n" } else { " " }, false, false)
+        .Html { .. } => ()
+        .Open { tag } => match tag { .Strong => s.bold += 1, .Em => s.italic += 1, .Del => s.strike += 1 }
+        .Close { tag } => match tag {
+            .Strong => s.bold -= std.num.min(s.bold, 1)
+            .Em => s.italic -= std.num.min(s.italic, 1)
+            .Del => s.strike -= std.num.min(s.strike, 1)
+        }
+        .Link { .. } => s.link = true
+        .EndLink => s.link = false
+        .Image { .. } => s.image = true
+        .EndImage => s.image = false
+    }
+}
+
+fn inline(mut sc: md.Inlines, text: [u8], cell: bool) -> Vec<Run> {
+    let s = Styles {}
+    if cell { sc.parse_cell(text) { e => s.take(e) } } else { sc.parse(text) { e => s.take(e) } }
+    move s.out
+}
+
+pub fn markdown(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let quotes: u64 = 0
+    let lists: u64 = 0
+    let marker = ""
+    md.parse_events(text, .Gfm) { batch, mut sc =>
+        for e in batch.events {
+            match e {
+                .Quote { count } => quotes += count
+                .EndQuote { count } => quotes -= std.num.min(quotes, count)
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { lists += 1 }
+                    marker = match task {
+                        .Checked => "☑"
+                        .Unchecked => "☐"
+                        .None => match kind { .Bullet => "•", .Ordered { start } => "$start." }
+                    }
+                }
+                .EndItem => marker = ""
+                .EndList { count, .. } => lists -= std.num.min(lists, count)
+                .Heading { level, text: t } => {
+                    out.push(Block { look: .Heading { level }, runs: inline(mut sc, t.slice(batch.text), false), quotes, lists, marker: marker.clone() })
+                    marker = ""
+                }
+                .Para { text: t, .. } => {
+                    out.push(Block { runs: inline(mut sc, t.slice(batch.text), false), quotes, lists, marker: marker.clone() })
+                    marker = ""
+                }
+                .Rule => out.push(Block { look: .Rule, quotes, lists })
+                .Code { text: t, .. } => {
+                    out.push(Block { look: .Code, runs: [Run { text: lossy(t.slice(batch.text)).trim_end(), code: true }], quotes, lists, marker: marker.clone() })
+                    marker = ""
+                }
+                // HTML is not run: its text is shown as it is.
+                .Raw { text: t } => out.push(Block { runs: [Run { text: lossy(t.slice(batch.text)).trim_end() }], quotes, lists })
+                .Table { text: t, layout } => {
+                    let table = t.slice(batch.text)
+                    let cells: Vec<Vec<Run>> = []
+                    for c in layout.start..layout.end { cells.push(inline(mut sc, batch.columns[c].cell.slice(table), true)) }
+                    out.push(Block { look: .Row { cells: move cells, header: true }, quotes, lists })
+                    let from = layout.body
+                    while from < table.len() {
+                        let to = from
+                        while to < table.len() && table[to] != '\n' { to += 1 }
+                        let spans: Vec<md.Span> = []
+                        md.split_table_row(table[from..to], mut spans)
+                        let row: Vec<Vec<Run>> = []
+                        for s in spans { row.push(inline(mut sc, s.slice(table[from..to]), true)) }
+                        out.push(Block { look: .Row { cells: move row, header: false }, quotes, lists })
+                        from = to + 1
+                    }
+                }
+            }
+        }
+    }
+    out
+}

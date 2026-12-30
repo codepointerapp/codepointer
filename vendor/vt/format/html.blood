@@ -1,0 +1,597 @@
+/// Full-screen and scrollback HTML serializer (`caps: []`, zero FFI, zero `unsafe`).
+///
+/// Emits compact `<div class="vt-screen">` / `<div class="vt-line">` markup with
+/// monospace whitespace-preserving styles, default palette colors (including `DECSCNM`
+/// reverse video), merged inline style spans, numeric HTML entities for non-ASCII
+/// scalars, sanitized OSC 8 hyperlinks, optional `:root` palette CSS variables, and
+/// transparent decoding of compressed cold scrollback pages.
+namespace vt
+
+/// Options controlling full-screen and scrollback HTML serialization.
+@derive(Copy, Eq, Hash, Show)
+pub struct HtmlFormatOptions {
+    pub max_scrollback: u64,
+    pub include_palette_css: bool,
+    pub inline_styles: bool,
+    pub wrap_screen: bool,
+    pub trim_trailing_spaces: bool,
+    pub reverse_video: bool,
+}
+
+/// Default HTML options with inline styles, outer screen wrapper, and trailing-space trimming.
+pub fn HtmlFormatOptions.default(max_scrollback: u64) -> HtmlFormatOptions {
+    HtmlFormatOptions {
+        max_scrollback,
+        include_palette_css: false,
+        inline_styles: true,
+        wrap_screen: true,
+        trim_trailing_spaces: true,
+        reverse_video: false,
+    }
+}
+
+priv fn fh_starts_with_ascii_ci(data: [u8], prefix: str) -> bool {
+    let len = prefix.len()
+    data.len() >= len && std.bytes.eq_ignore_ascii_case(data, 0, len, prefix)
+}
+
+/// Return `true` when `uri` uses an allowlisted scheme for an HTML `href` attribute.
+///
+/// Matches `libghostty-vt`'s `htmlHrefAllowed`: requires an exact leading `http://`,
+/// `https://`, `mailto:`, or `file://` prefix (ASCII case-insensitive), with no
+/// leading whitespace or control bytes. Relative URLs, protocol-relative URLs
+/// (`//...`), and all other schemes are refused and emitted as `<a href="#">`.
+/// Bytes in `0x00..=0x20` and `0x7F..=0xFF` inside allowed URIs are percent-encoded
+/// before HTML-escaping when written into `href="..."`.
+priv fn fh_is_safe_uri(uri: str) -> bool {
+    let data: [u8] = uri[0u64..uri.len()]
+    fh_starts_with_ascii_ci(data, "http://")
+        || fh_starts_with_ascii_ci(data, "https://")
+        || fh_starts_with_ascii_ci(data, "mailto:")
+        || fh_starts_with_ascii_ci(data, "file://")
+}
+
+@inline(always)
+priv fn fh_is_html_special(b: u8) -> bool {
+    b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8
+}
+
+/// Append one Unicode scalar for HTML output, escaping ASCII specials and encoding
+/// every scalar `>= 0x80` as a decimal numeric entity (Ghostty #9426). Invalid
+/// scalars (surrogates or `> U+10FFFF`) map to `&#65533;`.
+priv fn fh_push_html_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 38u32 {
+        out.push_str("&amp;")
+    } else if cp == 60u32 {
+        out.push_str("&lt;")
+    } else if cp == 62u32 {
+        out.push_str("&gt;")
+    } else if cp == 34u32 {
+        out.push_str("&quot;")
+    } else if cp == 39u32 {
+        out.push_str("&#39;")
+    } else if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else {
+        let valid: u32 = if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            0xFFFDu32
+        } else {
+            cp
+        }
+        out.push_str("&#")
+        out.push_u64(valid.to_u64())
+        out.push_byte(';')
+    }
+}
+
+priv fn fh_append_grapheme_html(mut out: std.bytes.Bytes, p: Page, idx: u32) {
+    let sc: [u32] = p.graphemes.get(idx)
+    let j: u64 = 0u64
+    while j < sc.len() {
+        fh_push_html_scalar(mut out, sc[j])
+        j += 1u64
+    }
+}
+
+priv fn fh_push_href_uri(mut out: std.bytes.Bytes, uri: str) {
+    let data: [u8] = uri[0u64..uri.len()]
+    let n: u64 = data.len()
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = data[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 {
+            if i > seg {
+                out.push_str_range(uri, seg, i - seg)
+            }
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0Fu8).to_u64()))
+            i += 1u64
+            seg = i
+        } else if fh_is_html_special(b) {
+            if i > seg {
+                out.push_str_range(uri, seg, i - seg)
+            }
+            fh_push_html_scalar(mut out, b.to_u32())
+            i += 1u64
+            seg = i
+        } else {
+            i += 1u64
+        }
+    }
+    if n > seg {
+        out.push_str_range(uri, seg, n - seg)
+    }
+}
+
+priv fn fh_push_default_colors(fg: Rgb, bg: Rgb, mut out: std.bytes.Bytes) {
+    out.push_str(";color:#")
+    sl_push_hex(mut out, fg)
+    out.push_str(";background-color:#")
+    sl_push_hex(mut out, bg)
+}
+
+priv fn fh_emit_palette_css(palette: Palette, mut out: std.bytes.Bytes) {
+    out.push_str("<style>:root{")
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let rgb: Rgb = palette.get(.Palette(i.to_u8()))
+        out.push_str("--vt-palette-")
+        out.push_u64(i)
+        out.push_str(":#")
+        sl_push_hex(mut out, rgb)
+        out.push_byte(';')
+        i += 1u64
+    }
+    out.push_str("}</style>")
+}
+
+@inline(always)
+priv fn fh_push_sep(mut out: std.bytes.Bytes, has_prop: bool) -> bool {
+    if has_prop {
+        out.push_byte(';')
+    }
+    true
+}
+
+priv fn fh_push_color_value(
+    mut out: std.bytes.Bytes,
+    c: Color,
+    palette: Palette,
+    fallback: Rgb,
+    use_palette_vars: bool,
+) {
+    if use_palette_vars {
+        if c is .Indexed(idx) {
+            out.push_str("var(--vt-palette-")
+            out.push_u64(idx.to_u64())
+            out.push_byte(')')
+            return
+        }
+    }
+    out.push_byte('#')
+    sl_push_hex(mut out, sl_resolve_color(c, palette, fallback))
+}
+
+priv fn fh_underline_css(ul: Underline) -> str {
+    match ul {
+        .None => "",
+        .Single => "solid",
+        .Double => "double",
+        .Curly => "wavy",
+        .Dotted => "dotted",
+        .Dashed => "dashed",
+    }
+}
+
+@inline(always)
+priv fn fh_style_emits_css(st: Style) -> bool {
+    if st.is_default() {
+        return false
+    }
+    !(st.fg() is .Default)
+        || !(st.bg() is .Default)
+        || !(st.underline_color() is .Default)
+        || !(st.underline() is .None)
+        || (st.attrs & STYLE_ATTR_MASK) != 0u16
+}
+
+priv fn fh_push_style_css(
+    st: Style,
+    palette: Palette,
+    base_fg: Rgb,
+    base_bg: Rgb,
+    use_palette_vars: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let has_prop: bool = false
+    let reversed: bool = st.has_attr(ATTR_REVERSE)
+    let raw_fg: Color = st.fg()
+    let raw_bg: Color = st.bg()
+    if reversed {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("color:")
+        fh_push_color_value(mut out, raw_bg, palette, base_bg, use_palette_vars)
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("background-color:")
+        fh_push_color_value(mut out, raw_fg, palette, base_fg, use_palette_vars)
+    } else {
+        if !(raw_fg is .Default) {
+            has_prop = fh_push_sep(mut out, has_prop)
+            out.push_str("color:")
+            fh_push_color_value(mut out, raw_fg, palette, base_fg, use_palette_vars)
+        }
+        if !(raw_bg is .Default) {
+            has_prop = fh_push_sep(mut out, has_prop)
+            out.push_str("background-color:")
+            fh_push_color_value(mut out, raw_bg, palette, base_bg, use_palette_vars)
+        }
+    }
+    if st.has_attr(ATTR_BOLD) {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("font-weight:bold")
+    }
+    if st.has_attr(ATTR_DIM) {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("opacity:0.6")
+    }
+    if st.has_attr(ATTR_ITALIC) {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("font-style:italic")
+    }
+    if st.has_attr(ATTR_HIDDEN) {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("visibility:hidden")
+    }
+    let ul: Underline = st.underline()
+    let has_ul: bool = !(ul is .None)
+    let has_strike: bool = st.has_attr(ATTR_STRIKE)
+    let has_over: bool = st.has_attr(ATTR_OVERLINE)
+    let has_blink: bool = st.has_attr(ATTR_BLINK)
+    if has_ul || has_strike || has_over || has_blink {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("text-decoration-line:")
+        let dfirst: bool = true
+        if has_ul {
+            out.push_str("underline")
+            dfirst = false
+        }
+        if has_strike {
+            if !dfirst { out.push_byte(32u8) }
+            out.push_str("line-through")
+            dfirst = false
+        }
+        if has_over {
+            if !dfirst { out.push_byte(32u8) }
+            out.push_str("overline")
+            dfirst = false
+        }
+        if has_blink {
+            if !dfirst { out.push_byte(32u8) }
+            out.push_str("blink")
+        }
+    }
+    if has_ul {
+        has_prop = fh_push_sep(mut out, has_prop)
+        out.push_str("text-decoration-style:")
+        out.push_str(fh_underline_css(ul))
+    }
+    let uc: Color = st.underline_color()
+    if !(uc is .Default) {
+        let _ = fh_push_sep(mut out, has_prop)
+        out.push_str("text-decoration-color:")
+        fh_push_color_value(mut out, uc, palette, base_fg, use_palette_vars)
+    }
+}
+
+priv fn fh_live_link_id(p: Page, raw_lid: u16) -> u16 {
+    let idx: u64 = raw_lid.to_u64()
+    if idx == 0u64 || idx >= p.links.links.len() || p.links.refcounts[idx] == 0u32 {
+        return 0u16
+    }
+    if p.links.links.get_view(idx) is .Some(_) {
+        return raw_lid
+    }
+    0u16
+}
+
+priv fn fh_same_link_uri(p: Page, a: u16, b: u16) -> bool {
+    if a == b {
+        return true
+    }
+    if p.links.links.get_view(a.to_u64()) is .Some(ha) {
+        if p.links.links.get_view(b.to_u64()) is .Some(hb) {
+            return std.bytes.eq(ha.uri[0u64..ha.uri.len()], hb.uri[0u64..hb.uri.len()])
+        }
+    }
+    false
+}
+
+priv fn fh_emit_link_open(p: Page, lid: u16, mut out: std.bytes.Bytes) {
+    if p.links.links.get_view(lid.to_u64()) is .Some(hl) {
+        if !fh_is_safe_uri(hl.uri) {
+            out.push_str("<a href=\"#\">")
+            return
+        }
+        out.push_str("<a href=\"")
+        fh_push_href_uri(mut out, hl.uri)
+        out.push_str("\">")
+    }
+}
+
+priv fn fh_is_trimmable_cell(p: Page, c: Cell) -> bool {
+    let wb: u64 = c.width_bits()
+    if wb == WIDE_HEAD {
+        return true
+    }
+    if wb == WIDE_TAIL {
+        return false
+    }
+    if c.has_hyperlink() {
+        return false
+    }
+    if c.tag_bits() != TAG_CODEPOINT {
+        return false
+    }
+    let cp: u32 = c.codepoint()
+    if cp == 0u32 || (cp == 32u32 && wb == WIDE_NARROW) {
+        let sid: u16 = c.style_id()
+        return sid == 0u16 || p.styles.get(sid).is_default()
+    }
+    false
+}
+
+priv fn fh_row_trimmed_end(p: Page, cells: [u64], cell_off: u64, cols: u64) -> u64 {
+    let end: u64 = cols
+    while end > 0u64 {
+        let raw: u64 = cells[cell_off + end - 1u64]
+        if raw == 0u64 {
+            end -= 1u64
+            continue
+        }
+        if fh_is_trimmable_cell(p, Cell.from_raw(raw)) {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn fh_emit_row_open(
+    meta: RowMeta,
+    wrapped: bool,
+    empty_row: bool,
+    opts: HtmlFormatOptions,
+    base_fg: Rgb,
+    base_bg: Rgb,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("<div class=\"vt-line")
+    match meta.line_size() {
+        .Single => {},
+        .DoubleWidth => { out.push_str(" vt-decdwl") },
+        .DoubleHeightTop => { out.push_str(" vt-decdhl-top") },
+        .DoubleHeightBottom => { out.push_str(" vt-decdhl-bot") },
+    }
+    if wrapped {
+        out.push_str(" vt-wrap")
+    }
+    if !opts.wrap_screen {
+        out.push_str("\" style=\"font-family:monospace;white-space:pre;min-height:1lh")
+        if opts.inline_styles {
+            fh_push_default_colors(base_fg, base_bg, mut out)
+        }
+        out.push_str("\">")
+    } else if empty_row {
+        out.push_str("\" style=\"min-height:1lh\">")
+    } else {
+        out.push_str("\">")
+    }
+}
+
+priv fn fh_emit_cell_text(p: Page, c: Cell, mut out: std.bytes.Bytes) {
+    let tb: u64 = c.tag_bits()
+    if tb == TAG_GRAPHEME {
+        fh_append_grapheme_html(mut out, p, c.grapheme_index())
+    } else if tb == TAG_CODEPOINT {
+        let cp: u32 = c.codepoint()
+        if cp == 0u32 {
+            out.push_byte(32u8)
+        } else {
+            fh_push_html_scalar(mut out, cp)
+        }
+    } else {
+        out.push_byte(32u8)
+    }
+}
+
+priv fn fh_emit_row_page(
+    p: Page,
+    cell_off: u64,
+    cols: u64,
+    meta: RowMeta,
+    has_next: bool,
+    palette: Palette,
+    base_fg: Rgb,
+    base_bg: Rgb,
+    opts: HtmlFormatOptions,
+    mut out: std.bytes.Bytes,
+) {
+    let wrapped: bool = meta.is_wrapped()
+    let cells: [u64] = std.buf.view_of<u64>(p.cells)
+    let should_trim: bool = opts.trim_trailing_spaces && !(has_next && wrapped)
+    let end: u64 = if should_trim { fh_row_trimmed_end(p, cells, cell_off, cols) } else { cols }
+    let empty_row: bool = end == 0u64
+    fh_emit_row_open(meta, wrapped, empty_row, opts, base_fg, base_bg, mut out)
+    let span_open: bool = false
+    let cur_style: Style = Style.default()
+    let cur_raw_lid: u16 = 0u16
+    let cur_lid: u16 = 0u16
+    let col: u64 = 0u64
+    while col < end {
+        let raw: u64 = cells[cell_off + col]
+        if !span_open && cur_lid == 0u16 && (raw & 0xFFFF_FFFF_FFFF_FF80u64) == 0u64 {
+            cur_raw_lid = 0u16
+            let b: u8 = (raw & 0x7Fu64).to_u8()
+            if b == 0u8 {
+                out.push_byte(32u8)
+            } else if fh_is_html_special(b) {
+                fh_push_html_scalar(mut out, b.to_u32())
+            } else {
+                out.push_byte(b)
+            }
+            col += 1u64
+            continue
+        }
+        let c: Cell = Cell.from_raw(raw)
+        let wb: u64 = c.width_bits()
+        if wb == WIDE_TAIL || wb == WIDE_HEAD {
+            col += 1u64
+            continue
+        }
+        let raw_lid: u16 = if c.has_hyperlink() {
+            p.links.get_id_for_cell((cell_off + col).to_u32())
+        } else {
+            0u16
+        }
+        if raw_lid != cur_raw_lid {
+            cur_raw_lid = raw_lid
+            let next_lid: u16 = fh_live_link_id(p, raw_lid)
+            let same_link: bool = if next_lid == cur_lid {
+                true
+            } else if next_lid != 0u16 && cur_lid != 0u16 {
+                fh_same_link_uri(p, cur_lid, next_lid)
+            } else {
+                false
+            }
+            if !same_link {
+                if span_open {
+                    out.push_str("</span>")
+                    span_open = false
+                    cur_style = Style.default()
+                }
+                if cur_lid != 0u16 {
+                    out.push_str("</a>")
+                    cur_lid = 0u16
+                }
+                if next_lid != 0u16 {
+                    fh_emit_link_open(p, next_lid, mut out)
+                    cur_lid = next_lid
+                }
+            }
+        }
+        if opts.inline_styles {
+            let st: Style = resolve_cell_style(c, p.styles.get(c.style_id()))
+            let has_css: bool = fh_style_emits_css(st)
+            let eff_style: Style = if has_css { st } else { Style.default() }
+            if eff_style != cur_style {
+                if span_open {
+                    out.push_str("</span>")
+                    span_open = false
+                }
+                if has_css {
+                    out.push_str("<span style=\"")
+                    fh_push_style_css(eff_style, palette, base_fg, base_bg, opts.include_palette_css, mut out)
+                    out.push_str("\">")
+                    span_open = true
+                }
+                cur_style = eff_style
+            }
+        }
+        fh_emit_cell_text(p, c, mut out)
+        col += 1u64
+    }
+    if span_open {
+        out.push_str("</span>")
+    }
+    if cur_lid != 0u16 {
+        out.push_str("</a>")
+    }
+    out.push_str("</div>")
+}
+
+/// Serialize `s` (up to `options.max_scrollback` scrollback rows plus the live viewport) as HTML.
+pub fn format_screen_html(s: Screen, palette: Palette, options: HtmlFormatOptions) -> str {
+    let opts: HtmlFormatOptions = options
+    let sb: u64 = s.scrollback_len()
+    let start: u64 = if sb > opts.max_scrollback { sb - opts.max_scrollback } else { 0u64 }
+    let raw_total: u64 = if s.has_scrollback { s.pages.total_rows } else { s.rows }
+    let total: u64 = if raw_total > s.pages.total_rows { s.pages.total_rows } else { raw_total }
+    if !opts.include_palette_css && !opts.wrap_screen && total <= start {
+        return ""
+    }
+    let raw_fg: Rgb = palette.get(.Foreground)
+    let raw_bg: Rgb = palette.get(.Background)
+    let base_fg: Rgb = if opts.reverse_video { raw_bg } else { raw_fg }
+    let base_bg: Rgb = if opts.reverse_video { raw_fg } else { raw_bg }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let base_reserve: u64 = if opts.include_palette_css { 7168u64 } else { 0u64 }
+    let row_count: u64 = if total > start { total - start } else { 0u64 }
+    let row_overhead: u64 = if opts.wrap_screen { 29u64 } else { 144u64 }
+    let est_per_row: u64 = row_overhead + (if s.cols < 64u64 { s.cols } else { 64u64 })
+    let row_reserve: u64 = if row_count <= 16_384u64 { row_count * est_per_row } else { 1_572_864u64 }
+    let wrap_reserve: u64 = if opts.wrap_screen { 128u64 } else { 0u64 }
+    let cap_hint: u64 = base_reserve + row_reserve + wrap_reserve
+    if cap_hint > 0u64 {
+        out.reserve(cap_hint)
+    }
+    if opts.include_palette_css {
+        fh_emit_palette_css(palette, mut out)
+    }
+    if opts.wrap_screen {
+        out.push_str("<div class=\"vt-screen\" style=\"font-family:monospace;white-space:pre")
+        if opts.inline_styles {
+            fh_push_default_colors(base_fg, base_bg, mut out)
+        }
+        out.push_str("\">")
+    }
+    let cache: PageReadCache = cm_cache_new()
+    let r: u64 = start
+    while r < total {
+        let loc: RowLoc = s.pages.locate(r)
+        let pid: u64 = loc.page_id.to_u64()
+        let rip: u64 = loc.row_in_page.to_u64()
+        let has_next: bool = r + 1u64 < total
+        if cm_cache_load(mut cache, s.pages, pid) {
+            let meta: RowMeta = std.buf.get<RowMeta>(cache.page.meta, rip)
+            fh_emit_row_page(cache.page, loc.cell_off, s.cols, meta, has_next, palette, base_fg, base_bg, opts, mut out)
+        } else {
+            let meta: RowMeta = std.buf.get<RowMeta>(s.pages.pages[pid].meta, rip)
+            fh_emit_row_page(s.pages.pages[pid], loc.cell_off, s.cols, meta, has_next, palette, base_fg, base_bg, opts, mut out)
+        }
+        r += 1u64
+    }
+    if opts.wrap_screen {
+        out.push_str("</div>")
+    }
+    out.into_str() ?? ""
+}
+
+/// Serialize up to `max_scrollback` scrollback rows plus the active viewport of `t` as HTML.
+pub fn format_terminal_html(t: Terminal, max_scrollback: u64) -> str {
+    format_terminal_html_with(t, HtmlFormatOptions.default(max_scrollback))
+}
+
+/// Serialize the active screen of `t` and optional scrollback as HTML using `options`.
+pub fn format_terminal_html_with(t: Terminal, options: HtmlFormatOptions) -> str {
+    let eff: HtmlFormatOptions = HtmlFormatOptions {
+        reverse_video: options.reverse_video != t.modes.reverse_video,
+        ..options
+    }
+    match t.modes.screen {
+        .Primary => format_screen_html(t.primary, t.palette, eff),
+        .Alternate => format_screen_html(t.alt, t.palette, eff),
+    }
+}
+
+/// Serialize up to `max_scrollback` scrollback rows plus the active viewport as HTML.
+pub fn Terminal.format_html(t: Terminal, max_scrollback: u64) -> str {
+    format_terminal_html(t, max_scrollback)
+}
+
+/// Serialize the active screen and optional scrollback as HTML using `options`.
+pub fn Terminal.format_html_with(t: Terminal, options: HtmlFormatOptions) -> str {
+    format_terminal_html_with(t, options)
+}

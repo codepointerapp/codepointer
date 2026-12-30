@@ -1,0 +1,153 @@
+/// UI-side spring parity tests over `motion`: re-seeding across frame rates, zero-allocation
+/// sampling, and bit-exact FNV-1a pins of 1,800 poses and all 24 token curves. Core spring
+/// regime, RK4, settle, and non-finite tests live in `pkg/motion/motion_tests.blood`.
+namespace ui.spring_tests
+
+priv fn near(got: f32, want: f32, tol: f32) -> bool {
+    (got - want).abs() <= tol
+}
+
+priv fn reference_spring(i: u64) -> motion.Spring {
+    if i == 0 {
+        motion.Spring { duration: 0.3, bounce: 0.0 }
+    } else if i == 1 {
+        motion.Spring { duration: 0.5, bounce: 0.3 }
+    } else if i == 2 {
+        motion.Spring { duration: 0.4, bounce: 0.7 }
+    } else if i == 3 {
+        motion.Spring { duration: 0.35, bounce: -0.5 }
+    } else if i == 4 {
+        motion.Spring { duration: 0.6, bounce: 0.000_5 }
+    } else {
+        motion.Spring { duration: 0.25, bounce: -0.000_5 }
+    }
+}
+
+/// The pose at `t` reached by re-seeding a fresh segment at the end of each of `frames` equal steps.
+priv fn pose_after_frames(s: motion.Spring, x0: f32, v0: f32, target: f32, t: f32, frames: u64) -> motion.Pose {
+    loop (i: u64 = 0, prev_t: f32 = 0.0, seg: motion.Segment = motion.segment(s, x0, v0, target)) {
+        if i == frames {
+            break motion.pose(seg, 0.0)
+        } else {
+            let next_i: u64 = i + 1
+            let next_t: f32 = if next_i == frames { t } else { t * next_i.to_f32() / frames.to_f32() }
+            let next_seg: motion.Segment = motion.retarget_at(s, seg, next_t - prev_t, target)
+            continue(next_i, next_t, next_seg)
+        }
+    }
+}
+
+/// Re-seeding a spring segment at 30, 60, or 120 Hz matches the direct closed-form pose at `t`.
+test "spring pose does not depend on the frame rate" {
+    let s: motion.Spring = motion.MORPH.enter
+    let direct: motion.Pose = motion.pose(motion.segment(s, 3.0, -40.0, 90.0), 0.5)
+    let a: motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 15)
+    let b: motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 30)
+    let c: motion.Pose = pose_after_frames(s, 3.0, -40.0, 90.0, 0.5, 60)
+    assert near(a.x, direct.x, 1e-3) && near(b.x, direct.x, 1e-3) && near(c.x, direct.x, 1e-3)
+    assert near(a.v, direct.v, 1e-2) && near(b.v, direct.v, 1e-2) && near(c.v, direct.v, 1e-2)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pose_hash(n: u64) -> u64 {
+    loop (i: u64 = 0, h: u64 = 14_695_981_039_346_656_037) {
+        if i == n {
+            break h
+        } else {
+            let s: motion.Spring = reference_spring(i % 6)
+            let t: f32 = (i / 6).to_f32() * 0.004
+            let p: motion.Pose = motion.sample(s, 0.7, -8.0, 1.0, t)
+            let hx: u64 = (h ^ p.x.to_bits().to_u64()).wrapping_mul(1_099_511_628_211)
+            continue(i + 1, (hx ^ p.v.to_bits().to_u64()).wrapping_mul(1_099_511_628_211))
+        }
+    }
+}
+
+/// 1,800 poses across six springs over 1.2 s, allocation-free, pinned by an FNV-1a hash
+/// of their bits. This bit-exact pin is Blood's own.
+test "spring poses are pinned and allocate nothing" {
+    assert pose_hash(1800) == 10_286_563_268_709_980_685
+}
+
+/// Every motion token's spring, enter then exit: `i` in `0..24`, in `motion_tokens.blood` order.
+priv fn token_spring(i: u64) -> motion.Spring {
+    let n: u64 = i / 2
+    let t: motion.Token = if n == 0 {
+        motion.INSTANT
+    } else if n == 1 {
+        motion.SNAP
+    } else if n == 2 {
+        motion.SETTLE
+    } else if n == 3 {
+        motion.REFLOW
+    } else if n == 4 {
+        motion.GLIDE
+    } else if n == 5 {
+        motion.MORPH
+    } else if n == 6 {
+        motion.POP
+    } else if n == 7 {
+        motion.DRIFT
+    } else if n == 8 {
+        motion.SWIFT
+    } else if n == 9 {
+        motion.LEAD
+    } else if n == 10 {
+        motion.TRAIL
+    } else {
+        motion.CAMERA
+    }
+    if i % 2 == 0 { t.enter } else { t.exit }
+}
+
+/// Segment `j` of four on `s`: from rest to 1, thrown back from 0.7, a long throw to 90, and
+/// already at rest on its target.
+priv fn start(s: motion.Spring, j: u64) -> motion.Segment {
+    if j == 0 {
+        motion.segment(s, 0.0, 0.0, 1.0)
+    } else if j == 1 {
+        motion.segment(s, 0.7, -8.0, 1.0)
+    } else if j == 2 {
+        motion.segment(s, 3.0, -40.0, 90.0)
+    } else {
+        motion.segment(s, 5.0, 0.0, 5.0)
+    }
+}
+
+priv fn fnv(h: u64, bits: u32) -> u64 {
+    (h ^ bits.to_u64()).wrapping_mul(1_099_511_628_211)
+}
+
+/// The bits of `seg`'s settle time, then of its pose at 101 instants from -0.012 s to 1.188 s.
+priv fn curve_hash(seg: motion.Segment, h: u64) -> u64 {
+    let settled: u64 = fnv(h, motion.settle_after(seg, 0.001).to_bits())
+    loop (k: u64 = 0, acc: u64 = settled) {
+        if k == 101 {
+            break acc
+        } else {
+            let p: motion.Pose = motion.pose(seg, k.to_f32() * 0.012 - 0.012)
+            continue(k + 1, fnv(fnv(acc, p.x.to_bits()), p.v.to_bits()))
+        }
+    }
+}
+
+/// Every motion token and six springs (all four regimes) from four starts each.
+@budget(max_heap_allocs: 0)
+priv fn token_curves_hash() -> u64 {
+    loop (i: u64 = 0, h: u64 = 14_695_981_039_346_656_037) {
+        if i == 120 {
+            break h
+        } else {
+            let n: u64 = i / 4
+            let s: motion.Spring = if n < 24 { token_spring(n) } else { reference_spring(n - 24) }
+            continue(i + 1, curve_hash(start(s, i % 4), h))
+        }
+    }
+}
+
+/// 12,120 poses and 120 settle times across every motion token and every damping regime,
+/// pinned bit for bit by an FNV-1a hash, so a change to how a segment is stored can't move a
+/// curve.
+test "spring token curves are pinned" {
+    assert token_curves_hash() == 12_938_309_429_582_455_154
+}

@@ -1,0 +1,442 @@
+/// Regression tests for `pkg/ui` host and encoder fixes:
+/// - `Style.border` preserved on `QUAD_GRADIENT` surfaces (falling back to `rim_alpha` when unset/clear)
+/// - `Style.caret_ink` decoupled from placeholder `Style.color` and preserved across `encode_gpu` themes
+/// - Zero-length clipboard clear allowed by `host_clipboard_write` and native host backends
+/// - Standard macOS Edit/Window menus (without swallowing Blood-owned editing chords) and opt-in headless script
+namespace ui.host_quick_wins_tests
+
+fn ignore_change(move change: ui.FieldChange) -> u64 {
+    let _ = change
+    0u64
+}
+
+fn near(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@derive(Copy)
+priv struct GradCaseApp {
+    priv border_w: f32 = 1.5
+    priv border: Option<ui.Color> = .None
+    priv rim_alpha: f32 = 0.25
+    priv overlay: bool = false
+    priv frost: f32 = 0.0
+    priv squircle: bool = false
+    priv asym: bool = false
+    priv shadow_blur: f32 = 0.0
+    priv shadow_dy: f32 = 0.0
+    priv shadow_alpha: f32 = 0.0
+    priv opacity: f32 = 1.0
+}
+
+priv fn grad_case_app_draw(s: GradCaseApp, mut v: ui.View<u64>) {
+    let g = ui.Gradient {
+        from: ui.Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 }
+        to: ui.Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 }
+        vertical: true
+        rim_alpha: s.rim_alpha
+    }
+    let radii: Option<ui.CornerRadii> = if s.asym {
+        .Some(ui.CornerRadii { tl: 4.0, tr: 8.0, br: 12.0, bl: 2.0 })
+    } else {
+        .None
+    }
+    let st = v.style(ui.Style {
+        gradient: .Some(g)
+        border_w: s.border_w
+        border: s.border
+        radius: 6.0
+        radii
+        squircle: s.squircle
+        overlay: s.overlay
+        frost: s.frost
+        shadow_blur: s.shadow_blur
+        shadow_dy: s.shadow_dy
+        shadow_alpha: s.shadow_alpha
+        opacity: s.opacity
+    })
+    v.col("root", ui.Box {
+        style: st
+        w: ui.Sizing.Fixed { pt: 120.0 }
+        h: ui.Sizing.Fixed { pt: 48.0 }
+    }, |mut _v| {})
+}
+
+priv fn render_grad(app: GradCaseApp) -> ui.engine.FrameBuffers {
+    let w = ui.Scene.open<u64>(16, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_case_app_draw)
+    sh.core.fb
+}
+
+test "gradient preserves explicit Style.border without double-frosting and falls back to rim_alpha when unset or clear" {
+    let rim = ui.Color { r: 0.8, g: 0.2, b: 0.4, a: 0.5 }
+    let fb_set = render_grad(GradCaseApp {
+        border_w: 2.0
+        border: .Some(rim)
+        rim_alpha: 0.3
+        overlay: true
+        frost: 0.5
+        squircle: true
+        asym: true
+    })
+    assert fb_set.quads.len() == 2u64
+    let gq = fb_set.quads[0u64]
+    let bq = fb_set.quads[1u64]
+    assert gq.kind == ui.engine.QUAD_GRADIENT
+    let gb = std.simd.f16x4.to_array(gq.border)
+    let gs = std.simd.f16x4.to_array(gq.shadow)
+    assert gb[0u64].to_f32() == 0.0 && gs[1u64].to_f32() == 0.0
+    assert (gq.flags & ui.engine.QUAD_FROST) != 0u32 && (gq.flags & ui.engine.QUAD_OVERLAY) != 0u32
+
+    assert bq.kind == ui.engine.QUAD_RECT
+    assert (bq.flags & ui.engine.QUAD_FROST) == 0u32
+    assert (bq.flags & ui.engine.QUAD_OVERLAY) != 0u32 && (bq.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
+    let bf = std.simd.f16x4.to_array(bq.fill)
+    assert bf[0u64].to_f32() == 0.0 && bf[1u64].to_f32() == 0.0 && bf[2u64].to_f32() == 0.0 && bf[3u64].to_f32() == 0.0
+    let bb = std.simd.f16x4.to_array(bq.border)
+    assert near(bb[0u64].to_f32(), 2.0, 0.01)
+    let bi = std.simd.f16x4.to_array(bq.second_ink)
+    assert near(bi[0u64].to_f32(), 0.4, 0.01) && near(bi[1u64].to_f32(), 0.1, 0.01)
+    assert near(bi[2u64].to_f32(), 0.2, 0.01) && near(bi[3u64].to_f32(), 0.5, 0.01)
+    let br = std.simd.f16x4.to_array(bq.radii)
+    assert near(br[0u64].to_f32(), 4.0, 0.01) && near(br[1u64].to_f32(), 8.0, 0.01)
+    assert near(br[2u64].to_f32(), 12.0, 0.01) && near(br[3u64].to_f32(), 2.0, 0.01)
+
+    // Unset border keeps single QUAD_GRADIENT using g.rim_alpha.
+    let fb_none = render_grad(GradCaseApp { border_w: 1.0, border: .None, rim_alpha: 0.25 })
+    assert fb_none.quads.len() == 1u64
+    assert fb_none.quads[0u64].kind == ui.engine.QUAD_GRADIENT
+    assert near(std.simd.f16x4.to_array(fb_none.quads[0u64].border)[0u64].to_f32(), 1.0, 0.01)
+    assert near(std.simd.f16x4.to_array(fb_none.quads[0u64].shadow)[1u64].to_f32(), 0.25, 0.01)
+
+    // Clear border (a == 0) falls back to g.rim_alpha.
+    let fb_clear = render_grad(GradCaseApp { border_w: 1.0, border: .Some(ui.Color.clear()), rim_alpha: 0.25 })
+    assert fb_clear.quads.len() == 1u64
+    assert near(std.simd.f16x4.to_array(fb_clear.quads[0u64].shadow)[1u64].to_f32(), 0.25, 0.01)
+
+    // Zero border_w with explicit border emits no extra border quad.
+    let fb_zero = render_grad(GradCaseApp { border_w: 0.0, border: .Some(rim), rim_alpha: 0.25 })
+    assert fb_zero.quads.len() == 1u64 && fb_zero.quads[0u64].kind == ui.engine.QUAD_GRADIENT
+}
+
+test "gradient drop shadow emits a clear rect behind the gradient with matching geometry and clip" {
+    let app = GradCaseApp {
+        shadow_blur: 8.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.5
+        overlay: true
+        frost: 0.5
+        squircle: true
+        asym: true
+    }
+    let w = ui.Scene.open<u64>(4, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_case_app_draw)
+    w.slab.shown.clip[0] = ui.Rect.new(0.0, 0.0, 120.0, 48.0)
+    w.slab.shown.clip_radii[0] = [4.0, 8.0, 12.0, 2.0]
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 2
+    let sq = fb.quads[0]
+    let gq = fb.quads[1]
+    assert sq.kind == ui.engine.QUAD_RECT && gq.kind == ui.engine.QUAD_GRADIENT
+    assert std.simd.boolx4.all(sq.rect == gq.rect) && std.simd.boolx4.all(sq.clip == gq.clip)
+    assert (sq.flags & ui.engine.QUAD_CLIP_INDEX) != 0
+    assert (sq.flags & ui.engine.QUAD_FROST) == 0 && (gq.flags & ui.engine.QUAD_FROST) != 0
+    assert (sq.flags | ui.engine.QUAD_FROST) == gq.flags
+    assert (sq.flags & ui.engine.QUAD_OVERLAY_BAND_MASK) == (gq.flags & ui.engine.QUAD_OVERLAY_BAND_MASK)
+
+    let sr = std.simd.f16x4.to_array(sq.radii)
+    assert near(sr[0].to_f32(), 4.0, 0.01) && near(sr[1].to_f32(), 8.0, 0.01)
+    assert near(sr[2].to_f32(), 12.0, 0.01) && near(sr[3].to_f32(), 2.0, 0.01)
+    let sf = std.simd.f16x4.to_array(sq.fill)
+    let si = std.simd.f16x4.to_array(sq.second_ink)
+    for j in 0..4 { assert sf[j].to_f32() == 0.0 && si[j].to_f32() == 0.0 }
+    let ss = std.simd.f16x4.to_array(sq.shadow)
+    assert near(ss[0].to_f32(), 8.0, 0.01) && near(ss[1].to_f32(), 3.0, 0.01)
+    assert ss[2].to_f32() == 0.0 && near(ss[3].to_f32(), 0.5, 0.01)
+    let gs = std.simd.f16x4.to_array(gq.shadow)
+    assert gs[0].to_f32() == 1.0 && near(gs[1].to_f32(), 0.25, 0.01)
+}
+
+test "gradient drop shadow and colored border emit shadow gradient border order" {
+    let rim = ui.Color { r: 0.8, g: 0.2, b: 0.4, a: 0.5 }
+    let fb = render_grad(GradCaseApp {
+        border_w: 2.0
+        border: .Some(rim)
+        shadow_blur: 8.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.5
+        asym: true
+    })
+    assert fb.quads.len() == 3
+    let sq = fb.quads[0]
+    let gq = fb.quads[1]
+    let bq = fb.quads[2]
+    assert sq.kind == ui.engine.QUAD_RECT && gq.kind == ui.engine.QUAD_GRADIENT && bq.kind == ui.engine.QUAD_RECT
+    assert sq.flags == gq.flags && gq.flags == bq.flags
+    assert std.simd.boolx4.all(sq.rect == gq.rect) && std.simd.boolx4.all(gq.rect == bq.rect)
+    assert std.simd.boolx4.all(sq.radii == gq.radii) && std.simd.boolx4.all(gq.radii == bq.radii)
+    assert std.simd.f16x4.to_array(sq.border)[0].to_f32() == 0.0
+    assert near(std.simd.f16x4.to_array(bq.border)[0].to_f32(), 2.0, 0.01)
+}
+
+test "gradient without a visible shadow keeps one quad" {
+    let fb_default = render_grad(GradCaseApp {})
+    assert fb_default.quads.len() == 1 && fb_default.quads[0].kind == ui.engine.QUAD_GRADIENT
+    let fb_alpha = render_grad(GradCaseApp { shadow_blur: 8.0, shadow_alpha: 0.0 })
+    assert fb_alpha.quads.len() == 1 && fb_alpha.quads[0].kind == ui.engine.QUAD_GRADIENT
+    let fb_blur = render_grad(GradCaseApp { shadow_blur: 0.0, shadow_alpha: 0.5 })
+    assert fb_blur.quads.len() == 1 && fb_blur.quads[0].kind == ui.engine.QUAD_GRADIENT
+}
+
+test "finite shadow alpha reserves and emits multi-node gradient companions without allocation" {
+    let app = GradBatchApp { shadow_alpha: 70000.0, opacity: 0.5 }
+    let w = ui.Scene.open<u64>(16, 200.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_batch_app_draw)
+    assert w.slab.shown.id.len() == 13
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    assert fb.quads.cap() >= 36
+    let before = std.perf.heap_allocs()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert std.perf.heap_allocs() == before
+    assert fb.quads.len() == 36
+    for i in 0..fb.quads.len() / 3 {
+        let ss = std.simd.f16x4.to_array(fb.quads[i * 3].shadow)
+        assert near(ss[3].to_f32(), 0.5, 0.01)
+    }
+}
+
+test "gradient surface keeps offscreen shadows visible" {
+    let app = GradCaseApp { shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.5 }
+    let w = ui.Scene.open<u64>(4, 100.0, 40.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_case_app_draw)
+    assert w.slab.shown.id.len() == 1
+    w.slab.shown.presented[0] = ui.Rect.new(10.0, -24.0, 80.0, 10.0)
+    w.slab.shown.clip[0] = ui.Rect.new(0.0, 0.0, 100.0, 40.0)
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 2
+    assert fb.quads[0].kind == ui.engine.QUAD_RECT && fb.quads[1].kind == ui.engine.QUAD_GRADIENT
+}
+
+struct CaretInkApp {
+    color: Option<ui.Color> = .None
+    caret_ink: Option<ui.Color> = .None
+    field: ui.TextField = ui.TextField {}
+}
+
+priv fn caret_ink_app_draw(s: CaretInkApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box {}, |mut v| {
+        let st = v.style(ui.Style { color: s.color, caret_ink: s.caret_ink })
+        v.text_field("f", "Password", s.field, ui.FieldSpec { style: st }, ignore_change)
+    })
+}
+
+priv fn caret_ink_app_on(mut _s: CaretInkApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+fn encoded_caret_fill(color: Option<ui.Color>, caret_ink: Option<ui.Color>, theme: ui.tokens.Theme) -> (ui.Color, [f32; 4]) {
+    let app = CaretInkApp { color, caret_ink }
+    let w = ui.Scene.open<u64>(16, 240.0, 80.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(theme)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_ink_app_draw)
+    w.input_with(mut app, .Focus { id: ui.key("root").child("f") }, caret_ink_app_draw, caret_ink_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, caret_ink_app_draw)
+    assert w.slab.shown.field_paints.len() == 1u64
+    let paint_col = w.slab.shown.field_paints[0u64].mark.fill
+    assert sh.core.fb.quads.len() > 0u64
+    let cq = sh.core.fb.quads[sh.core.fb.quads.len() - 1u64]
+    let f = std.simd.f16x4.to_array(cq.fill)
+    (paint_col, [f[0u64].to_f32(), f[1u64].to_f32(), f[2u64].to_f32(), f[3u64].to_f32()])
+}
+
+test "Style.caret_ink overrides dim placeholder color and survives encode_gpu theme refinement" {
+    let dim = ui.Color { r: 0.2, g: 0.2, b: 0.2, a: 0.35 }
+    let bright = ui.Color { r: 0.9, g: 0.95, b: 1.0, a: 1.0 }
+    let (p_dark, q_dark) = encoded_caret_fill(.Some(dim), .Some(bright), ui.tokens.Theme.Dark)
+    let (p_light, q_light) = encoded_caret_fill(.Some(dim), .Some(bright), ui.tokens.Theme.Light)
+    assert p_dark == bright && p_light == bright
+    assert near(q_dark[0u64], 0.9, 0.01) && near(q_dark[3u64], 1.0, 0.01)
+    assert near(q_light[0u64], 0.9, 0.01) && near(q_light[3u64], 1.0, 0.01)
+
+    // Explicit caret_ink with color == .None also skips theme contrast overwrite.
+    let accent = ui.Color { r: 0.2, g: 0.6, b: 1.0, a: 0.8 }
+    let (p_only, q_only) = encoded_caret_fill(.None, .Some(accent), ui.tokens.Theme.Light)
+    assert p_only == accent
+    assert near(q_only[0u64], 0.16, 0.01) && near(q_only[1u64], 0.48, 0.01)
+    assert near(q_only[2u64], 0.8, 0.01) && near(q_only[3u64], 0.8, 0.01)
+
+    // Unset caret_ink retains legacy color with CARET_INK_ALPHA.
+    let (p_legacy, _) = encoded_caret_fill(.Some(dim), .None, ui.tokens.Theme.Dark)
+    assert p_legacy == ui.Color { a: ui.engine.CARET_INK_ALPHA, ..dim }
+
+    // Both unset retain theme-derived caret contrast (light on Dark, dark on Light).
+    let (_, q_td) = encoded_caret_fill(.None, .None, ui.tokens.Theme.Dark)
+    let (_, q_tl) = encoded_caret_fill(.None, .None, ui.tokens.Theme.Light)
+    assert q_td[0u64] > 0.7 && q_tl[0u64] < 0.05
+}
+
+test "host_clipboard_write rejects zero/headless handles and native hosts allow zero-length clear, macOS Edit/Window menus, and gated headless script" {
+    provide { ui.WindowHost } {
+        assert !ui.engine.host_clipboard_write(0u64, "")
+        assert !ui.engine.host_clipboard_write(0u64, "secret")
+        if !ui.host_capabilities().is_empty() {
+            let sh = ui.Window.open(128.0, 64.0, "clip-clear", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            defer sh.close()
+            assert sh.is_open()
+            assert !sh.clipboard_write("")
+        }
+    }
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let sf: str = std.sys.Fs.read_text("pkg/ui/slab/field.blood")?
+        let mac: str = std.sys.Fs.read_text("pkg/ui/mac/shell_mac.m")?
+        let lin: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.c")?
+        let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+        let x11: str = std.sys.Fs.read_text("pkg/ui/linux/x11_linux.c")?
+
+        assert !sf.contains("if host == 0u64 || text.len == 0u64")
+        assert mac.contains("if (!s || !s->window || (len > 0uLL && !text)) return 0;")
+        assert mac.contains("if (len == 0uLL) {\n            [pb clearContents];\n            return 1;\n        }")
+        assert mac.contains("@selector(undo:)") && mac.contains("@selector(redo:)")
+        assert mac.contains("@selector(cut:)") && mac.contains("@selector(copy:)")
+        assert mac.contains("@selector(paste:)") && mac.contains("@selector(selectAll:)")
+        assert mac.contains("@selector(performMiniaturize:)") && mac.contains("@selector(performZoom:)") && mac.contains("@selector(performClose:)")
+        assert mac.contains("by_menu = menu_bar_perform_key(e, !is_key && pass_close);")
+        assert mac.contains("if (!bar || !e || e.type != NSEventTypeKeyDown) return false;")
+        let win: str = std.sys.Fs.read_text("pkg/ui/win/shell_win.c")?
+        assert mac.contains("getenv(\"BLOOD_UI_HEADLESS_SCRIPT\")")
+        assert mac.contains("if (s->max_frames > 0)")
+        assert lin.contains("getenv(\"BLOOD_UI_HEADLESS_SCRIPT\")")
+        assert lin.contains("s->max_frames > 0")
+        assert win.contains("L\"BLOOD_UI_HEADLESS_SCRIPT\"")
+        assert win.contains("s->max_frames > 0")
+        assert lin.contains("if (!s || s->dead || (len > 0uLL && !text) || len > (4uLL * 1024uLL * 1024uLL)) return 0uLL;")
+        assert wl.contains("ui_linux_scrub(cs->buf, cs->len);")
+        assert wl.contains("wl_data_device_set_selection(cs->dev, NULL, cs->last_serial);")
+        let wl_fn = wl.find("wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t nbytes) {") ?? 0u64
+        let wl_detach = wl[wl_fn..wl.len].find("struct wl_data_source *old_src = cs->src;") ?? 0u64
+        let wl_dest = wl[wl_fn..wl.len].find("wl_data_source_destroy(old_src);") ?? 0u64
+        let wl_flush = wl[wl_fn..wl.len].find("wl_display_flush(s->wl_dpy)") ?? 0u64
+        assert wl_fn > 0u64 && wl_dest > 0u64 && wl_flush > wl_dest
+        assert wl_detach > 0u64
+        assert wl_dest > wl_detach
+        assert x11.contains("ui_linux_scrub(cs->buf, cs->len);")
+        assert x11.contains("if (cs->atom_clipboard == XCB_ATOM_NONE) return 0uLL;")
+        assert x11.contains("xcb_flush(s->xcb) <= 0")
+    }
+}
+
+@derive(Copy)
+priv struct GradBatchApp {
+    priv shadow_alpha: f32 = 0.5
+    priv opacity: f32 = 1.0
+}
+
+priv fn grad_batch_app_draw(s: GradBatchApp, mut v: ui.View<u64>) {
+    let g = ui.Gradient {
+        from: ui.Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 }
+        to: ui.Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 }
+        vertical: true
+    }
+    let st = ui.Style {
+        gradient: .Some(g)
+        border_w: 1.0
+        border: .Some(ui.Color { r: 0.8, g: 0.4, b: 0.2, a: 0.75 })
+        radius: 4.0
+        shadow_blur: 8.0
+        shadow_dy: 3.0
+        shadow_alpha: s.shadow_alpha
+        opacity: s.opacity
+    }
+    v.col("root", ui.Box { gap: 2.0 }, |mut v| {
+        for i in 0u64..12u64 {
+            if i == 0u64 {
+                let gid = v.scope_id().child("g0")
+                let fst = v.style(ui.Style { focus_for: gid, ..st })
+                v.button_styled("g0", "x", fst, 1u64)
+            } else {
+                let cst = v.style(st)
+                v.col_ix(i, ui.Box { style: cst, w: ui.Sizing.Fixed { pt: 80.0 }, h: ui.Sizing.Fixed { pt: 16.0 } }, |mut _v| {})
+            }
+        }
+    })
+}
+
+priv fn grad_batch_app_on(mut _s: GradBatchApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "FrameBuffers.ensure_for reserves gradient border and shadow quads so encode_gpu stays allocation-free" {
+    let app = GradBatchApp {}
+    let w = ui.Scene.open<u64>(4, 200.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_batch_app_draw)
+    w.input_with(mut app, .Focus { id: ui.key("root").child("g0") }, grad_batch_app_draw, grad_batch_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, grad_batch_app_draw)
+    assert w.slab.shown.focus_anchor != ui.NO_NODE
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    let before = std.perf.heap_allocs()
+    for _i in 0..4 {
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+        assert fb.quads.len() == 37
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+@derive(Copy)
+struct GradBoxOverlayApp {
+    border: ui.Color
+}
+
+priv fn grad_box_overlay_app_draw(s: GradBoxOverlayApp, mut v: ui.View<u64>) {
+    let g = ui.Gradient {
+        from: ui.Color { r: 0.1, g: 0.2, b: 0.4, a: 1.0 }
+        to: ui.Color { r: 0.2, g: 0.3, b: 0.5, a: 1.0 }
+        vertical: true
+        rim_alpha: 0.3
+    }
+    let base_id = v.style(ui.Style { gradient: .Some(g), border_w: 2.0, border: .Some(s.border), radius: 6.0 })
+    v.col("root", ui.Box {
+        style: base_id
+        w: ui.Sizing.Fixed { pt: 120.0 }
+        h: ui.Sizing.Fixed { pt: 48.0 }
+    }, |mut _v| {})
+}
+
+test "inline Box.border overlaid on gradient StyleId emits colored border quad via encode_gpu" {
+    let rim = ui.Color { r: 0.8, g: 0.2, b: 0.4, a: 0.5 }
+    let w = ui.Scene.open<u64>(16, 200.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(GradBoxOverlayApp { border: rim }, mut sh, ui.OutlineText {}, grad_box_overlay_app_draw)
+    assert w.slab.v.decl.styles.len() == 2u64
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    assert fb.quads.len() == 2u64
+    let gq = fb.quads[0u64]
+    let bq = fb.quads[1u64]
+    assert gq.kind == ui.engine.QUAD_GRADIENT
+    assert std.simd.f16x4.to_array(gq.border)[0u64].to_f32() == 0.0
+    assert std.simd.f16x4.to_array(gq.shadow)[1u64].to_f32() == 0.0
+    assert bq.kind == ui.engine.QUAD_RECT
+    assert near(std.simd.f16x4.to_array(bq.border)[0u64].to_f32(), 2.0, 0.01)
+    let bi = std.simd.f16x4.to_array(bq.second_ink)
+    assert near(bi[0u64].to_f32(), 0.4, 0.01) && near(bi[1u64].to_f32(), 0.1, 0.01)
+    assert near(bi[2u64].to_f32(), 0.2, 0.01) && near(bi[3u64].to_f32(), 0.5, 0.01)
+}

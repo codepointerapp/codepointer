@@ -1,0 +1,236 @@
+/// Checked alignment, 2D texture row-pitch layout, bounded row copies, power-of-two growth,
+/// and clipped device-pixel bounding boxes for GPU uploads, readbacks, and scissor passes.
+namespace gpu
+
+/// Required byte alignment for `bytesPerRow` in WebGPU and D3D12 texture-buffer copies.
+pub const WEBGPU_ROW_ALIGN: u32 = 256u32
+
+/// Required byte alignment for WebGPU buffer copy offsets and lengths.
+pub const WEBGPU_COPY_ALIGN: u64 = 4u64
+
+priv const U64_TOP_BIT: u64 = 0x8000_0000_0000_0000u64
+
+@inline
+pub fn is_pow2_u32(n: u32) -> bool { n != 0u32 && (n & (n - 1u32)) == 0u32 }
+
+@inline
+pub fn is_pow2_u64(n: u64) -> bool { n != 0u64 && (n & (n - 1u64)) == 0u64 }
+
+/// Rounds `value` up to a multiple of `align` (a non-zero power of two), or `.None` on overflow
+/// or an invalid alignment.
+@inline
+pub fn align_up_u32(value: u32, align: u32) -> Option<u32> {
+    if !is_pow2_u32(align) { return .None }
+    let mask = align - 1u32
+    if value > std.u32.MAX - mask { return .None }
+    .Some((value + mask) & (std.u32.MAX - mask))
+}
+
+/// Rounds `value` up to a multiple of `align` (a non-zero power of two), or `.None` on overflow
+/// or an invalid alignment.
+@inline
+pub fn align_up_u64(value: u64, align: u64) -> Option<u64> {
+    if !is_pow2_u64(align) { return .None }
+    let mask = align - 1u64
+    if value > std.u64.MAX - mask { return .None }
+    .Some((value + mask) & (std.u64.MAX - mask))
+}
+
+priv fn ceil_pow2_clamped(value: u64, limit: u64) -> u64 {
+    if value <= 1u64 { return std.num.min<u64>(1u64, limit) }
+    if is_pow2_u64(value) { return std.num.min<u64>(value, limit) }
+    if value > U64_TOP_BIT { return limit }
+    let shift = 64u64 - std.u64.leading_zeros(value - 1u64)
+    let p = 1u64 << shift
+    if p > limit { limit } else { p }
+}
+
+/// Next power-of-two capacity holding at least `needed` elements/bytes, starting from at least
+/// `max(current, initial)` and clamped to `limit`. Returns `.None` when `current > limit` or
+/// `needed > limit`, and `.Some(current)` when `current` already fits `needed`.
+pub fn next_cap_pow2(current: u64, needed: u64, initial: u64, limit: u64) -> Option<u64> {
+    if current > limit || needed > limit { return .None }
+    if current >= needed { return .Some(current) }
+    let floor_cap = std.num.max<u64>(std.num.max<u64>(current, initial), needed)
+    .Some(ceil_pow2_clamped(floor_cap, limit))
+}
+
+/// Validated pitch-linear 2D texture-transfer geometry.
+@derive(Copy, Eq, Show)
+pub struct RowLayout {
+    priv width: u32
+    priv height: u32
+    priv bytes_per_pixel: u32
+    priv row_align: u32
+}
+
+/// Constructs a `RowLayout` after checking `bytes_per_pixel >= 1`, `row_align` is a non-zero
+/// power of two, and all row/plane byte sizes fit in `u64` without overflow.
+pub fn RowLayout.new(width: u32, height: u32, bytes_per_pixel: u32, row_align: u32) -> Option<RowLayout> {
+    if bytes_per_pixel == 0u32 || !is_pow2_u32(row_align) { return .None }
+    let tight = width.to_u64() * bytes_per_pixel.to_u64()
+    let aligned = align_up_u64(tight, row_align.to_u64())?
+    let h = height.to_u64()
+    if h > 0u64 && aligned > std.u64.MAX / h { return .None }
+    .Some(RowLayout { width, height, bytes_per_pixel, row_align })
+}
+
+/// Tightly packed 2D texture layout (`row_align = 1`).
+@inline
+pub fn RowLayout.tight(width: u32, height: u32, bytes_per_pixel: u32) -> Option<RowLayout> {
+    RowLayout.new(width, height, bytes_per_pixel, 1u32)
+}
+
+@inline pub fn RowLayout.width(l: RowLayout) -> u32 { l.width }
+@inline pub fn RowLayout.height(l: RowLayout) -> u32 { l.height }
+@inline pub fn RowLayout.bytes_per_pixel(l: RowLayout) -> u32 { l.bytes_per_pixel }
+@inline pub fn RowLayout.row_align(l: RowLayout) -> u32 { l.row_align }
+
+@inline
+pub fn RowLayout.tight_bpr(l: RowLayout) -> u64 { l.width.to_u64() * l.bytes_per_pixel.to_u64() }
+
+@inline
+pub fn RowLayout.aligned_bpr(l: RowLayout) -> u64 {
+    let tight = l.tight_bpr()
+    let mask = l.row_align.to_u64() - 1u64
+    (tight + mask) & (std.u64.MAX - mask)
+}
+
+/// Aligned row stride narrowed to `u32` for WebGPU/D3D12 copy descriptors.
+@inline
+pub fn RowLayout.aligned_bpr_u32(l: RowLayout) -> Option<u32> {
+    let bpr = l.aligned_bpr()
+    if bpr > std.u32.MAX_U64 { .None } else { .Some(bpr.to_u32()) }
+}
+
+@inline
+pub fn RowLayout.tight_bytes(l: RowLayout) -> u64 { l.tight_bpr() * l.height.to_u64() }
+
+@inline
+pub fn RowLayout.total_bytes(l: RowLayout) -> u64 { l.aligned_bpr() * l.height.to_u64() }
+
+@inline
+pub fn RowLayout.is_tight(l: RowLayout) -> bool { l.aligned_bpr() == l.tight_bpr() }
+
+priv fn plane_fits(buf_len: u64, bpr: u64, row_bytes: u64, rows: u32) -> bool {
+    if bpr < row_bytes { return false }
+    let r = rows.to_u64()
+    if r == 0u64 || row_bytes == 0u64 { return true }
+    let last_rows = r - 1u64
+    if last_rows > 0u64 && bpr > std.u64.MAX / last_rows { return false }
+    let last_off = last_rows * bpr
+    if last_off > std.u64.MAX - row_bytes { return false }
+    last_off + row_bytes <= buf_len
+}
+
+/// Copies `rows` strided rows of `row_bytes` bytes each from `src` into `dst`.
+/// Uses one bulk copy when both sides share a matching tight stride; returns `false` without
+/// writing when strides are narrower than `row_bytes` or either slice is too small.
+pub fn copy_rows(mut dst: [u8], dst_bpr: u64, src: [u8], src_bpr: u64, row_bytes: u64, rows: u32) -> bool {
+    if !plane_fits(dst.len(), dst_bpr, row_bytes, rows) { return false }
+    if !plane_fits(src.len(), src_bpr, row_bytes, rows) { return false }
+    if rows == 0u32 || row_bytes == 0u64 { return true }
+    if dst_bpr == src_bpr && row_bytes == dst_bpr {
+        let total = row_bytes * rows.to_u64()
+        let _ = std.slice.copy_bytes(mut dst[0u64..total], src[0u64..total])
+        return true
+    }
+    let y: u32 = 0u32
+    while y < rows {
+        let doff = y.to_u64() * dst_bpr
+        let soff = y.to_u64() * src_bpr
+        let _ = std.slice.copy_bytes(mut dst[doff..doff + row_bytes], src[soff..soff + row_bytes])
+        y += 1u32
+    }
+    true
+}
+
+/// Validated non-empty half-open device-pixel rectangle `[x0, y0) .. [x1, y1)` (`x0 < x1`, `y0 < y1`).
+@derive(Copy, Eq, Show)
+pub struct DeviceBox {
+    priv x0: u32
+    priv y0: u32
+    priv x1: u32
+    priv y1: u32
+}
+
+/// Constructs a non-empty `DeviceBox`, or `.None` if `x0 >= x1` or `y0 >= y1`.
+@inline
+pub fn DeviceBox.new(x0: u32, y0: u32, x1: u32, y1: u32) -> Option<DeviceBox> {
+    if x0 >= x1 || y0 >= y1 { .None } else { .Some(DeviceBox { x0, y0, x1, y1 }) }
+}
+
+@inline pub fn DeviceBox.x0(b: DeviceBox) -> u32 { b.x0 }
+@inline pub fn DeviceBox.y0(b: DeviceBox) -> u32 { b.y0 }
+@inline pub fn DeviceBox.x1(b: DeviceBox) -> u32 { b.x1 }
+@inline pub fn DeviceBox.y1(b: DeviceBox) -> u32 { b.y1 }
+
+priv fn clamp_lo_u32(v: f64, limit: u32) -> u32 {
+    if v <= 0.0 { return 0u32 }
+    let lim = limit.to_f64()
+    if v >= lim { return limit }
+    std.f64.floor(v).to_u32()
+}
+
+priv fn clamp_hi_u32(v: f64, limit: u32) -> u32 {
+    if v <= 0.0 { return 0u32 }
+    let lim = limit.to_f64()
+    if v >= lim { return limit }
+    std.f64.ceil(v).to_u32()
+}
+
+/// Projects a logical-point rect `[x0_pt, y0_pt) .. [x1_pt, y1_pt)` into device pixels at `scale`
+/// px/pt, expands outward by `pad_px` (`>= 0`) device pixels before rounding to integer pixel
+/// bounds, and clips to `[0, width) × [0, height)`. Returns `.None` on non-finite inputs, invalid
+/// scale/padding, or an empty clipped box.
+pub fn DeviceBox.from_pt_rect(
+    x0_pt: f32,
+    y0_pt: f32,
+    x1_pt: f32,
+    y1_pt: f32,
+    pad_px: f32,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> Option<DeviceBox> {
+    if width == 0u32 || height == 0u32 { return .None }
+    if !std.f32.is_finite(scale) || scale <= 0.0f32 { return .None }
+    if !std.f32.is_finite(pad_px) || pad_px < 0.0f32 { return .None }
+    if !std.f32.is_finite(x0_pt) || !std.f32.is_finite(y0_pt) || !std.f32.is_finite(x1_pt) || !std.f32.is_finite(y1_pt) {
+        return .None
+    }
+    if !(x1_pt > x0_pt && y1_pt > y0_pt) { return .None }
+    let s = scale.to_f64()
+    let p = pad_px.to_f64()
+    let x0 = clamp_lo_u32(x0_pt.to_f64() * s - p, width)
+    let y0 = clamp_lo_u32(y0_pt.to_f64() * s - p, height)
+    let x1 = clamp_hi_u32(x1_pt.to_f64() * s + p, width)
+    let y1 = clamp_hi_u32(y1_pt.to_f64() * s + p, height)
+    DeviceBox.new(x0, y0, x1, y1)
+}
+
+@inline
+pub fn DeviceBox.width(b: DeviceBox) -> u32 { b.x1 - b.x0 }
+
+@inline
+pub fn DeviceBox.height(b: DeviceBox) -> u32 { b.y1 - b.y0 }
+
+@inline
+pub fn DeviceBox.union(a: DeviceBox, b: DeviceBox) -> DeviceBox {
+    DeviceBox {
+        x0: std.num.min<u32>(a.x0, b.x0)
+        y0: std.num.min<u32>(a.y0, b.y0)
+        x1: std.num.max<u32>(a.x1, b.x1)
+        y1: std.num.max<u32>(a.y1, b.y1)
+    }
+}
+
+@inline
+pub fn DeviceBox.intersect(a: DeviceBox, b: DeviceBox) -> Option<DeviceBox> {
+    DeviceBox.new(
+        std.num.max<u32>(a.x0, b.x0),
+        std.num.max<u32>(a.y0, b.y0),
+        std.num.min<u32>(a.x1, b.x1),
+        std.num.min<u32>(a.y1, b.y1),
+    )
+}

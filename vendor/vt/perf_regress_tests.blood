@@ -1,0 +1,1150 @@
+/// Performance-regression invariants for pkg/vt fast paths, page row rotation, and snapshot/format reuse.
+namespace vt
+
+priv fn pr_push_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    for x in xs { b.push_byte(x) }
+}
+
+priv fn pr_term(rows: u64, cols: u64, sb: Scrollback) -> Terminal {
+    Terminal.with_config(Config {
+        size: GridSize { rows, cols },
+        scrollback: sb,
+        color_scheme: .Dark,
+    })
+}
+
+priv fn pr_drain_events(mut t: Terminal) -> Vec<Event> {
+    let evs: Vec<Event> = Vec.new<Event>()
+    t.drain_events(mut evs)
+    evs
+}
+
+priv fn pr_assert_events_eq(a: Vec<Event>, b: Vec<Event>) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i += 1u64
+    }
+}
+
+priv fn pr_slow_feed(mut t: Terminal, data: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        match t.modes.screen {
+            .Alternate => {
+                let before: u64 = t.alt.generation
+                feed_one_byte(mut t.alt, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data[i])
+                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.alt.generation, before))
+            },
+            .Primary => {
+                let before: u64 = t.primary.generation
+                feed_one_byte(mut t.primary, mut t.modes, mut t.parser, mut t.sink, mut t.palette, t.pixel_size, data[i])
+                t.generation = wrap_add_u64(t.generation, wrap_sub_u64(t.primary.generation, before))
+            },
+        }
+        if !(t.sink.action is .None) {
+            term_flush_action(mut t)
+        }
+        i += 1u64
+    }
+}
+
+priv fn pr_assert_view_eq(a: Terminal, b: Terminal, check_ids: bool, check_gens: bool) {
+    assert a.rows() == b.rows() && a.cols() == b.cols() && a.total_rows() == b.total_rows()
+    assert a.is_alt_screen() == b.is_alt_screen()
+    assert a.modes() == b.modes()
+    assert a.title() == b.title() && a.icon_title() == b.icon_title() && a.cwd() == b.cwd()
+    let ca: Cursor = a.cursor()
+    let cb: Cursor = b.cursor()
+    assert ca.row == cb.row && ca.col == cb.col && ca.pending_wrap == cb.pending_wrap
+    assert ca.shape == cb.shape && ca.visible == cb.visible && ca.blink == cb.blink
+    assert a.scrollback_len() == b.scrollback_len() && a.viewport_offset() == b.viewport_offset()
+    let rows: u64 = a.rows()
+    let cols: u64 = a.cols()
+    let r: u64 = 0u64
+    while r < rows {
+        assert a.row_text(r) == b.row_text(r)
+        assert a.row_wrapped(r) == b.row_wrapped(r)
+        if check_ids {
+            assert a.row_id(r) == b.row_id(r)
+        }
+        if check_gens {
+            assert a.row_gen(r) == b.row_gen(r)
+        }
+        let c: u64 = 0u64
+        while c < cols {
+            let xa: Cell = a.cell(r, c)
+            let xb: Cell = b.cell(r, c)
+            assert xa.codepoint() == xb.codepoint() && xa.tag() == xb.tag()
+            assert xa.width() == xb.width() && xa.has_hyperlink() == xb.has_hyperlink()
+            assert a.style_at(r, c) == b.style_at(r, c)
+            assert a.hyperlink_at(r, c) == b.hyperlink_at(r, c)
+            assert a.grapheme_at(r, c) == b.grapheme_at(r, c)
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let sb: u64 = a.scrollback_len()
+    let sr: u64 = 0u64
+    while sr < sb {
+        assert a.scrollback_row_text(sr) == b.scrollback_row_text(sr)
+        let c: u64 = 0u64
+        while c < cols {
+            let xa: Cell = a.scrollback_cell(sr, c)
+            let xb: Cell = b.scrollback_cell(sr, c)
+            assert xa.codepoint() == xb.codepoint() && xa.tag() == xb.tag()
+            assert xa.width() == xb.width() && xa.has_hyperlink() == xb.has_hyperlink()
+            assert xa.style_id() == xb.style_id()
+            c += 1u64
+        }
+        sr += 1u64
+    }
+}
+
+priv fn pr_assert_view_equal(a: Terminal, b: Terminal, check_keys: bool) {
+    pr_assert_view_eq(a, b, check_keys, check_keys)
+}
+
+priv fn pr_assert_row_content_equal(a: RowSnapshot, b: RowSnapshot) {
+    assert a.key == b.key && a.wrapped == b.wrapped
+    assert a.bg_spans == b.bg_spans
+    assert a.runs == b.runs
+    assert a.links == b.links
+}
+
+priv fn pr_assert_snapshot_content_equal(a: Snapshot, b: Snapshot) {
+    assert a.size == b.size && a.generation == b.generation
+    assert a.screen == b.screen && a.cursor == b.cursor && a.scroll == b.scroll
+    assert a.sync_output == b.sync_output
+    assert a.rows.len() == b.rows.len()
+    let i: u64 = 0u64
+    while i < a.rows.len() {
+        pr_assert_row_content_equal(a.rows[i], b.rows[i])
+        i += 1u64
+    }
+}
+
+priv fn pr_enc_scalar(cp: u32, mut out: [u8], at: u64) -> u64 {
+    if cp < 0x80u32 {
+        out[at] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        out[at] = 0xC0u8 | (cp >> 6u32).to_u8()
+        out[at + 1u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        2u64
+    } else if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        out[at] = 0xEFu8
+        out[at + 1u64] = 0xBFu8
+        out[at + 2u64] = 0xBDu8
+        3u64
+    } else if cp < 0x10000u32 {
+        out[at] = 0xE0u8 | (cp >> 12u32).to_u8()
+        out[at + 1u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        out[at + 2u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        3u64
+    } else {
+        out[at] = 0xF0u8 | (cp >> 18u32).to_u8()
+        out[at + 1u64] = 0x80u8 | ((cp >> 12u32) & 0x3Fu32).to_u8()
+        out[at + 2u64] = 0x80u8 | ((cp >> 6u32) & 0x3Fu32).to_u8()
+        out[at + 3u64] = 0x80u8 | (cp & 0x3Fu32).to_u8()
+        4u64
+    }
+}
+
+priv fn pr_check_utf8_scalar(cp: u32) {
+    let w: u64 = ui.tokens.scalar_width(cp)
+    let want: u64 = if w == 0u64 { 0u64 } else if w >= 2u64 { 2u64 } else { 1u64 }
+    let narrow: u64 = utf8_fast_width_general(cp, false)
+    assert narrow == want
+    let cluster: u64 = utf8_fast_width_general(cp, true)
+    assert cluster == 0u64 || cluster == want
+    if cluster != 0u64 {
+        let raw: [u8; 5] = [0u8; 5]
+        raw[0u64] = 97u8
+        let n: u64 = 1u64 + pr_enc_scalar(cp, mut raw, 1u64)
+        assert std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == 1u64
+        assert std.text.next_grapheme_bytes(raw[1u64..n], 0u64) == n - 1u64
+    }
+    if utf8_is_fast_emoji_wide(cp) {
+        assert w == 2u64
+    }
+}
+
+priv fn pr_check_utf8_range(lo: u32, hi: u32) {
+    let cp: u32 = lo
+    while cp <= hi {
+        if cp < 0xD800u32 || cp > 0xDFFFu32 {
+            pr_check_utf8_scalar(cp)
+        }
+        cp += 1u32
+    }
+}
+
+priv fn pr_dense_utf8_stream(mode_prefix: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str(mode_prefix)
+    b.push_str("Latin café Ελληνικά Кириллица e\u{0301}\u{0302} ╭───╮ ⠁⠂⠄ \u{26A0}\u{FE0F}")
+    b.push_str("\r\n\u{4DC0}漢字かなカナー한글\u{1100}\u{1161} \u{0915}\u{093E} \u{0915}\u{094D}\u{0930} \u{1F1FA}\u{1F1F8}\u{1F1FA}\u{1F1F8} \u{1F44D}\u{1F3FD} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} \u{26A0}\u{FE0F}X")
+    b.push_str("\r\n\x1b[4;1Hinterior \u{26A0}\u{FE0F} ok")
+    b.push_str("\x1b[5;24H\u{26A0}\u{FE0F}Z")
+    b.push_str("\x1b[6;1H\x1b]8;id=u1;https://example.com/u1\x07\u{1F44D}\u{1F3FD} link\x1b]8;;\x07")
+    b
+}
+
+priv fn pr_num_line(i: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_str("L")
+    b.push_u64(i)
+    b.push_str(" row")
+    b.to_str() ?? ""
+}
+
+priv fn pr_feed_numbered_lines(mut t: Terminal, count: u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 16u64)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str("L")
+        b.push_u64(i)
+        b.push_str(" row")
+        if i + 1u64 < count { b.push_str("\r\n") }
+        i += 1u64
+    }
+    t.feed(b.view_of())
+}
+
+priv fn pr_mixed_scroll_stream(alt: bool) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    if alt { b.push_str("\x1b[?1049h") }
+    let i: u64 = 0u64
+    while i < 50u64 {
+        b.push_str("A")
+        b.push_u64(i)
+        b.push_str("\r\n")
+        i += 1u64
+    }
+    b.push_str("\x1b]133;A\x07")
+    while i < 100u64 {
+        b.push_str("B")
+        b.push_u64(i)
+        b.push_str("\r\n")
+        i += 1u64
+    }
+    b.push_str("\x1b[3;8r")
+    while i < 120u64 {
+        b.push_str("C")
+        b.push_u64(i)
+        b.push_str("\r\n")
+        i += 1u64
+    }
+    b.push_str("\x1b[r\x1b[2T\x1b[2S\x1b[3;1H\x1b[K")
+    b.push_str("\x1b[4;38H中文字A")
+    b.push_str("\x1b[5;1H\x1b]8;id=mix;https://example.com/mix\x07linked\x1b]8;;\x07")
+    b.push_str("\x1b]133;A\x07")
+    b
+}
+
+priv fn pr_build_decstbm_stream(up_one_only: bool) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("\x1b[2;6r")
+    b.push_str("\x1b[2;1H\x1b[1;31;44m\x1b]8;id=h1;https://example.com/1\x07styled\x1b]8;;\x07\x1b[0m 中文 \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} e\u{0301}")
+    b.push_str("\x1b[3;1H\x1b]8;id=h2;https://example.com/2\x07wide中\u{1F600}\x1b]8;;\x07")
+    b.push_str("\x1b[4;1H\x1b]8;id=h3;https://example.com/3\x07123456789012345678")
+    b.push_str("\x1b[5;1H\x1b]8;id=h4;https://example.com/4\x07styled\x1b[3m\x1b[36mX\x1b[0m")
+    b.push_str("\x1b[6;1H\x1b]8;id=h5;https://example.com/5\x07bottom\x1b[43mZ\x1b[0m")
+    b.push_str("\x1b[S")
+    if up_one_only { return b }
+    b.push_str("\x1b[3S\x1b[T\x1b[2T")
+    b.push_str("\x1b[3;2H\x1b[1mNEW\x1b[0m")
+    b.push_str("\x1b[5;1H\x1b]8;id=after;https://example.com/after\x07LINK\x1b]8;;\x07")
+    b
+}
+
+priv fn pr_run_decstbm_case(sb: Scrollback) {
+    let up_view: std.bytes.Bytes = pr_build_decstbm_stream(true)
+    let up_whole: Terminal = pr_term(8u64, 20u64, sb)
+    up_whole.feed(up_view.view_of())
+    let up_slow: Terminal = pr_term(8u64, 20u64, sb)
+    pr_slow_feed(mut up_slow, up_view.view_of())
+    pr_assert_view_equal(up_slow, up_whole, true)
+    assert up_whole.row_text(5u64) == ""
+    let c: u64 = 0u64
+    while c < 20u64 {
+        assert up_whole.cell(5u64, c).is_empty()
+        assert up_whole.hyperlink_at(5u64, c) is .None
+        c += 1u64
+    }
+
+    let full_view: std.bytes.Bytes = pr_build_decstbm_stream(false)
+    let whole: Terminal = pr_term(8u64, 20u64, sb)
+    whole.feed(full_view.view_of())
+    let slow: Terminal = pr_term(8u64, 20u64, sb)
+    pr_slow_feed(mut slow, full_view.view_of())
+    pr_assert_view_equal(slow, whole, true)
+    assert whole.format_vt(50u64) == slow.format_vt(50u64)
+    assert whole.format_plain(50u64) == slow.format_plain(50u64)
+    let sw: Snapshot = whole.snapshot()
+    let ss: Snapshot = slow.snapshot()
+    assert sw.rows == ss.rows && sw.cursor == ss.cursor && sw.scroll == ss.scroll
+    let pid: u64 = whole.primary.pages.ring[whole.primary.pages.ring_head & whole.primary.pages.ring_mask].to_u64()
+    assert whole.primary.pages.pages[pid].has_row_slots()
+}
+
+priv fn pr_focus_scrollback_row(mut t: Terminal, abs_row: u64) {
+    t.scroll(.Top)
+    let sb: u64 = t.scrollback_len()
+    assert abs_row < sb
+    if abs_row > 0u64 {
+        t.scroll(.Delta(0i64 - abs_row.to_i64()))
+    }
+}
+
+priv fn pr_assert_used_tail_zero(t: Terminal) {
+    let rows: u64 = t.rows()
+    let cols: u64 = t.cols()
+    let r: u64 = 0u64
+    while r < rows {
+        let used: u64 = match t.modes.screen {
+            .Primary => t.primary.row_meta(t.primary.viewport_abs_row(r)).used_cols.to_u64(),
+            .Alternate => t.alt.row_meta(t.alt.viewport_abs_row(r)).used_cols.to_u64(),
+        }
+        let c: u64 = if used > cols { cols } else { used }
+        while c < cols {
+            assert t.cell(r, c).raw() == 0u64
+            c += 1u64
+        }
+        r += 1u64
+    }
+    if t.modes.screen is .Primary {
+        let sb: u64 = t.scrollback_len()
+        let sr: u64 = 0u64
+        while sr < sb {
+            let used: u64 = t.primary.row_meta(sr).used_cols.to_u64()
+            let c: u64 = if used > cols { cols } else { used }
+            while c < cols {
+                assert t.scrollback_cell(sr, c).raw() == 0u64
+                c += 1u64
+            }
+            sr += 1u64
+        }
+    }
+}
+
+test "fast UTF-8 classifier matches ui_tokens and next_grapheme_bytes over key Unicode blocks" {
+    pr_check_utf8_range(0x00A0u32, 0x052Fu32)
+    pr_check_utf8_range(0x2000u32, 0x28FFu32)
+    pr_check_utf8_range(0x3000u32, 0x30FFu32)
+    pr_check_utf8_range(0x3400u32, 0x4DFFu32)
+    pr_check_utf8_range(0x4E00u32, 0x9FFFu32)
+    pr_check_utf8_range(0xAC00u32, 0xD7A3u32)
+    pr_check_utf8_range(0xFF00u32, 0xFF60u32)
+    pr_check_utf8_range(0x1F000u32, 0x1FAFFu32)
+    let extras: [u32; 10] = [0x26A0u32, 0x2705u32, 0x2713u32, 0x2717u32, 0x2728u32, 0x30FCu32, 0xFE0Fu32, 0x200Du32, 0x00ADu32, 0x00A9u32]
+    for cp in extras {
+        pr_check_utf8_scalar(cp)
+    }
+    pr_check_utf8_scalar(0x00AEu32)
+
+    let modes: [str; 2] = ["\x1b[?2027h", "\x1b[?2027l"]
+    for prefix in modes {
+        let stream: std.bytes.Bytes = pr_dense_utf8_stream(prefix)
+        let view: [u8] = stream.view_of()
+        let fast: Terminal = pr_term(12u64, 24u64, .Disabled)
+        fast.feed(view)
+        let slow: Terminal = pr_term(12u64, 24u64, .Disabled)
+        pr_slow_feed(mut slow, view)
+        pr_assert_view_equal(slow, fast, true)
+        assert fast.format_plain(0u64) == slow.format_plain(0u64)
+        let sf: Snapshot = fast.snapshot()
+        let ss: Snapshot = slow.snapshot()
+        assert sf.rows == ss.rows && sf.cursor == ss.cursor
+    }
+}
+
+test "invalid UTF-8 maximal subpart matches byte-by-byte feed across all chunk splits" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("ok ")
+    pr_push_bytes(mut b, [
+        0x80u8, 0xBFu8, 0xC0u8, 0xAFu8, 0xE0u8, 0x80u8, 0xAFu8, 0xE0u8, 0x9Fu8, 0x80u8,
+        0xEDu8, 0xA0u8, 0x80u8, 0xEDu8, 0xBFu8, 0xBFu8, 0xF0u8, 0x80u8, 0x80u8, 0xAFu8,
+        0xF4u8, 0x90u8, 0x80u8, 0x80u8, 0xF5u8, 0xFFu8, 0xE1u8, 0x80u8,
+    ])
+    b.push_byte(32u8)
+    pr_push_bytes(mut b, [0xF0u8, 0x9Fu8, 0x80u8])
+    b.push_str(" next\r\n")
+    pr_push_bytes(mut b, [0xE2u8, 0x94u8, 0xF0u8, 0x9Fu8])
+    let view: [u8] = b.view_of()
+    let n: u64 = view.len()
+
+    let whole: Terminal = pr_term(4u64, 40u64, .Disabled)
+    whole.feed(view)
+    let slow: Terminal = pr_term(4u64, 40u64, .Disabled)
+    pr_slow_feed(mut slow, view)
+    pr_assert_view_equal(slow, whole, true)
+    assert whole.parser.utf8_need == slow.parser.utf8_need
+    assert whole.parser.utf8_cp == slow.parser.utf8_cp
+    assert whole.parser.utf8_lo == slow.parser.utf8_lo && whole.parser.utf8_hi == slow.parser.utf8_hi
+
+    let split: u64 = 1u64
+    while split < n {
+        let got: Terminal = pr_term(4u64, 40u64, .Disabled)
+        got.feed(view[0u64..split])
+        got.feed(view[split..n])
+        pr_assert_view_equal(whole, got, true)
+        assert got.parser.utf8_need == whole.parser.utf8_need
+        assert got.parser.utf8_cp == whole.parser.utf8_cp
+        assert got.parser.utf8_lo == whole.parser.utf8_lo && got.parser.utf8_hi == whole.parser.utf8_hi
+        split += 1u64
+    }
+}
+
+test "sb0 deferred scroll and alt screen match 1-byte feed and preserve row_id/row_key" {
+    let primary: Terminal = pr_term(10u64, 40u64, .Disabled)
+    let p_ids: Vec<RowId> = Vec.new<RowId>()
+    let p_keys: Vec<RowKey> = Vec.new<RowKey>()
+    let r: u64 = 0u64
+    while r < 10u64 {
+        p_ids.push(primary.row_id(r))
+        p_keys.push(primary.row_key(r))
+        r += 1u64
+    }
+    pr_feed_numbered_lines(mut primary, 1000u64)
+    assert primary.scrollback_len() == 0u64
+    r = 0u64
+    while r < 10u64 {
+        assert primary.row_id(r) == p_ids[r]
+        assert primary.row_key(r).id == p_keys[r].id
+        assert primary.row_key(r).gen != p_keys[r].gen
+        assert primary.row_text(r) == pr_num_line(990u64 + r)
+        r += 1u64
+    }
+
+    let alt: Terminal = pr_term(10u64, 40u64, .Disabled)
+    alt.feed_str("\x1b[?1049h")
+    assert alt.is_alt_screen()
+    let a_ids: Vec<RowId> = Vec.new<RowId>()
+    let a_keys: Vec<RowKey> = Vec.new<RowKey>()
+    r = 0u64
+    while r < 10u64 {
+        a_ids.push(alt.row_id(r))
+        a_keys.push(alt.row_key(r))
+        r += 1u64
+    }
+    pr_feed_numbered_lines(mut alt, 1000u64)
+    assert alt.scrollback_len() == 0u64
+    r = 0u64
+    while r < 10u64 {
+        assert alt.row_id(r) == a_ids[r]
+        assert alt.row_key(r).id == a_keys[r].id
+        assert alt.row_key(r).gen != a_keys[r].gen
+        assert alt.row_text(r) == pr_num_line(990u64 + r)
+        r += 1u64
+    }
+
+    let alt_modes: [bool; 2] = [false, true]
+    for alt_mode in alt_modes {
+        let stream: std.bytes.Bytes = pr_mixed_scroll_stream(alt_mode)
+        let view: [u8] = stream.view_of()
+        let whole: Terminal = pr_term(10u64, 40u64, .Disabled)
+        let init_gens: Vec<RowGen> = Vec.new<RowGen>()
+        r = 0u64
+        while r < 10u64 {
+            init_gens.push(whole.row_gen(r))
+            r += 1u64
+        }
+        whole.feed(view)
+        let slow: Terminal = pr_term(10u64, 40u64, .Disabled)
+        pr_slow_feed(mut slow, view)
+        assert whole.is_alt_screen() == alt_mode && slow.is_alt_screen() == alt_mode
+        assert whole.prompt_marks_len() == slow.prompt_marks_len()
+        assert whole.prompt_marks_len() > 0u64
+        r = 0u64
+        while r < 10u64 {
+            assert whole.row_id(r) == slow.row_id(r)
+            if alt_mode {
+                assert whole.row_gen(r) != RowGen.new(1u32)
+            } else {
+                assert whole.row_gen(r) != init_gens[r]
+            }
+            r += 1u64
+        }
+        pr_assert_view_equal(slow, whole, true)
+        assert whole.format_vt(0u64) == slow.format_vt(0u64)
+        assert whole.generation() == slow.generation()
+    }
+
+    // Mid-feed escape into feed_one_byte (e.g. APC / KittyGraphics) must flush first.
+    let apc: Terminal = pr_term(10u64, 40u64, .Disabled)
+    apc.feed_str("\x1b[?1049h")
+    let apc_ids: Vec<RowId> = Vec.new<RowId>()
+    r = 0u64
+    while r < 10u64 { apc_ids.push(apc.row_id(r)); r += 1u64 }
+    let mid: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let mi: u64 = 0u64
+    while mi < 25u64 { mid.push_str("X\r\n"); mi += 1u64 }
+    mid.push_str("\x1b_Ga=T;AAAA\x1b\\Y\r\n\x1b]133;A\x07")
+    apc.feed(mid.view_of())
+    assert !apc.alt.in_feed_batch && apc.alt.pages.deferred_scroll == 0u64
+    r = 0u64
+    while r < 10u64 { assert apc.row_id(r) == apc_ids[r]; r += 1u64 }
+    // Also verify partial APC open (no ST yet) flushes deferred_scroll before returning.
+    let part: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    mi = 0u64
+    while mi < 15u64 { part.push_str("Z\r\n"); mi += 1u64 }
+    part.push_str("\x1b_Ga=T;")
+    apc.feed(part.view_of())
+    assert !apc.alt.in_feed_batch && apc.alt.pages.deferred_scroll == 0u64
+    assert apc.alt.row_meta(apc.alt.live_abs_row(apc.alt.cursor.row)).row_id() == apc_ids[apc.alt.cursor.row]
+
+    // Exact row_key (row_id + row_gen) boundary invariance across whole, split, and scalar feeds.
+    let tiny: [u8] = b"\n\nXY"
+    let t_slow: Terminal = pr_term(2u64, 10u64, .Disabled)
+    pr_slow_feed(mut t_slow, tiny)
+    let t_whole: Terminal = pr_term(2u64, 10u64, .Disabled)
+    t_whole.feed(tiny)
+    pr_assert_view_equal(t_slow, t_whole, true)
+    let sp: u64 = 1u64
+    while sp < tiny.len() {
+        let t_sp: Terminal = pr_term(2u64, 10u64, .Disabled)
+        t_sp.feed(tiny[0u64..sp])
+        t_sp.feed(tiny[sp..tiny.len()])
+        pr_assert_view_equal(t_slow, t_sp, true)
+        sp += 1u64
+    }
+    // Mix multi-scroll, soft-wrap, wide char, ESC[K, ESC[H, and 1-row screen.
+    let mix: [u8] = b"\n\nAB\nC\n0123456789W\n\xe4\xb8\xad\r\x1b[K\x1b[HZ\x1b[2;1H\n\nEND"
+    let m_slow: Terminal = pr_term(2u64, 10u64, .Disabled)
+    pr_slow_feed(mut m_slow, mix)
+    let m_whole: Terminal = pr_term(2u64, 10u64, .Disabled)
+    m_whole.feed(mix)
+    pr_assert_view_equal(m_slow, m_whole, true)
+    let one_slow: Terminal = pr_term(1u64, 10u64, .Disabled)
+    pr_slow_feed(mut one_slow, b"A\nBC\n\nD")
+    let one_whole: Terminal = pr_term(1u64, 10u64, .Disabled)
+    one_whole.feed(b"A\nBC\n\nD")
+    pr_assert_view_equal(one_slow, one_whole, true)
+
+    // Wide-char overwrite / erase / wrap-spacer cases right after a deferred scroll (no stale RowLoc).
+    let wide_cases: [[u8]; 8] = [
+        b"\x1b[2;1H\r\n\xe4\xb8\xad\rABCDEFG",
+        b"\n\n\xe4\xb8\xad\r\x1b[K",
+        b"\n\n\x1b[44m\xe4\xb8\xad\r\x1b[K",
+        b"\n\n\xe4\xb8\xad\r\xe5\x9b\xbd",
+        b"\n123456789\xe4\xb8\xad\rX",
+        b"\n\n123456789\xe4\xb8\xad\rX",
+        b"\n\n123456789\xe4\xb8\xad\r\x1b[K",
+        b"\n\n\xe4\xb8\xad\r\nX",
+    ]
+    for wc in wide_cases {
+        for nr in [1u64, 2u64] {
+            let ws: Terminal = pr_term(nr, 10u64, .Disabled)
+            pr_slow_feed(mut ws, wc)
+            let ww: Terminal = pr_term(nr, 10u64, .Disabled)
+            ww.feed(wc)
+            pr_assert_view_equal(ws, ww, true)
+            let cut: u64 = 1u64
+            while cut < wc.len() {
+                let wp: Terminal = pr_term(nr, 10u64, .Disabled)
+                wp.feed(wc[0u64..cut])
+                wp.feed(wc[cut..wc.len()])
+                pr_assert_view_equal(ws, wp, true)
+                cut += 1u64
+            }
+        }
+    }
+    // 2-column wide-char spacer path (last_c <= 1).
+    let two_col: [u8] = b"\n\n\xe4\xb8\xad\r\xe5\x9b\xbd\rX"
+    let c2s: Terminal = pr_term(2u64, 2u64, .Disabled)
+    pr_slow_feed(mut c2s, two_col)
+    let c2w: Terminal = pr_term(2u64, 2u64, .Disabled)
+    c2w.feed(two_col)
+    pr_assert_view_equal(c2s, c2w, true)
+    // CUP onto non-bottom row after deferral + last-column wide wrap + row-0 overwrite.
+    let cup_cases: [([u8], u64); 4] = [
+        (b"\n\n\x1b[1;10H\xe4\xb8\xad\rX", 2u64),
+        (b"\n\n\n\x1b[2;10H\xe4\xb8\xad\rX", 3u64),
+        (b"\n\n\x1b[1;10H\xe4\xb8\xad\r\x1b[K", 2u64),
+        (b"\x1b[1;10H\xe4\xb8\xad\x1b[2;1H\n\x1b[1;1HX", 2u64),
+    ]
+    for cc in cup_cases {
+        let bytes: [u8] = cc.0
+        let nr: u64 = cc.1
+        let cs: Terminal = pr_term(nr, 10u64, .Disabled)
+        pr_slow_feed(mut cs, bytes)
+        let cw: Terminal = pr_term(nr, 10u64, .Disabled)
+        cw.feed(bytes)
+        pr_assert_view_equal(cs, cw, true)
+        let cut: u64 = 1u64
+        while cut < bytes.len() {
+            let cp: Terminal = pr_term(nr, 10u64, .Disabled)
+            cp.feed(bytes[0u64..cut])
+            cp.feed(bytes[cut..bytes.len()])
+            pr_assert_view_equal(cs, cp, true)
+            cut += 1u64
+        }
+    }
+}
+
+test "DECSTBM same-page scroll with hyperlinks, graphemes, styles, and wide chars" {
+    pr_run_decstbm_case(.Disabled)
+    pr_run_decstbm_case(.Lines(50u64))
+}
+
+test "permuted page head trim, compaction, and cold compress roundtrip preserve cells and links" {
+    let t: Terminal = pr_term(6u64, 16u64, .Lines(100u64))
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160_000u64)
+    b.push_str("\x1b[2;6r")
+    b.push_str("\x1b[2;1H\x1b]8;id=top;https://example.com/top\x07TOP\x1b]8;;\x07")
+    b.push_str("\x1b[3;1H\x1b]8;id=mid;https://example.com/mid\x07MID\x1b]8;;\x07")
+    b.push_str("\x1b[4;1H\x1b[1;31mSTYLE\x1b[0m")
+    b.push_str("\x1b[5;1H中\u{1F600}G\x1b[3m")
+    b.push_str("\x1b[6;1H\x1b]8;id=bot;https://example.com/bot\x07BOT\x1b]8;;\x07")
+    b.push_str("\x1b[S\x1b[r\x1b[6;1H")
+    let i: u64 = 0u64
+    while i < 4200u64 {
+        if i >= 100u64 && i < 120u64 {
+            b.push_str("\x1b]8;id=k")
+            b.push_u64(i)
+            b.push_str(";https://example.com/k")
+            b.push_u64(i)
+            b.push_str("\x07KEEP")
+            b.push_u64(i)
+            b.push_str(" L\x1b]8;;\x07\r\n")
+        } else {
+            b.push_str("line")
+            b.push_u64(i)
+            b.push_str("\r\n")
+        }
+        i += 1u64
+    }
+    t.feed(b.view_of())
+
+    let head_pid: u64 = t.primary.pages.ring[t.primary.pages.ring_head & t.primary.pages.ring_mask].to_u64()
+    assert t.primary.pages.pages[head_pid].has_row_slots()
+    assert t.primary.pages.pages[head_pid].start_row > 0u64
+    assert t.primary.pages.head_skip > 0u64
+    assert t.primary.pages.pages[head_pid].links.live_links > 0u64
+
+    let hits_before: Vec<SearchMatch> = t.find_all("KEEP")
+    assert hits_before.len() == 20u64
+    let vt_before: str = t.format_vt(t.scrollback_len())
+
+    pr_focus_scrollback_row(mut t, hits_before[0u64].abs_row)
+    assert t.row_text(0u64) == "KEEP100 L"
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "k100" && hl.uri == "https://example.com/k100"
+    } else {
+        assert false
+    }
+    assert t.hyperlink_at(0u64, 12u64) is .None
+    pr_focus_scrollback_row(mut t, hits_before[19u64].abs_row)
+    assert t.row_text(0u64) == "KEEP119 L"
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "k119" && hl.uri == "https://example.com/k119"
+    } else {
+        assert false
+    }
+    t.scroll(.Bottom)
+
+    let ticks: u64 = 0u64
+    loop {
+        let rep: CompressReport = t.compress_cold_scrollback(1000u64)
+        ticks += 1u64
+        if !rep.has_more { break }
+        assert ticks < 100u64
+    }
+    assert t.scrollback_stats().cold_pages > 0u64
+    assert t.primary.pages.pages[head_pid].is_cold()
+    assert !t.primary.pages.pages[head_pid].has_row_slots()
+    assert t.format_vt(t.scrollback_len()) == vt_before
+    assert t.find_all("KEEP") == hits_before
+    assert t.scrollback_row_text(hits_before[0u64].abs_row) == "KEEP100 L"
+
+    t.decompress_all_scrollback()
+    assert t.scrollback_stats().cold_pages == 0u64
+    assert !t.primary.pages.pages[head_pid].is_cold()
+    assert t.primary.pages.pages[head_pid].links.live_links > 0u64
+    pr_focus_scrollback_row(mut t, hits_before[0u64].abs_row)
+    assert t.row_text(0u64) == "KEEP100 L"
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "k100" && hl.uri == "https://example.com/k100"
+    } else {
+        assert false
+    }
+    assert t.hyperlink_at(0u64, 12u64) is .None
+    pr_focus_scrollback_row(mut t, hits_before[19u64].abs_row)
+    assert t.row_text(0u64) == "KEEP119 L"
+    if t.hyperlink_at(0u64, 0u64) is .Some(hl) {
+        assert hl.id == "k119" && hl.uri == "https://example.com/k119"
+    } else {
+        assert false
+    }
+    t.scroll(.Bottom)
+
+    let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32_000u64)
+    let j: u64 = 0u64
+    while j < 2000u64 {
+        nb.push_str("NEW")
+        nb.push_u64(j)
+        nb.push_str("\r\n")
+        j += 1u64
+    }
+    t.feed(nb.view_of())
+    assert !t.primary.pages.pages[head_pid].has_row_slots()
+    assert t.primary.pages.pages[head_pid].links.live_links == 0u64
+    assert t.find_all("KEEP").len() == 0u64
+    let cols: u64 = t.cols()
+    let rc: u64 = t.primary.pages.pages[head_pid].row_count
+    let rr: u64 = 0u64
+    while rr < rc {
+        let m: RowMeta = std.buf.get<RowMeta>(t.primary.pages.pages[head_pid].meta, rr)
+        let used: u64 = m.used_cols.to_u64()
+        let c: u64 = if used > cols { cols } else { used }
+        while c < cols {
+            assert std.buf.get<u64>(t.primary.pages.pages[head_pid].cells, rr * cols + c) == 0u64
+            c += 1u64
+        }
+        let lc: u64 = 0u64
+        while lc < cols {
+            assert t.primary.pages.pages[head_pid].links.get_id_for_cell((rr * cols + lc).to_u32()) == 0u16
+            lc += 1u64
+        }
+        rr += 1u64
+    }
+}
+
+test "chunk-split OSC boundary invariance including BEL, ST, ESC-split, CAN/SUB, C0/DEL, MAX and MAX+1" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80_000u64)
+    b.push_str("\x1b]2;BelTitle\x07")
+    b.push_str("\x1b]2;StTitle\x1b\\")
+    b.push_str("\x1b]9999;ignored\x07")
+    b.push_str("\x1b]9999;ignored\x1b\\")
+    b.push_str("\x1b]8;id=one;https://example.com/one\x07L1\x1b]8;;\x07")
+    b.push_str("\x1b]8;;https://example.com/two\x1b\\L2\x1b]8;;\x1b\\")
+    b.push_str("\x1b]133;A\x07$ \x1b]133;B\x07cmd\x1b]133;C\x07\r\n")
+    b.push_str("\x1b]133;D;0\x1b\\")
+    b.push_str("\x1b]2;Cancel")
+    b.push_byte(0x18u8)
+    b.push_str("X\x1b]2;Cancel2")
+    b.push_byte(0x1Au8)
+    b.push_str("\x1b]2;A")
+    b.push_byte(0x01u8)
+    b.push_str("B")
+    b.push_byte(0x7Fu8)
+    b.push_str("C\x07")
+    b.push_str("\x1b]8;id=c0;https://example.com/c0")
+    b.push_byte(0x01u8)
+    b.push_byte(0x7Fu8)
+    b.push_str("X\x07L3\x1b]8;;\x07")
+    b.push_str("\x1b]2;Esc\x1b[32mG\x1b[0m")
+
+    b.push_str("\x1b]2;")
+    let max_exact_payload: u64 = b.len()
+    for _i in 0..(MAX_OSC_BYTES - 2u64) { b.push_byte(65u8) }
+    b.push_byte(0x07u8)
+
+    b.push_str("\x1b]2;")
+    let max_plus_payload: u64 = b.len()
+    for _i in 0..(MAX_OSC_BYTES - 1u64) { b.push_byte(66u8) }
+    b.push_byte(0x07u8)
+
+    b.push_str("\x1b]9999;")
+    for _i in 0..(MAX_OSC_BYTES - 4u64) { b.push_byte(68u8) }
+    b.push_str("\x1b\\")
+    b.push_str("\x1b]8;id=after;https://example.com/after\x07OK\x1b]8;;\x07")
+    let view: [u8] = b.view_of()
+    let n: u64 = view.len()
+
+    let expected: Terminal = pr_term(6u64, 24u64, .Disabled)
+    pr_slow_feed(mut expected, view)
+    let expected_events: Vec<Event> = pr_drain_events(mut expected)
+    assert expected.title().len() == MAX_OSC_BYTES - 2u64
+
+    let whole: Terminal = pr_term(6u64, 24u64, .Disabled)
+    whole.feed(view)
+    let whole_events: Vec<Event> = pr_drain_events(mut whole)
+    pr_assert_events_eq(whole_events, expected_events)
+    pr_assert_view_equal(expected, whole, true)
+    assert whole.prompt_marks_len() == expected.prompt_marks_len()
+
+    let splits: Vec<u64> = Vec.new<u64>()
+    let idx: u64 = 0u64
+    while idx < n {
+        if view[idx] == 0x1Bu8 {
+            if idx > 0u64 { splits.push(idx - 1u64) }
+            splits.push(idx)
+            if idx + 1u64 < n { splits.push(idx + 1u64) }
+        }
+        idx += 1u64
+    }
+    let bounds: [u64; 8] = [
+        max_exact_payload + MAX_OSC_BYTES - 3u64,
+        max_exact_payload + MAX_OSC_BYTES - 2u64,
+        max_exact_payload + MAX_OSC_BYTES - 1u64,
+        max_exact_payload + MAX_OSC_BYTES,
+        max_plus_payload + MAX_OSC_BYTES - 2u64,
+        max_plus_payload + MAX_OSC_BYTES - 1u64,
+        max_plus_payload + MAX_OSC_BYTES,
+        n - 2u64,
+    ]
+    for bd in bounds {
+        if bd > 0u64 && bd < n { splits.push(bd) }
+    }
+
+    for split in splits {
+        let got: Terminal = pr_term(6u64, 24u64, .Disabled)
+        got.feed(view[0u64..split])
+        got.feed(view[split..n])
+        let got_events: Vec<Event> = pr_drain_events(mut got)
+        pr_assert_events_eq(got_events, expected_events)
+        pr_assert_view_equal(expected, got, true)
+        assert got.prompt_marks_len() == expected.prompt_marks_len()
+    }
+}
+
+test "colon SGR fast path matches byte-by-byte feed across edge cases" {
+    let seqs: [str; 16] = [
+        ":5m", ";m", "1;;m", "38:2::198:120:221m", "38:2:10:20:30m", "38:5:203m", "38:5;m",
+        "4:0m", "4:1m", "4:2m", "4:3m", "4:4m", "4:5m", "58:2::1:2:3m",
+        "38:2::224:108:117;4:3;58:5:203m", "38;5;m",
+    ]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for seq in seqs {
+        b.push_str("\x1b[0m")
+        b.push_str("\x1b[")
+        b.push_str(seq)
+        b.push_str("A")
+    }
+    b.push_str("\x1b[0m\x1b[")
+    let i: u64 = 0u64
+    while i < 33u64 {
+        b.push_str("1")
+        if i + 1u64 < 33u64 { b.push_str(";") }
+        i += 1u64
+    }
+    b.push_str("mB")
+    b.push_str("\x1b[0m\x1b[")
+    i = 0u64
+    while i < 32u64 {
+        b.push_str("31;")
+        i += 1u64
+    }
+    b.push_str("4:3mC")
+    b.push_str("\x1b[0m\x1b[1:2;")
+    i = 0u64
+    while i < 32u64 {
+        b.push_str("31;")
+        i += 1u64
+    }
+    b.push_str("mE")
+    b.push_str("\x1b[0m\x1b[38:2::198:120:221mD")
+
+    let view: [u8] = b.view_of()
+    let fast: Terminal = pr_term(2u64, 64u64, .Disabled)
+    fast.feed(view)
+    let slow: Terminal = pr_term(2u64, 64u64, .Disabled)
+    pr_slow_feed(mut slow, view)
+    pr_assert_view_equal(slow, fast, true)
+
+    let under: Terminal = pr_term(1u64, 8u64, .Disabled)
+    under.feed_str("\x1b[4:0mA\x1b[4:1mB\x1b[4:2mC\x1b[4:3mD\x1b[4:4mE\x1b[4:5mF")
+    assert under.style_at(0u64, 0u64).underline() == Underline.None
+    assert under.style_at(0u64, 1u64).underline() == Underline.Single
+    assert under.style_at(0u64, 2u64).underline() == Underline.Double
+    assert under.style_at(0u64, 3u64).underline() == Underline.Curly
+    assert under.style_at(0u64, 4u64).underline() == Underline.Dotted
+    assert under.style_at(0u64, 5u64).underline() == Underline.Dashed
+
+    let col: Terminal = pr_term(1u64, 8u64, .Disabled)
+    col.feed_str("\x1b[38:2::198:120:221mA")
+    assert col.style_at(0u64, 0u64).fg() == Color.Rgb { r: 198u8, g: 120u8, b: 221u8 }
+}
+
+test "format_vt and snapshot incremental reuse match baseline semantics on mixed styled/UTF-8/wide/BG rows" {
+    let t: Terminal = pr_term(8u64, 300u64, .Disabled)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("\x1b[1;1H\x1b[1;31mSTYLED\x1b[0m plain ASCII")
+    b.push_str("\x1b[2;1H\x1b[48;5;21m中A中\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\x1b[0m")
+    b.push_str("\x1b[3;1H\x1b[44m\x1b[2K\x1b[0m")
+    b.push_str("\x1b[4;1H╭───╮e\u{0301}ok")
+    b.push_str("\x1b[5;1Hshort ascii row")
+    b.push_str("\x1b[6;1H")
+    let xi: u64 = 0u64
+    while xi < 280u64 {
+        b.push_byte(120u8)
+        xi += 1u64
+    }
+    b.push_str("\x1b[7;1H\x1b[38;2;1;2;3m")
+    let zi: u64 = 0u64
+    while zi < 270u64 {
+        b.push_byte(122u8)
+        zi += 1u64
+    }
+    b.push_str("\x1b[0m")
+    t.feed(b.view_of())
+
+    let encoded: str = t.format_vt(0u64)
+    let replay: Terminal = pr_term(8u64, 300u64, .Disabled)
+    replay.feed_str(encoded)
+    pr_assert_view_equal(t, replay, false)
+
+    let snap: Snapshot = t.snapshot()
+    assert snap.rows[0u64].runs.len() > 0u64
+    assert snap.rows[1u64].bg_spans.len() == 1u64
+    assert snap.rows[1u64].bg_spans[0u64].start_col == 0u64
+    assert snap.rows[1u64].bg_spans[0u64].end_col >= 6u64
+    assert snap.rows[2u64].bg_spans.len() == 1u64
+    assert snap.rows[2u64].bg_spans[0u64].start_col == 0u64
+    assert snap.rows[2u64].bg_spans[0u64].end_col == 300u64
+    assert snap.rows[2u64].bg_spans[0u64].color == Color.Indexed(4u8)
+    assert snap.rows[4u64].runs.len() == 1u64
+    assert snap.rows[4u64].runs[0u64].text == "short ascii row"
+    assert snap.rows[4u64].runs[0u64].text.len() <= 23u64
+    assert snap.rows[5u64].runs.len() == 1u64 && snap.rows[5u64].runs[0u64].text.len() > 256u64
+    assert snap.rows[6u64].runs.len() == 1u64 && snap.rows[6u64].runs[0u64].text.len() > 256u64
+
+    let reuse: Snapshot = Snapshot.empty()
+    t.snapshot_into(mut reuse)
+    let fresh: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh)
+    assert reuse.rows == fresh.rows && reuse.dirty is .Full
+
+    t.clear_dirty()
+    t.snapshot_into(mut reuse)
+    let fresh_clean: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh_clean)
+    assert reuse.dirty is .Clean
+    assert !reuse.rows[0u64].dirty && !reuse.rows[5u64].dirty
+
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Clean
+    pr_assert_snapshot_content_equal(reuse, fresh_clean)
+
+    t.feed_str("\x1b[4;1H!")
+    t.snapshot_into(mut reuse)
+    let fresh_partial: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh_partial)
+    assert reuse.dirty is .Partial
+    assert reuse.rows[3u64].dirty && !reuse.rows[0u64].dirty
+
+    t.feed_str("\x1b[2;1H\x1b[48;5;196m中")
+    t.snapshot_into(mut reuse)
+    let fresh_partial2: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh_partial2)
+    assert reuse.dirty is .Partial
+    assert reuse.rows[1u64].dirty
+
+    t.clear_dirty()
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Clean
+    pr_assert_snapshot_content_equal(reuse, t.snapshot())
+
+    t.resize(9u64, 300u64)
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Full && reuse.rows.len() == 9u64
+    pr_assert_snapshot_content_equal(reuse, t.snapshot())
+
+    t.resize(9u64, 120u64)
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Full && reuse.size == GridSize { rows: 9u64, cols: 120u64 }
+    pr_assert_snapshot_content_equal(reuse, t.snapshot())
+
+    t.feed_str("\x1b[?1049hALT中")
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Full && reuse.screen is .Alternate
+    pr_assert_snapshot_content_equal(reuse, t.snapshot())
+
+    t.feed_str("\x1b[?1049l")
+    t.snapshot_into(mut reuse)
+    assert reuse.dirty is .Full && reuse.screen is .Primary
+    pr_assert_snapshot_content_equal(reuse, t.snapshot())
+}
+
+test "cells past used_cols remain zero across scroll, erase, and reflow" {
+    let t: Terminal = pr_term(8u64, 20u64, .Lines(80u64))
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("ASCII abc \x1b[1;31mstyled\x1b[0m 中文 e\u{0301}\r\n")
+    b.push_str("line two \x1b[41m\x1b[K\x1b[0m\r\n")
+    b.push_str("line three\x1b[2K\r\n")
+    b.push_str("\x1b[2;1H\x1b[48;2;10;20;30mwide中\x1b[0m tail\r\n")
+    b.push_str("\x1b[4;1H\x1b[1;34m\u{1F44D}\u{1F3FD} grapheme e\u{0301}\x1b[0m")
+    t.feed(b.view_of())
+    pr_assert_used_tail_zero(t)
+
+    t.feed_str("\x1b[5;3H\x1b[41m\x1b[K\x1b[0m\x1b[6;5H\x1b[K")
+    pr_assert_used_tail_zero(t)
+
+    t.feed_str("\x1b[2;6r\x1b[3;1Hstyled wide 中\x1b[2;1H\x1b[44mfill\x1b[0m\x1b[6;1H\x1b[7mrev\x1b[0m\x1b[S\x1b[2T\x1b[2S\x1b[r")
+    pr_assert_used_tail_zero(t)
+
+    t.resize(10u64, 12u64)
+    pr_assert_used_tail_zero(t)
+    t.feed_str("\r\nmore wide 中文 words\x1b[41m\x1b[K\x1b[0m")
+    pr_assert_used_tail_zero(t)
+    t.resize(6u64, 30u64)
+    pr_assert_used_tail_zero(t)
+    t.resize(7u64, 16u64)
+    pr_assert_used_tail_zero(t)
+
+    let z: Terminal = pr_term(6u64, 12u64, .Disabled)
+    let zb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let kind: u64 = i % 5u64
+        if kind == 0u64 {
+            zb.push_str("L")
+            zb.push_u64(i)
+            zb.push_str(" 中文\r\n")
+        } else if kind == 1u64 {
+            zb.push_str("\x1b[41m")
+            zb.push_str("E")
+            zb.push_u64(i)
+            zb.push_str("\x1b[K\x1b[0m\r\n")
+        } else if kind == 2u64 {
+            zb.push_str("D")
+            zb.push_u64(i)
+            zb.push_str("\x1b[2K\r\n")
+        } else if kind == 3u64 {
+            zb.push_str("\x1b[48;5;22m")
+            zb.push_str("B")
+            zb.push_u64(i)
+            zb.push_str("\x1b[0m\r\n")
+        } else {
+            zb.push_str("\x1b[1;33m")
+            zb.push_u64(i)
+            zb.push_str(" tail\x1b[0m\r\n")
+        }
+        if i == 60u64 {
+            zb.push_str("\x1b[2;5r\x1b[S\x1b[T\x1b[2S\x1b[r")
+        }
+        i += 1u64
+    }
+    z.feed(zb.view_of())
+    pr_assert_used_tail_zero(z)
+    z.resize(8u64, 16u64)
+    pr_assert_used_tail_zero(z)
+    z.resize(5u64, 8u64)
+    pr_assert_used_tail_zero(z)
+    z.feed_str("\x1b[2;4r\x1b[3;2H\x1b[42m\x1b[K\x1b[0m\x1b[2S\x1b[r")
+    pr_assert_used_tail_zero(z)
+}
+test "Hangul syllables, L-Jamo, and box-drawing ASCII runs match 1-byte feed" {
+    let modes: [str; 2] = ["\x1b[?2027h", "\x1b[?2027l"]
+    for prefix in modes {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        b.push_str(prefix)
+        b.push_str("터미널에뮬레이터속도테스트 漢字かなカナー한글\r\n")
+        b.push_str("\u{1100}\u{AC00} \u{1100}\u{1161} \u{AC00}\u{11A8}\r\n")
+        b.push_str("─── pkg/vt/feed.blood ───────────────────────────────────\r\n")
+        b.push_str("+ 597 │ if b0 < 0xC2 || b0 > 0xF4 { break }   \r\n")
+        b.push_str("\u{D7A3}\u{D7A4}\u{D7B0}\u{ABFF}\u{AC00}\u{4DBF}\u{4DC0}\u{4DFF}\u{4E00}\u{3040}\u{3041}\u{3096}\u{3099}\u{309B}\u{30FC}\u{30FF}\r\n")
+        let lens: [u64; 8] = [1u64, 2u64, 3u64, 4u64, 5u64, 8u64, 9u64, 17u64]
+        for n in lens {
+            let j: u64 = 0u64
+            while j < n {
+                b.push_str("─")
+                j += 1u64
+            }
+            b.push_str(" ")
+        }
+        b.push_str("\r\n")
+        pr_push_bytes(mut b, [0xEDu8, 0xA0u8, 0x80u8])
+        b.push_str(" x ")
+        pr_push_bytes(mut b, [0xEDu8, 0x9Eu8, 0xA4u8])
+        b.push_str(" y ")
+        pr_push_bytes(mut b, [0xEAu8, 0xAFu8, 0xBFu8])
+        b.push_str("\r\n")
+        let view: [u8] = b.view_of()
+        let fast: Terminal = pr_term(12u64, 48u64, .Disabled)
+        fast.feed(view)
+        let slow: Terminal = pr_term(12u64, 48u64, .Disabled)
+        pr_slow_feed(mut slow, view)
+        pr_assert_view_equal(slow, fast, true)
+        assert fast.format_plain(0u64) == slow.format_plain(0u64)
+    }
+}
+
+test "combining marks U+0300..U+036F and truecolor SGR fast paths match 1-byte feed" {
+    let modes: [str; 2] = ["\x1b[?2027h", "\x1b[?2027l"]
+    for prefix in modes {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+        b.push_str(prefix)
+        b.push_str("\u{0300} a\u{0300} A\u{0301}\u{0302} Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t a\u{0300}\u{0323}\r\n")
+        b.push_str("x\u{036F} \u{1160}\u{0301} 中\u{0301} \u{1F680}\u{0301}\r\n")
+        b.push_str("\x1b[6;1H")
+        let i: u64 = 0u64
+        while i < 24u64 {
+            b.push_byte(97u8)
+            i += 1u64
+        }
+        b.push_str("\u{0301}Z\r\n")
+        b.push_str("\x1b[38;2;0;0;0mA\x1b[48;2;255;128;64mB\x1b[38;2;300;0;999mC\x1b[38;2;;1;2mD\x1b[38;2;1;2;3;1mE\x1b[38;2:1:2:3mF\x1b[H\x1b[KG\x1b[0m")
+        let view: [u8] = b.view_of()
+        let fast: Terminal = pr_term(12u64, 24u64, .Disabled)
+        fast.feed(view)
+        let slow: Terminal = pr_term(12u64, 24u64, .Disabled)
+        pr_slow_feed(mut slow, view)
+        pr_assert_view_equal(slow, fast, true)
+        assert fast.format_plain(0u64) == slow.format_plain(0u64)
+    }
+}
+
+test "snapshot 512B buffer, spill, and 128+ run rows match fresh snapshot" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("\x1b[1;1H")
+    let i: u64 = 0u64
+    while i < 120u64 {
+        b.push_str("─")
+        i += 1u64
+    }
+    b.push_str("\x1b[2;1H")
+    i = 0u64
+    while i < 200u64 {
+        b.push_str("─")
+        i += 1u64
+    }
+    b.push_str("\x1b[3;1H")
+    i = 0u64
+    while i < 150u64 {
+        if i % 2u64 == 0u64 { b.push_str("\x1b[31mR") } else { b.push_str("\x1b[32mG") }
+        i += 1u64
+    }
+    b.push_str("\x1b[0m\x1b[4;1H")
+    i = 0u64
+    while i < 80u64 {
+        if i % 2u64 == 0u64 { b.push_str("\x1b[7mV\x1b[0m") } else { b.push_str("\x1b[41mC\x1b[0m") }
+        i += 1u64
+    }
+    b.push_str("中\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} tail")
+    let view: [u8] = b.view_of()
+    let t: Terminal = pr_term(4u64, 220u64, .Disabled)
+    t.feed(view)
+    let slow: Terminal = pr_term(4u64, 220u64, .Disabled)
+    pr_slow_feed(mut slow, view)
+    pr_assert_view_equal(slow, t, true)
+
+    let reuse: Snapshot = Snapshot.empty()
+    t.snapshot_into(mut reuse)
+    let fresh: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh)
+    assert reuse.rows[0u64].runs.len() == 1u64 && reuse.rows[0u64].runs[0u64].text.len() == 360u64
+    assert reuse.rows[1u64].runs.len() == 1u64 && reuse.rows[1u64].runs[0u64].text.len() == 600u64
+    assert reuse.rows[2u64].runs.len() > 128u64
+    assert reuse.rows[3u64].runs.len() > 80u64
+    assert reuse.rows[3u64].bg_spans.len() > 0u64
+
+    let upd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    upd.push_str("\x1b[2;1H!")
+    let uv: [u8] = upd.view_of()
+    t.feed(uv)
+    pr_slow_feed(mut slow, uv)
+    pr_assert_view_equal(slow, t, true)
+    t.snapshot_into(mut reuse)
+    let fresh_partial: Snapshot = t.snapshot()
+    pr_assert_snapshot_content_equal(reuse, fresh_partial)
+    assert reuse.dirty is .Partial
+    assert reuse.rows[1u64].dirty && !reuse.rows[0u64].dirty
+    assert reuse.rows[1u64].runs.len() > 0u64
+}
+

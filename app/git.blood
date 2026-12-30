@@ -1,0 +1,399 @@
+/// Git without a window (section M13): the arguments of the commands, and readers of the answers.
+namespace codepointer.git
+
+@derive(Copy, Eq, Show)
+pub enum Change { Modified, Added, Deleted, Renamed, Copied, TypeChanged, Untracked, Conflict }
+
+pub fn Change.name(c: Change) -> str {
+    match c {
+        .Modified => "Modified"
+        .Added => "Added"
+        .Deleted => "Deleted"
+        .Renamed => "Renamed"
+        .Copied => "Copied"
+        .TypeChanged => "Type changed"
+        .Untracked => "Untracked"
+        .Conflict => "Conflict"
+    }
+}
+
+fn of_letter(c: u8) -> Change {
+    match c {
+        'A' => .Added
+        'D' => .Deleted
+        'R' => .Renamed
+        'C' => .Copied
+        'T' => .TypeChanged
+        'U' => .Conflict
+        _ => .Modified
+    }
+}
+
+fn of_status(index: u8, tree: u8) -> Change {
+    if index == '?' { return .Untracked }
+    if index == 'U' || tree == 'U' || (index == tree && (index == 'A' || index == 'D')) { return .Conflict }
+    // The file that is there now decides: one that was added and then deleted is gone.
+    let order: [u8; 5] = ['D', 'R', 'C', 'A', 'T']
+    for c in order { if index == c || tree == c { return of_letter(c) } }
+    .Modified
+}
+
+pub struct FileChange {
+    pub path: str
+    pub old_path: Option<str> = .None
+    pub kind: Change = Change.Modified
+}
+
+/// The paths git must be told for this change: a renamed file is two.
+pub fn FileChange.names(f: FileChange) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.kind is .Renamed && f.old_path is .Some(old) { out.push(old.clone()) }
+    out.push(f.path.clone())
+    out
+}
+
+pub fn FileChange.is_new(f: FileChange) -> bool { f.kind is .Added | .Copied | .Untracked }
+
+pub struct Status {
+    pub branch: str = ""
+    pub upstream: str = ""
+    pub ahead: u64 = 0
+    pub behind: u64 = 0
+    pub has_commits: bool = true
+    pub changes: Vec<FileChange> = []
+}
+
+pub fn parse_status(output: str) -> Status {
+    let s = Status {}
+    let parts = output.split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let e = parts[i].clone()
+        i += 1
+        if e.starts_with("## ") {
+            branch_line(e[3..].clone(), mut s)
+            continue
+        }
+        if e.len() < 4 || e.byte(2) != ' ' { continue }
+        let index = e.byte(0)
+        let tree = e.byte(1)
+        let two = index == 'R' || index == 'C' || tree == 'R' || tree == 'C'
+        let old: Option<str> = .None
+        if two && i < parts.len() {
+            old = .Some(parts[i].clone())
+            i += 1
+        }
+        s.changes.push(FileChange { path: e[3..].clone(), old_path: move old, kind: of_status(index, tree) })
+    }
+    s
+}
+
+fn branch_line(text: str, mut s: Status) {
+    let line = text.clone()
+    if (try line.strip_prefix("No commits yet on ")).ok() is .Some(rest) {
+        s.has_commits = false
+        line = rest.clone()
+    }
+    if line.starts_with("HEAD (no branch)") { return }
+    let names = line.clone()
+    let counts = ""
+    if (try line.find(" ")).ok() is .Some(at) {
+        names = line[..at].clone()
+        counts = line[at..].clone()
+    }
+    s.branch = names.clone()
+    if (try names.find("...")).ok() is .Some(at) {
+        s.branch = names[..at].clone()
+        s.upstream = names[at + 3..].clone()
+    }
+    s.ahead = number_after(counts, "ahead ")
+    s.behind = number_after(counts, "behind ")
+}
+
+fn number_after(text: str, word: str) -> u64 {
+    let at = text.find(word) catch { _ => return 0 }
+    let n: u64 = 0
+    let i = at + word.len()
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        n = n * 10 + (text.byte(i) - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+pub struct Entry {
+    pub hash: str
+    pub parents: Vec<str> = []
+    pub author: str = ""
+    pub date: str = ""
+    pub subject: str = ""
+}
+
+pub fn parse_log(output: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in output.split("\n") {
+        if !line.starts_with("\u{1}") { continue }
+        let rest = line[1..].clone()
+        let f = rest.splitn("\u{2}", 5)
+        if f.len() < 5 { continue }
+        out.push(Entry { hash: f[0].clone(), parents: f[1].split_whitespace(), author: f[2].clone(), date: f[3].clone(), subject: f[4].clone() })
+    }
+    out
+}
+
+pub struct Details {
+    pub author: str = ""
+    pub date: str = ""
+    pub message: str = ""
+    pub files: Vec<FileChange> = []
+}
+
+pub fn parse_details(output: str) -> Details {
+    let f = output.splitn("\0", 4)
+    if f.len() < 4 { return Details {} }
+    let d = Details { author: f[0].clone(), date: f[1].clone(), message: f[2].trim_end() }
+    let parts: Vec<str> = []
+    for p in f[3].split("\0") {
+        let clean = p.trim_matches("\n")
+        if !clean.is_empty() || !parts.is_empty() { parts.push(clean) }
+    }
+    let i: u64 = 0
+    while i + 1 < parts.len() && !parts[i].is_empty() {
+        // Such as "M", or "R100".
+        let kind = of_letter(parts[i].byte(0))
+        i += 1
+        let old: Option<str> = .None
+        if (kind is .Renamed | .Copied) && i + 1 < parts.len() {
+            old = .Some(parts[i].clone())
+            i += 1
+        }
+        d.files.push(FileChange { path: parts[i].clone(), old_path: move old, kind })
+        i += 1
+    }
+    d
+}
+
+@derive(Eq)
+pub struct Branch {
+    pub name: str
+    pub remote: bool = false
+    pub current: bool = false
+}
+
+pub fn parse_branches(output: str) -> Vec<Branch> {
+    let local: Vec<Branch> = []
+    let remote: Vec<Branch> = []
+    for line in output.lines() {
+        let f = line.split("\0")
+        // The HEAD of a remote is only another name of one of its branches.
+        if f.len() < 3 || !f[2].is_empty() { continue }
+        let current = f[0] == "*"
+        if (try f[1].strip_prefix("refs/heads/")).ok() is .Some(name) {
+            local.push(Branch { name: name.clone(), current })
+        } else if (try f[1].strip_prefix("refs/remotes/")).ok() is .Some(name) {
+            remote.push(Branch { name: name.clone(), remote: true })
+        }
+    }
+    local.append_move(move remote)
+    local
+}
+
+/// What each line of a diff is, for its colour.
+pub fn diff_tints(diff: str) -> Vec<codepointer.editor.LineTint> {
+    let out: Vec<codepointer.editor.LineTint> = []
+    let removed: u64 = 0
+    let added: u64 = 0
+    let in_file = false
+    for line in diff.split("\n") {
+        if removed > 0 || added > 0 {
+            if line.starts_with("-") && removed > 0 {
+                removed -= 1
+                out.push(.Removed)
+            } else if line.starts_with("+") && added > 0 {
+                added -= 1
+                out.push(.Added)
+            } else {
+                // Not "\ No newline at end of file", which is no line of the files.
+                if !line.starts_with("\\") {
+                    if removed > 0 { removed -= 1 }
+                    if added > 0 { added -= 1 }
+                }
+                out.push(.None)
+            }
+            continue
+        }
+        if in_file && line.starts_with("@@ ") {
+            let parts = line.split(" ")
+            removed = range_len(if parts.len() > 1 { parts[1].clone() } else { "" })
+            added = range_len(if parts.len() > 2 { parts[2].clone() } else { "" })
+            out.push(.Heading)
+            continue
+        }
+        // What is above the first file is the message of a commit.
+        if line.starts_with("diff --") { in_file = true }
+        out.push(if in_file && !line.is_empty() && !line.starts_with("\\") { .Heading } else { .None })
+    }
+    out
+}
+
+fn range_len(text: str) -> u64 {
+    let at = text.find(",") catch { _ => return 1 }
+    codepointer.files.parse_u64(text[at + 1..]) ?? 0
+}
+
+// The commands
+
+const DATE: str = "--date=format-local:%Y-%m-%d %H:%M"
+const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+fn with(more: Vec<str>, base: Vec<str>) -> Vec<str> {
+    let out = base.clone()
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+pub fn root() -> Vec<str> { ["rev-parse", "--show-toplevel"] }
+
+pub fn status() -> Vec<str> { ["status", "--porcelain=v1", "-b", "-z"] }
+
+/// `file` is a path from the root of the repository, or empty for the whole of it.
+pub fn log(file: str) -> Vec<str> {
+    // --parents gives the parents that are in the log, also when it leaves commits out.
+    let out: Vec<str> = ["log", "--topo-order", "--parents", "--no-show-signature", DATE.clone(), "--format=%x01%H%x02%P%x02%an%x02%ad%x02%s", "-n", "1000"]
+    if !file.is_empty() {
+        out.push("--")
+        out.push(file.clone())
+    }
+    out
+}
+
+pub fn last_message() -> Vec<str> { ["log", "-1", "--no-show-signature", "--format=%B"] }
+
+pub fn details(hash: str) -> Vec<str> {
+    ["show", "-m", "--first-parent", "--no-show-signature", "--name-status", "-z", "-M", DATE.clone(), "--format=%an <%ae>%x00%ad%x00%B%x00", hash.clone()]
+}
+
+pub fn show(hash: str, files: Vec<str>) -> Vec<str> {
+    with(files, ["show", "-m", "--first-parent", "--no-show-signature", "--no-color", "--no-ext-diff", "-M", hash.clone(), "--"])
+}
+
+pub fn diff(has_commits: bool, files: Vec<str>) -> Vec<str> {
+    with(files, ["diff", "--no-color", "--no-ext-diff", "-M", if has_commits { "HEAD" } else { EMPTY_TREE.clone() }, "--"])
+}
+
+pub fn untracked(folder: str) -> Vec<str> { ["ls-files", "--others", "--exclude-standard", "--", folder.clone()] }
+
+pub fn branches() -> Vec<str> { ["for-each-ref", "--format=%(HEAD)%00%(refname)%00%(symref)", "refs/heads", "refs/remotes"] }
+
+pub fn switch_to(b: Branch, known: Vec<Branch>) -> Vec<str> {
+    if !b.remote { return ["switch", b.name.clone()] }
+    // "origin/main" is wanted as the branch "main" that follows it.
+    let at = b.name.find("/") catch { _ => return ["switch", b.name.clone()] }
+    let local = b.name[at + 1..].clone()
+    if known.any({ o => !o.remote && o.name == local }) { return ["switch", move local] }
+    ["switch", "--track", b.name.clone()]
+}
+
+pub fn create_branch(name: str) -> Vec<str> { ["switch", "-c", name.clone()] }
+
+pub fn delete_branch(name: str, force: bool) -> Vec<str> { ["branch", if force { "-D" } else { "-d" }, name.clone()] }
+
+/// `intent` only tells git about new files, so that a commit of some files can have them.
+pub fn add(intent: bool) -> Vec<str> { ["add", if intent { "-N" } else { "-A" }, "--pathspec-from-file=-", "--pathspec-file-nul"] }
+
+pub fn restore() -> Vec<str> { ["restore", "--source=HEAD", "--staged", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul"] }
+
+pub fn clean(files: Vec<str>) -> Vec<str> { with(files, ["clean", "-f", "-d", "--"]) }
+
+pub fn commit(message: str, amend: bool, only_files: bool) -> Vec<str> {
+    let out: Vec<str> = ["commit", "-m", message.clone()]
+    if amend { out.push("--amend") }
+    if only_files { for a in ["--only", "--pathspec-from-file=-", "--pathspec-file-nul"] { out.push(a.clone()) } }
+    out
+}
+
+pub fn push(force: bool) -> Vec<str> {
+    // A branch the remote does not have yet is published under its own name.
+    let out: Vec<str> = ["-c", "push.autoSetupRemote=true", "push"]
+    // Not --force: this one keeps commits of others that were not fetched.
+    if force { out.push("--force-with-lease") }
+    out
+}
+
+pub fn input_of(files: Vec<str>) -> str {
+    let out = ""
+    for f in files {
+        out.push(f)
+        out.push("\0")
+    }
+    out
+}
+
+pub fn request(program: str, folder: str, command: Vec<str>, input: str) -> codepointer.proc.Request {
+    // A name such as "*.c" is that file and not a pattern.
+    let args = with(command, ["-C", folder.clone(), "--literal-pathspecs", "-c", "core.quotepath=false", "-c", "color.ui=false"])
+    codepointer.proc.Request {
+        program: if program.is_empty() { "git" } else { program.clone() }
+        args: move args
+        // Nobody could answer a question.
+        env: [("GIT_TERMINAL_PROMPT", "0")]
+        input: input.clone()
+    }
+}
+
+/// Where a message that was not committed is kept.
+pub fn draft_path(root: str) -> str needs { std.sys.Env } {
+    std.path.join(codepointer.document.backup_dir(), "commit-${codepointer.files.hex(codepointer.files.hash(root))}.txt")
+}
+
+// The graph beside the commits
+
+@derive(Eq)
+pub struct GraphRow {
+    pub dot: u64 = 0
+    /// Lines from a lane at the top to a lane in the middle, and from the middle to the bottom.
+    pub above: Vec<(u64, u64)> = []
+    pub below: Vec<(u64, u64)> = []
+}
+
+fn free_lane(mut lanes: Vec<str>) -> u64 {
+    for i in 0..lanes.len() { if lanes[i].is_empty() { return i } }
+    lanes.push("")
+    lanes.len() - 1
+}
+
+pub fn graph(entries: Vec<Entry>) -> Vec<GraphRow> {
+    // The commit each lane leads to; empty is a free lane.
+    let lanes: Vec<str> = []
+    let out: Vec<GraphRow> = []
+    for e in entries {
+        let found = lanes.find_index { l => l == e.hash }
+        let row = GraphRow { dot: if found is .Some(i) { i } else { free_lane(mut lanes) } }
+        for i in 0..lanes.len() {
+            if lanes[i].is_empty() { continue }
+            if lanes[i] == e.hash {
+                row.above.push((i, row.dot))
+                lanes[i] = ""
+            } else {
+                row.above.push((i, i))
+                row.below.push((i, i))
+            }
+        }
+        for parent in e.parents {
+            let known = lanes.find_index { l => l == parent }
+            let lane = if known is .Some(i) { i } else if lanes[row.dot].is_empty() { row.dot } else { free_lane(mut lanes) }
+            lanes[lane] = parent.clone()
+            row.below.push((row.dot, lane))
+        }
+        while lanes.len() > 0 && lanes[lanes.len() - 1].is_empty() { lanes.truncate(lanes.len() - 1) }
+        out.push(move row)
+    }
+    out
+}
+
+pub fn GraphRow.lanes(r: GraphRow) -> u64 {
+    let n = r.dot
+    for l in r.above { n = std.num.max(n, std.num.max(l.0, l.1)) }
+    for l in r.below { n = std.num.max(n, std.num.max(l.0, l.1)) }
+    n + 1
+}

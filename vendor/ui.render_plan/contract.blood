@@ -1,0 +1,97 @@
+/// Ordered, device-independent pass graph. No platform handles cross this port.
+namespace ui.render_plan
+
+/// Index into this plan only. Each row produces one distinct output.
+@derive(Copy, Eq)
+pub struct PassId { index: u32 }
+
+/// All dependencies point strictly backward. Color, Glass, Glyphs, External,
+/// Composite, single-sample Scene and Resolve produce readable color. A glass
+/// pass reads a backdrop of its exact color input, never an older sibling.
+@derive(Copy, Eq)
+pub enum Pass {
+    Color
+    Atlas
+    Depth { samples: u32 }
+    Scene { depth: PassId, samples: u32 }
+    Resolve { scene: PassId }
+    Backdrop { color: PassId }
+    Glass { color: PassId, backdrop: PassId }
+    Glyphs { color: PassId, atlas: PassId }
+    External { color: PassId, texture: gpu.ResourceId }
+    Composite { color: PassId, source: PassId }
+    Present { color: PassId }
+}
+
+pub struct RenderPlan { device_gen: u64, passes: Vec<Pass> }
+
+@derive(Copy, Eq)
+pub enum PlanError {
+    MissingPass
+    Feedback
+    ForwardRead
+    BadBackdrop
+    BadAtlas
+    DepthMismatch
+    Unresolved
+    BadPresent
+    StaleTexture
+    Capacity
+}
+
+/// Each tracker gives its textures and fences a fresh epoch, even on the same device.
+/// Resident across resize and reload. Capacity includes retiring generations,
+/// outstanding submissions and distinct (submission, texture) pairs respectively.
+/// Backed by `gpu.LeaseTracker` with a preallocated submission scratch buffer.
+pub struct LeaseTracker {
+    priv state: gpu.LeaseTracker
+    priv scratch: Vec<gpu.ResourceId>
+    priv use_cap: u64
+}
+
+/// Allocates a tracker with a fresh unique epoch. `textures`, `flights`, and `uses`
+/// must each be strictly less than `std.u32.MAX` (enforced by `gpu.LeaseTracker.new`).
+pub fn LeaseTracker.new(textures: u64, flights: u64, uses: u64) -> LeaseTracker {
+    let state = gpu.LeaseTracker.new(std.sync.next_unique_id(), textures, flights, uses)
+    LeaseTracker {
+        state
+        scratch: Vec.with_capacity<gpu.ResourceId>(uses)
+        use_cap: uses
+    }
+}
+
+/// Bind mints a fresh generation. Retire the previous binding before slot reuse.
+pub fn LeaseTracker.bind(
+    mut t: LeaseTracker,
+    slot: u32,
+    device_gen: u64,
+) -> Option<gpu.ResourceId> {
+    t.state.bind(slot, device_gen)
+}
+
+/// Immediately deny new submissions. Previously submitted work keeps its leases.
+pub fn LeaseTracker.retire(mut t: LeaseTracker, texture: gpu.ResourceId) -> bool {
+    t.state.retire(texture)
+}
+
+/// Take the oldest retired, unreferenced texture exactly once for actual device
+/// release, in FIFO ready-queue order.
+pub fn LeaseTracker.reclaim(mut t: LeaseTracker) -> Option<gpu.ResourceId> {
+    t.state.reclaim()
+}
+
+/// A valid graph ends with exactly one Present. Each Depth pairs with one
+/// matching Scene. Each multisampled Scene has one Resolve before use.
+pub fn validate(plan: RenderPlan, t: LeaseTracker) fails { PlanError } {
+    validate_passes(plan.passes, plan.device_gen, t.state)?
+}
+
+/// Revalidate at submission. Either record every external dependency under
+/// a fresh fence, or fail without any partial lease or fence changes.
+pub fn submit(mut t: LeaseTracker, plan: RenderPlan) -> gpu.Fence fails { PlanError } {
+    validate(plan, t)?
+    record_submission(mut t.state, mut t.scratch, t.use_cap, plan.passes, plan.device_gen)?
+}
+
+/// Exact completion, not a high-water mark. Callbacks can arrive out of order.
+pub fn complete(mut t: LeaseTracker, fence: gpu.Fence) -> bool { t.state.complete(fence) }

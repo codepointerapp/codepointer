@@ -1,0 +1,991 @@
+/// Hermetic unit tests for `pkg/color`: transfer curves, sRGB byte/`0xRRGGBBAA` packing,
+/// `Rgba` premultiply/unpremultiply, primary matrices and `ColorSpace` conversions,
+/// white balance, exposure/lift-gamma-gain/levels/Oklab corrections, `Curve`, and `CubeLut`.
+namespace color
+
+priv const ALL_TRANSFERS: [Transfer; 7] = [
+    .Linear, .Srgb, .Rec709, .Gamma22, .Gamma24, .Pq, .Hlg,
+]
+
+priv const ALL_COLOR_SPACES: [ColorSpace; 6] = [
+    .LinearRec709, .LinearSrgb, .LinearDisplayP3,
+    .LinearRec2020, .Aces2065_1, .AcesCg,
+]
+
+priv fn iec_srgb_u8_to_linear(v: u8) -> f64 {
+    let s = v.to_f64() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+test "color: transfer landmarks, IEC sRGB bytes, BT.709 knee, 100/1000 nit PQ and HLG grey" {
+    for i in 0..256 {
+        let u = i.to_f64() / 255.0
+        assert (Transfer.Srgb.decode(u) - iec_srgb_u8_to_linear(i.to_u8())).abs() < 0.0000003
+    }
+    assert (Transfer.Srgb.encode(0.18) - 0.4613561295).abs() < 1.0e-9
+    assert (Transfer.Rec709.encode(0.18) - 0.4088481089).abs() < 1.0e-9
+    assert (Transfer.Rec709.decode(0.0812428583) - 0.0180539685).abs() < 1.0e-9
+    assert (Transfer.Gamma22.decode(0.5) - 0.2176376408).abs() < 1.0e-9
+    assert (Transfer.Gamma24.decode(0.5) - 0.1894645708).abs() < 1.0e-9
+    assert (Transfer.Pq.encode(0.0) - 7.309559e-7).abs() < 1.0e-12
+    assert (Transfer.Pq.encode(0.01) - 0.5080784215).abs() < 1.0e-9
+    assert (Transfer.Pq.decode(0.7518270962) - 0.1).abs() < 1.0e-9
+    assert Transfer.Pq.decode(0.0) == 0.0 && Transfer.Pq.decode(1.0e-9) == 0.0 && Transfer.Pq.decode(1.0) == 1.0
+    assert Transfer.Hlg.encode(1.0 / 12.0) == 0.5
+    assert (Transfer.Hlg.encode(0.18) - 0.67235813).abs() < 1.0e-7
+}
+
+test "color: all transfers invert across knees, signed shadows, HDR and every valid 10-bit signal" {
+    let samples: [f64; 13] = [-4.0, -0.001, 0.0, 1.0e-9, 0.0031308, 0.0179999, 0.018, 0.01801, 1.0 / 12.0, 0.18, 1.0, 16.0, 65504.0]
+    for t in ALL_TRANSFERS {
+        for x in samples {
+            assert (t.decode(t.encode(x)) - x).abs() <= 1.0e-10 * (1.0 + x.abs())
+        }
+        for i in 1..1024 {
+            let y = i.to_f64() / 1023.0
+            assert (t.encode(t.decode(y)) - y).abs() < 1.0e-10
+        }
+        let c = t.decode_rgb(t.encode_rgb(Rgb.new(-0.25, 0.18, 4.0)))
+        assert (c.r + 0.25).abs() < 2.0e-7 && (c.g - 0.18).abs() < 2.0e-7 && (c.b - 4.0).abs() < 3.0e-6
+        assert t.encode(std.f64.NAN) == 0.0 && t.encode(std.f64.NEG_INFINITY) == 0.0
+        assert t.decode(std.f64.NAN) == 0.0 && t.decode(std.f64.INFINITY) == 0.0 && t.decode(std.f64.NEG_INFINITY) == 0.0
+        assert std.f32.is_finite(t.decode(1.0e32).to_f32())
+    }
+}
+
+test "color: sRGB u8 and packed 0xRRGGBBAA round-trip, clamp and sanitize non-finite inputs" {
+    assert from_srgb_u8(0) == 0.0 && from_srgb_u8(255) == 1.0
+    let prev: f32 = -1.0
+    for i in 0..256 {
+        let b = i.to_u8()
+        let lin = from_srgb_u8(b)
+        assert lin > prev && to_srgb_u8(lin) == b
+        prev = lin
+        let packed = (i.to_u32() << 24) | ((255 - i).to_u32() << 16) | (((i * 73) & 255).to_u32() << 8) | i.to_u32()
+        assert to_rgba_u32(from_rgba_u32(packed)) == packed
+    }
+    assert to_srgb_u8(-0.25) == 0 && to_srgb_u8(2.5) == 255
+    assert to_srgb_u8(std.f32.NAN) == 0 && to_srgb_u8(std.f32.INFINITY) == 0 && to_srgb_u8(std.f32.NEG_INFINITY) == 0
+    let triple = Rgb.from_srgb_u8(115, 82, 68)
+    let bytes = triple.to_srgb_u8()
+    assert bytes[0] == 115 && bytes[1] == 82 && bytes[2] == 68
+    let unpacked = from_rgba_u32(0xff800040u32)
+    assert unpacked.r == 1.0 && unpacked.b == 0.0 && (unpacked.a - 64.0 / 255.0).abs() < 1.0e-7
+    assert to_rgba_u32(Rgba.new(10.0, -5.0, std.f32.NAN, std.f32.INFINITY)) == 0xff000000u32
+    assert to_rgba_u32(Rgba.new(0.0, 1.0, 0.0, 2.0)) == 0x00ff00ffu32
+}
+
+test "color: from_srgb_u8 table matches Transfer.Srgb.decode bit-for-bit for every byte" {
+    for i in 0..256 {
+        let b = i.to_u8()
+        let expected = Transfer.Srgb.decode(b.to_f64() / 255.0).to_f32()
+        let got = from_srgb_u8(b)
+        assert got.to_bits() == expected.to_bits()
+    }
+}
+
+test "color: Rgba premultiply and unpremultiply handle alpha edges, HDR, negatives and non-finites" {
+    assert Rgba.clear() == Rgba.new(0.0, 0.0, 0.0, 0.0)
+    let straight = Rgb.new(0.5, 0.25, -0.125).with_alpha(0.5)
+    assert straight.rgb() == Rgb.new(0.5, 0.25, -0.125)
+    let pre = straight.premultiply()
+    assert pre == Rgba.new(0.25, 0.125, -0.0625, 0.5)
+    assert pre.unpremultiply() == straight
+    let hdr = Rgba.new(3.5, 0.18, -0.4, 0.25)
+    let rt = hdr.premultiply().unpremultiply()
+    assert (rt.r - hdr.r).abs() < 1.0e-6 && (rt.g - hdr.g).abs() < 1.0e-6 && (rt.b - hdr.b).abs() < 1.0e-6 && rt.a == 0.25
+    assert Rgba.new(2.0, -1.0, 4.0, 1.0).premultiply() == Rgba.new(2.0, -1.0, 4.0, 1.0)
+    assert Rgba.new(2.0, 4.0, 8.0, 0.0).premultiply() == Rgba.clear()
+    assert Rgba.new(1.0, 2.0, 3.0, 0.0).unpremultiply() == Rgba.clear()
+    assert Rgba.new(1.0, 2.0, 3.0, -0.5).unpremultiply() == Rgba.clear()
+    assert Rgba.new(std.f32.INFINITY, 1.0, std.f32.NAN, 0.0).premultiply() == Rgba.clear()
+    assert Rgba.new(1.0, 1.0, 1.0, std.f32.NAN).premultiply() == Rgba.clear()
+    let huge = Rgba.new(1.0e30, -1.0e30, 0.0, 1.0e-35).unpremultiply()
+    assert std.f32.is_finite(huge.r) && std.f32.is_finite(huge.g) && huge.b == 0.0
+}
+
+priv fn matrix_near(m: ColorMatrix, x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> bool {
+    for i in 0..3 {
+        if !((m.x[i] - x[i]).abs() <= 1.0e-8 && (m.y[i] - y[i]).abs() <= 1.0e-8 && (m.z[i] - z[i]).abs() <= 1.0e-8) { return false }
+    }
+    true
+}
+
+test "color: normalized primary matrices match CSS Color 4 and Academy ACES2065-1 / ACEScg" {
+    assert matrix_near(Primaries.Srgb.to_xyz(),
+        [0.4123907993, 0.3575843394, 0.1804807884], [0.2126390059, 0.7151686788, 0.0721923154], [0.0193308187, 0.1191947798, 0.9505321522])
+    assert matrix_near(Primaries.DisplayP3.to_xyz(),
+        [0.4865709486, 0.2656676932, 0.1982172852], [0.2289745641, 0.6917385218, 0.0792869141], [0.0, 0.0451133819, 1.0439443689])
+    assert matrix_near(Primaries.Rec2020.to_xyz(),
+        [0.6369580483, 0.1446169036, 0.1688809752], [0.2627002120, 0.6779980715, 0.0593017165], [0.0, 0.0280726930, 1.0609850577])
+    assert matrix_near(Primaries.AcesAP0.to_xyz(),
+        [0.9525523959, 0.0, 0.0000936786], [0.3439664498, 0.7281660966, -0.0721325464], [0.0, 0.0, 1.0088251844])
+    assert matrix_near(Primaries.AcesAP1.to_xyz(),
+        [0.6624541811, 0.1340042065, 0.1561876870], [0.2722287168, 0.6740817658, 0.0536895174], [-0.0055746495, 0.0040607335, 1.0103391003])
+}
+
+test "color: all primary pairs and ColorSpace conversions preserve neutral, invert HDR and clean inputs" {
+    assert ColorSpace.LinearRec709.primaries() == Primaries.Rec709
+    assert ColorSpace.LinearSrgb.primaries() == Primaries.Srgb
+    assert ColorSpace.LinearDisplayP3.primaries() == Primaries.DisplayP3
+    assert ColorSpace.LinearRec2020.primaries() == Primaries.Rec2020
+    assert ColorSpace.Aces2065_1.primaries() == Primaries.AcesAP0
+    assert ColorSpace.AcesCg.primaries() == Primaries.AcesAP1
+    let white = Rgb.new(1.0, 1.0, 1.0)
+    let hdr = Rgb.new(3.0, -0.25, 0.375)
+    for a in ALL_COLOR_SPACES {
+        for b in ALL_COLOR_SPACES {
+            let m = a.primaries().conversion(b.primaries())
+            assert m.apply(white) == white
+            let mapped = convert_space(hdr, a, b)
+            assert mapped == m.apply(hdr)
+            let back = convert_space(mapped, b, a)
+            assert (back.r - hdr.r).abs() < 5.0e-7 && (back.g - hdr.g).abs() < 5.0e-7 && (back.b - hdr.b).abs() < 5.0e-7
+            assert convert_space(Rgb.new(std.f32.NAN, 0.0, std.f32.INFINITY), a, b) == Rgb.new(0.0, 0.0, 0.0)
+        }
+    }
+}
+
+test "color: ColorChecker Classic sRGB dark skin and blue sky to D65 XYZ and Bradford ACEScg" {
+    let skin = Rgb.from_srgb_u8(115, 82, 68)
+    let sky = Rgb.from_srgb_u8(98, 122, 157)
+    let xyz = Primaries.Rec709.to_xyz()
+    let s = xyz.apply(skin)
+    let b = xyz.apply(sky)
+    assert (s.r - 0.1113051).abs() < 1.0e-7 && (s.g - 0.1009714).abs() < 1.0e-7 && (s.b - 0.0683172).abs() < 1.0e-7
+    assert (b.r - 0.1808127).abs() < 1.0e-7 && (b.g - 0.1894967).abs() < 1.0e-7 && (b.b - 0.3460433).abs() < 1.0e-7
+    let a = convert_space(skin, ColorSpace.LinearSrgb, ColorSpace.AcesCg)
+    let d = convert_space(sky, ColorSpace.LinearSrgb, ColorSpace.AcesCg)
+    assert (a.r - 0.1364966).abs() < 2.0e-7 && (a.g - 0.0901302).abs() < 2.0e-7 && (a.b - 0.0630595).abs() < 2.0e-7
+    assert (d.r - 0.1569349).abs() < 2.0e-7 && (d.g - 0.1914478).abs() < 2.0e-7 && (d.b - 0.3171120).abs() < 2.0e-7
+}
+
+test "color: neutral, warm, cool and tint camera balance are independent and bounded" {
+    let c = Rgb.new(0.5, 0.5, 0.5)
+    assert white_balance(6500.0, 0.0).apply(c) == c
+    assert white_balance(std.f32.NAN, std.f32.INFINITY).apply(c) == c
+    let warm = white_balance(10000.0, 0.0).apply(c)
+    let cool = white_balance(3200.0, 0.0).apply(c)
+    assert warm.r > warm.g && warm.g > warm.b && cool.r < cool.g && cool.g < cool.b
+    let magenta = white_balance(6500.0, 0.5).apply(c)
+    let green = white_balance(6500.0, -0.5).apply(c)
+    assert magenta.r > magenta.g && magenta.b > magenta.g && green.r < green.g && green.b < green.g
+    let limit = white_balance(1667.0, 1.0).apply(c)
+    assert white_balance(-1.0, 9.0).apply(c) == limit
+    assert limit.b > 1.0 && limit.b < 32.0
+}
+
+test "color: exposure and lift gamma gain keep black, white and HDR under independent control" {
+    let c = Rgb.new(-0.25, 0.5, 4.0)
+    assert exposure(c, 2.0) == Rgb.new(-1.0, 2.0, 16.0)
+    assert exposure(exposure(c, -3.0), 3.0) == c
+    assert (exposure(c, 0.5).g - 0.70710678).abs() < 1.0e-7
+    assert LiftGammaGain {}.apply(c) == c
+    let w = LiftGammaGain { lift: Rgb.new(0.125, 0.25, 0.5), gain: Rgb.new(1.5, 0.75, 2.0) }
+    assert w.apply(Rgb.new(0.0, 0.5, 1.0)) == Rgb.new(0.125, 0.5, 2.0)
+    let g = LiftGammaGain { gamma: Rgb.new(2.0, 0.5, 2.0) }
+    assert g.apply(c) == Rgb.new(-0.5, 0.25, 2.0)
+}
+
+test "color: lift gamma gain preserves equal wheels at extreme inputs" {
+    let half = Rgb.new(0.5, 0.5, 0.5)
+    let w = LiftGammaGain { lift: half, gain: half }
+    assert w.apply(Rgb.new(-1.0e20, 0.0, 1.0e20)) == half
+}
+
+test "color: levels anchor both endpoints, power midtones, extend and invert" {
+    let c = Rgb.new(-0.25, 0.5, 4.0)
+    assert Levels {}.apply(c) == c
+    let l = Levels { input_black: 0.25, input_white: 0.75, gamma: 2.0, output_black: 0.125, output_white: 0.875 }
+    assert l.apply(Rgb.new(0.25, 0.375, 0.75)) == Rgb.new(0.125, 0.5, 0.875)
+    assert l.apply(Rgb.new(-0.25, 0.25, 2.25)) == Rgb.new(-0.625, 0.125, 1.625)
+    assert Levels { output_black: 1.0, output_white: 0.0 }.apply(c) == Rgb.new(1.25, 0.5, -3.0)
+    assert Levels { input_black: 1.0 }.apply(c) == c && Levels { input_white: -2.0 }.apply(c) == c
+}
+
+test "color: levels preserve both endpoints across wide reversed output ranges" {
+    assert Levels { output_black: 1.0e20, output_white: 1.0 }.apply(Rgb.new(0.0, 0.5, 1.0)) == Rgb.new(1.0e20, 5.0e19, 1.0)
+    assert Levels { output_black: 1.0, output_white: 1.0e20 }.apply(Rgb.new(0.0, 0.5, 1.0)) == Rgb.new(1.0, 5.0e19, 1.0e20)
+    assert Levels { input_white: 49.0, output_black: 1.0e20, output_white: 1.0 }.apply(Rgb.new(0.0, 24.5, 49.0)) == Rgb.new(1.0e20, 5.0e19, 1.0)
+    assert Levels { input_black: 3.0, input_white: 52.0, output_black: 1.0e20, output_white: 1.0 }.apply(Rgb.new(3.0, 27.5, 52.0)) == Rgb.new(1.0e20, 5.0e19, 1.0)
+    let ext = Levels { gamma: 0.01, output_black: 1.0e20, output_white: 1.0 }.apply(Rgb.new(-1.0e35, 1.0, 1.0e35))
+    assert std.f32.is_finite(ext.r) && ext.r > 1.0e35 && ext.g == 1.0 && std.f32.is_finite(ext.b) && ext.b < -1.0e35
+}
+
+test "color: Oklab hue rotates chroma at constant lightness, saturation zero makes perceptual grey" {
+    let red = Rgb.new(1.0, 0.0, 0.0)
+    let lab = oklab(red)
+    assert (lab.l - 0.62795536).abs() < 1.0e-7 && (lab.a - 0.22486306).abs() < 1.0e-7 && (lab.b - 0.12584630).abs() < 1.0e-7
+    let grey = Perceptual { saturation: 0.0 }.apply(red)
+    assert grey.r == grey.g && grey.g == grey.b && (grey.r - 0.24762034).abs() < 1.0e-6
+    let rotated = oklab(Perceptual { hue_deg: 90.0, saturation: 0.5, lightness: 0.1 }.apply(red))
+    assert (rotated.l - lab.l - 0.1).abs() < 1.0e-7
+    assert (rotated.a + lab.b * 0.5).abs() < 1.0e-7 && (rotated.b - lab.a * 0.5).abs() < 1.0e-7
+    assert Perceptual { hue_deg: -720.0 }.apply(red) == red
+    assert Perceptual { lightness: 0.5 }.apply(Rgb.new(0.125, 0.125, 0.125)) == Rgb.new(1.0, 1.0, 1.0)
+}
+
+test "color: vibrance favours muted colours and leaves saturated red, neutral and HDR grey alone" {
+    let v = Perceptual { vibrance: 1.0 }
+    let grey = Rgb.new(3.0, 3.0, 3.0)
+    let red = Rgb.new(1.0, 0.0, 0.0)
+    assert v.apply(grey) == grey && v.apply(red) == red
+    let c = Rgb.new(0.4, 0.35, 0.35)
+    let a = oklab(c)
+    let b = oklab(v.apply(c))
+    let d = oklab(Perceptual { vibrance: -1.0 }.apply(c))
+    assert (b.l - a.l).abs() < 1.0e-7 && b.a > 1.9 * a.a && d.a.abs() < 0.1 * a.a
+}
+
+test "color: invalid knobs return neutral, invalid channels become zero and extreme grades remain finite" {
+    let bad = Rgb.new(std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    let zero = Rgb.new(0.0, 0.0, 0.0)
+    let c = Rgb.new(-3.0, 0.25, 1.5)
+    assert exposure(bad, 1.0) == zero && exposure(c, std.f32.NAN) == c
+    assert LiftGammaGain { lift: bad, gain: bad, gamma: bad }.apply(c) == c
+    assert Levels { gamma: 0.0, output_black: std.f32.NAN }.apply(c) == c
+    assert Levels { input_white: std.f32.INFINITY }.apply(c) == c
+    assert Perceptual { hue_deg: std.f32.NAN, saturation: std.f32.INFINITY }.apply(c) == c
+    assert Perceptual { vibrance: 0.5 }.apply(bad) == zero
+    let huge = exposure(Rgb.new(-1.0e35, 0.0, 1.0e35), 90.0)
+    let hot = Levels { gamma: 0.01 }.apply(huge)
+    assert std.f32.is_finite(hot.r) && hot.r < -1.0e35 && hot.g == 0.0 && std.f32.is_finite(hot.b) && hot.b > 1.0e35
+    let result = Perceptual { hue_deg: 1.0e35, saturation: 4.0, lightness: 0.1, vibrance: 0.7 }.apply(hot)
+    assert std.f32.is_finite(result.r) && std.f32.is_finite(result.g) && std.f32.is_finite(result.b)
+}
+
+test "color: cubic Hermite midpoints, knot interpolation and signed HDR tangent extension" {
+    let a = Knot { x: 0.0, y: 0.0 }
+    let b = Knot { x: 1.0, y: 1.0 }
+    let identity = Curve.new([a, b])?
+    let c = Rgb.new(-0.25, 0.125, 8.0)
+    assert identity.apply(c) == c
+    assert identity.sample(std.f32.INFINITY) == 0.0 && identity.sample(std.f32.NAN) == 0.0
+    let curve = Curve.new([a, Knot { x: 0.5, y: 0.25 }, b])?
+    assert curve.sample(0.25) == 0.078125 && curve.sample(0.75) == 0.546875
+    assert curve.apply(Rgb.new(0.0, 0.5, 1.0)) == Rgb.new(0.0, 0.25, 1.0)
+    assert curve.sample(-1.0) == 0.0 && curve.sample(2.0) == 3.0
+}
+
+test "color: uneven knots do not overshoot a flat, an extreme rise or a reversal" {
+    let curve = Curve.new([Knot { x: -1.0, y: 0.0 }, Knot { x: 0.0, y: 0.2 }, Knot { x: 0.5, y: 0.2 },
+                           Knot { x: 0.51, y: 2.0 }, Knot { x: 1.0, y: -0.5 }])?
+    let prev: f32 = 0.0
+    for i in 0..2001 {
+        let x = (i.to_f32() - 1000.0) / 1000.0
+        let y = curve.sample(x)
+        assert !(x >= 0.0 && x <= 0.5) || y == 0.2
+        assert (if x <= 0.51 { y >= prev && y <= 2.0 } else { y <= prev && y >= -0.5 })
+        prev = y
+    }
+}
+
+priv fn curve_rejects(points: [Knot], expected: CurveIssue, at: u64) -> bool {
+    try {
+        let _ = Curve.new(points)?
+        false
+    } catch {
+        CurveError { kind, index } => kind == expected && index == at
+    }
+}
+
+test "color: curve errors identify short, duplicate, descending and nonfinite knot inputs" {
+    let empty: Vec<Knot> = []
+    let p = Knot { x: 0.0, y: 1.0 }
+    assert curve_rejects(empty, CurveIssue.TooFewKnots, 0)
+    assert curve_rejects([p], CurveIssue.TooFewKnots, 1)
+    assert curve_rejects([p, p], CurveIssue.Unordered, 1)
+    assert curve_rejects([p, Knot { x: -1.0, y: 0.0 }], CurveIssue.Unordered, 1)
+    assert curve_rejects([p, Knot { x: 1.0, y: std.f32.NAN }], CurveIssue.NonFinite, 1)
+    assert curve_rejects([p, Knot { x: std.f32.INFINITY, y: 2.0 }], CurveIssue.NonFinite, 1)
+}
+
+test "color: wide linear curves and tangent extensions preserve small samples" {
+    let tiny = std.f32.from_bits(1u32)
+    let big = std.f32.MAX
+    let two_ids = [
+        (-1.0e20f32, 1.0e20f32), (-big, big),
+        (1.0e20f32, 2.0e20f32), (-2.0e20f32, -1.0e20f32),
+        (-1.0e20f32, 0.0f32), (-1.0f32, 1.0e20f32),
+    ]
+    for (x0, x1) in two_ids {
+        let cv = Curve.new([Knot { x: x0, y: x0 }, Knot { x: x1, y: x1 }])?
+        for x in [1.0f32, -1.0f32, 0.25f32, 0.5f32, 0.5e20f32, tiny] { assert cv.sample(x) == x }
+        assert cv.sample(-0.0).to_bits() == 0u32
+    }
+    let three_ids = [
+        (-1.0e20f32, 1.0e20f32, 2.0e20f32),
+        (1.0e20f32, 2.0e20f32, 1.0e36f32),
+        (-1.0e20f32, 1.0e20f32, 1.0e36f32),
+        (-1.0e20f32, 0.0f32, 1.0e4f32),
+    ]
+    for (x0, x1, x2) in three_ids {
+        let cv = Curve.new([Knot { x: x0, y: x0 }, Knot { x: x1, y: x1 }, Knot { x: x2, y: x2 }])?
+        for x in [1.0f32, -1.0f32, 8192.0f32, 16384.0f32, tiny] { assert cv.sample(x) == x }
+        assert cv.sample(-0.0).to_bits() == 0u32
+    }
+    // 2^66 and 2^118 keep integer multiples exact in f32; 3e20 == 3 * 1e20 and 3e4 == 3 * 1e4.
+    let k = std.f32.from_bits(0x6080_0000u32)
+    let k_hi = std.f32.from_bits(0x7a80_0000u32)
+    for (s1, s2, s3, s6) in [(k, 2.0 * k, 3.0 * k, 6.0 * k), (1.0e20, 2.0e20, 3.0e20, 6.0e20)] {
+        let c3 = Curve.new([
+            Knot { x: -s3, y: -s1 }, Knot { x: s3, y: s1 }, Knot { x: s6, y: s2 },
+        ])?
+        let c2 = Curve.new([Knot { x: s3, y: s1 }, Knot { x: s6, y: s2 }])?
+        assert c3.sample(3.0) == 1.0
+        assert c2.sample(3.0) == 1.0
+    }
+    let collinear_3 = [
+        ((-3.0e20f32, -1.0e20f32), (3.0e4f32, 1.0e4f32), (3.0e20f32, 1.0e20f32), 3.0f32, 1.0f32),
+        ((-1.0e20f32, -3.0e20f32), (1.0e4f32, 3.0e4f32), (1.0e20f32, 3.0e20f32), 1.0f32, 3.0f32),
+        ((-3.0 * k, -k), (3.0 * k, k), (3.0 * k_hi, k_hi), 3.0f32, 1.0f32),
+        ((-6.0 * k, -14.0 * k), (6.0 * k, 14.0 * k), (21.0 * k, 49.0 * k), 3.0f32, 7.0f32),
+    ]
+    for ((x0, y0), (x1, y1), (x2, y2), x, want) in collinear_3 {
+        let cv = Curve.new([Knot { x: x0, y: y0 }, Knot { x: x1, y: y1 }, Knot { x: x2, y: y2 }])?
+        assert cv.sample(x) == want
+    }
+    let zero_crossings = [
+        (0.0f32, 1.0f32, 49.0f32, 50.0f32, -1.0f32),
+        (0.0f32, k, 49.0f32, 50.0 * k, -1.0f32),
+        (2.0 * k, k, 51.0 * k, 50.0 * k, k),
+        (-51.0f32, -50.0f32, -2.0f32, -1.0f32, -1.0f32),
+        (0.0f32, 1.0f32, 3.0f32, 2.0f32, -3.0f32),
+    ]
+    for (x0, y0, x1, y1, x) in zero_crossings {
+        let cv = Curve.new([Knot { x: x0, y: y0 }, Knot { x: x1, y: y1 }])?
+        assert cv.sample(x).to_bits() == 0u32
+    }
+    let flat_tan = Curve.new([
+        Knot { x: 0.0, y: 0.0 }, Knot { x: 5.0, y: k }, Knot { x: 10.0, y: 4.0 * k },
+    ])?
+    assert flat_tan.sample(-1.0).to_bits() == 0u32
+    let small_y = Curve.new([Knot { x: 1.0e20, y: 1.0 }, Knot { x: 2.0e20, y: 1.0e20 }])?
+    assert small_y.sample(1.0e20) == 1.0
+    let flat = Curve.new([Knot { x: 1.0e20, y: 1.0 }, Knot { x: 2.0e20, y: 1.0 }])?
+    for x in [0.0f32, 1.0f32, 1.5e20f32] { assert flat.sample(x) == 1.0 }
+    let curved_lo = Curve.new([
+        Knot { x: 1.0e20, y: 1.0 }, Knot { x: 2.0e20, y: 2.0e20 }, Knot { x: 3.0e20, y: 6.0e20 },
+    ])?
+    assert curved_lo.sample(1.0e20) == 1.0
+    // Non-secant tangent extension: secants 2 and 4 give endpoint slope 1, so y = x below k.
+    let curved = Curve.new([
+        Knot { x: k, y: k }, Knot { x: 2.0 * k, y: 3.0 * k }, Knot { x: 3.0 * k, y: 7.0 * k },
+    ])?
+    assert curved.sample(1.0) == 1.0
+    assert curved.sample(-0.0).to_bits() == 0u32
+    assert curved.sample(k) == k
+}
+
+test "color: wide nonlinear Hermite segments preserve samples near both knots" {
+    let c = Curve.new([
+        Knot { x: -1.0e20, y: -1.0e20 }, Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0, y: 2.0 },
+    ])?
+    let mirror = Curve.new([
+        Knot { x: -1.0, y: -2.0 }, Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0e20, y: 1.0e20 },
+    ])?
+    for (x, want) in [(0.5f32, 0.75f32), (1.0f32, 1.5f32), (2.0f32, 3.0f32)] {
+        assert mirror.sample(x) == want
+        assert c.sample(-x) == -want
+    }
+    let shifted = Curve.new([
+        Knot { x: -1.0e20, y: -1.0e20 }, Knot { x: 2.0, y: 10.0 }, Knot { x: 3.0, y: 12.0 },
+    ])?
+    let shifted_mirror = Curve.new([
+        Knot { x: -3.0, y: -12.0 }, Knot { x: -2.0, y: -10.0 }, Knot { x: 1.0e20, y: 1.0e20 },
+    ])?
+    assert shifted.sample(1.0) == 8.5
+    assert shifted.sample(0.0) == 7.0
+    assert shifted.sample(2.0) == 10.0
+    assert shifted_mirror.sample(-1.0) == -8.5
+    assert shifted_mirror.sample(0.0) == -7.0
+    // Zero slope at the right knot (flat neighbour) still stays strictly monotone near 0.
+    let flat_right = Curve.new([
+        Knot { x: -1.0e20, y: -1.0e20 }, Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0, y: 0.0 },
+    ])?
+    let flat_left = Curve.new([
+        Knot { x: -1.0, y: 0.0 }, Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0e20, y: 1.0e20 },
+    ])?
+    let prev: f32 = -1.0e20
+    for d in [1.0e4f32, 100.0f32, 2.0f32, 1.0f32, 0.5f32] {
+        let y = flat_right.sample(-d)
+        assert y == -flat_left.sample(d)
+        assert y > prev
+        assert y < 0.0
+        prev = y
+    }
+    let big = std.f32.MAX
+    let wide = Curve.new([
+        Knot { x: -big, y: -big }, Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0, y: 2.0 },
+    ])?
+    assert wide.sample(-1.0) == -1.5
+    let mid = wide.sample(-0.5 * big)
+    assert std.f32.is_finite(mid)
+    assert mid >= -big
+    assert mid <= 0.0
+}
+
+test "color: 1D cube reads a quoted title with #, comments, exponents and independent HDR domains" {
+    let bom = std.text.from_utf8_slice([239u8, 187u8, 191u8])?
+    let lut = CubeLut.parse("${bom}# File\r\nTITLE \"Film #2\" # title\nDOMAIN_MIN -1 0 -2\rLUT_1D_SIZE\t3\nDOMAIN_MAX 1 4 2\n \t-1 0 2\n0 2 0 # middle\n+1.0 4e0 -2.0")?
+    assert lut.title == "Film #2" && lut.size == 3 && !lut.is_3d
+    assert lut.domain_min == Rgb.new(-1.0, 0.0, -2.0) && lut.domain_max == Rgb.new(1.0, 4.0, 2.0)
+    assert lut.sample(Rgb.new(-0.5, 3.0, 1.5), Interpolation.Trilinear) == Rgb.new(-0.5, 3.0, -1.5)
+    assert lut.sample(Rgb.new(std.f32.NAN, std.f32.INFINITY, -99.0), Interpolation.Tetrahedral) == Rgb.new(-1.0, 4.0, 2.0)
+}
+
+test "color: 1D identity and asymmetric 3D domains handle signed HDR and extreme widths" {
+    let ramp = CubeLut.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1")?
+    let c = Rgb.new(0.111, 0.633, 0.921)
+    assert ramp.sample(c, Interpolation.Trilinear) == c && ramp.sample(c, Interpolation.Tetrahedral) == c
+    let src3d = "DOMAIN_MIN -3e38 -2 1\nLUT_3D_SIZE 2\nDOMAIN_MAX 3e38 2 5\n-1 0 0\n3 0 0\n-1 1 0\n3 1 0\n-1 0 4\n3 0 4\n-1 1 4\n3 1 4"
+    let lut = CubeLut.parse(src3d)?
+    let p = Rgb.new(0.0, -1.0, 4.0)
+    assert lut.sample(p, Interpolation.Trilinear) == Rgb.new(1.0, 0.25, 3.0)
+    assert lut.sample(p, Interpolation.Tetrahedral) == Rgb.new(1.0, 0.25, 3.0)
+    let (side, lo, hi, rows) = CubeLut.parse_3d(src3d, 65)?
+    assert side == 2 && lo == Rgb.new(-3e38, -2.0, 1.0) && hi == Rgb.new(3e38, 2.0, 5.0)
+    assert rows.len() == 8 && rows[1] == Rgb.new(3.0, 0.0, 0.0) && rows[7] == Rgb.new(3.0, 1.0, 4.0)
+}
+
+test "color: red-fastest 3D identity holds inside every cell and clamps outside the cube" {
+    let lut = CubeLut.parse("LUT_3D_SIZE 3\n0 0 0\n.5 0 0\n1 0 0\n0 .5 0\n.5 .5 0\n1 .5 0\n0 1 0\n.5 1 0\n1 1 0\n0 0 .5\n.5 0 .5\n1 0 .5\n0 .5 .5\n.5 .5 .5\n1 .5 .5\n0 1 .5\n.5 1 .5\n1 1 .5\n0 0 1\n.5 0 1\n1 0 1\n0 .5 1\n.5 .5 1\n1 .5 1\n0 1 1\n.5 1 1\n1 1 1\n")?
+    for i in 0..729 {
+        let c = Rgb.new((i % 9).to_f32() / 8.0, (i / 9 % 9).to_f32() / 8.0, (i / 81).to_f32() / 8.0)
+        assert lut.sample(c, Interpolation.Tetrahedral) == c
+        assert lut.sample(c, Interpolation.Trilinear) == c
+    }
+    let outside = Rgb.new(std.f32.NAN, -0.02, 4.0)
+    assert lut.sample(outside, Interpolation.Tetrahedral) == Rgb.new(0.0, 0.0, 1.0)
+    assert lut.sample(outside, Interpolation.Trilinear) == Rgb.new(0.0, 0.0, 1.0)
+}
+
+test "color: nonlinear corner products distinguish all six tetrahedra from trilinear sampling" {
+    // At corners (r*g, g*b, b*r) is binary AND. Inside, tetrahedra yield minima, tri yields products.
+    let lut = CubeLut.parse("LUT_3D_SIZE 2\n0 0 0\n0 0 0\n0 0 0\n1 0 0\n0 0 0\n0 0 1\n0 1 0\n1 1 1")?
+    for i in 0..125 {
+        let r = (i % 5).to_f32() / 4.0
+        let g = (i / 5 % 5).to_f32() / 4.0
+        let b = (i / 25).to_f32() / 4.0
+        let c = Rgb.new(r, g, b)
+        assert lut.sample(c, Interpolation.Trilinear) == Rgb.new(r * g, g * b, b * r)
+        assert lut.sample(c, Interpolation.Tetrahedral) == Rgb.new(std.f32.min(r, g), std.f32.min(g, b), std.f32.min(b, r))
+    }
+}
+
+test "color: trilinear sampling keeps affine gradients in f64 before rounding to f32" {
+    // Red-fastest 2x2x2 cube with exact f32 corners (2^23 = 8388608, 1 ULP = 1.0):
+    //   r = 8388608 + x + y + z     (loses steps when each axis rounds to f32)
+    //   g = 8388608 * (1 - 2*z) + x (cancels at z = 0.5, leaving x from r-blend)
+    //   b = 8388608 * (1 - 2*z) + y (cancels at z = 0.5, leaving y from g-blend)
+    let src = """
+        LUT_3D_SIZE 2
+        8388608 8388608 8388608
+        8388609 8388609 8388608
+        8388609 8388608 8388609
+        8388610 8388609 8388609
+        8388609 -8388608 -8388608
+        8388610 -8388607 -8388608
+        8388610 -8388608 -8388607
+        8388611 -8388607 -8388607
+        """
+    let lut = CubeLut.parse(src)?
+    let mid = lut.sample(Rgb.new(0.25, 0.75, 0.5), .Trilinear)
+    assert mid == Rgb.new(8388610.0, 0.25, 0.75)
+    assert mid == lut.sample(Rgb.new(0.25, 0.75, 0.5), .Tetrahedral)
+    let step = lut.sample(Rgb.new(0.375, 0.375, 0.375), .Trilinear)
+    assert step.r == 8388609.0
+    assert step == lut.sample(Rgb.new(0.375, 0.375, 0.375), .Tetrahedral)
+    let prev: f32 = 0.0
+    for k in 0..17 {
+        let t = k.to_f32() / 16.0
+        let got = lut.sample(Rgb.new(t, t, t), .Trilinear)
+        let want = (8388608.0 + 3.0 * t.to_f64()).to_f32()
+        assert got.r == want
+        assert got.r >= prev
+        prev = got.r
+        let slice = lut.sample(Rgb.new(t, 1.0 - t, 0.5), .Trilinear)
+        assert slice.g == t
+        assert slice.b == 1.0 - t
+    }
+    // Extreme corners stay finite and exact at t = 0 and t = 1 (including clamped non-finite
+    // inputs), and constant std.f32.MAX does not overflow when rounding back from f64.
+    let extreme = CubeLut.parse("""
+        LUT_3D_SIZE 2
+        1e30 -3.4028235e38 3.4028235e38
+        1 3.4028235e38 3.4028235e38
+        1e30 -3.4028235e38 3.4028235e38
+        1 3.4028235e38 3.4028235e38
+        1e30 -3.4028235e38 3.4028235e38
+        1 3.4028235e38 3.4028235e38
+        1e30 -3.4028235e38 3.4028235e38
+        1 3.4028235e38 3.4028235e38
+        """)?
+    let fmax = std.f32.MAX
+    assert extreme.sample(Rgb.new(0.0, 0.0, 0.0), .Trilinear) == Rgb.new(1.0e30, -fmax, fmax)
+    assert extreme.sample(Rgb.new(1.0, 1.0, 1.0), .Trilinear) == Rgb.new(1.0, fmax, fmax)
+    let lo_in = Rgb.new(std.f32.NAN, std.f32.NEG_INFINITY, std.f32.INFINITY)
+    assert extreme.sample(lo_in, .Trilinear) == Rgb.new(1.0e30, -fmax, fmax)
+    let hi_in = Rgb.new(std.f32.INFINITY, 0.0, 0.0)
+    assert extreme.sample(hi_in, .Trilinear) == Rgb.new(1.0, fmax, fmax)
+    let half = extreme.sample(Rgb.new(0.5, 0.3, 0.7), .Trilinear)
+    assert half.g == 0.0
+    assert half.b == fmax
+    // Constant planes stay exact in f64 across non-dyadic weights so later cancellation stays 0.
+    let flat = CubeLut.parse("""
+        DOMAIN_MAX 5 5 1
+        LUT_3D_SIZE 2
+        -9007199254740992 0 0
+        -9007199254740992 0 0
+        -9007199254740992 0 0
+        -9007199254740992 0 0
+        27021597764222976 0 0
+        27021597764222976 0 0
+        27021597764222976 0 0
+        27021597764222976 0 0
+        """)?
+    for k in 0..6 {
+        let u = k.to_f32()
+        assert flat.sample(Rgb.new(0.0, u, 0.25), .Trilinear).r == 0.0
+        assert flat.sample(Rgb.new(u, 0.0, 0.25), .Trilinear).r == 0.0
+    }
+}
+
+priv fn cube_rejects(source: str, expected: CubeIssue, at: u64) -> bool {
+    try {
+        let _ = CubeLut.parse(source)?
+        false
+    } catch {
+        CubeError { kind, line } => kind == expected && line == at
+    }
+}
+
+priv fn cube_3d_rejects(source: str, max_side: u64, expected: CubeIssue, at: u64) -> bool {
+    try {
+        let _ = CubeLut.parse_3d(source, max_side)?
+        false
+    } catch {
+        CubeError { kind, line } => kind == expected && line == at
+    }
+}
+
+test "color: malformed cube headers, sizes, error lines and domain constraints are typed" {
+    assert cube_rejects("", CubeIssue.MissingSize, 1)
+    assert cube_rejects("# only\n0 0 0", CubeIssue.MissingSize, 2)
+    assert cube_rejects("FOO 2", CubeIssue.UnknownHeader, 1)
+    assert cube_rejects("TITLE not quoted", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"open", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"closed\" extra", CubeIssue.InvalidTitle, 1)
+    assert cube_rejects("TITLE \"\"\nTITLE \"again\"", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MAX 1 1 1\nDOMAIN_MAX 1 1 1", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("LUT_3D_SIZE 2\nLUT_1D_SIZE 4", CubeIssue.DuplicateHeader, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0\nDOMAIN_MIN 0 0 0", CubeIssue.LateHeader, 3)
+    assert cube_rejects("LUT_1D_SIZE", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_1D_SIZE 1", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_1D_SIZE 65537", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 257", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 2.5", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 999999999999999999999999", CubeIssue.InvalidSize, 1)
+    assert cube_rejects("LUT_3D_SIZE 2\nDOMAIN_MIN -1 1 0", CubeIssue.InvalidDomain, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\nDOMAIN_MAX 1 1 -1", CubeIssue.InvalidDomain, 2)
+    assert cube_3d_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1", 65, CubeIssue.InvalidSize, 1)
+    assert cube_3d_rejects("LUT_3D_SIZE 17", 16, CubeIssue.InvalidSize, 1)
+}
+
+test "color: Resolve input range sets a uniform domain for matching 1D and 3D cubes" {
+    let cube = "0 0 0\r\n1 0 0\r\n0 1 0\r\n1 1 0\r\n0 0 1\r\n1 0 1\r\n0 1 1\r\n1 1 1\r\n"
+    let def3d = CubeLut.parse("LUT_3D_SIZE 2\r\nLUT_3D_INPUT_RANGE 0.0 1.0\r\n${cube}")?
+    assert def3d.size == 2
+    assert def3d.is_3d
+    assert def3d.unit_domain
+    assert def3d.domain_min == Rgb.new(0.0, 0.0, 0.0)
+    assert def3d.domain_max == Rgb.new(1.0, 1.0, 1.0)
+    let hdr = "LUT_3D_INPUT_RANGE -0.5 1.5 # Resolve\r\nLUT_3D_SIZE 2\r\n${cube}"
+    let lut3d = CubeLut.parse(hdr)?
+    assert !lut3d.unit_domain
+    assert lut3d.domain_min == Rgb.new(-0.5, -0.5, -0.5)
+    assert lut3d.domain_max == Rgb.new(1.5, 1.5, 1.5)
+    assert lut3d.sample(Rgb.new(-0.25, 0.0, 1.0), .Trilinear) == Rgb.new(0.125, 0.25, 0.75)
+    let (side, lo, hi, rows) = CubeLut.parse_3d(hdr, 65)?
+    assert side == 2
+    assert lo == Rgb.new(-0.5, -0.5, -0.5)
+    assert hi == Rgb.new(1.5, 1.5, 1.5)
+    assert rows.len() == 8
+    let lut1d = CubeLut.parse("LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE\t-1 3 # 1D\n0 0 0\n1 1 1")?
+    assert !lut1d.is_3d
+    assert lut1d.domain_min == Rgb.new(-1.0, -1.0, -1.0)
+    assert lut1d.domain_max == Rgb.new(3.0, 3.0, 3.0)
+    assert lut1d.sample(Rgb.new(1.0, 3.0, -5.0), .Trilinear) == Rgb.new(0.5, 1.0, 0.0)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1", .MissingSize, 2)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1\nLUT_3D_INPUT_RANGE 0 1", .DuplicateHeader, 2)
+    assert cube_rejects("LUT_1D_INPUT_RANGE 0 1\nLUT_3D_INPUT_RANGE 0 1", .DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MIN 0 0 0\nLUT_3D_INPUT_RANGE 0 1", .DuplicateHeader, 2)
+    assert cube_rejects("DOMAIN_MAX 1 1 1\nLUT_3D_INPUT_RANGE 0 1", .DuplicateHeader, 2)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1\nDOMAIN_MIN 0 0 0", .DuplicateHeader, 2)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1\nDOMAIN_MAX 1 1 1", .DuplicateHeader, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0\nLUT_1D_INPUT_RANGE 0 1", .LateHeader, 3)
+    assert cube_rejects("LUT_3D_SIZE 2\nLUT_1D_INPUT_RANGE 0 1", .InvalidDomain, 2)
+    assert cube_rejects("LUT_1D_INPUT_RANGE 0 1\nLUT_3D_SIZE 2", .InvalidDomain, 1)
+    assert cube_rejects("LUT_1D_SIZE 2\nLUT_3D_INPUT_RANGE 0 1", .InvalidDomain, 2)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1\nLUT_1D_SIZE 2", .InvalidDomain, 1)
+    assert cube_rejects("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 1 1", .InvalidDomain, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\nLUT_1D_INPUT_RANGE 2 1", .InvalidDomain, 2)
+    assert cube_rejects("LUT_3D_INPUT_RANGE", .ColumnCount, 1)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0", .ColumnCount, 1)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1 2", .ColumnCount, 1)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 NaN", .InvalidNumber, 1)
+    assert cube_rejects("LUT_3D_INPUT_RANGE -inf 1", .InvalidNumber, 1)
+    assert cube_rejects("LUT_3D_INPUT_RANGE 0 1e40", .InvalidNumber, 1)
+    assert cube_3d_rejects("LUT_1D_INPUT_RANGE 0 1\nLUT_3D_SIZE 2", 65, .InvalidDomain, 1)
+}
+
+test "color: malformed cube rows reject nonfinite, partial, surplus and nonnumeric data" {
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0", CubeIssue.TooFewRows, 3)
+    assert cube_rejects("LUT_3D_SIZE 256", CubeIssue.TooFewRows, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2", CubeIssue.TooManyRows, 4)
+    assert cube_rejects("LUT_3D_SIZE 2\n0 1", CubeIssue.ColumnCount, 2)
+    assert cube_rejects("DOMAIN_MIN 1 1 1 1", CubeIssue.ColumnCount, 1)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 xx 1", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 1e 2", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\nNaN 0 0", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("DOMAIN_MAX 1 1 inf", CubeIssue.InvalidNumber, 1)
+    assert cube_rejects("LUT_1D_SIZE 2\n0 1e40 0", CubeIssue.InvalidNumber, 2)
+}
+
+test "color: cube parser single-rounds f32 values without double-rounding or spurious overflow" {
+    // Each literal differs between parse_f64(s).to_f32() and direct parse_f32(s):
+    // 7.038531e-26 double-rounds to 0x15ae_43fe; 1.0000001788139343 to 0x3f80_0002;
+    // +/-3.4028235677973366e38 double-round to +/-inf instead of +/-f32.MAX.
+    let src = "LUT_1D_SIZE 2\n7.038531e-26 1.0000001788139343 3.4028235677973366e38\n-3.4028235677973366e38 -7.038531e-26 0"
+    let lut = CubeLut.parse(src)?
+    let lo = lut.sample(Rgb.new(0.0, 0.0, 0.0), Interpolation.Trilinear)
+    let hi = lut.sample(Rgb.new(1.0, 1.0, 1.0), Interpolation.Trilinear)
+    assert lo.r.to_bits() == 0x15ae_43fdu32
+    assert lo.g.to_bits() == 0x3f80_0001u32
+    assert lo.b.to_bits() == 0x7f7f_ffffu32
+    assert hi.r.to_bits() == 0xff7f_ffffu32
+    assert hi.g.to_bits() == 0x95ae_43fdu32
+    assert cube_rejects("LUT_1D_SIZE 2\n3.4028235677973367e38 0 0\n0 0 0", CubeIssue.InvalidNumber, 2)
+    assert cube_rejects("LUT_1D_SIZE 2\n-3.4028235677973367e38 0 0\n0 0 0", CubeIssue.InvalidNumber, 2)
+}
+
+test "color: fast to_srgb_u8 thresholds, alpha pack/unpack and Rec709-Srgb conversion bits match spec" {
+    // Check all 255 exact f32 transition boundaries (T[k]-1 -> k, T[k] -> k+1) and special floats.
+    for k in 0..255 {
+        let t = SRGB_THRESH[k]
+        let lo = std.f32.from_bits(t - 1u32)
+        let hi = std.f32.from_bits(t)
+        assert to_srgb_u8(lo) == k.to_u8() && std.f64.round(Transfer.Srgb.encode(lo.to_f64()) * 255.0).to_u8() == k.to_u8()
+        assert to_srgb_u8(hi) == (k + 1).to_u8() && std.f64.round(Transfer.Srgb.encode(hi.to_f64()) * 255.0).to_u8() == (k + 1).to_u8()
+    }
+    let zero_edges: [u32; 8] = [0x0000_0000u32, 0x8000_0000u32, 0x0000_0001u32, 0x391f_22b3u32, 0x7f80_0000u32, 0x7fc0_0000u32, 0xff80_0000u32, 0xffff_ffffu32]
+    for e in zero_edges { assert to_srgb_u8(std.f32.from_bits(e)) == 0u8 }
+    assert to_srgb_u8(std.f32.from_bits(0x3f7e_dc0eu32)) == 255u8
+    assert to_srgb_u8(std.f32.from_bits(0x7f7f_ffffu32)) == 255u8
+    for a in 0..256 {
+        let unpacked = from_rgba_u32(a.to_u32())
+        assert unpacked.a.to_bits() == (a.to_f32() / 255.0f32).to_bits()
+    }
+    let m_rs = Primaries.Rec709.conversion(Primaries.Srgb)
+    let m_sr = Primaries.Srgb.conversion(Primaries.Rec709)
+    assert m_rs.x[1].to_bits() == 0xbc84_0000_0000_0000u64 && m_sr.x[1].to_bits() == 0xbc84_0000_0000_0000u64
+    assert Primaries.Rec709.conversion(Primaries.Rec709).x[1].to_bits() == 0u64
+}
+
+test "color: correction integer stops, signed zero, tiny cbrt fallback, wide curves and cube fast rows" {
+    for si in 0..65 {
+        let s = si.to_i32() - 32i32
+        let got = exposure(Rgb.new(1.0, -0.0, 0.5), s.to_f32())
+        assert got.r.to_bits() == std.f64.exp2(s.to_f64()).to_f32().to_bits()
+        assert got.g.to_bits() == 0x8000_0000u32
+    }
+    assert exposure(Rgb.new(-0.0, 0.25, std.f32.NAN), -0.0).r.to_bits() == 0x8000_0000u32
+    let lv_flat = Levels { output_black: 0.25, output_white: 0.25 }.apply(Rgb.new(-0.0, 0.5, 1.0))
+    assert lv_flat == Rgb.new(0.25, 0.25, 0.25)
+    assert Levels { input_black: 0.0, input_white: 1.0 }.apply(Rgb.new(-0.0, 0.5, 1.0)).r.to_bits() == 0u32
+    let (cl, cm, cs) = cbrt3(1.0e-300, -1.0e-300, 0.0)
+    assert cl.to_bits() == std.f64.cbrt(1.0e-300).to_bits() && cm.to_bits() == std.f64.cbrt(-1.0e-300).to_bits() && cs == 0.0
+    let p0 = Perceptual { hue_deg: -0.0, saturation: 1.25, lightness: 0.05, vibrance: 0.0 }.apply(Rgb.new(0.2, 0.4, 0.1))
+    assert std.f32.is_finite(p0.r) && std.f32.is_finite(p0.g) && std.f32.is_finite(p0.b)
+    // Exercise both SIMD (len <= 32) and binary-search (len > 32) Curve.sample paths.
+    for n in [2u64, 16u64, 32u64, 64u64] {
+        let ks: Vec<Knot> = Vec.with_capacity(n)
+        for i in 0..n {
+            let x = i.to_f32() / (n - 1).to_f32()
+            ks.push(Knot { x, y: x })
+        }
+        let cv = Curve.new(ks.view_of())?
+        for j in 0..11 {
+            let x = -0.1f32 + j.to_f32() * 0.12f32
+            assert (cv.sample(x) - x).abs() < 1.0e-6
+        }
+        assert cv.sample(-0.0).to_bits() == 0u32
+    }
+    // Exercise SWAR D.DDDDDD, -0.0, >2^24 Clinger f64, tabs, and trailing comments in CubeLut.parse.
+    let src = "LUT_1D_SIZE 4\n0.123456 0.234567 0.345678\n-0.000000 16777216 16777217\n  0.12345678\t0.87654321 0.5000000001 # ok\n1.000000 0.00000000001 0.5\n"
+    assert cube_3d_rejects(src, 4, CubeIssue.InvalidSize, 1)
+    let lut = CubeLut.parse(src)?
+    assert lut.data[0].r.to_bits() == std.num.parse_f32("0.123456")?.to_bits()
+    assert lut.data[1].r.to_bits() == 0x8000_0000u32
+    assert lut.data[1].g.to_bits() == std.num.parse_f32("16777216")?.to_bits()
+    assert lut.data[1].b.to_bits() == std.num.parse_f32("16777217")?.to_bits()
+    assert lut.data[2].r.to_bits() == std.num.parse_f32("0.12345678")?.to_bits()
+    assert lut.data[2].b.to_bits() == std.num.parse_f32("0.5000000001")?.to_bits()
+    assert lut.data[3].g.to_bits() == std.num.parse_f32("0.00000000001")?.to_bits()
+}
+
+/// Exercises the per-pixel `color` helpers under a zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+priv fn exercise_color_per_pixel_helpers(
+    lut1d: CubeLut,
+    lut3d_unit: CubeLut,
+    lut3d_dom: CubeLut,
+    curve_small: Curve,
+    curve_large: Curve,
+) -> bool {
+    let nan = std.f32.NAN
+    let pinf = std.f32.INFINITY
+    let ninf = std.f32.NEG_INFINITY
+    let zero = Rgb.new(0.0, 0.0, 0.0)
+    let bad = Rgb.new(nan, pinf, ninf)
+    let cleaned = bad.clean()
+    let rgb = Rgb.new(0.18, 0.5, 0.9)
+    let with_alpha = rgb.with_alpha(0.5)
+    let from_bytes = Rgb.from_srgb_u8(115, 82, 68)
+    let bytes = from_bytes.to_srgb_u8()
+    let rgba = Rgba.new(0.5, 0.25, -0.125, 0.5)
+    let clear = Rgba.clear()
+    let back_rgb = rgba.rgb()
+    let clean_rgba = Rgba.new(nan, pinf, ninf, pinf).clean()
+    let premul = rgba.premultiply()
+    let straight = premul.unpremultiply()
+    let huge = Rgba.new(1.0e30, -1.0e30, 0.0, 1.0e-35).unpremultiply()
+    let packed = from_rgba_u32(0xff800040)
+    let packed_word = to_rgba_u32(Rgba.new(10.0, -5.0, nan, pinf))
+    let lin_byte = from_srgb_u8(200)
+    let round_byte = to_srgb_u8(lin_byte)
+
+    let ok_transfer = true
+    for t in ALL_TRANSFERS {
+        let e = t.encode(0.18)
+        let d = t.decode(e)
+        let e_rgb = t.encode_rgb(rgb)
+        let d_rgb = t.decode_rgb(e_rgb)
+        let edge = t.encode(nan.to_f64()) == 0.0 && t.decode(pinf.to_f64()) == 0.0
+        ok_transfer = ok_transfer && (d - 0.18).abs() < 1.0e-8
+            && (d_rgb.r - rgb.r).abs() < 1.0e-4 && (d_rgb.g - rgb.g).abs() < 1.0e-4
+            && (d_rgb.b - rgb.b).abs() < 1.0e-4 && edge
+    }
+
+    let s1 = lut1d.sample(Rgb.new(0.25, 0.5, 0.75), .Trilinear)
+    let s2 = lut1d.sample(Rgb.new(0.25, 0.5, 0.75), .Tetrahedral)
+    let s3 = lut3d_unit.sample(Rgb.new(0.25, 0.5, 0.75), .Trilinear)
+    let s4 = lut3d_unit.sample(Rgb.new(0.25, 0.5, 0.75), .Tetrahedral)
+    let s5 = lut3d_dom.sample(Rgb.new(0.0, 0.0, 0.0), .Tetrahedral)
+    let s6 = lut3d_dom.sample(Rgb.new(pinf, ninf, nan), .Trilinear)
+    let ok_cube = (s1.r - 0.25).abs() < 1.0e-6 && (s1.g - 0.5).abs() < 1.0e-6 && (s1.b - 0.75).abs() < 1.0e-6
+        && s2 == s1
+        && (s3.r - 0.25).abs() < 1.0e-6 && (s3.g - 0.5).abs() < 1.0e-6 && (s3.b - 0.75).abs() < 1.0e-6
+        && s4 == s3
+        && (s5.r - 0.5).abs() < 1.0e-6 && (s5.g - 0.5).abs() < 1.0e-6 && (s5.b - 0.5).abs() < 1.0e-6
+        && s6 == Rgb.new(1.0, 0.0, 0.0)
+
+    let cs = curve_small.sample(0.25)
+    let cl = curve_large.sample(0.25)
+    let c_ext = curve_small.sample(2.0)
+    let c_nan = curve_small.sample(nan)
+    let c_apply = curve_small.apply(Rgb.new(0.25, 0.5, 0.75))
+    let c_apply_large = curve_large.apply(Rgb.new(0.25, 0.5, 0.75))
+    let ok_curve = (cs - 0.25).abs() < 1.0e-5 && (cl - 0.25).abs() < 1.0e-5
+        && (c_ext - 2.0).abs() < 1.0e-5 && c_nan == 0.0
+        && (c_apply.g - 0.5).abs() < 1.0e-5 && (c_apply_large.b - 0.75).abs() < 1.0e-5
+
+    let ok_space = true
+    for space in ALL_COLOR_SPACES {
+        let p = space.primaries()
+        let xyz = p.to_xyz()
+        let conv = p.conversion(.AcesAP1)
+        let white = xyz.apply(Rgb.new(1.0, 1.0, 1.0))
+        let cleaned_space = convert_space(bad, space, space)
+        let moved = convert_space(Rgb.new(0.25, 0.5, 0.75), space, .LinearRec709)
+        let direct = p.conversion(ColorSpace.LinearRec709.primaries()).apply(Rgb.new(0.25, 0.5, 0.75))
+        let back = convert_space(moved, .LinearRec709, space)
+        ok_space = ok_space && std.f32.is_finite(white.r) && white.g > 0.5
+            && std.f32.is_finite(white.b) && cleaned_space == zero
+            && direct == moved
+            && (back.r - 0.25).abs() < 1.0e-5 && (back.g - 0.5).abs() < 1.0e-5
+            && (back.b - 0.75).abs() < 1.0e-5
+            && std.f64.is_finite(conv.x[0])
+    }
+
+    let wb0 = white_balance(6500.0, 0.0)
+    let wb1 = white_balance(10000.0, 0.0)
+    let wb2 = white_balance(3200.0, 0.5)
+    let wb3 = white_balance(1667.0, -1.0)
+    let wb_bad = white_balance(nan, pinf)
+    let wb_warm = wb1.apply(Rgb.new(0.5, 0.5, 0.5))
+    let ok_wb = wb0.apply(rgb) == rgb.clean() && wb_bad.apply(rgb) == rgb.clean()
+        && std.f32.is_finite(wb2.apply(rgb).g) && wb2.apply(rgb).g > 0.0
+        && std.f32.is_finite(wb3.apply(rgb).b)
+        && std.f32.is_finite(wb_warm.b) && wb_warm.b > 0.0
+
+    let exp_int = exposure(rgb, 2.0)
+    let exp_frac = exposure(rgb, 0.5)
+    let exp_zero = exposure(rgb, 0.0)
+    let exp_bad = exposure(bad, 1.0)
+    let exp_inf_stops = exposure(rgb, pinf)
+    let exp_huge = exposure(Rgb.new(1.0e35, -1.0, 0.0), 32.0)
+    let lgg = LiftGammaGain { lift: Rgb.new(0.125, 0.25, 0.5), gain: Rgb.new(1.5, 0.75, 2.0) }
+    let lgg_out = lgg.apply(Rgb.new(0.0, 0.5, 1.0))
+    let lgg_default = LiftGammaGain {}.apply(rgb)
+    let lgg_equal = LiftGammaGain { lift: Rgb.new(0.5, 0.5, 0.5), gain: Rgb.new(0.5, 0.5, 0.5) }.apply(rgb)
+    let lgg_power = LiftGammaGain { gamma: Rgb.new(2.0, 0.5, 1.0) }.apply(rgb)
+    let lgg_bad = LiftGammaGain { lift: bad, gamma: bad, gain: bad }.apply(rgb)
+    let levels_default = Levels {}.apply(rgb)
+    let levels_gamma = Levels { input_black: 0.25, input_white: 0.75, gamma: 2.0, output_black: 0.125, output_white: 0.875 }.apply(Rgb.new(0.25, 0.375, 0.75))
+    let levels_linear = Levels { output_black: 0.25, output_white: 0.75 }.apply(Rgb.new(0.0, 0.5, 1.0))
+    let levels_flat = Levels { output_black: 0.25, output_white: 0.25 }.apply(rgb)
+    let levels_reversed = Levels { input_black: 1.0 }.apply(rgb)
+    let levels_bad = Levels { gamma: 0.0, output_black: nan, output_white: pinf }.apply(rgb)
+    let perc = Perceptual { hue_deg: 90.0, saturation: 0.5, lightness: 0.1, vibrance: 0.5 }.apply(rgb)
+    let perc_grey = Perceptual { lightness: 0.25 }.apply(Rgb.new(0.125, 0.125, 0.125))
+    let perc_red = Perceptual { saturation: 0.0 }.apply(Rgb.new(1.0, 0.0, 0.0))
+    let perc_bad = Perceptual { hue_deg: nan, saturation: pinf, lightness: ninf, vibrance: nan }.apply(rgb)
+    let perc_early = Perceptual {}.apply(rgb)
+    let perc_huge = Perceptual { hue_deg: 2.0, saturation: 4.0, lightness: 0.1, vibrance: 0.7 }.apply(Rgb.new(1.0e35, -1.0e35, 0.5))
+
+    let ok_color = cleaned == zero && with_alpha == Rgba.new(rgb.r, rgb.g, rgb.b, 0.5)
+        && bytes[0] == 115 && bytes[1] == 82 && bytes[2] == 68
+        && clear == Rgba.new(0.0, 0.0, 0.0, 0.0)
+        && back_rgb == Rgb.new(0.5, 0.25, -0.125)
+        && clean_rgba == Rgba.new(0.0, 0.0, 0.0, 0.0)
+        && straight == rgba
+        && std.f32.is_finite(huge.r) && std.f32.is_finite(huge.g) && huge.b == 0.0
+        && (packed.a - 64.0 / 255.0).abs() < 1.0e-7
+        && packed_word == 0xff000000
+        && from_srgb_u8(0) == 0.0 && from_srgb_u8(255) == 1.0
+        && round_byte == 200
+        && zero.relative_luminance() == 0.0
+        && bad.relative_luminance() == 0.0
+        && contrast_ratio(zero, Rgb.new(1.0, 1.0, 1.0)) == 21.0
+
+    let ok_correction = exp_zero == rgb && (exp_int.r - 0.72).abs() < 1.0e-6
+        && (exp_frac.g - 0.70710678).abs() < 1.0e-6
+        && exp_bad == zero && exp_inf_stops == rgb
+        && std.f32.is_finite(exp_huge.r) && exp_huge.r > 1.0e35
+        && lgg_out == Rgb.new(0.125, 0.5, 2.0) && lgg_default == rgb
+        && lgg_equal == Rgb.new(0.5, 0.5, 0.5) && lgg_bad == rgb
+        && std.f32.is_finite(lgg_power.r)
+        && levels_default == rgb && levels_gamma == Rgb.new(0.125, 0.5, 0.875)
+        && levels_linear == Rgb.new(0.25, 0.5, 0.75)
+        && levels_flat == Rgb.new(0.25, 0.25, 0.25) && levels_reversed == rgb
+        && levels_bad == rgb
+        && std.f32.is_finite(perc.r) && std.f32.is_finite(perc_grey.r)
+        && (perc_grey.r - perc_grey.g).abs() < 1.0e-6
+        && perc_red.r == perc_red.g && perc_bad == rgb && perc_early == rgb
+        && std.f32.is_finite(perc_huge.r) && std.f32.is_finite(perc_huge.g) && std.f32.is_finite(perc_huge.b)
+
+    ok_transfer && ok_cube && ok_curve && ok_space && ok_wb && ok_color && ok_correction
+}
+
+test "color: per-pixel helpers allocate no heap memory" {
+    let lut1d = CubeLut.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1")?
+    let lut3d_unit = CubeLut.parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1")?
+    let lut3d_dom = CubeLut.parse("DOMAIN_MIN -1 -1 -1\nDOMAIN_MAX 1 1 1\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1")?
+    let ks = Vec.with_capacity<Knot>(40)
+    for i in 0..40 {
+        let x = i.to_f32() / 39.0
+        ks.push(Knot { x, y: x })
+    }
+    let curve_large = Curve.new(ks.view_of())?
+    let curve_small = Curve.new([Knot { x: 0.0, y: 0.0 }, Knot { x: 1.0, y: 1.0 }])?
+    assert exercise_color_per_pixel_helpers(lut1d, lut3d_unit, lut3d_dom, curve_small, curve_large)
+}
+
+test "Rgb.relative_luminance and contrast_ratio follow WCAG 2.1 and clamp inputs" {
+    let black = Rgb.new(0.0, 0.0, 0.0)
+    let white = Rgb.new(1.0, 1.0, 1.0)
+    let mid = Rgb.new(0.5, 0.5, 0.5)
+    assert black.relative_luminance() == 0.0
+    assert (white.relative_luminance() - 1.0).abs() < 1.0e-12
+    assert (Rgb.new(1.0, 0.0, 0.0).relative_luminance() - 0.2126).abs() < 1.0e-12
+    assert (Rgb.new(0.0, 1.0, 0.0).relative_luminance() - 0.7152).abs() < 1.0e-12
+    assert (Rgb.new(0.0, 0.0, 1.0).relative_luminance() - 0.0722).abs() < 1.0e-12
+    assert (Rgb.new(-0.5, 2.0, 0.0).relative_luminance() - 0.7152).abs() < 1.0e-12
+    let non_finite = Rgb.new(std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    assert non_finite.relative_luminance() == 0.0
+    assert (contrast_ratio(white, black) - 21.0).abs() < 1.0e-12
+    assert contrast_ratio(black, white) == contrast_ratio(white, black)
+    assert contrast_ratio(mid, mid) == 1.0
+    let sample = Rgb.new(0.2, 0.4, 0.6)
+    assert contrast_ratio(sample, mid) == contrast_ratio(mid, sample)
+    assert (contrast_ratio(non_finite, Rgb.new(4.0, 4.0, 4.0)) - 21.0).abs() < 1.0e-12
+}
+
+test "color: identity Levels preserves ordinary RGB over wide signed ranges" {
+    let c = Rgb.new(0.25, -0.5, 1.0)
+    let big = std.f32.MAX
+    for (lo, hi) in [(-1.0e20f32, 1.0e20f32), (-1.0e38f32, 1.0e38f32), (-big, big)] {
+        let id = Levels { input_black: lo, input_white: hi, output_black: lo, output_white: hi }
+        assert id.apply(c) == c
+        let zero = id.apply(Rgb.new(-0.0, std.f32.NAN, 0.0))
+        assert zero.r.to_bits() == 0
+        assert zero.g == 0.0
+    }
+    let nan_gamma = Levels {
+        input_black: -1.0e38, input_white: 1.0e38,
+        output_black: -1.0e38, output_white: 1.0e38,
+        gamma: std.f32.NAN,
+    }
+    assert nan_gamma.apply(c) == c
+    // Non-neutral gamma still runs the gamma curve instead of the identity fast path.
+    let curved = Levels { gamma: 2.0 }
+    assert curved.apply(Rgb.new(0.25, 0.0, 1.0)).r == 0.5
+}
+
+test "color: Perceptual reduces large finite hue degrees modulo 360 exactly" {
+    let red = Rgb.new(1.0, 0.0, 0.0)
+    let two_60 = std.f32.from_bits(0x5d80_0000)
+    assert Perceptual { hue_deg: 360.0 * two_60 }.apply(red) == red
+    assert Perceptual { hue_deg: -360.0 * two_60 }.apply(red) == red
+    assert Perceptual { hue_deg: -1.0e-20 }.apply(red) == red
+    assert Perceptual { hue_deg: std.f32.INFINITY }.apply(red) == red
+    assert Perceptual { hue_deg: std.f32.NEG_INFINITY }.apply(red) == red
+    // 2^60 mod 360 == 136; dividing by 360 first rounds the fractional turn to 0.5 (180 deg).
+    assert Perceptual { hue_deg: two_60 }.apply(red) == Perceptual { hue_deg: 136.0 }.apply(red)
+    assert Perceptual { hue_deg: -two_60 }.apply(red) == Perceptual { hue_deg: 224.0 }.apply(red)
+}
+
+test "ColorMatrix.to_linear_srgb matches Primaries.conversion and rejects degenerate inputs" {
+    let d65: [f64; 3] = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290]
+    let p3_xyz = Primaries.DisplayP3.to_xyz()
+    let .Some(got) = p3_xyz.to_linear_srgb(d65) else {
+        assert false
+        return
+    }
+    let want = Primaries.DisplayP3.conversion(.Srgb)
+    for i in 0u64..3 {
+        assert (got.x[i] - want.x[i]).abs() < 1.0e-12
+        assert (got.y[i] - want.y[i]).abs() < 1.0e-12
+        assert (got.z[i] - want.z[i]).abs() < 1.0e-12
+    }
+    // ACES AP0 uses D60 white; adapting its XYZ matrix to D65 matches Primaries.conversion.
+    let d60: [f64; 3] = [0.32168 / 0.33767, 1.0, (1.0 - 0.32168 - 0.33767) / 0.33767]
+    let .Some(ap0) = Primaries.AcesAP0.to_xyz().to_linear_srgb(d60) else {
+        assert false
+        return
+    }
+    let want_ap0 = Primaries.AcesAP0.conversion(.Srgb)
+    for i in 0u64..3 {
+        assert (ap0.x[i] - want_ap0.x[i]).abs() < 1.0e-12
+        assert (ap0.y[i] - want_ap0.y[i]).abs() < 1.0e-12
+        assert (ap0.z[i] - want_ap0.z[i]).abs() < 1.0e-12
+    }
+    // Non-finite, non-positive Y, and non-positive cone-response whites return None.
+    assert p3_xyz.to_linear_srgb([std.f64.NAN, 1.0, 1.0]) is .None
+    assert p3_xyz.to_linear_srgb([0.95, 0.0, 1.0]) is .None
+    assert p3_xyz.to_linear_srgb([0.0, 1.0, 0.0]) is .None
+    let bad = ColorMatrix { x: [std.f64.INFINITY, 0.0, 0.0], y: p3_xyz.y, z: p3_xyz.z }
+    assert bad.to_linear_srgb(d65) is .None
+}

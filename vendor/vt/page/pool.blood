@@ -1,0 +1,474 @@
+/// Per-page side tables for multi-scalar grapheme clusters and OSC 8 hyperlinks.
+/// Both tables stay empty (zero heap allocations) on plain ASCII/SGR pages.
+namespace vt
+
+/// Maximum OSC payload / hyperlink URI length accepted (matches 16 KiB cap).
+pub const MAX_OSC_BYTES: u64 = 16384u64
+pub const MAX_HYPERLINK_ID_BYTES: u64 = 1024u64
+pub const MAX_GRAPHEME_SCALARS: u64 = 16u64
+pub const MAX_PAGE_GRAPHEMES: u64 = 65535u64
+pub const MAX_PAGE_LINKS: u64 = 4096u64
+pub const MAX_PAGE_LINK_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, Eq)
+priv struct GraphemeSpan {
+    offset: u32,
+    len: u16,
+    pad: u16,
+}
+
+/// Per-page storage for multi-scalar grapheme clusters referenced by `TAG_GRAPHEME` cells.
+pub struct GraphemePool {
+    pub scalars: Vec<u32>,
+    pub spans: Vec<GraphemeSpan>,
+}
+
+pub fn GraphemePool.new() -> GraphemePool {
+    GraphemePool {
+        scalars: Vec.new<u32>(),
+        spans: Vec.new<GraphemeSpan>(),
+    }
+}
+
+pub fn GraphemePool.clear(mut p: GraphemePool) {
+    p.scalars.clear()
+    p.spans.clear()
+}
+
+pub fn GraphemePool.len(p: GraphemePool) -> u64 {
+    p.spans.len()
+}
+
+/// Allocate a new 2-scalar grapheme entry `(base, extra)`. Returns `Option.None` if full.
+@inline
+pub fn GraphemePool.push_pair(mut p: GraphemePool, base: u32, extra: u32) -> Option<u32> {
+    if p.spans.len() >= MAX_PAGE_GRAPHEMES {
+        return .None
+    }
+    let idx: u32 = p.spans.len().to_u32()
+    let off: u32 = p.scalars.len().to_u32()
+    p.scalars.push(base)
+    p.scalars.push(extra)
+    p.spans.push(GraphemeSpan { offset: off, len: 2u16, pad: 0u16 })
+    .Some(idx)
+}
+
+/// Append one scalar to an existing grapheme entry, returning the new index (or the same
+/// index unchanged if already at `MAX_GRAPHEME_SCALARS` or if the pool is full).
+@inline
+pub fn GraphemePool.append(mut p: GraphemePool, idx: u32, extra: u32) -> u32 {
+    let i: u64 = idx.to_u64()
+    if i >= p.spans.len() {
+        return idx
+    }
+    let sp: GraphemeSpan = p.spans[i]
+    let cur_len: u64 = sp.len.to_u64()
+    if cur_len >= MAX_GRAPHEME_SCALARS || p.spans.len() >= MAX_PAGE_GRAPHEMES {
+        return idx
+    }
+    let new_idx: u32 = p.spans.len().to_u32()
+    let new_off: u32 = p.scalars.len().to_u32()
+    let old_off: u64 = sp.offset.to_u64()
+    let k: u64 = 0u64
+    while k < cur_len {
+        let sc: u32 = p.scalars[old_off + k]
+        p.scalars.push(sc)
+        k += 1u64
+    }
+    p.scalars.push(extra)
+    p.spans.push(GraphemeSpan { offset: new_off, len: (cur_len + 1u64).to_u16(), pad: 0u16 })
+    new_idx
+}
+
+/// Copy a slice of scalars into this pool (used when copying rows across pages).
+pub fn GraphemePool.push_slice(mut p: GraphemePool, src: [u32]) -> Option<u32> {
+    if src.len() == 0u64 || p.spans.len() >= MAX_PAGE_GRAPHEMES {
+        return .None
+    }
+    let n: u64 = if src.len() > MAX_GRAPHEME_SCALARS { MAX_GRAPHEME_SCALARS } else { src.len() }
+    let idx: u32 = p.spans.len().to_u32()
+    let off: u32 = p.scalars.len().to_u32()
+    let k: u64 = 0u64
+    while k < n {
+        p.scalars.push(src[k])
+        k += 1u64
+    }
+    p.spans.push(GraphemeSpan { offset: off, len: n.to_u16(), pad: 0u16 })
+    .Some(idx)
+}
+
+/// Return the scalars for entry `idx` as a view (empty if out of bounds).
+pub fn GraphemePool.get(p: GraphemePool, idx: u32) -> [u32] {
+    let i: u64 = idx.to_u64()
+    if i >= p.spans.len() {
+        return p.scalars[0u64..0u64]
+    }
+    let sp: GraphemeSpan = p.spans[i]
+    let off: u64 = sp.offset.to_u64()
+    p.scalars[off..off + sp.len.to_u64()]
+}
+
+/// An OSC 8 hyperlink (`id` is empty when omitted).
+@derive(Eq)
+pub struct Hyperlink {
+    pub id: str,
+    pub uri: str,
+}
+
+priv fn hash_link(id: str, uri: str) -> u64 {
+    let id_hash = std.hash.fnv1a(id[..])
+    let separated = (id_hash ^ 0xFF).wrapping_mul(std.hash.FNV_PRIME)
+    let mixed = std.hash.fnv1a_from(separated, uri[..])
+    mixed ^ (mixed >> 30)
+}
+
+priv const LINK_BUCKET_EMPTY: u16 = 0u16
+priv const LINK_BUCKET_TOMB: u16 = 0xFFFFu16
+
+@inline(always)
+@overflow(wrap)
+priv fn bump_link_epoch(ep: u64) -> u64 {
+    let next: u64 = ep + 1u64
+    if next == 0u64 { 1u64 } else { next }
+}
+
+/// Per-page reference-counted OSC 8 hyperlink pool and lazy `O(1)` per-cell 1-based ID map.
+/// Slot `0` is an unused sentinel so `0` means unbound/empty, `0xFFFF` is a hash tombstone,
+/// and live IDs occupy `1..=MAX_PAGE_LINKS`. Dropping the final binding of a link immediately
+/// frees its slot and string bytes in `O(1)` amortized time and bumps `epoch` (skipping `0`).
+/// All buffers stay empty on unlinked pages.
+pub struct LinkPool {
+    pub links: Vec<Hyperlink>,
+    pub refcounts: Vec<u32>,
+    pub free_ids: Vec<u16>,
+    pub buckets: Vec<u16>,
+    pub bucket_used: u64,
+    pub cell_links: Vec<u16>,
+    pub live_links: u64,
+    pub total_bytes: u64,
+    pub has_bindings: bool,
+    pub epoch: u64,
+}
+
+pub fn LinkPool.new() -> LinkPool {
+    LinkPool {
+        links: Vec.new<Hyperlink>(),
+        refcounts: Vec.new<u32>(),
+        free_ids: Vec.new<u16>(),
+        buckets: Vec.new<u16>(),
+        bucket_used: 0u64,
+        cell_links: Vec.new<u16>(),
+        live_links: 0u64,
+        total_bytes: 0u64,
+        has_bindings: false,
+        epoch: 1u64,
+    }
+}
+
+pub fn LinkPool.clear(mut p: LinkPool) {
+    if p.links.len() > 1u64 {
+        p.links.truncate(1u64)
+        p.refcounts.truncate(1u64)
+    }
+    p.free_ids.clear()
+    let blen: u64 = p.buckets.len()
+    if blen > 0u64 && p.bucket_used > 0u64 {
+        let i: u64 = 0u64
+        while i < blen {
+            p.buckets[i] = LINK_BUCKET_EMPTY
+            i += 1u64
+        }
+    }
+    p.bucket_used = 0u64
+    if p.has_bindings && p.cell_links.len() > 0u64 {
+        let n: u64 = p.cell_links.len()
+        let i: u64 = 0u64
+        while i < n {
+            p.cell_links[i] = 0u16
+            i += 1u64
+        }
+    }
+    p.live_links = 0u64
+    p.total_bytes = 0u64
+    p.has_bindings = false
+    p.epoch = bump_link_epoch(p.epoch)
+}
+
+priv fn LinkPool.rehash(mut p: LinkPool, new_cap: u64, mode: RehashMode) -> bool {
+    let nb: Vec<u16> = Vec.filled<u16>(new_cap, LINK_BUCKET_EMPTY)
+    let mask: u64 = new_cap - 1u64
+    let n: u64 = p.links.len()
+    let reject_dups: bool = mode is .RejectDuplicates
+    let used: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        if p.refcounts[i] > 0u32 {
+            if p.links.get_view(i) is .Some(v) {
+                let pos: u64 = hash_link(v.id, v.uri) & mask
+                while nb[pos] != LINK_BUCKET_EMPTY {
+                    if reject_dups {
+                        if p.links.get_view(nb[pos].to_u64()) is .Some(pv) {
+                            if pv.uri == v.uri && pv.id == v.id {
+                                return false
+                            }
+                        }
+                    }
+                    pos = (pos + 1u64) & mask
+                }
+                nb[pos] = i.to_u16()
+                used += 1u64
+            }
+        }
+        i += 1u64
+    }
+    p.buckets = move nb
+    p.bucket_used = used
+    true
+}
+
+/// Rebuild the open-addressed lookup buckets from `p.links` / `p.refcounts` (used after decode).
+/// Returns `false` without modifying `p.buckets` or `p.bucket_used` if any two live entries
+/// (`refcounts[i] > 0` for `i >= 1`) share the same `(id, uri)`.
+pub fn LinkPool.rebuild_buckets(mut p: LinkPool) -> bool {
+    let n: u64 = p.links.len()
+    if n == 0u64 {
+        p.buckets = Vec.new<u16>()
+        p.bucket_used = 0u64
+        return true
+    }
+    let cap: u64 = 32u64
+    while (p.live_links + 2u64) * 10u64 >= cap * 7u64 {
+        cap = cap * 2u64
+    }
+    p.rehash(cap, .RejectDuplicates)
+}
+
+priv fn LinkPool.release_id(mut p: LinkPool, link_id: u16) {
+    let idx: u64 = link_id.to_u64()
+    if idx == 0u64 || idx >= p.refcounts.len() { return }
+    let rc: u32 = p.refcounts[idx]
+    if rc == 0u32 { return }
+    if rc > 1u32 {
+        p.refcounts[idx] = rc - 1u32
+        return
+    }
+    p.refcounts[idx] = 0u32
+    let removed: Hyperlink = std.mem.replace(mut p.links[idx], Hyperlink { id: "", uri: "" })
+    let blen: u64 = p.buckets.len()
+    if blen > 0u64 {
+        let mask: u64 = blen - 1u64
+        let pos: u64 = hash_link(removed.id, removed.uri) & mask
+        loop {
+            let cur: u16 = p.buckets[pos]
+            if cur == LINK_BUCKET_EMPTY { break }
+            if cur == link_id {
+                p.buckets[pos] = LINK_BUCKET_TOMB
+                break
+            }
+            pos = (pos + 1u64) & mask
+        }
+    }
+    let ebytes: u64 = removed.id.len() + removed.uri.len()
+    if p.total_bytes >= ebytes { p.total_bytes -= ebytes } else { p.total_bytes = 0u64 }
+    if p.live_links > 0u64 { p.live_links -= 1u64 }
+    if p.live_links == 0u64 { p.has_bindings = false }
+    p.free_ids.push(link_id)
+    p.epoch = bump_link_epoch(p.epoch)
+}
+
+/// Bind `cell_off` to an existing live 1-based `link_id` (`0` unbinds).
+pub fn LinkPool.bind(mut p: LinkPool, cell_off: u32, link_id: u16) {
+    let idx: u64 = cell_off.to_u64()
+    if idx >= PAGE_CELLS { return }
+    if link_id == 0u16 {
+        p.unbind(cell_off)
+        return
+    }
+    let lid: u64 = link_id.to_u64()
+    if lid >= p.refcounts.len() || p.refcounts[lid] == 0u32 { return }
+    if p.cell_links.len() == 0u64 {
+        p.cell_links = Vec.filled<u16>(PAGE_CELLS, 0u16)
+    }
+    let prev: u16 = p.cell_links[idx]
+    if prev == link_id { return }
+    p.refcounts[lid] += 1u32
+    p.cell_links[idx] = link_id
+    p.has_bindings = true
+    if prev != 0u16 {
+        p.release_id(prev)
+    }
+}
+
+@overflow(wrap)
+priv fn link_pool_bind_range(mut p: LinkPool, start_off: u64, count: u64, link_id: u16) {
+    let lid: u64 = link_id.to_u64()
+    if count == 0u64 || lid == 0u64 || lid >= p.refcounts.len() || p.refcounts[lid] == 0u32 || start_off + count > PAGE_CELLS { return }
+    if p.cell_links.len() == 0u64 { p.cell_links = Vec.filled<u16>(PAGE_CELLS, 0u16) }
+    let added: u32 = 0u32
+    let i: u64 = start_off
+    while i < start_off + count {
+        let prev: u16 = p.cell_links[i]
+        if prev != link_id { p.cell_links[i] = link_id; added += 1u32; if prev != 0u16 { p.release_id(prev) } }
+        i += 1u64
+    }
+    if added > 0u32 { p.refcounts[lid] += added; p.has_bindings = true }
+}
+
+/// Atomically intern `(id, uri)` and bind it to `cell_off`, returning the 1-based ID or
+/// `Option.None` if `MAX_PAGE_LINKS` or `MAX_PAGE_LINK_BYTES` is full with live links.
+pub fn LinkPool.intern_and_bind(mut p: LinkPool, cell_off: u32, id: str, uri: str) -> Option<u16> {
+    let cidx: u64 = cell_off.to_u64()
+    if cidx >= PAGE_CELLS { return .None }
+    if p.has_bindings && cidx < p.cell_links.len() {
+        let cur: u16 = p.cell_links[cidx]
+        if cur != 0u16 {
+            if p.links.get_view(cur.to_u64()) is .Some(v) {
+                if v.uri == uri && v.id == id {
+                    return .Some(cur)
+                }
+            }
+            p.cell_links[cidx] = 0u16
+            p.release_id(cur)
+        }
+    }
+    if p.links.len() == 0u64 {
+        p.links.reserve(16u64)
+        p.refcounts.reserve(16u64)
+        p.links.push(Hyperlink { id: "", uri: "" })
+        p.refcounts.push(0u32)
+        let _ = p.rehash(32u64, .TrustUnique)
+    }
+    let blen: u64 = p.buckets.len()
+    let mask: u64 = blen - 1u64
+    let h: u64 = hash_link(id, uri)
+    let pos: u64 = h & mask
+    let first_tomb: u64 = blen
+    loop {
+        let cur: u16 = p.buckets[pos]
+        if cur == LINK_BUCKET_EMPTY { break }
+        if cur == LINK_BUCKET_TOMB {
+            if first_tomb == blen { first_tomb = pos }
+        } else if p.links.get_view(cur.to_u64()) is .Some(v) {
+            if v.uri == uri && v.id == id {
+                if p.cell_links.len() == 0u64 {
+                    p.cell_links = Vec.filled<u16>(PAGE_CELLS, 0u16)
+                }
+                p.refcounts[cur.to_u64()] += 1u32
+                p.cell_links[cidx] = cur
+                p.has_bindings = true
+                return .Some(cur)
+            }
+        }
+        pos = (pos + 1u64) & mask
+    }
+    let entry_bytes: u64 = id.len() + uri.len()
+    if p.live_links >= MAX_PAGE_LINKS
+        || entry_bytes > MAX_PAGE_LINK_BYTES
+        || p.total_bytes > MAX_PAGE_LINK_BYTES - entry_bytes
+    {
+        return .None
+    }
+    let nid: u16 = if p.free_ids.len() > 0u64 {
+        let last: u64 = p.free_ids.len() - 1u64
+        let fid: u16 = p.free_ids[last]
+        p.free_ids.truncate(last)
+        p.links[fid.to_u64()] = Hyperlink { id: id.clone(), uri: uri.clone() }
+        p.refcounts[fid.to_u64()] = 1u32
+        fid
+    } else {
+        let fresh: u16 = p.links.len().to_u16()
+        p.links.push(Hyperlink { id: id.clone(), uri: uri.clone() })
+        p.refcounts.push(1u32)
+        fresh
+    }
+    if first_tomb < blen {
+        p.buckets[first_tomb] = nid
+    } else if (p.bucket_used + 1u64) * 10u64 >= blen * 7u64 {
+        let new_cap: u64 = if (p.live_links + 2u64) * 2u64 >= blen { blen * 2u64 } else { blen }
+        // `nid` already has refcount 1, so `rehash` inserts it alongside all live entries.
+        let _ = p.rehash(new_cap, .TrustUnique)
+    } else {
+        p.buckets[pos] = nid
+        p.bucket_used += 1u64
+    }
+    p.live_links += 1u64
+    p.total_bytes += entry_bytes
+    if p.cell_links.len() == 0u64 {
+        p.cell_links = Vec.filled<u16>(PAGE_CELLS, 0u16)
+    }
+    p.cell_links[cidx] = nid
+    p.has_bindings = true
+    .Some(nid)
+}
+
+pub fn LinkPool.unbind(mut p: LinkPool, cell_off: u32) {
+    if !p.has_bindings { return }
+    let idx: u64 = cell_off.to_u64()
+    if idx < p.cell_links.len() {
+        let prev: u16 = p.cell_links[idx]
+        if prev != 0u16 {
+            p.cell_links[idx] = 0u16
+            p.release_id(prev)
+        }
+    }
+}
+
+pub fn LinkPool.unbind_range(mut p: LinkPool, start_off: u32, end_off: u32) {
+    if !p.has_bindings || p.cell_links.len() == 0u64 { return }
+    let s: u64 = start_off.to_u64()
+    let e: u64 = if end_off.to_u64() > p.cell_links.len() { p.cell_links.len() } else { end_off.to_u64() }
+    let i: u64 = s
+    while i < e {
+        let prev: u16 = p.cell_links[i]
+        if prev != 0u16 {
+            p.cell_links[i] = 0u16
+            p.release_id(prev)
+        }
+        i += 1u64
+    }
+}
+
+/// Shift/copy `count` cell link IDs from `src_off` to `dst_off` (handles overlap).
+pub fn LinkPool.copy_range(mut p: LinkPool, dst_off: u64, src_off: u64, count: u64) {
+    if !p.has_bindings || count == 0u64 || dst_off == src_off { return }
+    if p.cell_links.len() == 0u64 { return }
+    if dst_off < src_off {
+        let k: u64 = 0u64
+        while k < count {
+            let nv: u16 = p.cell_links[src_off + k]
+            let old_d: u16 = p.cell_links[dst_off + k]
+            if nv != old_d {
+                if nv != 0u16 { p.refcounts[nv.to_u64()] += 1u32 }
+                p.cell_links[dst_off + k] = nv
+                if old_d != 0u16 { p.release_id(old_d) }
+            }
+            k += 1u64
+        }
+    } else {
+        let k: u64 = count
+        while k > 0u64 {
+            k -= 1u64
+            let nv: u16 = p.cell_links[src_off + k]
+            let old_d: u16 = p.cell_links[dst_off + k]
+            if nv != old_d {
+                if nv != 0u16 { p.refcounts[nv.to_u64()] += 1u32 }
+                p.cell_links[dst_off + k] = nv
+                if old_d != 0u16 { p.release_id(old_d) }
+            }
+        }
+    }
+}
+
+pub fn LinkPool.get_id_for_cell(p: LinkPool, cell_off: u32) -> u16 {
+    if !p.has_bindings { return 0u16 }
+    let idx: u64 = cell_off.to_u64()
+    if idx < p.cell_links.len() { p.cell_links[idx] } else { 0u16 }
+}
+
+pub fn LinkPool.get_for_cell(p: LinkPool, cell_off: u32) -> Option<Hyperlink> {
+    let lid: u64 = p.get_id_for_cell(cell_off).to_u64()
+    if lid == 0u64 || lid >= p.links.len() || p.refcounts[lid] == 0u32 {
+        return .None
+    }
+    p.links.get_cloned(lid)
+}

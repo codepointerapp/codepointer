@@ -1,0 +1,742 @@
+namespace gpu
+
+test "align_up handles powers of two, invalid aligns, and overflow" {
+    assert align_up_u32(0u32, 256u32) == .Some(0u32)
+    assert align_up_u32(1u32, 256u32) == .Some(256u32)
+    assert align_up_u32(256u32, 256u32) == .Some(256u32)
+    assert align_up_u32(257u32, 256u32) == .Some(512u32)
+    assert align_up_u32(10u32, 0u32) is .None
+    assert align_up_u32(10u32, 3u32) is .None
+    assert align_up_u32(0xFFFF_FF00u32, 256u32) == .Some(0xFFFF_FF00u32)
+    assert align_up_u32(0xFFFF_FF01u32, 256u32) is .None
+
+    assert align_up_u64(0u64, 16u64) == .Some(0u64)
+    assert align_up_u64(17u64, 16u64) == .Some(32u64)
+    assert align_up_u64(1u64, 0u64) is .None
+    assert align_up_u64(0xFFFF_FFFF_FFFF_FFFFu64, 2u64) is .None
+}
+
+test "next_cap_pow2 normalizes to powers of two and respects limit" {
+    assert next_cap_pow2(0u64, 0u64, 1024u64, 8192u64) == .Some(0u64)
+    assert next_cap_pow2(0u64, 1u64, 1024u64, 8192u64) == .Some(1024u64)
+    assert next_cap_pow2(1024u64, 1024u64, 1024u64, 8192u64) == .Some(1024u64)
+    assert next_cap_pow2(1024u64, 1025u64, 1024u64, 8192u64) == .Some(2048u64)
+    assert next_cap_pow2(3u64, 4u64, 8u64, 64u64) == .Some(8u64)
+    assert next_cap_pow2(3u64, 5u64, 3u64, 64u64) == .Some(8u64)
+    assert next_cap_pow2(4096u64, 5000u64, 1024u64, 6000u64) == .Some(6000u64)
+    assert next_cap_pow2(128u64, 1u64, 1u64, 64u64) is .None
+    assert next_cap_pow2(0u64, 6001u64, 1024u64, 6000u64) is .None
+    assert next_cap_pow2(0u64, 5u64, 0u64, 16u64) == .Some(8u64)
+    assert next_cap_pow2(0u64, 3u64, 1024u64, 10u64) == .Some(10u64)
+}
+
+test "RowLayout validates inputs and copy_rows handles tight, padded, and invalid planes" {
+    assert RowLayout.new(10u32, 10u32, 0u32, 256u32) is .None
+    assert RowLayout.new(10u32, 10u32, 4u32, 12u32) is .None
+    assert RowLayout.new(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 16u32, 256u32) is .None
+
+    let .Some(wide) = RowLayout.new(0x4000_0001u32, 1u32, 4u32, 256u32) else { assert false; return }
+    assert wide.aligned_bpr_u32() is .None
+
+    let .Some(lay) = RowLayout.new(1920u32, 1080u32, 4u32, WEBGPU_ROW_ALIGN) else { assert false; return }
+    assert lay.width() == 1920u32 && lay.height() == 1080u32
+    assert lay.bytes_per_pixel() == 4u32 && lay.row_align() == 256u32
+    assert lay.tight_bpr() == 7680u64 && lay.aligned_bpr() == 7680u64 && lay.is_tight()
+    assert lay.total_bytes() == 7680u64 * 1080u64
+
+    let .Some(pad) = RowLayout.new(3u32, 2u32, 4u32, 16u32) else { assert false; return }
+    assert pad.tight_bpr() == 12u64 && pad.aligned_bpr() == 16u64 && !pad.is_tight()
+    assert pad.aligned_bpr_u32() == .Some(16u32)
+    assert pad.tight_bytes() == 24u64 && pad.total_bytes() == 32u64
+
+    let src: [u8; 24] = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8,
+        13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8,
+    ]
+    let staged = Vec.filled(32u64, 0xEEu8)
+    assert copy_rows(mut staged, 16u64, src, 12u64, 12u64, 2u32)
+    assert staged[12] == 0xEEu8 && staged[16] == 13u8 && staged[27] == 24u8
+
+    let back = Vec.filled(24u64, 0u8)
+    assert copy_rows(mut back, 12u64, staged.view_of(), 16u64, 12u64, 2u32)
+    for i in 0..24 { assert back[i] == src[i] }
+
+    let tight_dst = Vec.filled(24u64, 0u8)
+    assert copy_rows(mut tight_dst, 12u64, src, 12u64, 12u64, 2u32)
+    for i in 0..24 { assert tight_dst[i] == src[i] }
+    // Zero-row and zero-byte no-ops.
+    assert copy_rows(mut tight_dst, 12u64, src, 12u64, 12u64, 0u32)
+    assert copy_rows(mut tight_dst, 0u64, src, 0u64, 0u64, 4u32)
+
+    // Short dst, short src, narrow stride, and overflowed last-row offset fail without writing.
+    let small = Vec.filled(20u64, 0x55u8)
+    assert !copy_rows(mut small, 16u64, src, 12u64, 12u64, 2u32)
+    assert small[0] == 0x55u8
+    let untouched = Vec.filled(32u64, 0x77u8)
+    assert !copy_rows(mut untouched, 12u64, src[0u64..16u64], 12u64, 12u64, 2u32)
+    assert untouched[0] == 0x77u8
+    assert !copy_rows(mut untouched, 8u64, src, 12u64, 12u64, 2u32)
+    assert !copy_rows(mut untouched, 0xFFFF_FFFF_FFFF_FFFFu64, src, 12u64, 12u64, 3u32)
+}
+
+test "DeviceBox projects, pads without double-rounding, clips, and rejects invalid inputs" {
+    assert DeviceBox.new(5u32, 0u32, 5u32, 10u32) is .None
+    assert DeviceBox.new(0u32, 9u32, 5u32, 4u32) is .None
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    assert DeviceBox.from_pt_rect(0.0f32, 0.0f32, 10.0f32, 10.0f32, 0.0f32, 0.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(0.0f32, 0.0f32, 10.0f32, 10.0f32, -1.0f32, 2.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(nan, 0.0f32, 10.0f32, 10.0f32, 0.0f32, 2.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(0.0f32, 0.0f32, inf, 10.0f32, 0.0f32, 2.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(10.0f32, 0.0f32, 10.0f32, 5.0f32, 0.0f32, 2.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(60.0f32, 0.0f32, 80.0f32, 10.0f32, 0.0f32, 2.0f32, 100u32, 100u32) is .None
+    assert DeviceBox.from_pt_rect(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0u32, 10u32) is .None
+
+    // Fractional padding does not double-round: [1.25 - 0.125, 2.75 + 0.125) -> [1, 3).
+    let .Some(frac) = DeviceBox.from_pt_rect(1.25f32, 1.25f32, 2.75f32, 2.75f32, 0.125f32, 1.0f32, 10u32, 10u32) else { assert false; return }
+    assert frac.x0() == 1u32 && frac.y0() == 1u32 && frac.x1() == 3u32 && frac.y1() == 3u32
+
+    let .Some(b) = DeviceBox.from_pt_rect(1.2f32, -5.0f32, 10.3f32, 60.0f32, 2.0f32, 2.0f32, 100u32, 100u32) else { assert false; return }
+    assert b.x0() == 0u32 && b.y0() == 0u32 && b.x1() == 23u32 && b.y1() == 100u32
+    assert b.width() == 23u32 && b.height() == 100u32
+
+    let .Some(a) = DeviceBox.new(10u32, 20u32, 30u32, 40u32) else { assert false; return }
+    let .Some(inter) = a.intersect(b) else { assert false; return }
+    assert inter == (DeviceBox.new(10u32, 20u32, 23u32, 40u32) ?? a)
+    let .Some(far) = DeviceBox.new(30u32, 0u32, 40u32, 10u32) else { assert false; return }
+    assert a.intersect(far) is .None
+    assert a.union(far) == (DeviceBox.new(10u32, 0u32, 40u32, 40u32) ?? a)
+
+    let .Some(huge) = DeviceBox.from_pt_rect(-1.0e20f32, -1.0e20f32, 1.0e20f32, 1.0e20f32, 1.0e10f32, 4.0f32, 1920u32, 1080u32) else { assert false; return }
+    assert huge.x0() == 0u32 && huge.y0() == 0u32 && huge.x1() == 1920u32 && huge.y1() == 1080u32
+}
+
+test "LeaseTracker enforces epochs, atomic submit, dedup, out-of-order completion, and deferred reclaim" {
+    let t = LeaseTracker.new(1u64, 4u64, 2u64, 4u64)
+    assert t.epoch() == 1u64
+    let .Some(r1) = t.bind(1u32, 10u64) else { assert false; return }
+    let .Some(r2) = t.bind(2u32, 10u64) else { assert false; return }
+    assert t.bind(1u32, 10u64) is .None && t.live_count() == 2u64
+
+    // Deduplication proof with exact use_cap = 2.
+    let dedup = LeaseTracker.new(9u64, 2u64, 1u64, 2u64)
+    let .Some(d1) = dedup.bind(0u32, 1u64) else { assert false; return }
+    let .Some(d2) = dedup.bind(1u32, 1u64) else { assert false; return }
+    let df = try { dedup.submit(1u64, [d1, d1, d2, d2])? } catch { _ => { assert false; return } }
+    assert dedup.complete(df)
+
+    // Recreated tracker with a fresh epoch ignores tokens from the prior incarnation.
+    let t_new = LeaseTracker.new(2u64, 4u64, 2u64, 4u64)
+    let .Some(rn) = t_new.bind(1u32, 10u64) else { assert false; return }
+    assert rn != r1 && !t_new.is_live(r1) && !t_new.retire(r1)
+
+    let f1 = try { t.submit(10u64, [r1, r2])? } catch { _ => { assert false; return } }
+    let fn_new = try { t_new.submit(10u64, [rn])? } catch { _ => { assert false; return } }
+    assert !t_new.complete(f1) && t_new.complete(fn_new)
+
+    // Shared resource r2 across two fences stays held until both complete.
+    let f2 = try { t.submit(10u64, [r2])? } catch { _ => { assert false; return } }
+    assert t.retire(r1) && t.retire(r2)
+    assert !t.retire(r1) && !t.is_live(r1) && t.reclaim() is .None
+
+    let .Some(r1b) = t.bind(1u32, 10u64) else { assert false; return }
+    assert r1b.gen != r1.gen
+    let cap_err = try { let _ = t.submit(10u64, [r1b])?; false } catch { e => e is .Capacity }
+    assert cap_err
+
+    // Complete f2 before f1: r1 and r2 are both still held by f1.
+    assert t.complete(f2) && !t.complete(f2)
+    assert t.reclaim() is .None
+
+    // Submitting retired r1 or wrong device_gen fails atomically.
+    let stale_err = try { let _ = t.submit(10u64, [r1b, r1])?; false } catch { e => e is .StaleResource }
+    let dev_err = try { let _ = t.submit(11u64, [r1b])?; false } catch { e => e is .StaleResource }
+    assert stale_err && dev_err && t.in_flight() == 1u64
+
+    assert t.complete(f1) && t.in_flight() == 0u64
+    assert t.reclaim() is .Some(_) && t.reclaim() is .Some(_) && t.reclaim() is .None
+
+    assert t.retire_device(10u64) == 1u64
+    assert t.live_count() == 0u64 && t.retired_count() == 1u64
+
+    // use_cap exhaustion fails atomically.
+    let tight = LeaseTracker.new(3u64, 4u64, 4u64, 1u64)
+    let .Some(u1) = tight.bind(0u32, 1u64) else { assert false; return }
+    let .Some(u2) = tight.bind(1u32, 1u64) else { assert false; return }
+    let ucap = try { let _ = tight.submit(1u64, [u1, u2])?; false } catch { e => e is .Capacity }
+    assert ucap && tight.in_flight() == 0u64
+}
+
+
+test "LeaseTracker scales across large batches, atomic retries, out-of-order fences, and reclamation cycles" {
+    // Scope: indexed paths are submit/complete/reclaim; bind's has_live_slot scan is out of scope.
+    // 500 bindings: full-table submit, duplicate entries, retire_device, and out-of-order completion.
+    let big = LeaseTracker.new(31u64, 512u64, 8u64, 4096u64)
+    let ids: Vec<ResourceId> = Vec.with_capacity<ResourceId>(500u64)
+    for i in 0..500u64 {
+        let .Some(id) = big.bind(i.to_u32(), 5u64) else { assert false; return }
+        ids.push(id)
+    }
+    assert big.live_count() == 500u64 && big.bind(0u32, 5u64) is .None
+
+    let f_all = try { big.submit(5u64, ids.view_of())? } catch { _ => { assert false; return } }
+    let f_overlap = try { big.submit(5u64, [ids[0], ids[0], ids[1], ids[499], ids[1]])? } catch { _ => { assert false; return } }
+    let f_other = try { big.submit(5u64, [ids[2], ids[3], ids[2], ids[3], ids[2]])? } catch { _ => { assert false; return } }
+    assert big.in_flight() == 3u64
+    assert big.retire_device(5u64) == 500u64
+    assert big.live_count() == 0u64 && big.retired_count() == 500u64
+    assert big.reclaim() is .None
+
+    // Complete out of order: f_other's ids stay held by f_all, then f_overlap's too.
+    assert big.complete(f_other) && !big.complete(f_other)
+    assert big.reclaim() is .None
+    assert big.complete(f_overlap)
+    assert big.reclaim() is .None
+    assert big.complete(f_all)
+    assert big.in_flight() == 0u64
+    let drained: u64 = 0u64
+    loop {
+        let got = big.reclaim()
+        if got is .None { break }
+        drained += 1u64
+    }
+    assert drained == 500u64
+    assert big.retired_count() == 0u64 && big.reclaim() is .None
+    let gone_failed: bool = try { let _ = big.submit(5u64, [ids[0]])?; false } catch { e => { assert e is .StaleResource; true } }
+    assert gone_failed && big.in_flight() == 0u64
+
+    // Repeated mint/retire/complete/reclaim cycles: 40 rounds * 8 = 320 > 4x binding_cap,
+    // exercising backward-shift deletion with no tombstone accumulation.
+    let cyc = LeaseTracker.new(41u64, 8u64, 8u64, 8u64)
+    let batch: Vec<ResourceId> = Vec.with_capacity<ResourceId>(8u64)
+    for round in 0..40u64 {
+        let dev = round + 1u64
+        batch.clear()
+        for s in 0..8u64 {
+            let .Some(id) = cyc.bind(s.to_u32(), dev) else { assert false; return }
+            batch.push(id)
+        }
+        let fc = try { cyc.submit(dev, [batch[0], batch[1], batch[0], batch[2], batch[1]])? } catch { _ => { assert false; return } }
+        assert cyc.retire_device(dev) == 8u64
+        assert cyc.live_count() == 0u64 && cyc.retired_count() == 8u64
+        assert cyc.reclaim() is .Some(_)
+        assert cyc.complete(fc)
+        let rest: u64 = 0u64
+        loop {
+            let got = cyc.reclaim()
+            if got is .None { break }
+            rest += 1u64
+        }
+        assert rest == 7u64
+        assert cyc.retired_count() == 0u64 && cyc.in_flight() == 0u64
+    }
+
+    // Atomic rollback on a late stale entry, wrong device_gen, or capacity overflow.
+    let tr = LeaseTracker.new(51u64, 4u64, 3u64, 3u64)
+    let .Some(a) = tr.bind(0u32, 2u64) else { assert false; return }
+    let .Some(b) = tr.bind(1u32, 2u64) else { assert false; return }
+    let .Some(c) = tr.bind(2u32, 2u64) else { assert false; return }
+    let other = LeaseTracker.new(52u64, 1u64, 1u64, 1u64)
+    let .Some(x) = other.bind(0u32, 2u64) else { assert false; return }
+    let stale_tail_failed: bool = try { let _ = tr.submit(2u64, [a, a, b, x])?; false } catch { e => { assert e is .StaleResource; true } }
+    assert stale_tail_failed && tr.in_flight() == 0u64 && tr.live_count() == 3u64
+    let wrong_dev_failed: bool = try { let _ = tr.submit(7u64, [a, b, c])?; false } catch { e => { assert e is .StaleResource; true } }
+    assert wrong_dev_failed && tr.in_flight() == 0u64
+    let f1 = try { tr.submit(2u64, [a, a, b, a])? } catch { _ => { assert false; return } }
+    assert f1.serial == 1u64 && tr.in_flight() == 1u64
+    let over_failed: bool = try { let _ = tr.submit(2u64, [c, b])?; false } catch { e => { assert e is .Capacity; true } }
+    assert over_failed && tr.in_flight() == 1u64
+    assert tr.complete(f1)
+    let f2 = try { tr.submit(2u64, [c, c])? } catch { _ => { assert false; return } }
+    assert f2.serial == 2u64 && !tr.complete(f1) && tr.complete(f2)
+    assert tr.retire(a) && tr.retire(b) && tr.retire(c) && !tr.retire(c)
+    assert tr.reclaim() is .Some(_) && tr.reclaim() is .Some(_) && tr.reclaim() is .Some(_) && tr.reclaim() is .None
+    assert tr.live_count() == 0u64 && tr.retired_count() == 0u64
+    let retired_stale_failed: bool = try { let _ = tr.submit(2u64, [a])?; false } catch { e => { assert e is .StaleResource; true } }
+    assert retired_stale_failed && tr.in_flight() == 0u64
+}
+
+test "LeaseTracker refuses exhausted counters and forged handles without losing the last lease" {
+    let tr = LeaseTracker.new(9u64, 2u64, 2u64, 2u64)
+    tr.next_gen = std.u64.MAX - 1u64
+    tr.next_serial = std.u64.MAX - 1u64
+    let .Some(id) = tr.bind(4u32, 1u64) else { assert false; return }
+    assert id.slot() == 4u32
+    assert id.device_gen() == 1u64
+    assert id.gen == std.u64.MAX - 1u64
+    assert tr.bind(5u32, 1u64) is .None
+    assert !tr.is_live(ResourceId { gen: id.gen + 1u64, ..id })
+    let .Ok(fence) = (try tr.submit(1u64, [id])) else { assert false; return }
+    assert fence.serial == std.u64.MAX - 1u64
+    assert !tr.complete(Fence { device_gen: 2u64, ..fence })
+    assert !tr.complete(Fence { serial: fence.serial + 1u64, ..fence })
+    assert (try tr.submit(1u64, [id])) is .Err(.Capacity)
+    assert tr.retire(id)
+    assert tr.reclaim() is .None
+    assert tr.complete(fence)
+    assert tr.reclaim() == .Some(id)
+    assert tr.bind(4u32, 1u64) is .None
+    assert (try tr.submit(1u64, [])) is .Err(.Capacity)
+}
+
+test "LeaseTracker reclaims ready bindings in FIFO order across ring wrap" {
+    let fifo = LeaseTracker.new(5u64, 4u64, 1u64, 1u64)
+    let .Some(fa) = fifo.bind(0u32, 1u64) else { assert false; return }
+    let .Some(fb) = fifo.bind(1u32, 1u64) else { assert false; return }
+    let .Some(fc) = fifo.bind(2u32, 1u64) else { assert false; return }
+    assert fifo.retire(fa) && fifo.retire(fb) && fifo.retire(fc)
+    assert fifo.reclaim() == .Some(fa)
+    let .Some(fd) = fifo.bind(0u32, 1u64) else { assert false; return }
+    assert fifo.retire(fd)
+    assert fifo.reclaim() == .Some(fb)
+    assert fifo.reclaim() == .Some(fc)
+    assert fifo.reclaim() == .Some(fd)
+    assert fifo.reclaim() is .None
+}
+
+test "FrameRing tracks unique busy fences, aligned bumps, overflow rollback, and idle-only growth" {
+    assert FrameRing.new(0u32, 64u64) is .None
+    let .Some(r) = FrameRing.new(2u32, 64u64) else { assert false; return }
+    let .Some(a) = r.alloc(10u64, 16u64) else { assert false; return }
+    assert a == RingSlice { slot: 0u32, offset: 0u64, size: 10u64 }
+    let .Some(b) = r.alloc(8u64, 16u64) else { assert false; return }
+    assert b == RingSlice { slot: 0u32, offset: 16u64, size: 8u64 }
+    assert r.alloc(0xFFFF_FFFF_FFFF_FFFFu64, 16u64) is .None && r.used() == 24u64
+    assert r.grow_active(128u64, 64u64, 512u64) is .None
+    assert r.alloc(48u64, 1u64) is .None
+
+    let f0 = Fence { epoch: 1u64, device_gen: 1u64, serial: 1u64 }
+    assert r.finish_frame(f0)
+    assert r.active_slot() == 1u32 && r.used() == 0u64
+    // Duplicate outstanding fence is rejected without rotating.
+    assert !r.finish_frame(f0) && r.active_slot() == 1u32
+    assert r.grow_active(100u64, 64u64, 512u64) == .Some(128u64)
+    assert r.slot_cap(1u32) == 128u64 && r.slot_cap(0u32) == 64u64
+
+    let f1 = Fence { epoch: 1u64, device_gen: 1u64, serial: 2u64 }
+    assert r.finish_frame(f1)
+    assert r.is_active_busy() && r.active_fence() == .Some(f0)
+    assert r.alloc(4u64, 4u64) is .None
+    assert r.grow_active(128u64, 64u64, 512u64) is .None
+    assert !r.finish_frame(Fence { epoch: 1u64, device_gen: 1u64, serial: 3u64 })
+
+    assert r.complete(f1) && r.is_active_busy()
+    assert r.complete(f0) && !r.is_active_busy()
+    assert r.alloc(16u64, 16u64) == .Some(RingSlice { slot: 0u32, offset: 0u64, size: 16u64 })
+
+    let .Some(one) = FrameRing.new(1u32, 32u64) else { assert false; return }
+    let fs = Fence { epoch: 1u64, device_gen: 1u64, serial: 9u64 }
+    assert one.finish_frame(fs) && one.is_active_busy() && one.alloc(4u64, 4u64) is .None
+    assert one.complete(fs) && !one.is_active_busy()
+}
+
+test "LruIndex enforces explicit LRU and byte-budget eviction, CacheHeader round-trips" {
+    let k1 = CacheKey.hash_pair(b"ab", b"c")
+    let k2 = CacheKey.hash_pair(b"a", b"bc")
+    let k3 = CacheKey.hash_bytes(b"third")
+    assert k1 != k2 && k1 != k3
+
+    let c = LruIndex.new(3u32, 100u64)
+    let .Some(s1) = c.insert(k1, 40u64) else { assert false; return }
+    let .Some(s2) = c.insert(k2, 40u64) else { assert false; return }
+    assert c.insert(k1, 10u64) is .None
+    assert c.touch(k1) == .Some(s1)
+    assert c.next_evict(101u64) is .None
+    assert c.insert(k3, 50u64) is .None
+    assert c.next_evict(50u64) == .Some(s2)
+    assert c.remove(s2) == .Some(k2)
+    assert c.used_bytes() == 40u64 && c.len() == 1u32
+    let .Some(s3) = c.insert(k3, 50u64) else { assert false; return }
+    assert s3 == s2 && c.used_bytes() == 90u64
+
+    // Unbounded byte cache still reports eviction pressure on u64 sum overflow and full entry_cap.
+    let unbounded = LruIndex.new(2u32, 0u64)
+    let .Some(e1) = unbounded.insert(k1, 0xFFFF_FFFF_FFFF_FFFFu64) else { assert false; return }
+    assert unbounded.next_evict(1u64) == .Some(e1)
+    assert unbounded.remove(e1) == .Some(k1)
+    let .Some(u1) = unbounded.insert(k1, 1_000u64) else { assert false; return }
+    let .Some(u2) = unbounded.insert(k2, 1_000u64) else { assert false; return }
+    assert unbounded.insert(k1, 1_000u64) is .None
+    assert unbounded.next_evict(1_000u64) == .Some(u1)
+    assert unbounded.remove(u1) == .Some(k1)
+    assert unbounded.insert(k3, 1_000u64) == .Some(u1)
+    assert unbounded.peek(k2) == .Some(u2)
+
+    assert std.mem.size_of<CacheHeader>() == CACHE_HEADER_BYTES
+    let payload: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8]
+    let hdr = CacheHeader.for_payload(0x4247_5055_5445_5354u64, 1u64, 0xAAu64, 0xBBu64, payload)
+    let raw: [u8; 48] = [0u8; 48]
+    assert hdr.encode_le(mut raw)
+    let .Some(dec) = CacheHeader.decode_le(raw) else { assert false; return }
+    assert dec == hdr
+    assert dec.matches(0x4247_5055_5445_5354u64, 1u64, 0xAAu64, 0xBBu64, payload)
+    assert !dec.matches(0x4247_5055_5445_5354u64, 2u64, 0xAAu64, 0xBBu64, payload)
+    let bad = payload
+    bad[3] = 99u8
+    assert !dec.matches(0x4247_5055_5445_5354u64, 1u64, 0xAAu64, 0xBBu64, bad)
+    let short: [u8; 47] = [0u8; 47]
+    assert !hdr.encode_le(mut short)
+    assert CacheHeader.decode_le(short) is .None
+}
+
+test "LruIndex O(1) index preserves LRU order across collisions, churn, clear, and edge capacities" {
+    // 500-entry index: fresh inserts, lookup, touch, eviction, removal, and clear.
+    let big = LruIndex.new(500u32, 0u64)
+    assert big.capacity() == 500u32 && big.byte_budget() == 0u64
+    let big_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(500u64)
+    let big_slots: Vec<u32> = Vec.with_capacity<u32>(500u64)
+    for i in 0..500u64 {
+        let key = CacheKey.from_u64(i + 1u64)
+        big_keys.push(key)
+        let .Some(slot) = big.insert(key, 10u64) else { assert false; return }
+        assert slot == i.to_u32()
+        big_slots.push(slot)
+    }
+    assert big.len() == 500u32 && big.used_bytes() == 5_000u64
+    for i in 0..500u64 {
+        assert big.peek(big_keys[i]) == .Some(big_slots[i])
+    }
+    assert big.next_evict(10u64) == .Some(big_slots[0])
+    assert big.touch(big_keys[0]) == .Some(big_slots[0]) // tail -> head
+    assert big.touch(big_keys[249]) == .Some(big_slots[249]) // middle -> head
+    assert big.touch(big_keys[499]) == .Some(big_slots[499]) // prior head -> head
+    assert big.touch(big_keys[499]) == .Some(big_slots[499]) // head no-op
+    assert big.peek(big_keys[1]) == .Some(big_slots[1]) // peek does not refresh tail
+    assert big.next_evict(10u64) == .Some(big_slots[1])
+    assert big.remove(big_slots[1]) == .Some(big_keys[1])
+    assert big.remove(big_slots[1]) is .None
+    assert big.remove(500u32) is .None
+    assert big.peek(big_keys[1]) is .None
+    assert big.len() == 499u32 && big.used_bytes() == 4_990u64
+    assert big.next_evict(10u64) is .None
+    let fresh_key = CacheKey.from_u64(10_000u64)
+    let .Some(reused) = big.insert(fresh_key, 10u64) else { assert false; return }
+    assert reused == big_slots[1]
+    assert big.len() == 500u32 && big.used_bytes() == 5_000u64
+    big.clear()
+    assert big.len() == 0u32 && big.used_bytes() == 0u64
+    assert big.capacity() == 500u32 && big.byte_budget() == 0u64
+    assert big.peek(fresh_key) is .None && big.peek(big_keys[0]) is .None
+    assert big.touch(big_keys[0]) is .None && big.remove(reused) is .None
+    assert big.next_evict(0u64) is .None
+    let after_clear = CacheKey.from_u64(10_001u64)
+    assert big.insert(after_clear, 3u64) == .Some(0u32)
+    assert big.used_bytes() == 3u64 && big.len() == 1u32
+    for _round in 0..64u64 { big.clear() }
+    assert big.len() == 0u32 && big.peek(after_clear) is .None
+    assert big.insert(after_clear, 3u64) == .Some(0u32)
+
+    // Wraparound hash collisions: entry_cap 3 gives a table of 8; pick three keys hashing to
+    // bucket 7, occupying probe slots 7, 0, 1, then exercise exact LRU order and deletion.
+    let collision_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
+    for i in 1u64..4000u64 {
+        if collision_keys.len() < 3u64 {
+            let candidate = CacheKey.from_u64(i)
+            let bucket = lru_hash(candidate) & 7u64
+            if bucket == 7u64 { collision_keys.push(candidate) }
+        }
+    }
+    assert collision_keys.len() == 3u64
+    let coll = LruIndex.new(3u32, 0u64)
+    let .Some(cs0) = coll.insert(collision_keys[0], 1u64) else { assert false; return }
+    let .Some(cs1) = coll.insert(collision_keys[1], 1u64) else { assert false; return }
+    let .Some(cs2) = coll.insert(collision_keys[2], 1u64) else { assert false; return }
+    assert coll.peek(collision_keys[0]) == .Some(cs0)
+    assert coll.peek(collision_keys[1]) == .Some(cs1)
+    assert coll.peek(collision_keys[2]) == .Some(cs2)
+    assert coll.next_evict(1u64) == .Some(cs0)
+    assert coll.peek(collision_keys[0]) == .Some(cs0)
+    assert coll.next_evict(1u64) == .Some(cs0) // peek preserves recency
+    assert coll.touch(collision_keys[0]) == .Some(cs0) // tail -> head
+    assert coll.next_evict(1u64) == .Some(cs1)
+    assert coll.touch(collision_keys[1]) == .Some(cs1) // tail -> head
+    assert coll.next_evict(1u64) == .Some(cs2)
+    assert coll.touch(collision_keys[2]) == .Some(cs2) // tail -> head
+    assert coll.next_evict(1u64) == .Some(cs0)
+    assert coll.touch(collision_keys[1]) == .Some(cs1) // middle -> head
+    assert coll.next_evict(1u64) == .Some(cs0)
+    assert coll.touch(collision_keys[1]) == .Some(cs1) // head no-op
+    assert coll.next_evict(1u64) == .Some(cs0)
+    assert coll.remove(cs0) == .Some(collision_keys[0])
+    assert coll.remove(cs0) is .None
+    assert coll.peek(collision_keys[1]) == .Some(cs1)
+    assert coll.peek(collision_keys[2]) == .Some(cs2)
+    let .Some(cs0b) = coll.insert(collision_keys[0], 2u64) else { assert false; return }
+    assert cs0b == cs0
+    assert coll.next_evict(0u64) == .Some(cs2)
+    assert coll.remove(cs2) == .Some(collision_keys[2])
+    assert coll.peek(collision_keys[0]) == .Some(cs0b)
+    assert coll.peek(collision_keys[1]) == .Some(cs1)
+    coll.clear()
+    assert coll.len() == 0u32 && coll.used_bytes() == 0u64
+    assert coll.next_evict(0u64) is .None && coll.peek(collision_keys[0]) is .None
+
+    // Byte-budget eviction and duplicate-key rejection (no byte update, no recency refresh).
+    let budget = LruIndex.new(4u32, 100u64)
+    let ba = CacheKey.from_u64(201u64)
+    let bb = CacheKey.from_u64(202u64)
+    let bc = CacheKey.from_u64(203u64)
+    let bd = CacheKey.from_u64(204u64)
+    let .Some(bs_a) = budget.insert(ba, 30u64) else { assert false; return }
+    let .Some(bs_b) = budget.insert(bb, 30u64) else { assert false; return }
+    let .Some(bs_c) = budget.insert(bc, 30u64) else { assert false; return }
+    assert budget.used_bytes() == 90u64 && budget.len() == 3u32
+    assert budget.next_evict(10u64) is .None
+    assert budget.next_evict(11u64) == .Some(bs_a)
+    assert budget.next_evict(101u64) is .None
+    assert budget.insert(bd, 11u64) is .None
+    assert budget.remove(bs_a) == .Some(ba)
+    let .Some(bs_d) = budget.insert(bd, 10u64) else { assert false; return }
+    assert bs_d == bs_a && budget.used_bytes() == 70u64
+    assert budget.touch(bb) == .Some(bs_b)
+    assert budget.next_evict(1u64) is .None
+    assert budget.next_evict(31u64) == .Some(bs_c)
+    assert budget.remove(bs_c) == .Some(bc)
+    assert budget.used_bytes() == 40u64
+    budget.clear()
+    assert budget.byte_budget() == 100u64 && budget.used_bytes() == 0u64 && budget.len() == 0u32
+    let .Some(bs_full) = budget.insert(ba, 100u64) else { assert false; return }
+    assert budget.used_bytes() == 100u64
+    assert budget.next_evict(1u64) == .Some(bs_full)
+
+    let dup = LruIndex.new(3u32, 0u64)
+    let da = CacheKey.from_u64(301u64)
+    let db = CacheKey.from_u64(302u64)
+    let dc = CacheKey.from_u64(303u64)
+    let .Some(ds_a) = dup.insert(da, 10u64) else { assert false; return }
+    assert dup.insert(db, 20u64) is .Some(_)
+    assert dup.insert(da, 99u64) is .None
+    assert dup.len() == 2u32 && dup.used_bytes() == 30u64
+    assert dup.insert(dc, 30u64) is .Some(_)
+    assert dup.insert(da, 99u64) is .None
+    assert dup.len() == 3u32 && dup.used_bytes() == 60u64
+    assert dup.peek(da) == .Some(ds_a)
+    assert dup.next_evict(0u64) == .Some(ds_a)
+
+    // 4 * entry_cap = 32 churn cycles on a table of 16 buckets: backward-shift deletion leaves
+    // zero tombstones, so probing never degrades or exhausts.
+    let churn = LruIndex.new(8u32, 0u64)
+    for round in 0..32u64 {
+        let key = CacheKey.from_u64(5_000u64 + round)
+        let .Some(slot) = churn.insert(key, 3u64) else { assert false; return }
+        assert churn.peek(key) == .Some(slot)
+        assert churn.touch(key) == .Some(slot)
+        assert churn.remove(slot) == .Some(key)
+        assert churn.remove(slot) is .None
+        assert churn.len() == 0u32 && churn.used_bytes() == 0u64
+    }
+
+    // Edge capacities: zero slots and one slot.
+    let zero = LruIndex.new(0u32, 0u64)
+    let zk = CacheKey.from_u64(401u64)
+    assert zero.capacity() == 0u32 && zero.len() == 0u32
+    assert zero.insert(zk, 1u64) is .None
+    assert zero.peek(zk) is .None && zero.touch(zk) is .None
+    assert zero.next_evict(0u64) is .None && zero.remove(0u32) is .None
+    zero.clear()
+    assert zero.capacity() == 0u32 && zero.len() == 0u32 && zero.used_bytes() == 0u64
+
+    let one = LruIndex.new(1u32, 0u64)
+    let ok1 = CacheKey.from_u64(402u64)
+    let ok2 = CacheKey.from_u64(403u64)
+    let .Some(os1) = one.insert(ok1, 5u64) else { assert false; return }
+    assert one.insert(ok1, 5u64) is .None
+    assert one.insert(ok2, 5u64) is .None
+    assert one.next_evict(0u64) == .Some(os1)
+    assert one.touch(ok1) == .Some(os1) && one.peek(ok1) == .Some(os1)
+    assert one.remove(os1) == .Some(ok1)
+    assert one.remove(os1) is .None && one.next_evict(0u64) is .None
+    let .Some(os2) = one.insert(ok2, 7u64) else { assert false; return }
+    assert os2 == os1 && one.len() == 1u32 && one.used_bytes() == 7u64
+    one.clear()
+    assert one.len() == 0u32 && one.used_bytes() == 0u64 && one.next_evict(0u64) is .None
+}
+
+test "resets LruIndex generations in place when clear wraps past u64 max" {
+    let c = LruIndex.new(3u32, 0u64)
+    let keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
+    for i in 1u64..4000u64 {
+        if keys.len() < 3u64 {
+            let candidate = CacheKey.from_u64(i)
+            if (lru_hash(candidate) & 7u64) == 7u64 { keys.push(candidate) }
+        }
+    }
+    assert keys.len() == 3u64
+    for i in 0..3u64 { assert c.insert(keys[i], 1u64) == .Some(i.to_u32()) }
+    lru_set_gen(mut c, 0xFFFF_FFFF_FFFF_FFFFu64)
+    c.clear()
+    assert c.len() == 0u32 && c.used_bytes() == 0u64
+    assert c.peek(keys[0]) is .None && c.peek(keys[1]) is .None && c.peek(keys[2]) is .None
+    assert c.touch(keys[0]) is .None && c.remove(0u32) is .None
+    for i in 0..3u64 { assert c.insert(keys[i], 2u64) == .Some(i.to_u32()) }
+    assert c.peek(keys[0]) == .Some(0u32)
+    assert c.peek(keys[1]) == .Some(1u32)
+    assert c.peek(keys[2]) == .Some(2u32)
+    assert c.remove(1u32) == .Some(keys[1])
+    assert c.peek(keys[0]) == .Some(0u32)
+    assert c.peek(keys[1]) is .None
+    assert c.peek(keys[2]) == .Some(2u32)
+    assert c.used_bytes() == 4u64
+    c.clear()
+    assert c.len() == 0u32 && c.used_bytes() == 0u64
+    assert c.insert(keys[0], 3u64) == .Some(0u32)
+    assert c.peek(keys[0]) == .Some(0u32)
+}
+
+test "reuses the lowest freed LruIndex slot across multiple removals" {
+    let c = LruIndex.new(4u32, 0u64)
+    let keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(4u64)
+    for i in 0..4u64 {
+        let key = CacheKey.from_u64(801u64 + i)
+        keys.push(key)
+        assert c.insert(key, 1u64) == .Some(i.to_u32())
+    }
+    assert c.remove(0u32) == .Some(keys[0])
+    assert c.remove(1u32) == .Some(keys[1])
+    assert c.insert(CacheKey.from_u64(901u64), 1u64) == .Some(0u32)
+    assert c.insert(CacheKey.from_u64(902u64), 1u64) == .Some(1u32)
+    assert c.remove(3u32) == .Some(keys[3])
+    assert c.remove(1u32) == .Some(CacheKey.from_u64(902u64))
+    assert c.insert(CacheKey.from_u64(903u64), 1u64) == .Some(1u32)
+    assert c.insert(CacheKey.from_u64(904u64), 1u64) == .Some(3u32)
+
+    let h = LruIndex.new(5u32, 0u64)
+    for i in 0..5u64 {
+        assert h.insert(CacheKey.from_u64(1_100u64 + i), 1u64) == .Some(i.to_u32())
+    }
+    assert h.remove(4u32) == .Some(CacheKey.from_u64(1_104u64))
+    assert h.remove(2u32) == .Some(CacheKey.from_u64(1_102u64))
+    assert h.remove(0u32) == .Some(CacheKey.from_u64(1_100u64))
+    assert h.insert(CacheKey.from_u64(1_200u64), 1u64) == .Some(0u32)
+    assert h.insert(CacheKey.from_u64(1_201u64), 1u64) == .Some(2u32)
+    assert h.insert(CacheKey.from_u64(1_202u64), 1u64) == .Some(4u32)
+}
+
+test "clears stale-gen buckets and removes mid-chain colliding LruIndex keys" {
+    let c = LruIndex.new(3u32, 0u64)
+    let old_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
+    for i in 1u64..4000u64 {
+        if old_keys.len() < 3u64 {
+            let candidate = CacheKey.from_u64(i)
+            if (lru_hash(candidate) & 7u64) == 7u64 { old_keys.push(candidate) }
+        }
+    }
+    assert old_keys.len() == 3u64
+    for i in 0..3u64 { assert c.insert(old_keys[i], 1u64) == .Some(i.to_u32()) }
+    c.clear()
+    assert c.len() == 0u32 && c.used_bytes() == 0u64
+    assert c.peek(old_keys[0]) is .None && c.peek(old_keys[1]) is .None && c.peek(old_keys[2]) is .None
+
+    // Fresh colliding keys land on the stale-generation buckets; remove the middle probe entry.
+    let new_keys: Vec<CacheKey> = Vec.with_capacity<CacheKey>(3u64)
+    for i in 4_000u64..8_000u64 {
+        if new_keys.len() < 3u64 {
+            let candidate = CacheKey.from_u64(i)
+            if (lru_hash(candidate) & 7u64) == 7u64 { new_keys.push(candidate) }
+        }
+    }
+    assert new_keys.len() == 3u64
+    let .Some(n0) = c.insert(new_keys[0], 2u64) else { assert false; return }
+    let .Some(n1) = c.insert(new_keys[1], 3u64) else { assert false; return }
+    let .Some(n2) = c.insert(new_keys[2], 4u64) else { assert false; return }
+    assert n0 == 0u32 && n1 == 1u32 && n2 == 2u32
+    assert c.peek(new_keys[0]) == .Some(n0)
+    assert c.peek(new_keys[1]) == .Some(n1)
+    assert c.peek(new_keys[2]) == .Some(n2)
+    assert c.remove(n1) == .Some(new_keys[1])
+    assert c.peek(new_keys[1]) is .None
+    assert c.peek(new_keys[0]) == .Some(n0)
+    assert c.peek(new_keys[2]) == .Some(n2)
+    assert c.len() == 2u32 && c.used_bytes() == 6u64
+    assert c.touch(new_keys[0]) == .Some(n0)
+    assert c.next_evict(0u64) is .None
+    let .Some(n3) = c.insert(CacheKey.from_u64(9_000u64), 1u64) else { assert false; return }
+    assert n3 == n1
+    assert c.next_evict(0u64) == .Some(n2)
+}
+
+test "TextureFormat.is_blendable and RenderPipelineDesc.validate reject blending on non-blendable formats" {
+    let blendable: [TextureFormat; 7] = [
+        .R8Unorm, .R16Float, .Rgba8Unorm, .Rgba8UnormSrgb,
+        .Bgra8Unorm, .Bgra8UnormSrgb, .Rgba16Float,
+    ]
+    for fmt in blendable {
+        assert fmt.is_blendable()
+        assert (try RenderPipelineDesc { color_format: fmt, alpha_blend: false }.validate()) is .Ok(_)
+        assert (try RenderPipelineDesc { color_format: fmt, alpha_blend: true }.validate()) is .Ok(_)
+    }
+    let non_blendable_color: [TextureFormat; 2] = [.Rg8Uint, .Rgba32Float]
+    for fmt in non_blendable_color {
+        assert !fmt.is_blendable()
+        assert (try RenderPipelineDesc { color_format: fmt, alpha_blend: false }.validate()) is .Ok(_)
+        assert (try RenderPipelineDesc { color_format: fmt, alpha_blend: true }.validate()) is .Err(.InvalidDesc)
+    }
+    assert !TextureFormat.Depth32Float.is_blendable()
+    assert (try RenderPipelineDesc { color_format: .Depth32Float, alpha_blend: true }.validate()) is .Err(.InvalidDesc)
+}
+
+test "FrameRing.new enforces FRAME_RING_MAX_SLOTS upper bound" {
+    assert FrameRing.new(0u32, 0u64) is .None
+    assert FrameRing.new(FRAME_RING_MAX_SLOTS + 1u32, 0u64) is .None
+    assert FrameRing.new(0xFFFF_FFFFu32, 64u64) is .None
+    let .Some(max_ring) = FrameRing.new(FRAME_RING_MAX_SLOTS, 16u64) else { assert false; return }
+    assert max_ring.slot_count() == FRAME_RING_MAX_SLOTS
+    assert max_ring.slot_cap(FRAME_RING_MAX_SLOTS - 1u32) == 16u64
+}
+
+priv fn all_stamps_zero(t: LeaseTracker) -> bool {
+    for i in 0..t.seen_stamp.len() {
+        if t.seen_stamp[i] != 0u64 { return false }
+    }
+    true
+}
+
+test "LeaseTracker.submit leaves seen_stamp and counters unchanged on error and preserves token reads" {
+    let tr = LeaseTracker.new(71u64, 4u64, 1u64, 2u64)
+    let .Some(a) = tr.bind(10u32, 3u64) else { assert false; return }
+    let .Some(b) = tr.bind(11u32, 3u64) else { assert false; return }
+    let .Some(c) = tr.bind(12u32, 3u64) else { assert false; return }
+    let .Some(ret) = tr.bind(13u32, 3u64) else { assert false; return }
+    assert a.slot == 10u32 && a.epoch == 71u64 && a.gen == 1u64 && a.device_gen == 3u64
+    assert tr.retire(ret)
+
+    let other = LeaseTracker.new(72u64, 1u64, 1u64, 1u64)
+    let .Some(foreign_id) = other.bind(10u32, 3u64) else { assert false; return }
+    let .Ok(foreign_fence) = (try other.submit(3u64, [foreign_id])) else { assert false; return }
+    assert foreign_fence.epoch == 72u64 && foreign_fence.device_gen == 3u64 && foreign_fence.serial == 1u64
+
+    // Stale entry after duplicates leaves seen_stamp cleared and beats capacity error.
+    assert (try tr.submit(3u64, [foreign_id])) is .Err(.StaleResource) && all_stamps_zero(tr)
+    assert (try tr.submit(3u64, [a, a, b, c, foreign_id])) is .Err(.StaleResource) && all_stamps_zero(tr)
+    assert (try tr.submit(3u64, [a, ret])) is .Err(.StaleResource) && all_stamps_zero(tr)
+    assert (try tr.submit(4u64, [a, b])) is .Err(.StaleResource) && all_stamps_zero(tr)
+    assert tr.in_flight() == 0u64 && tr.live_count() == 3u64 && tr.retired_count() == 1u64
+
+    // Use-capacity overflow after marking valid entries restores seen_stamp to all zeros.
+    assert (try tr.submit(3u64, [a, b, c])) is .Err(.Capacity) && all_stamps_zero(tr)
+    assert tr.in_flight() == 0u64 && tr.next_serial == 1u64
+
+    // Successful submit after failures assigns serial 1 and rejects a foreign-epoch fence.
+    let .Ok(f1) = (try tr.submit(3u64, [a, a, b])) else { assert false; return }
+    assert f1.epoch == 71u64 && f1.device_gen == 3u64 && f1.serial == 1u64
+    assert all_stamps_zero(tr) && tr.in_flight() == 1u64
+    assert !tr.complete(foreign_fence) && tr.in_flight() == 1u64
+
+    // Flight-capacity overflow leaves seen_stamp untouched.
+    assert (try tr.submit(3u64, [a])) is .Err(.Capacity) && all_stamps_zero(tr)
+    assert tr.complete(f1) && tr.in_flight() == 0u64
+}
+
+test "LruIndex handles std.u32.MAX capacity boundaries without colliding with sentinel" {
+    assert lru_layout(0u32) == (0u64, 0u64)
+    assert lru_layout(std.u32.MAX) == (std.u32.MAX.to_u64(), 0x2_0000_0000u64)
+    let c = LruIndex.new(0u32, 0u64)
+    c.entry_cap = std.u32.MAX
+    c.fresh_next = std.u32.MAX - 1u32
+    assert lru_alloc_slot(mut c) == .Some(std.u32.MAX - 1u32)
+    assert c.fresh_next == std.u32.MAX
+    assert lru_alloc_slot(mut c) is .None
+    assert c.remove(std.u32.MAX) is .None
+    c.used_count = std.u32.MAX
+    assert c.insert(CacheKey.from_u64(1u64), 0u64) is .None
+}

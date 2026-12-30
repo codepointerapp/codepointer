@@ -1,0 +1,542 @@
+/// Tests for lazy `Tracks`, `MemoBook`, and `Decl`/`Shown` sidecar allocation plus `Scene.trim`.
+namespace ui.sidecar_trim_tests
+
+@derive(Eq, Show, Copy)
+priv struct Pair16 { a: u64 = 0u64, b: u64 = 0u64 }
+
+@derive(Eq, Show, Copy)
+priv enum PlainMsg { Ping }
+
+@derive(Copy)
+priv struct PlainApp { count: u64 = 10_000u64, tick: u64 = 0u64 }
+
+priv fn plain_app_draw(s: PlainApp, mut v: ui.View<PlainMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        for i in 0u64..s.count {
+            v.row_ix(i, ui.Box { h: ui.Sizing.Fixed { pt: 1.0 } }, |mut _v| {})
+        }
+    })
+    let _ = s.tick
+}
+
+priv fn plain_app_on(mut s: PlainApp, move msg: PlainMsg, move cmds: ui.Cmds<PlainMsg>) -> ui.Cmds<PlainMsg> {
+    let _ = msg
+    s.tick = s.tick + 1u64
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_plain_rebuild(mut w: ui.Scene<PlainMsg>, mut app: PlainApp, mut sh: ui.FakeShell) {
+    ui.dispatch_with(mut w, mut app, PlainMsg.Ping, plain_app_draw, plain_app_on)
+    let k = w.step_with(app, mut sh, ui.OutlineText {}, plain_app_draw)
+    assert k == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+}
+
+test "10k-node Scene open and reserve keep Tracks at 64, MemoBook empty, and lazy sidecars at 0" {
+    let w = ui.Scene.open<Pair16>(10_000u64, 1280.0, 720.0)
+    assert w.slab.shown.ghost_cap == 10_000u64
+    assert w.motion.items_cap == ui.engine.INITIAL_TRACK_CAP
+    assert w.motion.items_cap == 64u64
+    assert w.motion.keyed.slots.len() == 128u64
+    assert w.slab.v.memo.entries.len() == 0u64 && w.slab.v.memo.entries_cap == 0u64
+    assert w.draft.memo.entries.len() == 0u64 && w.draft.memo.entries_cap == 0u64
+    assert w.sidecars.strokes == 0u64 && w.sidecars.canvases == 0u64
+    assert w.sidecars.tris == 0u64 && w.sidecars.paints == 0u64
+
+    // First push into each lazy Decl/Shown sidecar allocates, proving 0 backing capacity.
+    let a0 = std.perf.heap_allocs()
+    w.slab.v.decl.strokes.push(ui.engine.stroke_zero())
+    assert std.perf.heap_allocs() > a0
+    let a1 = std.perf.heap_allocs()
+    w.slab.v.decl.canvas_clip.push(ui.Rect.zero())
+    assert std.perf.heap_allocs() > a1
+    let a2 = std.perf.heap_allocs()
+    w.slab.v.decl.drift.push(ui.canvas.Drift.Still)
+    assert std.perf.heap_allocs() > a2
+    let a3 = std.perf.heap_allocs()
+    w.slab.v.decl.canvases.push(ui.canvas.Rec { node: 0u32, from: 0u32, to: 0u32 })
+    assert std.perf.heap_allocs() > a3
+    let a4 = std.perf.heap_allocs()
+    w.slab.v.decl.tris.push(ui.engine.TriAt { node: 0u32, tri: ui.engine.tri_zero(), clip: ui.Rect.zero() })
+    assert std.perf.heap_allocs() > a4
+    let a5 = std.perf.heap_allocs()
+    w.slab.v.decl.paints.push(ui.engine.PaintAt { node: 0u32, mark: ui.PaintRect { at: ui.Rect.zero(), fill: ui.Color.clear() } })
+    assert std.perf.heap_allocs() > a5
+    let a6 = std.perf.heap_allocs()
+    w.slab.shown.live.push(ui.engine.stroke_zero())
+    assert std.perf.heap_allocs() > a6
+    let a7 = std.perf.heap_allocs()
+    w.slab.shown.lives.push(ui.canvas.Rec { node: 0u32, from: 0u32, to: 0u32 })
+    assert std.perf.heap_allocs() > a7
+    let a8 = std.perf.heap_allocs()
+    w.slab.shown.tris.push(ui.engine.tri_zero())
+    assert std.perf.heap_allocs() > a8
+
+    // Growing via Scene.reserve(10_000) keeps Tracks decoupled, MemoBook empty, and lazy sidecars at 0.
+    let g = ui.Scene.open<Pair16>(16u64, 1280.0, 720.0)
+    g.reserve(10_000u64)
+    assert g.slab.shown.ghost_cap == 10_000u64
+    assert g.motion.items_cap == 64u64 && g.motion.keyed.slots.len() == 128u64
+    assert g.slab.v.memo.entries_cap == 0u64 && g.draft.memo.entries_cap == 0u64
+    assert g.sidecars.strokes == 0u64 && g.sidecars.canvases == 0u64
+    assert g.sidecars.tris == 0u64 && g.sidecars.paints == 0u64
+    // First begin_memo on both views after reserve(10_000) allocates the exact same count as a fresh empty View.
+    let fresh_v = ui.View.new<Pair16>(16u64, 1280.0, 720.0)
+    let fb0 = std.perf.heap_allocs()
+    if fresh_v.begin_memo("probe", 1u64) is .Some(fg) { fresh_v.end_memo(move fg) }
+    let fresh_allocs = std.perf.heap_allocs() - fb0
+    assert fresh_allocs >= 3u64
+    let m0 = std.perf.heap_allocs()
+    if g.slab.v.begin_memo("probe", 1u64) is .Some(mg) { g.slab.v.end_memo(move mg) }
+    assert std.perf.heap_allocs() - m0 == fresh_allocs
+    let m1 = std.perf.heap_allocs()
+    if g.draft.begin_memo("probe", 1u64) is .Some(dg) { g.draft.end_memo(move dg) }
+    assert std.perf.heap_allocs() - m1 == fresh_allocs
+    let g0 = std.perf.heap_allocs()
+    g.draft.decl.strokes.push(ui.engine.stroke_zero())
+    assert std.perf.heap_allocs() > g0
+    let g1 = std.perf.heap_allocs()
+    g.slab.prev.tris.push(ui.engine.tri_zero())
+    assert std.perf.heap_allocs() > g1
+}
+
+test "un-animated 10k-node Rebuild(.Msg) adds 0 tracks, keeps items_cap 64, and allocates nothing warm" {
+    let app = PlainApp { count: 10_000u64 }
+    let w = ui.Scene.open<PlainMsg>(10_016u64, 800.0, 600.0)
+    let sh = ui.FakeShell {}
+    let k0 = w.step_with(app, mut sh, ui.OutlineText {}, plain_app_draw)
+    assert k0 == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }
+    assert w.slab.v.decl.len() == 10_001u64
+    assert w.slab.shown.exiting_from.to_u64() == 10_001u64
+    assert w.motion.items.len() == 0u64 && w.motion.items_cap == 64u64
+
+    // First Rebuild(.Msg) populates draft and verifies prev.exiting_from (live count) is not multiplied.
+    ui.dispatch_with(mut w, mut app, PlainMsg.Ping, plain_app_draw, plain_app_on)
+    let k1 = w.step_with(app, mut sh, ui.OutlineText {}, plain_app_draw)
+    assert k1 == ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    assert w.motion.items.len() == 0u64 && w.motion.items_cap == 64u64
+    assert w.motion.keyed.slots.len() == 128u64
+
+    // Warm Rebuild(.Msg) stays strictly 0-alloc across both rotating buffers.
+    let a0 = std.perf.heap_allocs()
+    warm_plain_rebuild(mut w, mut app, mut sh)
+    warm_plain_rebuild(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == a0
+    assert w.motion.items.len() == 0u64 && w.motion.items_cap == 64u64
+}
+
+@derive(Eq, Show, Copy)
+priv enum AnimMsg { Flip, Hide, ReturnChanged }
+
+@derive(Copy)
+priv struct AnimApp {
+    count: u64 = 100u64
+    flipped: bool = false
+    hidden: bool = false
+    plain_return: bool = false
+}
+
+priv fn anim_app_draw(s: AnimApp, mut v: ui.View<AnimMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        if !s.hidden {
+            let color = if s.flipped {
+                ui.Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 }
+            } else {
+                ui.Color { r: 0.1, g: 0.4, b: 0.8, a: 1.0 }
+            }
+            let st = v.style(ui.Style {
+                opacity: if s.flipped { 0.6 } else { 1.0 }
+                radius: if s.flipped { 10.0 } else { 2.0 }
+                bg: .Some(color)
+                animate: !s.plain_return
+                fade_exit: true
+            })
+            for i in 0u64..s.count {
+                v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: 40.0 }, h: ui.Sizing.Fixed { pt: 8.0 }, style: st }, |mut _v| {})
+            }
+        }
+    })
+}
+
+priv fn anim_app_on(mut s: AnimApp, move msg: AnimMsg, move cmds: ui.Cmds<AnimMsg>) -> ui.Cmds<AnimMsg> {
+    match msg {
+        AnimMsg.Flip => { s.flipped = !s.flipped; s.hidden = false; s.plain_return = false }
+        AnimMsg.Hide => { s.hidden = true }
+        AnimMsg.ReturnChanged => { s.hidden = false; s.flipped = !s.flipped; s.plain_return = true }
+    }
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_anim_ticks(mut w: ui.Scene<AnimMsg>, mut app: AnimApp, mut sh: ui.FakeShell, base_ns: u64) {
+    for f in 1u64..6u64 {
+        w.input_with(mut app, ui.Input.Tick { now_ns: base_ns + f * 8_000_000u64 }, anim_app_draw, anim_app_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, anim_app_draw)
+    }
+}
+
+test "animated transitions, exit ghosts, returning ghosts, and Instant+pinned grow Tracks cleanly past 64" {
+    let app = AnimApp { count: 100u64 }
+    let w = ui.Scene.open<AnimMsg>(128u64, 400.0, 900.0)
+    let sh = ui.FakeShell {}
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_000_000u64 }, anim_app_draw, anim_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anim_app_draw)
+    assert w.motion.items_cap == 64u64 && w.slab.shown.fade_exit_count == 100u64
+
+    // Flip 100 nodes across opacity + radius + RGB (500 tracks > 64) without trapping under @budget.
+    ui.dispatch_with(mut w, mut app, AnimMsg.Flip, anim_app_draw, anim_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anim_app_draw)
+    assert w.motion.items.len() >= 500u64
+    assert w.motion.items_cap >= w.motion.items.len()
+    assert w.motion.keyed.slots.len() >= w.motion.items.len() * 2u64
+
+    // Warm Paint ticks while all 500 tracks are in flight allocate nothing.
+    let a0 = std.perf.heap_allocs()
+    warm_anim_ticks(mut w, mut app, mut sh, 1_000_000u64)
+    assert std.perf.heap_allocs() == a0
+
+    // Unmount all 100 fade_exit nodes -> 100 ghosts, then return un-animated with changed style.
+    w.input_with(mut app, ui.Input.Tick { now_ns: 100_000_000u64 }, anim_app_draw, anim_app_on)
+    ui.dispatch_with(mut w, mut app, AnimMsg.Hide, anim_app_draw, anim_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anim_app_draw)
+    assert w.slab.shown.exiting_from.to_u64() == 1u64
+    assert w.slab.shown.id.len() == 101u64
+
+    w.input_with(mut app, ui.Input.Tick { now_ns: 116_000_000u64 }, anim_app_draw, anim_app_on)
+    ui.dispatch_with(mut w, mut app, AnimMsg.ReturnChanged, anim_app_draw, anim_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anim_app_draw)
+    assert w.slab.shown.exiting_from.to_u64() == 101u64
+    assert w.motion.items.len() >= 500u64
+
+    // Instant mode with an existing pinned track still runs start_tracks in commit; must not trap.
+    let iw = ui.Scene.open<AnimMsg>(128u64, 400.0, 900.0)
+    let iapp = AnimApp { count: 100u64 }
+    let _ = iw.step_with(iapp, mut sh, ui.OutlineText {}, anim_app_draw)
+    iw.prefer(ui.MotionPref.Instant)
+    iw.motion.animate(ui.key("root"), ui.Prop.Alpha, motion.Pose { x: 1.0, v: 0.0 }, 0.9, 0u64, .Inherit)
+    assert iw.motion.items_cap == 64u64
+    ui.dispatch_with(mut iw, mut iapp, AnimMsg.Flip, anim_app_draw, anim_app_on)
+    let _ = iw.step_with(iapp, mut sh, ui.OutlineText {}, anim_app_draw)
+    assert iw.motion.items_cap >= 128u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_batch(count: u64, mut c: ui.canvas.Ctx) {
+    let st = ui.canvas.StrokeStyle.plain(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    for i in 0u64..count {
+        let y = (i % 64u64).to_f32()
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(10.0, y), st)
+    }
+}
+
+@derive(Eq, Show, Copy)
+priv enum RichMsg { Set { canvases: u64, strokes: u64, tris: u64, paints: u64, surfaces: u64, memos: u64, anim: bool, flip: bool }, Arm }
+
+@derive(Copy)
+priv struct RichApp {
+    canvases: u64 = 0u64
+    strokes: u64 = 0u64
+    tris: u64 = 0u64
+    paints: u64 = 0u64
+    surfaces: u64 = 0u64
+    memos: u64 = 0u64
+    anim: bool = false
+    flip: bool = false
+    armed: u64 = 0u64
+}
+
+priv fn rich_app_draw(s: RichApp, mut v: ui.View<RichMsg>) {
+    v.col("root", ui.Box {}, |mut v| {
+        v.button("act", "Go", RichMsg.Arm)
+        for i in 0u64..s.canvases {
+            v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: 12.0 }, h: ui.Sizing.Fixed { pt: 12.0 } }, |mut v| {
+                v.canvas("cv", ui.Size { w: 12.0, h: 12.0 }, |mut c, _| { paint_batch(s.strokes, mut c) })
+            })
+        }
+        let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+        let tri = ui.engine.tri_solid(0.0, 0.0, 8.0, 0.0, 4.0, 8.0, red, 1.0, ui.engine.NO_CLIP, 0u32)
+        for _t in 0u64..s.tris {
+            v.tri(tri)
+        }
+        v.stack("pbox", ui.Box { w: ui.Sizing.Fixed { pt: 40.0 }, h: ui.Sizing.Fixed { pt: 40.0 } }, |mut v| {
+            let pr = ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 4.0, 4.0), fill: red }
+            for _p in 0u64..s.paints {
+                let _ = v.paint_rect(pr)
+            }
+        })
+        for si in 0u64..s.surfaces {
+            v.row_ix(10_000u64 + si, ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 8.0 } }, |mut v| {
+                v.surface("sf", (1u64 + si).to_u32(), ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 8.0 })
+            })
+        }
+        for mi in 0u64..s.memos {
+            v.row_ix(20_000u64 + mi, ui.Box { w: ui.Sizing.Fixed { pt: 40.0 }, h: ui.Sizing.Fixed { pt: 10.0 } }, |mut v| {
+                if v.begin_memo("m", 77u64) is .Some(g) {
+                    v.text("lbl", "ok", ui.StyleId.none())
+                    v.end_memo(move g)
+                }
+            })
+        }
+        if s.anim {
+            let st = v.style(ui.Style {
+                opacity: if s.flip { 0.4 } else { 1.0 }
+                animate: true
+            })
+            for ai in 0u64..80u64 {
+                v.row_ix(30_000u64 + ai, ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 8.0 }, style: st }, |mut _v| {})
+            }
+        }
+    })
+}
+
+priv fn rich_app_on(mut s: RichApp, move msg: RichMsg, move cmds: ui.Cmds<RichMsg>) -> ui.Cmds<RichMsg> {
+    match msg {
+        RichMsg.Set { canvases, strokes, tris, paints, surfaces, memos, anim, flip } => {
+            s.canvases = canvases
+            s.strokes = strokes
+            s.tris = tris
+            s.paints = paints
+            s.surfaces = surfaces
+            s.memos = memos
+            s.anim = anim
+            s.flip = flip
+        }
+        RichMsg.Arm => {
+            s.armed = s.armed + 1u64
+            cmds.after(std.time.nanos(500), RichMsg.Arm)
+        }
+    }
+    cmds
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_relayout_pair(mut w: ui.Scene<RichMsg>, mut app: RichApp, mut sh: ui.FakeShell) {
+    w.input_with(mut app, ui.Input.Resize { width: 401.0, height: 400.0 }, rich_app_draw, rich_app_on)
+    assert w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw) is ui.engine.FrameKind.Relayout
+    w.input_with(mut app, ui.Input.Resize { width: 402.0, height: 400.0 }, rich_app_draw, rich_app_on)
+    assert w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw) is ui.engine.FrameKind.Relayout
+}
+
+test "dense canvas/tri/paint/surface/memo rebuilds stay 0-alloc warm and reserve_paint updates SidecarCaps" {
+    let app = RichApp { canvases: 20u64, strokes: 40u64, tris: 400u64, paints: 300u64, surfaces: 40u64, memos: 30u64 }
+    let w = ui.Scene.open<RichMsg>(32u64, 400.0, 400.0)
+    w.prefer(ui.MotionPref.Instant)
+    let sh = ui.FakeShell {}
+    w.reserve_paint(500u64)
+    assert w.sidecars.paints == 500u64
+
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    assert w.slab.shown.lives.len() == 20u64 && w.slab.shown.live.len() == 800u64
+    assert w.slab.shown.tris.len() == 400u64 && w.slab.shown.surfaces.len() == 40u64
+    assert w.slab.v.decl.paints.len() == 300u64 && w.slab.v.memo.entries.len() == 30u64
+    assert w.sidecars.strokes == 1024u64 && w.sidecars.canvases == 32u64
+    assert w.sidecars.tris == 512u64 && w.sidecars.paints == 500u64
+
+    // Warm up draft + rotating Shown + MemoBook, then verify 0 allocs across both buffers.
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    let a0 = std.perf.heap_allocs()
+    warm_relayout_pair(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == a0
+    assert w.slab.shown.live.len() == 800u64 && w.slab.prev.live.len() == 800u64
+    assert w.slab.shown.tris.len() == 400u64 && w.slab.prev.tris.len() == 400u64
+}
+
+test "Scene.trim shrinks Tracks, MemoBook, and sidecars, preserves scene state, and survives warm Relayout and Rebuild" {
+    let app = RichApp { canvases: 20u64, strokes: 40u64, tris: 400u64, paints: 300u64, surfaces: 200u64, memos: 80u64, anim: true, flip: false }
+    let w = ui.Scene.open<RichMsg>(64u64, 400.0, 400.0)
+    let sh = ui.FakeShell {}
+    w.input_with(mut app, ui.Input.Tick { now_ns: 1_000u64 }, rich_app_draw, rich_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+
+    // Trigger 80 animated opacity tracks (> 64 -> grows Tracks to >= 128).
+    ui.dispatch_with(mut w, mut app, RichMsg.Set { canvases: 20u64, strokes: 40u64, tris: 400u64, paints: 300u64, surfaces: 200u64, memos: 80u64, anim: true, flip: true }, rich_app_draw, rich_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    let peak_tracks = w.motion.items_cap
+    let peak_strokes = w.sidecars.strokes
+    let peak_tris = w.sidecars.tris
+    let peak_paints = w.sidecars.paints
+    let peak_surfaces = w.sidecars.surfaces
+    let peak_ghost = w.slab.shown.ghost_cap
+    assert peak_tracks >= 128u64 && peak_strokes == 1024u64 && peak_tris == 512u64
+    assert peak_paints == 512u64 && peak_surfaces >= 200u64 && w.slab.v.memo.entries_cap == 80u64
+
+    // Shrink to a small non-empty frame (1 canvas, 2 strokes, 3 tris, 4 paints, 1 surface, 1 memo) and settle tracks.
+    let act = ui.key("root").child("act")
+    w.input_with(mut app, ui.Input.Focus { id: act }, rich_app_draw, rich_app_on)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 5_000_000_000u64 }, rich_app_draw, rich_app_on)
+    ui.dispatch_with(mut w, mut app, RichMsg.Set { canvases: 1u64, strokes: 2u64, tris: 3u64, paints: 4u64, surfaces: 1u64, memos: 1u64, anim: false, flip: false }, rich_app_draw, rich_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    assert w.motion.items.len() == 0u64
+    // Arm a timer and snapshot every field that trim() must leave untouched.
+    w.later.push(ui.engine.Later<RichMsg> { due_ns: 9_000_000_000u64, msg: RichMsg.Arm })
+    let .Some(right_before) = w.authority.right(act.bits) else { assert false; return }
+    let members_before = w.members.live.len()
+    let later_before = w.later.len()
+    let due_before = w.next_deadline_ns()
+    let a11y_before = w.a11y.curr.nodes.len()
+    let stamp_before = w.latch.routes().stamp
+    let rev_before = w.routing.revision
+    let block_before = w.routing.displayed.block
+    let bindings_before = w.bindings.len()
+    // No auto-shrink inside Scene.step!
+    assert w.motion.items_cap == peak_tracks
+    assert w.sidecars.strokes == peak_strokes
+    assert w.sidecars.tris == peak_tris
+    assert w.sidecars.paints == peak_paints
+
+    // Explicit trim shrinks to small geometric floors while preserving surviving memo entry + live shown.
+    w.trim()
+    assert w.motion.items_cap == 64u64 && w.motion.keyed.slots.len() == 128u64
+    assert w.sidecars.strokes == 64u64 && w.sidecars.canvases == 16u64
+    assert w.sidecars.tris == 64u64 && w.sidecars.paints == 64u64
+    assert w.sidecars.surfaces < peak_surfaces
+    assert w.slab.v.memo.entries.len() == 1u64 && w.slab.v.memo.entries_cap == 1u64
+    assert w.slab.v.memo.buckets_cap == w.slab.v.memo.buckets.len()
+    assert w.slab.shown.live.len() == 2u64 && w.slab.shown.tris.len() == 3u64
+    assert w.slab.v.decl.paints.len() == 4u64 && w.slab.shown.surfaces.len() == 1u64
+    // Untouched fields.
+    assert w.slab.shown.ghost_cap == peak_ghost && w.slab.prev.ghost_cap == peak_ghost
+    assert w.eph.focus == act
+    assert w.later.len() == later_before && w.next_deadline_ns() == due_before
+    let .Some(right_after) = w.authority.right(act.bits) else { assert false; return }
+    assert right_after == right_before
+    assert w.members.live.len() == members_before
+    assert w.a11y.curr.nodes.len() == a11y_before
+    assert w.latch.routes().stamp == stamp_before
+    assert w.routing.revision == rev_before && w.routing.displayed.block == block_before
+    assert w.bindings.len() == bindings_before
+
+    // Idempotent second trim allocates nothing.
+    let t0 = std.perf.heap_allocs()
+    w.trim()
+    assert std.perf.heap_allocs() == t0
+
+    // Immediate warm Relayout across BOTH rotating Shown buffers allocates nothing and does not trap.
+    let r0 = std.perf.heap_allocs()
+    warm_relayout_pair(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == r0
+    assert w.slab.shown.live.len() == 2u64 && w.slab.prev.live.len() == 2u64
+    assert w.slab.shown.tris.len() == 3u64 && w.slab.prev.tris.len() == 3u64
+
+    // Surviving memo entry still hits on subsequent Rebuild (entries stays 1, ready stays true).
+    w.pending = ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    assert w.slab.v.memo.entries.len() == 1u64 && w.slab.v.memo.entries[0u64].ready
+    assert w.slab.shown.live.len() == 2u64
+
+    // Drop to 0 sidecars/memos and trim immediately (even while prev/draft still hold previous frame's data).
+    ui.dispatch_with(mut w, mut app, RichMsg.Set { canvases: 0u64, strokes: 0u64, tris: 0u64, paints: 0u64, surfaces: 0u64, memos: 0u64, anim: false, flip: false }, rich_app_draw, rich_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    w.trim()
+    assert w.sidecars.strokes == 0u64 && w.sidecars.canvases == 0u64
+    assert w.sidecars.tris == 0u64 && w.sidecars.paints == 0u64
+    assert w.slab.v.memo.entries.len() == 0u64 && w.slab.v.memo.entries_cap == 0u64
+    assert w.draft.memo.entries.len() == 0u64 && w.draft.memo.entries_cap == 0u64
+    let r1 = std.perf.heap_allocs()
+    warm_relayout_pair(mut w, mut app, mut sh)
+    assert std.perf.heap_allocs() == r1
+    assert w.slab.shown.ghost_cap == peak_ghost
+
+    // Rebuild growing sidecars back up after trim works cleanly.
+    ui.dispatch_with(mut w, mut app, RichMsg.Set { canvases: 4u64, strokes: 20u64, tris: 10u64, paints: 5u64, surfaces: 2u64, memos: 3u64, anim: false, flip: false }, rich_app_draw, rich_app_on)
+    // Also exercise trim() while staged == true before step!
+    assert w.staged
+    w.trim()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, rich_app_draw)
+    assert w.slab.shown.live.len() == 80u64 && w.slab.shown.tris.len() == 10u64
+    assert w.slab.v.decl.paints.len() == 5u64 && w.slab.shown.surfaces.len() == 2u64
+    assert w.slab.v.memo.entries.len() == 3u64
+
+    // Active animations survive trim cleanly when shrinking from oversized capacity.
+    let aw = ui.Scene.open<AnimMsg>(128u64, 400.0, 900.0)
+    let aapp = AnimApp { count: 20u64 }
+    let _ = aw.step_with(aapp, mut sh, ui.OutlineText {}, anim_app_draw)
+    ui.engine.reserve_track_slots(mut aw.motion, 1024u64)
+    ui.dispatch_with(mut aw, mut aapp, AnimMsg.Flip, anim_app_draw, anim_app_on)
+    let _ = aw.step_with(aapp, mut sh, ui.OutlineText {}, anim_app_draw)
+    let live_n = aw.motion.items.len()
+    assert live_n >= 100u64 && aw.motion.items_cap == 1024u64
+    let sample_id = ui.key("root").index(5u64)
+    let sample_before = aw.motion.at(sample_id, ui.Prop.Alpha, 16_000_000u64)
+    aw.trim()
+    assert aw.motion.items.len() == live_n && aw.motion.items_cap < 1024u64
+    let sample_after = aw.motion.at(sample_id, ui.Prop.Alpha, 16_000_000u64)
+    assert sample_after.x == sample_before.x && sample_after.v == sample_before.v
+    let ta0 = std.perf.heap_allocs()
+    warm_anim_ticks(mut aw, mut aapp, mut sh, 0u64)
+    assert std.perf.heap_allocs() == ta0
+
+    // Zero-cap Scene trim is a zero-alloc no-op.
+    let zw = ui.Scene.open<Pair16>(0u64, 0.0, 0.0)
+    let z0 = std.perf.heap_allocs()
+    zw.trim()
+    assert std.perf.heap_allocs() == z0 && zw.motion.items_cap == 0u64
+}
+
+@derive(Copy)
+priv struct SprungApp { wide: bool = false }
+
+priv fn sprung_app_draw(s: SprungApp, mut v: ui.View<bool>) {
+    v.col("root", ui.Box {}, |mut v| {
+        let w_pt: f32 = if s.wide { 80.0 } else { 20.0 }
+        for i in 0u64..65u64 {
+            v.row_ix(i, ui.Box { w: ui.Sizing.Fixed { pt: w_pt }, h: ui.Sizing.Fixed { pt: 10.0 } }, |mut v| {
+                v.spring_size()
+            })
+        }
+    })
+}
+
+priv fn sprung_app_on(mut s: SprungApp, move msg: bool, move cmds: ui.Cmds<bool>) -> ui.Cmds<bool> {
+    s.wide = msg
+    cmds
+}
+
+test "Instant mode clears sizing on final Tracks.drop and reserves tracks when sizing stays true" {
+    let sh = ui.FakeShell {}
+
+    // Sub-case 1: animate a single Width track and drop it directly via Tracks.drop.
+    let w = ui.Scene.open<bool>(128u64, 400.0, 900.0)
+    let app = SprungApp { wide: false }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, sprung_app_draw)
+    assert w.slab.v.decl.sprung.len() == 65u64
+    w.prefer(ui.MotionPref.Instant)
+    let probe_id = ui.key("root")
+    w.motion.animate(probe_id, ui.Prop.Width, motion.Pose { x: 20.0, v: 0.0 }, 40.0, 0u64, .Inherit)
+    assert w.motion.sizing && w.motion.items.len() == 1u64
+    w.motion.drop(probe_id, ui.Prop.Width)
+    assert w.motion.items.len() == 0u64 && !w.motion.sizing
+    w.trim()
+    ui.dispatch_with(mut w, mut app, true, sprung_app_draw, sprung_app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, sprung_app_draw)
+    assert w.motion.items.len() == 0u64 && w.motion.items_cap == 64u64
+
+    // Sub-case 2: even if t.sizing is forced true with 0 live tracks, ensure_track_capacity guards Instant.
+    let w2 = ui.Scene.open<bool>(128u64, 400.0, 900.0)
+    let app2 = SprungApp { wide: false }
+    let _ = w2.step_with(app2, mut sh, ui.OutlineText {}, sprung_app_draw)
+    assert w2.slab.v.decl.sprung.len() == 65u64
+    w2.prefer(ui.MotionPref.Instant)
+    w2.motion.sizing = true
+    assert w2.motion.items.len() == 0u64 && w2.motion.items_cap == 64u64
+    w2.trim()
+    ui.dispatch_with(mut w2, mut app2, true, sprung_app_draw, sprung_app_on)
+    let _ = w2.step_with(app2, mut sh, ui.OutlineText {}, sprung_app_draw)
+    assert w2.motion.items_cap >= 130u64
+}
+
+test "next_pow2_from with saturating_mul matches 16-floor doubling and saturates without overflow near u64::MAX" {
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(0u64, 2u64)) == 16u64
+    for cap in 1u64..9u64 {
+        assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(cap, 2u64)) == 16u64
+    }
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(9u64, 2u64)) == 32u64
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(16u64, 2u64)) == 32u64
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(17u64, 2u64)) == 64u64
+    let half_max: u64 = 1u64 << 62
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(half_max, 2u64)) == (1u64 << 63)
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(half_max + 1u64, 2u64)) == (1u64 << 63) + 2u64
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(1u64 << 63, 2u64)) == std.u64.MAX
+    assert ui.engine.next_pow2_from(16u64, std.u64.saturating_mul(std.u64.MAX, 2u64)) == std.u64.MAX
+}

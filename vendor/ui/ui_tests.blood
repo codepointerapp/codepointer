@@ -1,0 +1,661 @@
+/// Zero-allocation budget tests for core UI geometry, identity, UTF-8, `Cmds`, and `TestText`.
+namespace ui
+
+/// 41-byte ASCII sample exceeding the 23-byte inline `str` threshold to test heap-backed slices.
+priv const HASH_SAMPLE_TEXT: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDE"
+
+/// Prefix lengths covering every branch of `ui_hash_bytes_slice`: 0, 1..=3, 4..=7, 8..=16,
+/// and >16 with 0, 1, and 2+ full 8-byte loop steps, both aligned and with a trailing tail.
+priv const HASH_SAMPLE_LENGTHS: [u64; 16] = [
+    0, 1, 2, 3, 4, 7, 8, 12, 16, 17, 23, 24, 25, 32, 37, 41,
+]
+
+priv const HASH_SUBSLICE_START: u64 = 3
+priv const HASH_SUBSLICE_END: u64 = 28
+
+/// 11 UTF-8 bytes encoding 5 scalars (1, 2, 3, 4, and 1 bytes).
+priv const UTF8_SAMPLE_TEXT: str = "a\u{00E9}\u{20AC}\u{1F680}z"
+
+/// 46-byte and 47-byte payloads exceeding the 23-byte inline `str` threshold.
+priv const CMDS_FIRST_PAYLOAD: str = "first command payload exceeding inline storage"
+priv const CMDS_SECOND_PAYLOAD: str = "second command payload exceeding inline storage"
+
+priv const CMDS_SEND_MESSAGE: u32 = 11
+priv const CMDS_AFTER_MESSAGE: u32 = 22
+priv const CMDS_AFTER_DELAY_MS: i64 = 25
+priv const CMDS_OWNED_DELAY_MS: i64 = 50
+priv const CMDS_ANIMATE_TARGET: f32 = 0.5
+
+@derive(Copy)
+priv struct IdentityExpectations {
+    priv subslice_hash: u64,
+    priv subslice_id: Id,
+    priv utf8_hash: u64,
+    priv utf8_id: Id,
+}
+
+priv fn make_heap_text(text: str) -> str {
+    let owned = std.text.with_capacity(text.len())
+    owned.push(text)
+    owned
+}
+
+priv fn assert_split_span(actual: (f32, f32, f32), head: f32, used: f32, rest: f32) {
+    assert actual.0 == head
+    assert actual.1 == used
+    assert actual.2 == rest
+}
+
+priv fn assert_outline_eq(actual: OutlineText, expected: OutlineText) {
+    assert actual.advance == expected.advance
+    assert actual.line == expected.line
+    assert actual.ascent == expected.ascent
+    assert actual.cap == expected.cap
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_ui_geometry_zero_alloc() {
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+    let non_finite = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+
+    // nonneg_f32: non-finite, negative, and signed zero normalize to +0.0; large values cap.
+    for value in [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        negative_zero,
+        0.0,
+        -12.5,
+        std.f32.MIN,
+    ] {
+        assert nonneg_f32(value).to_bits() == 0
+    }
+    assert nonneg_f32(0.25) == 0.25
+    assert nonneg_f32(MAX_LAYOUT_F32) == MAX_LAYOUT_F32
+    assert nonneg_f32(2.0e30) == MAX_LAYOUT_F32
+    assert nonneg_f32(std.f32.MAX) == MAX_LAYOUT_F32
+
+    // Rect.new and Rect.zero preserve exact coordinates without clamping.
+    let zero = Rect.zero()
+    assert zero.x == 0.0
+    assert zero.y == 0.0
+    assert zero.w == 0.0
+    assert zero.h == 0.0
+
+    let base = Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert base.x == 10.0
+    assert base.y == 20.0
+    assert base.w == 30.0
+    assert base.h == 40.0
+
+    let negative_rect = Rect.new(-10.0, -5.0, -4.0, -2.0)
+    assert negative_rect.x == -10.0
+    assert negative_rect.y == -5.0
+    assert negative_rect.w == -4.0
+    assert negative_rect.h == -2.0
+
+    // Rect.contains: non-finite rect/point, non-positive extents, half-open edges, and f64 bounds.
+    let invalid_rects = [
+        Rect.new(std.f32.NAN, 0.0, 10.0, 10.0),
+        Rect.new(0.0, std.f32.INFINITY, 10.0, 10.0),
+        Rect.new(0.0, 0.0, std.f32.NEG_INFINITY, 10.0),
+        Rect.new(0.0, 0.0, 10.0, std.f32.NAN),
+        Rect.new(0.0, 0.0, 0.0, 10.0),
+        Rect.new(0.0, 0.0, -5.0, 10.0),
+        Rect.new(0.0, 0.0, 10.0, 0.0),
+        Rect.new(0.0, 0.0, 10.0, -5.0),
+    ]
+    for candidate in invalid_rects {
+        assert !candidate.contains(0.0, 0.0)
+    }
+    for bad in non_finite {
+        assert !base.contains(bad, 25.0)
+        assert !base.contains(15.0, bad)
+    }
+    assert base.contains(10.0, 20.0)
+    assert base.contains(25.0, 40.0)
+    assert !base.contains(9.5, 25.0)
+    assert !base.contains(40.0, 25.0)
+    assert !base.contains(45.0, 25.0)
+    assert !base.contains(15.0, 19.5)
+    assert !base.contains(15.0, 60.0)
+    assert !base.contains(15.0, 65.0)
+    // 16_777_216.0 + 0.5 rounds back to 16_777_216.0 in f32, and 3e38 + 3e38 overflows f32.
+    assert Rect.new(16_777_216.0, 16_777_216.0, 0.5, 0.5).contains(16_777_216.0, 16_777_216.0)
+    assert Rect.new(3.0e38, 0.0, 3.0e38, 10.0).contains(std.f32.MAX, 5.0)
+
+    assert base.right() == 40.0
+    assert base.bottom() == 60.0
+    let shifted_origin = Rect.new(-10.0, -5.0, 4.0, 2.0)
+    assert shifted_origin.right() == -6.0
+    assert shifted_origin.bottom() == -3.0
+    assert base.offset(5.0, -4.0) == Rect.new(15.0, 16.0, 30.0, 40.0)
+
+    // Rect.inset_xy and Rect.inset: shrink, expand, over-inset clamp, and non-finite guards.
+    assert base.inset_xy(4.0, 5.0) == Rect.new(14.0, 25.0, 22.0, 30.0)
+    assert base.inset_xy(-2.0, -3.0) == Rect.new(8.0, 17.0, 34.0, 46.0)
+    assert base.inset_xy(20.0, 25.0) == Rect.new(30.0, 45.0, 0.0, 0.0)
+    assert base.inset_xy(std.f32.NAN, std.f32.INFINITY) == base
+    assert Rect.new(10.0, 20.0, std.f32.INFINITY, -5.0).inset_xy(2.0, 3.0)
+        == Rect.new(12.0, 23.0, 0.0, 0.0)
+    assert Rect.new(std.f32.NAN, std.f32.INFINITY, 30.0, 40.0).inset_xy(2.0, 3.0)
+        == Rect.new(0.0, 0.0, 26.0, 34.0)
+    assert Rect.new(3.0e38, -3.0e38, 10.0, 40.0).inset_xy(3.0e38, -3.0e38) == zero
+    assert base.inset(5.0) == Rect.new(15.0, 25.0, 20.0, 30.0)
+    assert base.inset(50.0) == Rect.new(60.0, 70.0, 0.0, 0.0)
+    assert base.inset(std.f32.NAN) == base
+
+    // Rect.with_w and Rect.with_h clamp through nonneg_f32.
+    assert base.with_w(64.0) == Rect.new(10.0, 20.0, 64.0, 40.0)
+    assert base.with_w(-5.0) == Rect.new(10.0, 20.0, 0.0, 40.0)
+    assert base.with_w(std.f32.NAN) == Rect.new(10.0, 20.0, 0.0, 40.0)
+    assert base.with_w(std.f32.MAX) == Rect.new(10.0, 20.0, MAX_LAYOUT_F32, 40.0)
+    assert base.with_h(48.0) == Rect.new(10.0, 20.0, 30.0, 48.0)
+    assert base.with_h(-5.0) == Rect.new(10.0, 20.0, 30.0, 0.0)
+    assert base.with_h(std.f32.INFINITY) == Rect.new(10.0, 20.0, 30.0, 0.0)
+    assert base.with_h(std.f32.MAX) == Rect.new(10.0, 20.0, 30.0, MAX_LAYOUT_F32)
+
+    assert_split_span(split_span(100.0, 30.0, 10.0), 30.0, 40.0, 60.0)
+    assert_split_span(split_span(100.0, 80.0, 30.0), 80.0, 100.0, 0.0)
+    assert_split_span(split_span(40.0, 60.0, 10.0), 40.0, 40.0, 0.0)
+    assert_split_span(split_span(40.0, 60.0, 0.0), 40.0, 40.0, 0.0)
+    assert_split_span(split_span(-5.0, 10.0, 2.0), 0.0, 0.0, 0.0)
+    assert_split_span(split_span(50.0, std.f32.NAN, -4.0), 0.0, 0.0, 50.0)
+
+    let (left, left_rest) = base.split_left(12.0, 4.0)
+    assert left == Rect.new(10.0, 20.0, 12.0, 40.0)
+    assert left_rest == Rect.new(26.0, 20.0, 14.0, 40.0)
+    let (left_gap, left_gap_rest) = base.split_left(24.0, 10.0)
+    assert left_gap == Rect.new(10.0, 20.0, 24.0, 40.0)
+    assert left_gap_rest == Rect.new(40.0, 20.0, 0.0, 40.0)
+    let (left_over, left_over_rest) = base.split_left(50.0, 6.0)
+    assert left_over == base
+    assert left_over_rest == Rect.new(40.0, 20.0, 0.0, 40.0)
+
+    let (top, top_rest) = base.split_top(15.0, 5.0)
+    assert top == Rect.new(10.0, 20.0, 30.0, 15.0)
+    assert top_rest == Rect.new(10.0, 40.0, 30.0, 20.0)
+    let (top_gap, top_gap_rest) = base.split_top(32.0, 12.0)
+    assert top_gap == Rect.new(10.0, 20.0, 30.0, 32.0)
+    assert top_gap_rest == Rect.new(10.0, 60.0, 30.0, 0.0)
+    let (top_over, top_over_rest) = base.split_top(55.0, 6.0)
+    assert top_over == base
+    assert top_over_rest == Rect.new(10.0, 60.0, 30.0, 0.0)
+
+    // rect_intersect: overlap, contained, touching edge, and disjoint.
+    let overlap = Rect.new(25.0, 35.0, 30.0, 40.0)
+    assert rect_intersect(base, overlap) == Rect.new(25.0, 35.0, 15.0, 25.0)
+    let inner = Rect.new(15.0, 25.0, 10.0, 10.0)
+    assert rect_intersect(base, inner) == inner
+    assert rect_intersect(base, Rect.new(40.0, 25.0, 10.0, 10.0)) == Rect.new(40.0, 25.0, 0.0, 10.0)
+    assert rect_intersect(base, Rect.new(80.0, 90.0, 5.0, 5.0)) == Rect.new(80.0, 90.0, 0.0, 0.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_ui_identity_and_utf8_zero_alloc(
+    heap_sample: str,
+    utf8_sample: str,
+    expected_hashes: [u64],
+    expected_ids: [Id],
+    expected: IdentityExpectations,
+) {
+    assert expected_hashes.len() == HASH_SAMPLE_LENGTHS.len()
+    assert expected_ids.len() == HASH_SAMPLE_LENGTHS.len()
+
+    let raw: [u8] = heap_sample
+    let root = Id.root()
+    for index in 0..HASH_SAMPLE_LENGTHS.len() {
+        let slice = raw[0..HASH_SAMPLE_LENGTHS[index]]
+        assert ui_hash_bytes_slice(slice) == expected_hashes[index]
+        let child = root.child_bytes(slice)
+        assert child == expected_ids[index]
+        assert !child.is_none()
+    }
+
+    // Non-zero-offset subslice and multi-byte UTF-8 slice.
+    let subslice = raw[HASH_SUBSLICE_START..HASH_SUBSLICE_END]
+    assert ui_hash_bytes_slice(subslice) == expected.subslice_hash
+    assert root.child_bytes(subslice) == expected.subslice_id
+
+    let utf8_bytes: [u8] = utf8_sample
+    assert utf8_bytes.len() == 11
+    assert ui_hash_bytes_slice(utf8_bytes) == expected.utf8_hash
+    assert root.child_bytes(utf8_bytes) == expected.utf8_id
+
+    // Order sensitivity and step_key's zero-result guard (never returns NO_KEY).
+    let first_part = raw[0..4]
+    let second_part = raw[4..8]
+    assert root.child_bytes(first_part).child_bytes(second_part)
+        != root.child_bytes(second_part).child_bytes(first_part)
+    let local_hash = avalanche(1, ui_hash_bytes_slice(first_part))
+    let cancelling_parent = Id { bits: std.u64.rotate_right(local_hash, 13) }
+    assert cancelling_parent.child_bytes(first_part) == Id { bits: 1 }
+
+    // utf8_is_lead across all 256 byte values and the 5-scalar UTF-8 sample.
+    for value in 0..256 {
+        let expected_lead = value < 0x80 || value >= 0xC0
+        assert utf8_is_lead(value.to_u8()) == expected_lead
+    }
+    let lead_count: u64 = 0
+    for byte in utf8_bytes {
+        if utf8_is_lead(byte) { lead_count += 1 }
+    }
+    assert lead_count == 5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_cmds_zero_alloc(
+    mut copy_cmds: Cmds<u32>,
+    mut owned_cmds: Cmds<str>,
+    target_id: Id,
+    expected_first: str,
+    expected_second: str,
+) {
+    // Fresh Copy and owning sinks allocate no backing storage and return .None on pop.
+    let fresh_copy = Cmds.new<u32>()
+    assert fresh_copy.is_empty()
+    assert fresh_copy.len() == 0
+    assert fresh_copy.pop() is .None
+
+    let fresh_owned = Cmds.new<str>()
+    assert fresh_owned.is_empty()
+    assert fresh_owned.len() == 0
+    assert fresh_owned.pop() is .None
+
+    // Pre-populated Copy sink pops every Effect variant in LIFO order and retains capacity.
+    let copy_capacity = copy_cmds.items.cap()
+    assert !copy_cmds.is_empty()
+    assert copy_cmds.len() == 7
+
+    let .Some(.Authority(.Enable { id, enabled })) = copy_cmds.pop() else { assert false; return }
+    assert id == target_id
+    assert !enabled
+    assert !copy_cmds.is_empty()
+    assert copy_cmds.len() == 6
+
+    assert copy_cmds.pop() is .Some(.Fullscreen)
+    assert copy_cmds.pop() is .Some(.Quit)
+
+    let .Some(.Animate { key: animated_id, prop, to, token }) = copy_cmds.pop() else {
+        assert false
+        return
+    }
+    assert animated_id == target_id
+    assert prop == .Alpha
+    assert to == CMDS_ANIMATE_TARGET
+    assert token == motion.SNAP
+
+    let .Some(.Focus(focused_id)) = copy_cmds.pop() else { assert false; return }
+    assert focused_id == target_id
+
+    let .Some(.After { delay_ns: copy_delay_ns, msg: copy_after }) = copy_cmds.pop() else {
+        assert false
+        return
+    }
+    assert copy_delay_ns == CMDS_AFTER_DELAY_MS.to_u64() * 1_000_000
+    assert copy_after == CMDS_AFTER_MESSAGE
+
+    let .Some(.Send(copy_sent)) = copy_cmds.pop() else { assert false; return }
+    assert copy_sent == CMDS_SEND_MESSAGE
+
+    assert copy_cmds.is_empty()
+    assert copy_cmds.len() == 0
+    assert copy_cmds.pop() is .None
+    assert copy_cmds.items.cap() == copy_capacity
+
+    // Pre-populated owning sink pops and drops heap-backed str payloads without allocating.
+    let owned_capacity = owned_cmds.items.cap()
+    assert !owned_cmds.is_empty()
+    assert owned_cmds.len() == 2
+
+    let .Some(.After { delay_ns: owned_delay_ns, msg: owned_second }) = owned_cmds.pop() else {
+        assert false
+        return
+    }
+    assert owned_delay_ns == CMDS_OWNED_DELAY_MS.to_u64() * 1_000_000
+    assert owned_second == expected_second
+    assert owned_cmds.len() == 1
+
+    let .Some(.Send(owned_first)) = owned_cmds.pop() else { assert false; return }
+    assert owned_first == expected_first
+
+    assert owned_cmds.is_empty()
+    assert owned_cmds.len() == 0
+    assert owned_cmds.pop() is .None
+    assert owned_cmds.items.cap() == owned_capacity
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_test_text_zero_alloc() {
+    let negative_zero = std.f32.from_bits(std.f32.SIGN)
+    let fallback: f32 = 9.0
+
+    // test_text_pos_or: valid, capped, and fallback branches.
+    assert test_text_pos_or(6.5, fallback) == 6.5
+    assert test_text_pos_or(MAX_LAYOUT_F32, fallback) == MAX_LAYOUT_F32
+    assert test_text_pos_or(std.f32.MAX, fallback) == MAX_LAYOUT_F32
+    for invalid in [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        negative_zero,
+        0.0,
+        -3.0,
+    ] {
+        assert test_text_pos_or(invalid, fallback) == fallback
+    }
+
+    let default_outline = OutlineText {
+        advance: FRACTIONAL_ADVANCE_PT,
+        line: FRACTIONAL_LINE_H_PT,
+        ascent: 12.1875,
+        cap: 9.140625,
+    }
+    assert_outline_eq(TestText.default_fractional().as_outline(), default_outline)
+    assert_outline_eq(
+        TestText.fractional(8.5, 20.0).as_outline(),
+        OutlineText { advance: 8.5, line: 20.0, ascent: 15.0, cap: 11.25 },
+    )
+    assert_outline_eq(
+        TestText.fractional(0.0, 20.0).as_outline(),
+        OutlineText { advance: FRACTIONAL_ADVANCE_PT, line: 20.0, ascent: 15.0, cap: 11.25 },
+    )
+    assert_outline_eq(
+        TestText.fractional(8.5, std.f32.NAN).as_outline(),
+        OutlineText { advance: 8.5, ..default_outline },
+    )
+    assert_outline_eq(
+        TestText.fractional(-1.0, std.f32.INFINITY).as_outline(),
+        default_outline,
+    )
+    assert_outline_eq(
+        TestText.fractional(std.f32.MAX, std.f32.MAX).as_outline(),
+        OutlineText {
+            advance: MAX_LAYOUT_F32,
+            line: MAX_LAYOUT_F32,
+            ascent: MAX_LAYOUT_F32 * 0.75,
+            cap: MAX_LAYOUT_F32 * 0.5625,
+        },
+    )
+}
+
+test "Rect geometry and nonneg_f32 helpers perform zero heap allocations" {
+    exercise_ui_geometry_zero_alloc()
+}
+
+test "Id.child_bytes, byte hashing, and utf8_is_lead perform zero heap allocations" {
+    let heap_sample = make_heap_text(HASH_SAMPLE_TEXT)
+    let root = Id.root()
+    let expected_hashes = Vec.with_capacity<u64>(HASH_SAMPLE_LENGTHS.len())
+    let expected_ids = Vec.with_capacity<Id>(HASH_SAMPLE_LENGTHS.len())
+    for length in HASH_SAMPLE_LENGTHS {
+        let prefix = heap_sample[0..length].clone()
+        expected_hashes.push(prefix.hash())
+        expected_ids.push(root.child(prefix))
+    }
+    let subslice_text = heap_sample[HASH_SUBSLICE_START..HASH_SUBSLICE_END].clone()
+    let expected = IdentityExpectations {
+        subslice_hash: subslice_text.hash(),
+        subslice_id: root.child(subslice_text),
+        utf8_hash: UTF8_SAMPLE_TEXT.hash(),
+        utf8_id: root.child(UTF8_SAMPLE_TEXT),
+    }
+    exercise_ui_identity_and_utf8_zero_alloc(
+        heap_sample,
+        UTF8_SAMPLE_TEXT,
+        expected_hashes.view_of(),
+        expected_ids.view_of(),
+        expected,
+    )
+}
+
+test "Cmds construction, queries, and pop perform zero heap allocations" {
+    let target_id = key("cmds-budget-target")
+    let copy_cmds = Cmds.new<u32>()
+    copy_cmds.send(CMDS_SEND_MESSAGE)
+    copy_cmds.after(std.time.millis(CMDS_AFTER_DELAY_MS), CMDS_AFTER_MESSAGE)
+    copy_cmds.focus(target_id)
+    copy_cmds.animate(target_id, .Alpha, CMDS_ANIMATE_TARGET, motion.SNAP)
+    copy_cmds.quit()
+    copy_cmds.fullscreen()
+    copy_cmds.set_enabled(target_id, false)
+
+    let owned_cmds = Cmds.new<str>()
+    owned_cmds.send(make_heap_text(CMDS_FIRST_PAYLOAD))
+    owned_cmds.after(std.time.millis(CMDS_OWNED_DELAY_MS), make_heap_text(CMDS_SECOND_PAYLOAD))
+
+    exercise_cmds_zero_alloc(
+        mut copy_cmds,
+        mut owned_cmds,
+        target_id,
+        CMDS_FIRST_PAYLOAD,
+        CMDS_SECOND_PAYLOAD,
+    )
+}
+
+test "TestText constructors and outline accessors perform zero heap allocations" {
+    exercise_test_text_zero_alloc()
+}
+
+priv fn draw_overlay_chain(_s: u64, mut v: ui.View<u64>) {
+    let ov = v.style(ui.Style { overlay: true })
+    v.col("gp", ui.Box { style: ov }) { mut v =>
+        v.col("mid", ui.Box {}) { mut v =>
+            v.rect("leaf", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) })
+        }
+    }
+    v.rect("plain", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0) })
+}
+
+test "decl_node_overlay checks has_overlay, ancestors, and stops on parent cycles" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<u64>(16, 100.0, 100.0)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_overlay_chain)
+    let .Some(mid) = w.slab.v.decl.find(ui.key("gp").child("mid")) else { assert false; return }
+    let leaf_id = ui.key("gp").child("mid").child("leaf")
+    let .Some(leaf) = w.slab.v.decl.find(leaf_id) else { assert false; return }
+    let .Some(plain) = w.slab.v.decl.find(ui.key("plain")) else { assert false; return }
+    assert decl_node_overlay(w.slab.v.decl, leaf.to_u64())
+    assert !decl_node_overlay(w.slab.v.decl, plain.to_u64())
+
+    // Fast path respects Decl.has_overlay.
+    w.slab.v.decl.has_overlay = false
+    assert !decl_node_overlay(w.slab.v.decl, leaf.to_u64())
+    w.slab.v.decl.has_overlay = true
+
+    // A malformed parent cycle terminates via the d.len() step bound.
+    w.slab.v.decl.parent[mid.to_u64()] = leaf
+    assert !decl_node_overlay(w.slab.v.decl, leaf.to_u64())
+}
+
+test "focus_entering walks ancestors and stops on out-of-bounds or cyclic parents" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<u64>(16, 100.0, 100.0)
+    let _ = w.step_with(0u64, mut sh, ui.OutlineText {}, draw_overlay_chain)
+    let gp_id = ui.key("gp")
+    let mid = w.slab.v.decl.find(gp_id.child("mid")) ?? ui.NO_NODE
+    let leaf = w.slab.v.decl.find(gp_id.child("mid").child("leaf")) ?? ui.NO_NODE
+    let plain = w.slab.v.decl.find(ui.key("plain")) ?? ui.NO_NODE
+    assert mid != ui.NO_NODE && leaf != ui.NO_NODE && plain != ui.NO_NODE
+    w.motion.animate(gp_id, .Alpha, motion.Pose { x: 0.0, v: 0.0 }, 1.0, 0u64, .Inherit)
+    assert focus_entering(w.slab.v.decl, w.motion, leaf.to_u64(), 0u64)
+    assert !focus_entering(w.slab.v.decl, w.motion, plain.to_u64(), 0u64)
+    assert !focus_entering(w.slab.v.decl, w.motion, w.slab.v.decl.len(), 0u64)
+
+    // Out-of-bounds parent index and malformed parent cycle both terminate with false.
+    w.slab.v.decl.parent[mid.to_u64()] = 999u32
+    assert !focus_entering(w.slab.v.decl, w.motion, leaf.to_u64(), 0u64)
+    w.slab.v.decl.parent[mid.to_u64()] = leaf
+    assert !focus_entering(w.slab.v.decl, w.motion, leaf.to_u64(), 0u64)
+}
+
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_scale_rect_xy_zero_alloc() {
+    let base = ui.Rect.new(10.0, 20.0, 30.0, 40.0)
+    assert scale_rect_xy(base, 2.5, 2.5) == ui.Rect.new(25.0, 50.0, 75.0, 100.0)
+    assert scale_rect_xy(base, 0.0, 0.0) == ui.Rect.zero()
+    assert scale_rect_xy(base, -0.5, -0.5) == ui.Rect.new(-5.0, -10.0, -15.0, -20.0)
+    assert scale_rect_xy(base, 2.0, 0.5) == ui.Rect.new(20.0, 10.0, 60.0, 20.0)
+    assert scale_rect_xy(base, 0.0, -1.5) == ui.Rect.new(0.0, -30.0, 0.0, -60.0)
+}
+
+test "scale_rect_xy scales origin and size without heap allocations" {
+    exercise_scale_rect_xy_zero_alloc()
+}
+
+@derive(Copy)
+priv struct ProvInputApp {
+    priv show_inner: bool = true
+    priv inner_down: bool = false
+    priv inner_mask_down: bool = true
+    priv inner_drag: bool = true
+}
+
+priv fn prov_input_draw(s: ProvInputApp, mut v: ui.View<u8>) {
+    v.col("root", ui.Box { w: .Fixed(300.0), h: .Fixed(300.0) }) { mut v =>
+        v.col("outer", ui.Box { w: .Fixed(200.0), h: .Fixed(120.0) }) { mut v =>
+            if s.show_inner {
+                v.rect("inner", ui.Box { w: .Fixed(60.0), h: .Fixed(40.0) })
+                if s.inner_down {
+                    let mask = if s.inner_mask_down {
+                        ui.InputMask.of(.Move).with(.Down)
+                    } else {
+                        ui.InputMask.of(.Move)
+                    }
+                    v.on_input_masked(mask, |move _e| ui.Reply.Pass)
+                } else {
+                    v.on_input_masked(ui.InputMask.of(.Move), |move _e| ui.Reply.Send(1u8))
+                }
+                if s.inner_drag {
+                    v.on_drag { _e => .None }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+            .Leave => ui.Reply.Send(2u8)
+            _ => ui.Reply.Pass
+        })
+    }
+}
+
+priv fn prov_input_on(mut _s: ProvInputApp, move _m: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> {
+    cmds
+}
+
+test "InputDriver commits provisional ancestor before arming drag-cleared leave" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let app = ProvInputApp {}
+    let w = ui.Scene.open<u8>(64u64, 300.0, 300.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, prov_input_draw)
+    let ir = w.rect_of(ui.key("root").child("outer").child("inner")) ?? ui.Rect.zero()
+    let (ix, iy) = (ir.x + 0.5 * ir.w, ir.y + 0.5 * ir.h)
+
+    // (1) Leaving ancestor whose handler unmounts the active drag must not be re-armed as pending.
+    w.input_with(mut app, .Move { x: ix, y: iy }, prov_input_draw, prov_input_on)
+    w.input_with(mut app, .Down { x: ix, y: iy }, prov_input_draw, prov_input_on)
+    assert w.eph.drag is .Some(_) && w.eph.input_ancestors.len() == 1u64
+    let outer_tgt = w.eph.input_ancestors[0u64]
+    let (dc, pc) = InputDriver.begin_input(mut w, .Cancel, 0u64)
+    assert pc is .Draw
+    prov_input_draw(app, mut w.draft)
+    let p_on = dc.after_draw(mut w)
+    assert p_on is .On { msg: 2u8 }
+    let sink = ui.dispatch_prepare(mut w)
+    app.show_inner = false
+    // Non-Send before Send keeps dispatch_next_pump on .Draw so after_draw pauses at pop_next_send.
+    sink.fullscreen()
+    sink.send(3u8)
+    ui.dispatch_enqueue(mut w, move sink)
+    let p_draw = dc.after_on(mut w)
+    assert p_draw is .Draw
+    prov_input_draw(app, mut w.draft)
+    let p_next = dc.after_draw(mut w)
+    assert p_next is .On { msg: 3u8 }
+    assert w.eph.drag is .None && w.eph.input_ancestors.is_empty()
+    assert w.input_pending_leave is .None
+    assert (dc.input_flags & INP_DRAIN_LEAVE) == 0u8
+    dc.abort(mut w)
+
+    // (2) Entering ancestor committed in .AfterDraw is visible when drag clears on the same draw.
+    app.show_inner = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, prov_input_draw)
+    w.input_with(mut app, .Down { x: ix, y: iy }, prov_input_draw, prov_input_on)
+    assert w.eph.drag is .Some(_)
+    w.eph.input_hover = .None
+    w.eph.input_ancestors.clear()
+    w.eph.pointer = .Hovers
+    w.eph.pointer_x = 260.0
+    w.eph.pointer_y = 260.0
+    w.routing.pointer_frozen = true
+    app.show_inner = false
+    ui.start_refresh_draft(mut w)
+    prov_input_draw(app, mut w.draft)
+    let de = InputDriver {
+        phase: .AfterDraw
+        floor: w.cmd_pending.len()
+        ancestor_change: .Some((outer_tgt, false))
+    }
+    let pe = de.after_draw(mut w)
+    assert pe is .Done
+    assert w.eph.drag is .None && w.eph.input_ancestors.len() == 1u64
+    assert w.input_pending_leave == .Some(outer_tgt)
+}
+
+test "InputDriver stages DownLeft click count until the probe completes" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let app = ProvInputApp { inner_down: true, inner_drag: false }
+    let w = ui.Scene.open<u8>(64u64, 300.0, 300.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, prov_input_draw)
+    let ir = w.rect_of(ui.key("root").child("outer").child("inner")) ?? ui.Rect.zero()
+    let (ix, iy) = (ir.x + 0.5 * ir.w, ir.y + 0.5 * ir.h)
+
+    // Aborted probe leaves input_clicks untouched.
+    let (d0, p0) = InputDriver.begin_input_with_meta(
+        mut w, .Down { x: ix, y: iy }, 0u64, InputMeta { time_ns: 1_000_000_000u64 })
+    assert p0 is .Draw
+    assert w.eph.input_clicks.count == 0u32
+    d0.abort(mut w)
+    assert w.eph.input_clicks.count == 0u32
+
+    // Completed .Pass probe commits clicks = 1 (not 2 after abort); masked-out and unmounted
+    // probes reset input_clicks instead of committing clicks = 2.
+    let pairs = [
+        (false, 1_010_000_000u64, 1_020_000_000u64),
+        (true, 1_030_000_000u64, 1_040_000_000u64),
+    ]
+    for (unmount, seed_ns, reset_ns) in pairs {
+        app.inner_mask_down = true
+        let (ds, ps) = InputDriver.begin_input_with_meta(
+            mut w, .Down { x: ix, y: iy }, 0u64, InputMeta { time_ns: seed_ns })
+        assert ps is .Draw
+        if w.draft.input_request is .Some(r) && r.event.kind is .Down { clicks, .. } {
+            assert clicks == 1u32
+        } else { assert false }
+        prov_input_draw(app, mut w.draft)
+        let _ = ds.after_draw(mut w)
+        ds.abort(mut w)
+        assert w.eph.input_clicks.count == 1u32
+
+        let (dr, pr) = InputDriver.begin_input_with_meta(
+            mut w, .Down { x: ix, y: iy }, 0u64, InputMeta { time_ns: reset_ns })
+        assert pr is .Draw
+        if w.draft.input_request is .Some(r) && r.event.kind is .Down { clicks, .. } {
+            assert clicks == 2u32
+        } else { assert false }
+        if unmount { app.show_inner = false } else { app.inner_mask_down = false }
+        prov_input_draw(app, mut w.draft)
+        if dr.after_draw(mut w) is .Draw {
+            prov_input_draw(app, mut w.draft)
+            let _ = dr.after_draw(mut w)
+        }
+        dr.abort(mut w)
+        assert w.eph.input_clicks.count == 0u32
+    }
+}
