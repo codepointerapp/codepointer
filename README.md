@@ -39,6 +39,7 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 - Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Project > Recreate Kits writes one
   for the system and one for Blood. To build this app in itself, start it once with `BLOOD_CC` set and
   recreate the kits, or put `export BLOOD_CC=...` in the Blood kit. Other compilers are not looked for yet.
+- The minimap beside the text shows all lines, also folded ones, without the colours of the language.
 - `scintilla/`: Scintilla without a window. `native/` is ours, with the colours for Blood; Scintilla and Lexilla are not in
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.
 - `vendor/`: copies of Blood's own packages `ui`, `vt` and those they need (MIT). Two of their
