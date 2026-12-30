@@ -43,7 +43,14 @@ struct TaskInfo {
     QString getTooltip() const;
 };
 
-enum class ProjectType { cmake, cargo, golang, meson, unknown };
+enum class ProjectType {
+    cmake,
+    cargo,
+    golang,
+    meson,
+    blood,
+    unknown,
+};
 
 struct ProjectBuildConfig {
     ProjectBuildConfig() = default;
@@ -67,6 +74,7 @@ struct ProjectBuildConfig {
     static auto tryGuessFromCargo(const QString &fileName) -> std::shared_ptr<ProjectBuildConfig>;
     static auto tryGuessFromGo(const QString &fileName) -> std::shared_ptr<ProjectBuildConfig>;
     static auto tryGuessFromMeson(const QString &fileName) -> std::shared_ptr<ProjectBuildConfig>;
+    static auto tryGuessFromBlood(const QString &fileName) -> std::shared_ptr<ProjectBuildConfig>;
     static auto buildFromDirectory(const QString &dirName) -> std::shared_ptr<ProjectBuildConfig>;
     static auto buildFromFile(const QString &fileName) -> std::shared_ptr<ProjectBuildConfig>;
     static auto buildFromJsonFile(const QString &jsonFileName)
@@ -78,6 +86,7 @@ struct ProjectBuildConfig {
     auto updateBinariesCargo() -> void;
     auto updateBinariesGo() -> void;
     auto updateBinariesMeson() -> void;
+    auto updateBinariesBlood() -> void;
 
     auto saveToFile(const QString &jsonFileName) -> void;
     auto findIndexOfTask(const QString &taskName) -> int;

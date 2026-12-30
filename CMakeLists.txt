@@ -255,6 +255,8 @@ set(codepointer_sources
     src/plugins/hexviewer/hextextoperationsadapter.cpp
     src/plugins/hexviewer/hextextoperationsadapter.h
     src/plugins/ProjectManager/BuildRunOutput.ui
+    src/plugins/ProjectManager/BloodLangParser.cpp
+    src/plugins/ProjectManager/BloodLangParser.hpp
     src/plugins/ProjectManager/CompilerOutputDecoders.cpp
     src/plugins/ProjectManager/CompilerOutputDecoders.h
     src/plugins/ProjectManager/kitdefinitions.h
