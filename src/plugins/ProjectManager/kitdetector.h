@@ -20,6 +20,7 @@ enum class Toolchain {
     GCC,
     Clang,
     Rust,
+    BloodLang,
 };
 
 struct ExtraPath {
