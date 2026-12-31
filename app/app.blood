@@ -55,26 +55,18 @@ pub enum Choice { Project, Task, Program, Branch, Kit, Setting { i: u64 } }
 pub enum Command {
     Nothing
     // The shell
-    New, Open, OpenProject, Exit, HideMenus, AppMenu, Settings, OpenConfig, About
-    ToggleProject, ToggleOutput, HideBottom, ShowTerm { id: u64 }, ShowSearch, ShowLog
+    New, Open, Exit, HideMenus, AppMenu, Settings, OpenConfig, About
+    ToggleOutput, HideBottom, ShowLog
     Tab { n: u64 }, LastTab, NextTab, PreviousTab
     // A tab
     Save, SaveAs, Close { id: u64 }, CloseAll, CloseOthers { id: u64 }, CopyName { id: u64 }, CopyPath { id: u64 }
     Undo, Redo, Cut, Copy, Paste, SelectAll
-    Find { form: Form }, FindNext, FindPrevious, ReplaceOne, ReplaceAll, GoToLine, HideForm
-    TogglePreview, ToggleEditor, SwitchEditor, Minimap
-    // Projects and search
-    QuickOpen, FindInFiles, Search, SearchCase, SearchWords, SearchRegex, SearchCollapse
-    Project { i: u64 }, CloseProject
-    // Terminal
-    ToggleTerminal, CloseTerm { id: u64 }
-    // Build
-    Build, Run, Task { i: u64 }, Program { i: u64 }, PickTask { i: u64 }, PickProgram { i: u64 }, RunScript, Issues, EditProject, DeleteBuild
-    /// The first one is no kit.
-    PickKit { i: u64 }, RecreateKits, RescanKits, EditKit
-    // Git
-    DiffFile, LogFile, RevertFile, LogProject, Commit, Amend, Stash, StashPop, GitPanel, GitRefresh
-    Branch { i: u64 }, NewBranch, DeleteBranch, CheckAll, CheckNone, RevertChecked, CommitNow, AmendToggle, ForceToggle, Push
+    // What a plugin does itself
+    Editor { command: codepointer.texteditor.Command }
+    Code { command: codepointer.code.Command }
+    Projects { command: codepointer.projects.Command }
+    Terminal { command: codepointer.term.Command }
+    Git { command: codepointer.gitui.Command }
     // The buttons of a dialog
     Yes, No, Cancel, Force, Parent, Hidden, Section { i: u64 }, Flip { i: u64 }, PickSetting { i: u64, n: u64 }, Defaults
 }
@@ -120,10 +112,10 @@ pub enum Tag {
     /// Whether the desktop is a light one.
     Desktop
     Programs { root: str }
-    Root { command: Command, file: str }
+    Root { command: codepointer.gitui.Command, file: str }
     GitDir { root: str }
     Status { root: str }
-    FileStatus { root: str, file: str, command: Command }
+    FileStatus { root: str, file: str, command: codepointer.gitui.Command }
     Diff { key: str, title: str, tooltip: str }
     CommitDiff { root: str, path: str }
     Log { root: str }
@@ -340,44 +332,26 @@ pub struct App {
     pub before: Option<codepointer.settings.Settings> = .None
 }
 
-// Plugins (section 8.2): a fixed order, a typed request for one of them, and events for all
+// Plugins (section 8.2): a list in a fixed order, a typed request for one of them, and events for all
 
-@derive(Copy, Eq)
-pub enum Plugin { Editor, Code, Projects, Search, Terminal, Build, Git, Output }
-
-pub const PLUGINS: [Plugin; 8] = [.Editor, .Code, .Projects, .Search, .Terminal, .Build, .Git, .Output]
-
-/// The name of its section in the settings.
-pub fn Plugin.id(p: Plugin) -> str {
-    match p {
-        .Editor => "editor"
-        .Code => "code"
-        .Projects => "projects"
-        .Search => "search"
-        .Terminal => "terminal"
-        .Build => "build"
-        .Git => "git"
-        .Output => "output"
-    }
+/// What the core knows of a plugin. Its functions cannot use files, so a menu item has a command, and
+/// `codepointer.plugins` takes that to the plugin.
+pub struct Plugin {
+    /// The name of its section in the settings.
+    pub id: str
+    pub name: str
+    /// It cannot be turned off.
+    pub needed: bool = false
+    /// Adds its settings.
+    pub declare: fn(mut codepointer.settings.Settings) -> ()
+    /// Adds the items it has in the menus now.
+    pub menus: fn(App, mut codepointer.menus.Bar) -> ()
 }
 
-pub fn Plugin.name(p: Plugin) -> str {
-    match p {
-        .Editor => "Text Editor"
-        .Code => "Code Editor"
-        .Projects => "Projects"
-        .Search => "Find in Files"
-        .Terminal => "Terminal"
-        .Build => "Build and Run"
-        .Git => "Git"
-        .Output => "Output"
-    }
-}
+/// The `declare` of a plugin without settings.
+pub fn no_settings(mut _s: codepointer.settings.Settings) { }
 
-/// Without the text editor there is nothing to show a file with.
-pub fn Plugin.can_disable(p: Plugin) -> bool { p != .Editor }
-
-pub fn App.enabled(a: App, p: Plugin) -> bool { !p.can_disable() || a.settings.bool(p.id(), "enabled") }
+pub fn App.enabled(a: App, id: str) -> bool { codepointer.plugins.all().any { p => p.id == id && (p.needed || a.settings.bool(id, "enabled")) } }
 
 pub enum Request {
     OpenFile { path: str }
@@ -390,50 +364,6 @@ pub enum Event {
     TabShown
     ProjectShown
     SettingsChanged
-}
-
-/// How well a plugin can answer a request; zero is not at all.
-fn score(p: Plugin, r: Request) -> u64 needs { std.sys.Fs } {
-    match r {
-        .OpenFile { path } => match p {
-            .Editor => if is_binary(path) { 0 } else { 10 }
-            .Code => if codepointer.code.suits(path) { 20 } else { 0 }
-            _ => 0
-        }
-        .RunCommand { .. } => if p == .Terminal { 10 } else { 0 }
-    }
-}
-
-/// Sends a request to the plugin that answers it best. Tells whether there is one.
-pub fn App.request(mut a: App, r: Request) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let best: Option<Plugin> = .None
-    let most: u64 = 0
-    for p in PLUGINS {
-        let n = if a.enabled(p) { score(p, r) } else { 0 }
-        if n > most {
-            most = n
-            best = .Some(p)
-        }
-    }
-    let .Some(p) = best else { return false }
-    match r {
-        .OpenFile { path } => codepointer.tabs.open_text(mut a, path, p == .Code)
-        .RunCommand { line } => if p == .Terminal { codepointer.term.run(mut a, .Command, line) }
-    }
-    true
-}
-
-/// Tells every plugin that is on what has happened.
-pub fn App.event(mut a: App, e: Event) needs { std.sys.Fs, std.sys.Env } {
-    for p in PLUGINS {
-        if !a.enabled(p) { continue }
-        match p {
-            .Git => codepointer.gitui.event(mut a, e)
-            .Projects => codepointer.projects.event(mut a, e)
-            .Terminal => codepointer.term.event(mut a, e)
-            _ => ()
-        }
-    }
 }
 
 /// A file with a NUL byte in its first 8 KiB is no text.
@@ -451,18 +381,11 @@ fn declare(mut s: codepointer.settings.Settings) {
     s.declare(g, "current_project", "Current project", .Int(0))
     s.declare(g, "theme", "Theme", .Text(codepointer.theme.CHOICES[0]), codepointer.theme.CHOICES.to_vec())
     s.declare(g, "hide_menus", "Hide the menu bar", .Bool(true))
-    for p in PLUGINS { if p.can_disable() { s.declare(p.id(), "enabled", "Use this plugin", .Bool(true)) } }
-    s.declare("editor", "autosave_seconds", "Autosave backup every (seconds)", .Int(2))
-    s.declare("editor", "font_size", "Font size", .Int(14))
-    s.declare("editor", "tab_width", "Tab width", .Int(4))
-    s.declare("editor", "auto_preview", "Show the preview when a file has one", .Bool(true))
-    s.declare("editor", "minimap", "Minimap", .Bool(true))
-    s.declare("editor", "preview_split_percent", "Preview split (percent)", .Int(50))
-    codepointer.code.declare(mut s)
-    codepointer.search.declare(mut s)
-    codepointer.term.declare(mut s)
-    codepointer.projects.declare(mut s)
-    codepointer.git.declare(mut s)
+    for p in codepointer.plugins.all() {
+        if !p.needed { s.declare(p.id, "enabled", "Use this plugin", .Bool(true)) }
+        let own = p.declare
+        own(mut s)
+    }
 }
 
 pub fn App.new(flavor: codepointer.files.Flavor = .Dev) -> App needs { std.sys.Fs, std.sys.Env } {
@@ -493,12 +416,12 @@ pub fn App.apply_settings(mut a: App) {
     let tab = std.num.clamp(a.settings.int("editor", "tab_width"), 1, 16).to_u64()
     for i in 0..a.tabs.len() {
         a.tabs[i].ed.tab_width = tab
-        if a.tabs[i].ed.coded && !a.enabled(.Code) { a.tabs[i].ed.set_coded(false) }
+        if a.tabs[i].ed.coded && !a.enabled("code") { a.tabs[i].ed.set_coded(false) }
     }
     a.cell.size = std.num.clamp(a.settings.int("editor", "font_size"), 6, 72).to_f32()
     let term = a.settings.int("terminal", "font_size")
     a.term_cell.size = if term <= 0 { a.cell.size } else { std.num.clamp(term, 6, 72).to_f32() }
-    if a.enabled(.Search) {
+    if a.enabled("search") {
         a.set_input(.Include, a.settings.text("search", "include"))
         a.set_input(.Exclude, a.settings.text("search", "exclude"))
     }
