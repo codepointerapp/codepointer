@@ -19,6 +19,18 @@ what `CXX` names; it has to run once, and does nothing when nothing has changed.
 Run it with files or a folder: `build/codepointer-dev FOLDER FILE...`. A folder opens as a project.
 The data folder is `~/.codepointer-dev/` (settings.ini and backups/).
 
+There are three flavors, each with its own name, tint, icon and data folder:
+
+| Flavor | Entry | Data folder |
+|---|---|---|
+| dev | `codepointer.main` | `~/.codepointer-dev/` |
+| CE, the community edition | `codepointer.ce.main` | `~/.codepointer-ce/` |
+| official | `codepointer.official.main` | `~/.codepointer/` |
+
+    blood build codepointer.ce.main --release -o build/codepointer-ce
+
+`--dev` and `--release` only choose how much is optimised; they do not change the flavor.
+
 Pictures without a screen, of a window in a given state (see the steps in `app/shot.blood`):
 
     blood build codepointer.shot.main --dev -o build/shot
@@ -60,6 +72,8 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 - The minimap beside the text shows all lines, also folded ones, without the colours of the language.
 - `scintilla/`: Scintilla without a window. `native/` is ours, with the colours for Blood; Scintilla and Lexilla are not in
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.
+- `flavors/`: the CE and official programs. `Flavor` in `app/files.blood` has what differs. The `package.blood` in
+  the root is there because Blood refuses the `main` of a package that others depend on, unless the root names it.
 - `vendor/`: copies of Blood's own packages `ui`, `vt` and those they need (MIT). Two of their
   test files are not loaded, because they need packages that are not here.
 
