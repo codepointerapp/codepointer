@@ -6,48 +6,56 @@ pub struct Host {
     programs: codepointer.proc.Queue<codepointer.app.Tag>
     /// For a push, which can take long.
     apart: codepointer.proc.Queue<codepointer.app.Tag>
-    terms: codepointer.term.Host
-    code: codepointer.code.Host = codepointer.code.Host {}
+    /// What the plugins run. The host carries it, and never looks inside.
+    own: codepointer.plugins.Running
 }
 
-pub fn Host.new() -> Host {
-    Host { programs: codepointer.proc.Queue.new<codepointer.app.Tag>(), apart: codepointer.proc.Queue.new<codepointer.app.Tag>(), terms: codepointer.term.Host.new() }
+/// What the host asks of the plugins that run something themselves. The program provides them, with a layer.
+pub service Runners {
+    /// What such plugins start with.
+    fn start() -> codepointer.plugins.Running
+    /// Does what the plugin `id` asked for with a `Want`.
+    fn serve(mut r: codepointer.plugins.Running, mut a: codepointer.app.App, id: str, want: Vec<u8>) -> ()
+    /// Brings what runs and the state together.
+    fn sync(mut r: codepointer.plugins.Running, mut a: codepointer.app.App) -> ()
+    /// Something runs that has to be looked at again and again.
+    fn busy(r: codepointer.plugins.Running) -> bool
+    fn poll(mut r: codepointer.plugins.Running, mut a: codepointer.app.App) -> ()
+    fn stop(move r: codepointer.plugins.Running) -> ()
+}
+
+pub fn Host.new() -> Host needs { Runners } {
+    Host { programs: codepointer.proc.Queue.new<codepointer.app.Tag>(), apart: codepointer.proc.Queue.new<codepointer.app.Tag>(), own: Runners.start() }
 }
 
 /// Does everything the state asked for.
-pub fn Host.serve(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, scintilla.Sys, codepointer.app.Plugins } {
+pub fn Host.serve(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, codepointer.app.Plugins, Runners } {
     while !a.wants.is_empty() {
         let want = a.wants.remove(0) catch { _ => break }
         match move want {
             .Run { tag, key, request, apart } => if apart { h.apart.run(move tag, key, move request) } else { h.programs.run(move tag, key, move request) }
-            .Plugin { id, want } => if id == "terminal" && codepointer.app.unpacked<codepointer.term.Want>(want) is .Some(w) { h.terms.serve(mut a, move w) }
+            .Plugin { id, want } => Runners.serve(mut h.own, mut a, id, want)
             .Copy { text } => a.copying = .Some(move text)
             .Paste => a.pasting = true
             .Quit => ()
         }
     }
-    h.code.sync(mut a)
-    // Windows has no file descriptor that tells when a terminal has output.
-    a.polling = h.programs.busy() || h.apart.busy() || std.os.windows() && h.terms.busy()
+    Runners.sync(mut h.own, mut a)
+    a.polling = h.programs.busy() || h.apart.busy() || Runners.busy(h.own)
 }
 
-/// Text waits for a program that does not read.
-pub fn Host.is_blocked(h: Host) -> bool { h.terms.is_blocked() }
-
 /// Reads what the programs wrote, and hands out the answers of those that ended.
-pub fn Host.poll(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, codepointer.app.Plugins } {
-    h.terms.poll(mut a)
+pub fn Host.poll(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, codepointer.app.Plugins, Runners } {
+    Runners.poll(mut h.own, mut a)
     while h.programs.poll() is .Some(done) { codepointer.app.Plugins.answered(mut a, done.0, done.1) }
     while h.apart.poll() is .Some(done) { codepointer.app.Plugins.answered(mut a, done.0, done.1) }
 }
 
 /// Ends every program, when the app closes.
-pub fn Host.stop(move h: Host) needs { std.sys.Process, pty.PtySys, std.os.Libc, scintilla.Sys } {
-    h.code.close()
+pub fn Host.stop(move h: Host) needs { std.sys.Process, Runners } {
     let programs = move h.programs
     programs.stop()
     let apart = move h.apart
     apart.stop()
-    let terms = move h.terms
-    terms.stop()
+    Runners.stop(move h.own)
 }
