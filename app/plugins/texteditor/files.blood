@@ -1,0 +1,190 @@
+/// The files in the tabs of the text editor: opening, saving, their backups, and what happens to them on the disk.
+namespace codepointer.texteditor
+
+// Opening
+
+/// How well a file can be shown here; zero is not at all.
+pub fn can_open(path: str) -> u64 needs { std.sys.Fs } { if codepointer.app.is_binary(path) { 0 } else { 10 } }
+
+/// A tab for a file, or why there is none.
+pub fn host(mut a: codepointer.app.App, path: str) -> Result<codepointer.app.Tab, str> needs { std.sys.Fs, std.sys.Env } {
+    match codepointer.document.Document.open(path) {
+        .Ok(found) => {
+            let backup = found.0.backup(a.settings.flavor)
+            let t = file_tab(mut a, found.0.clone(), found.1)
+            // The text of a session that did not save it.
+            if backup is .Some(text) && text != found.1 { t.ed.set_text(text) }
+            t.doc.check(t.ed.buf)
+            .Ok(move t)
+        }
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+fn file_tab(mut a: codepointer.app.App, move doc: codepointer.document.Document, text: str) -> codepointer.app.Tab {
+    let ed = codepointer.editor.Editor.new(text)
+    ed.tab_width = std.num.clamp(a.settings.int("editor", "tab_width"), 1, 16).to_u64()
+    let t = codepointer.app.Tab { id: codepointer.tabs.new_id(mut a), doc: move doc, ed: move ed, incremental: codepointer.find.Incremental.new() }
+    set_preview(a, mut t)
+    t
+}
+
+/// A file with another name may have another preview.
+fn set_preview(a: codepointer.app.App, mut t: codepointer.app.Tab) {
+    let kind = codepointer.preview.kind_of(t.doc.path)
+    if kind == t.preview.kind { return }
+    t.preview = codepointer.app.Preview { kind, on: a.settings.bool("editor", "auto_preview") }
+    if kind.is_none() { t.editor_on = true }
+}
+
+/// A document without a file.
+pub fn untitled(mut a: codepointer.app.App) -> codepointer.app.Tab needs { std.sys.Fs, std.sys.Env } {
+    let n: u64 = 1
+    let taken = codepointer.document.untitled_backups(a.settings.flavor)
+    while taken.contains(n) || a.tabs.any({ t => t.doc.untitled == n }) { n += 1 }
+    file_tab(mut a, codepointer.document.Document.untitled(n), "")
+}
+
+/// Untitled documents that were kept, by their names in the session.
+pub fn left_over(a: codepointer.app.App) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for n in codepointer.document.untitled_backups(a.settings.flavor) { out.push("untitled:$n") }
+    out
+}
+
+/// An untitled document of the last session, if its text was kept.
+pub fn restore(mut a: codepointer.app.App, name: str) -> Option<codepointer.app.Tab> needs { std.sys.Fs, std.sys.Env } {
+    let number = name.strip_prefix("untitled:") catch { _ => return .None }
+    let doc = codepointer.document.Document.untitled(codepointer.files.parse_u64(number) ?? 0)
+    let .Some(text) = doc.backup(a.settings.flavor) else { return .None }
+    let t = file_tab(mut a, move doc, "")
+    if !text.is_empty() { t.ed.set_text(text) }
+    t.doc.check(t.ed.buf)
+    .Some(move t)
+}
+
+// What the core asks a tab
+
+pub fn title(t: codepointer.app.Tab) -> str { if is_modified(t) { "*${t.doc.title()}" } else { t.doc.title() } }
+
+pub fn tooltip(t: codepointer.app.Tab) -> str { if t.doc.path.is_empty() { "${t.doc.title()} (not saved yet)" } else { t.doc.path.clone() } }
+
+/// By which the session finds it again.
+pub fn session_name(t: codepointer.app.Tab) -> str { if t.doc.path.is_empty() { "untitled:${t.doc.untitled}" } else { t.doc.path.clone() } }
+
+pub fn is_modified(t: codepointer.app.Tab) -> bool { t.doc.is_modified(t.ed.buf) }
+
+/// A new document that nobody has written in.
+pub fn is_blank(t: codepointer.app.Tab) -> bool { t.doc.path.is_empty() && t.ed.buf.text().is_empty() }
+
+// Saving
+
+/// Saves a tab to its file. One without a file asks for a name, and then goes on with closing `rest`.
+pub fn save(mut a: codepointer.app.App, id: u64, move rest: Vec<u64>) -> codepointer.app.Saving needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return .Failed }
+    if a.tabs[i].doc.path.is_empty() {
+        save_as(mut a, id, move rest)
+        return .Asking
+    }
+    let path = a.tabs[i].doc.path.clone()
+    if save_to(mut a, id, path) { .Saved } else { .Failed }
+}
+
+/// Asks for a name. An existing file is asked about once more.
+pub fn save_as(mut a: codepointer.app.App, id: u64, move rest: Vec<u64>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return }
+    let name = if a.tabs[i].doc.path.is_empty() { "${a.tabs[i].doc.title()}.txt" } else { codepointer.files.name_of(a.tabs[i].doc.path) }
+    codepointer.dialogs.choose_file(mut a, "Save As", .New, .Editor { pick: .SaveAs { id, rest: move rest } }, name)
+}
+
+/// The file that was chosen.
+pub fn picked(mut a: codepointer.app.App, pick: Pick, path: str) needs { std.sys.Fs, std.sys.Env } {
+    let .SaveAs { id, rest } = pick
+    if codepointer.files.is_file(path) && a.tab_index(id) is .Some(i) && a.tabs[i].doc.path != path {
+        a.ask("Save As", "$path exists. Replace it?", "Replace", true, .Editor { then: .Overwrite { id, path: path.clone() } })
+        return
+    }
+    if save_to(mut a, id, path) && !rest.is_empty() { codepointer.tabs.close(mut a, rest.clone()) }
+}
+
+fn save_to(mut a: codepointer.app.App, id: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return false }
+    let buf = a.tabs[i].ed.buf.clone()
+    a.tabs[i].doc.save_to(path, buf, a.settings.flavor) catch { e => {
+        a.message("Save", "Could not save $path:\n${codepointer.files.why(e)}", true)
+        return false
+    } }
+    let t = a.tabs[i].clone()
+    set_preview(a, mut t)
+    a.tabs[i] = move t
+    a.say("Saved $path")
+    a.event(.Saved { path: path.clone() })
+    true
+}
+
+// Backups
+
+/// How often the texts are kept, and their files looked at.
+pub fn keep_seconds(a: codepointer.app.App) -> i64 { std.num.clamp(a.settings.int("editor", "autosave_seconds"), 1, 600) }
+
+/// Writes the backup of a tab. Returns why it could not. `changed` leaves out a text that needs none.
+pub fn keep(mut a: codepointer.app.App, i: u64, changed: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let buf = a.tabs[i].ed.buf.clone()
+    if changed {
+        a.tabs[i].doc.check(buf)
+        // One that was changed back has a backup to remove.
+        if !a.tabs[i].doc.is_modified(buf) && a.tabs[i].doc.backed_up == 0 { return .None }
+    }
+    a.tabs[i].doc.back_up(buf, a.settings.flavor)
+}
+
+pub fn closed(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } { a.tabs[i].doc.drop_backup(a.settings.flavor) }
+
+// The files on the disk
+
+/// Asks about the file of the current tab when another program has changed it.
+pub fn check_disk(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let i = a.current
+    let at = codepointer.files.changed_at(a.tabs[i].doc.path)
+    if at == a.tabs[i].asked { return }
+    match a.tabs[i].doc.external() {
+        .Same => ()
+        .Deleted => {
+            a.tabs[i].asked = at
+            a.say("${a.tabs[i].doc.path} is not on the disk any more")
+        }
+        .Modified => {
+            a.tabs[i].asked = at
+            let id = a.tabs[i].id
+            a.ask("File changed", "File has been modified outside the editor.\nDo you want to reload it?", "Reload", false, .Editor { then: .Reload { id } })
+        }
+    }
+}
+
+fn reload(mut a: codepointer.app.App, id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(i) = a.tab_index(id) else { return }
+    match a.tabs[i].doc.reload() {
+        .Ok(text) => {
+            a.tabs[i].ed.set_text(text)
+            let buf = a.tabs[i].ed.buf.clone()
+            a.tabs[i].doc.loaded(buf)
+        }
+        .Err(e) => a.say("Not reloaded: $e")
+    }
+}
+
+/// After Git has changed files: those without unsaved text follow the disk.
+fn follow_disk(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let ids: Vec<u64> = []
+    for t in a.tabs { if t.kind == .File && !t.doc.is_modified(t.ed.buf) && t.doc.external() == .Modified { ids.push(t.id) } }
+    for id in ids { reload(mut a, id) }
+}
+
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) needs { std.sys.Fs, std.sys.Env } { if e is .FilesChanged { follow_disk(mut a) } }
+
+pub fn go_on(mut a: codepointer.app.App, then: Then) needs { std.sys.Fs, std.sys.Env } {
+    match then {
+        .Reload { id } => reload(mut a, id)
+        .Overwrite { id, path } => { let _ = save_to(mut a, id, path) }
+    }
+}
