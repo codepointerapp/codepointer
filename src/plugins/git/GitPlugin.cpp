@@ -42,12 +42,16 @@
 #include "plugins/git/GitPlugin.hpp"
 
 #if defined(WIN32)
-#include <Knownfolders.h>
+
+#define WIN32_LEAN_AND_MEAN
+
 #include <Objbase.h>
 #include <WinNT.h>
 #include <combaseapi.h>
 #include <shlobj_core.h>
 #include <winerror.h>
+// This needs to be after the others. Why? Windows
+#include <Knownfolders.h>
 #endif
 
 QString shortGitSha1(const QString &fullSha1, int length = 7) {
