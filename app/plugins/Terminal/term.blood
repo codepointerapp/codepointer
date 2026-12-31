@@ -14,13 +14,27 @@ pub fn declare(mut s: codepointer.settings.Settings) {
 
 const MARGIN: f32 = 4.0
 const BAR: f32 = 12.0
-/// How much of the output of a task is kept for its issues.
+/// How much of the output is kept, for a job that wants it.
 const KEPT_LINES: u64 = 20_000
+
+/// What a program is started for. A terminal whose program has ended is used again for the same key.
+pub struct Job {
+    pub key: str
+    pub title: str
+    /// Keeps the output in `Term.plain`, for the plugin that started it.
+    pub keep: bool = false
+}
+
+const SHELL: str = "shell"
+
+fn shell_job() -> Job { Job { key: SHELL.clone(), title: "Terminal" } }
+
+/// For a program that another plugin asks to run.
+pub fn command_job() -> Job { Job { key: "command", title: "Command" } }
 
 pub struct Term {
     pub id: u64
-    pub role: codepointer.app.Role
-    pub title: str
+    pub job: Job
     pub line: Option<codepointer.project.CommandLine> = .None
     pub vt: vt.Terminal
     pub snap: vt.Snapshot
@@ -34,12 +48,15 @@ pub struct Term {
     /// Where a selection began, in rows of the whole history.
     priv from: Option<vt.AbsPoint> = .None
     priv scrolling: bool = false
-    /// The output without colours, by lines, whatever the width of the panel. Only for a task.
+    /// The output without colours, by lines, whatever the width of the panel. Only for a job that keeps it.
     pub plain: Vec<str> = []
+    /// Grows with every piece of output that is kept.
+    pub wrote: u64 = 0
     priv escape: u8 = 0u8
 }
 
-pub fn codepointer.app.App.is_running(a: codepointer.app.App, role: codepointer.app.Role) -> bool { a.terms.any { t => t.role == role && t.running } }
+/// Whether a program runs that was started with this key.
+pub fn is_running(a: codepointer.app.App, key: str) -> bool { a.terms.any { t => t.job.key == key && t.running } }
 
 /// The terminal that is shown.
 pub fn shown(a: codepointer.app.App) -> Option<u64> {
@@ -62,7 +79,7 @@ pub fn toggle(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
         a.focus = .Edit { id: .Text }
         return
     }
-    if a.terms.find_index({ t => t.role == .Shell }) is .Some(i) {
+    if a.terms.find_index({ t => t.job.key == SHELL }) is .Some(i) {
         show(mut a, a.terms[i].id)
         return
     }
@@ -71,18 +88,17 @@ pub fn toggle(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
     let dir = a.settings.text("terminal", "initial_dir")
     if dir.is_empty() { dir = a.project_root() }
     if dir.is_empty() || !codepointer.files.is_dir(dir) { dir = codepointer.files.home() }
-    run(mut a, .Shell, codepointer.project.CommandLine { text: "Terminal", program: move program, args: [], dir: move dir })
+    let _ = run(mut a, shell_job(), codepointer.project.CommandLine { text: "Terminal", program: move program, args: [], dir: move dir })
 }
 
-/// Runs a program in the terminal for its role. A panel whose program has ended is used again.
-pub fn run(mut a: codepointer.app.App, role: codepointer.app.Role, line: codepointer.project.CommandLine) {
-    let found = a.terms.find_index { t => t.role == role && !t.running }
+/// Runs a program in the terminal for its job. Tells which one of `App.terms` that is.
+pub fn run(mut a: codepointer.app.App, job: Job, line: codepointer.project.CommandLine) -> u64 {
+    let found = a.terms.find_index { t => t.job.key == job.key && !t.running }
     let i = if found is .Some(i) { i } else {
         a.next_id += 1
         a.terms.push(Term {
             id: a.next_id
-            role
-            title: match role { .Shell => "Terminal", .Command => "Command", .Build => "Build", .Run => "Run" }
+            job: job.clone()
             vt: vt.Terminal.new(24, 80)
             snap: vt.Snapshot.empty()
         })
@@ -96,12 +112,12 @@ pub fn run(mut a: codepointer.app.App, role: codepointer.app.Role, line: codepoi
     a.terms[i].stops = 0
     a.terms[i].started = std.perf.now_ns()
     a.terms[i].running = true
-    if role != .Shell { a.terms[i].vt.feed_str("\u{1b}[1m> ${line.text}\u{1b}[0m\r\n") }
-    if role == .Build { a.issues.term = a.terms[i].id }
+    if job.key != SHELL { a.terms[i].vt.feed_str("\u{1b}[1m> ${line.text}\u{1b}[0m\r\n") }
     let id = a.terms[i].id
     show(mut a, id)
     codepointer.layout.arrange(mut a)
     ask(mut a, .Start { id })
+    i
 }
 
 fn hex(x: u32) -> vt.Rgb { vt.Rgb { r: (x >> 16u32).to_u8(), g: ((x >> 8u32) & 0xffu32).to_u8(), b: (x & 0xffu32).to_u8() } }
@@ -133,9 +149,9 @@ pub fn recolor(mut a: codepointer.app.App) {
 }
 
 /// Ctrl+C first. The second time the program is cut off.
-pub fn stop(mut a: codepointer.app.App, role: codepointer.app.Role) {
+pub fn stop(mut a: codepointer.app.App, key: str) {
     for i in 0..a.terms.len() {
-        if a.terms[i].role != role || !a.terms[i].running { continue }
+        if a.terms[i].job.key != key || !a.terms[i].running { continue }
         a.terms[i].stops += 1
         let id = a.terms[i].id
         if a.terms[i].stops == 1 { ask(mut a, .Interrupt { id }) } else { ask(mut a, .Kill { id }) }
@@ -143,9 +159,9 @@ pub fn stop(mut a: codepointer.app.App, role: codepointer.app.Role) {
 }
 
 /// Without asking the program. Its place is free at once.
-pub fn kill(mut a: codepointer.app.App, role: codepointer.app.Role) {
+pub fn kill(mut a: codepointer.app.App, key: str) {
     for i in 0..a.terms.len() {
-        if a.terms[i].role != role || !a.terms[i].running { continue }
+        if a.terms[i].job.key != key || !a.terms[i].running { continue }
         ask(mut a, .Kill { id: a.terms[i].id })
         a.terms[i].running = false
     }
@@ -201,9 +217,9 @@ fn Term.keep(mut t: Term, bytes: [u8]) {
 pub fn fed(mut a: codepointer.app.App, id: u64, bytes: [u8]) {
     let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
     a.terms[i].vt.feed(bytes)
-    if a.terms[i].role == .Build {
+    if a.terms[i].job.keep {
         a.terms[i].keep(bytes)
-        a.issues.dirty = true
+        a.terms[i].wrote += 1
     }
     let events: Vec<vt.Event> = []
     a.terms[i].vt.drain_events(mut events)
@@ -227,8 +243,7 @@ pub fn ended(mut a: codepointer.app.App, id: u64, code: Option<u64>) needs { std
     let how = if code is .Some(c) { "ended with code $c" } else { "ended" }
     a.terms[i].vt.feed_str("\r\n\u{1b}[0;2m[$how; Enter starts it again]\u{1b}[0m")
     refresh(mut a.terms[i])
-    let role = a.terms[i].role
-    if role == .Build { if a.terms[i].line is .Some(line) { let l = line.clone(); codepointer.projects.ended(mut a, l, code, seconds) } }
+    if a.terms[i].line is .Some(line) { a.event(.ProgramEnded { job: a.terms[i].job.key.clone(), line: line.clone(), code, seconds }) }
 }
 
 pub fn failed(mut a: codepointer.app.App, id: u64, why: str) needs { std.sys.Fs, std.sys.Env } {
@@ -320,7 +335,7 @@ pub fn key(mut a: codepointer.app.App, k: ui.KeyIn, mods: ui.Mods) {
         }
     }
     if !a.terms[i].running {
-        if k is .Enter { if a.terms[i].line is .Some(line) { let l = line.clone(); let role = a.terms[i].role; run(mut a, role, l) } }
+        if k is .Enter { if a.terms[i].line is .Some(line) { let l = line.clone(); let job = a.terms[i].job.clone(); let _ = run(mut a, job, l) } }
         return
     }
     if key_of(k) is .Some(vk) { send(mut a, i, a.terms[i].vt.encode_key(vt.KeyEvent { key: vk, mods: mods_of(mods) }, .Both)) }
