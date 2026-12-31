@@ -13,7 +13,7 @@ set(QUTEPART_DEMO  OFF)
 if (CODEPOINTER_WORK_OFFLINE)
     add_subdirectory("lib/qutepart-cpp")
 else()
-    CPMAddPackage("gh:diegoiast/qutepart-cpp#c0fdcbd8e8e9af463260511798ffc6b0d7811a25")
+    CPMAddPackage("gh:diegoiast/qutepart-cpp#e3ce167daf30616e7897ae0006ccd75d183daec9")
 endif()
 
 target_sources(codepointer PRIVATE

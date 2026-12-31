@@ -33,7 +33,7 @@ clone_or_update_repo() {
     echo "."
 }
 
-grep 'CPMAddPackage' CMakeLists.txt | while IFS= read -r line; do
+grep -h 'CPMAddPackage' CMakeLists.txt src/plugins/*/CMakeLists.txt | while IFS= read -r line; do
     parsed=$(echo "$line" | sed -n \
         's/.*CPMAddPackage("gh:\([^/]*\)\/\([^#]*\)#\([^"]*\)".*/\1 \2 \3/p')
 
