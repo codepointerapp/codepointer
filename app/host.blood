@@ -2,54 +2,16 @@
 /// answer. Nothing here waits for a program.
 namespace codepointer.host
 
-struct Shell {
-    id: u64
-    pty: pty.Pty
-    /// What it has not taken yet.
-    input: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
 pub struct Host {
     programs: codepointer.proc.Queue<codepointer.app.Tag>
     /// For a push, which can take long.
     apart: codepointer.proc.Queue<codepointer.app.Tag>
-    shells: Vec<Shell>
+    terms: codepointer.term.Host
     code: codepointer.code.Host = codepointer.code.Host {}
 }
 
 pub fn Host.new() -> Host {
-    Host { programs: codepointer.proc.Queue.new<codepointer.app.Tag>(), apart: codepointer.proc.Queue.new<codepointer.app.Tag>(), shells: Vec.new_linear<Shell>() }
-}
-
-fn start(mut h: Host, mut a: codepointer.app.App, id: u64) needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
-    let .Some(i) = a.terms.find_index({ t => t.id == id }) else { return }
-    let line = a.terms[i].line.clone() ?? codepointer.project.CommandLine { text: "", program: codepointer.files.shell(), args: [], dir: "" }
-    let size = a.terms[i].vt.size()
-    let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
-    let extra = a.settings.text("build", "extra_path")
-    if a.terms[i].role == .Build || a.terms[i].role == .Run {
-        if !extra.is_empty() { set.push(("PATH", codepointer.kits.search_path(extra))) }
-        for e in line.env { set.push(e.clone()) }
-    }
-    let options = pty.SpawnOptions { cwd: line.dir.clone(), env: .Overlay { set: move set, unset: [] }, size: pty.WinSize { rows: size.rows.to_u16(), cols: size.cols.to_u16() }, raw_win_args: line.raw.clone() }
-    let p = pty.Pty.spawn(line.program, line.args, options) catch { e => {
-        codepointer.term.failed(mut a, id, codepointer.files.why(e))
-        return
-    } }
-    a.terms[i].fd = if p.wait_handle() is .PosixFd(fd) { .Some(fd) } else { .None }
-    h.shells.push_linear(Shell { id, pty: move p })
-}
-
-fn finish(move s: Shell) needs { pty.PtySys, std.os.Libc } {
-    let p = move s.pty
-    let _ = p.kill_and_close()
-}
-
-fn Host.drop_shell(mut h: Host, i: u64) needs { pty.PtySys, std.os.Libc } {
-    match move h.shells.try_remove(i) {
-        .Some(s) => finish(move s)
-        .None => ()
-    }
+    Host { programs: codepointer.proc.Queue.new<codepointer.app.Tag>(), apart: codepointer.proc.Queue.new<codepointer.app.Tag>(), terms: codepointer.term.Host.new() }
 }
 
 /// Does everything the state asked for.
@@ -58,25 +20,7 @@ pub fn Host.serve(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, s
         let want = a.wants.remove(0) catch { _ => break }
         match move want {
             .Run { tag, key, request, apart } => if apart { h.apart.run(move tag, key, move request) } else { h.programs.run(move tag, key, move request) }
-            .StartTerm { id } => start(mut h, mut a, id)
-            .Type { id, bytes } => {
-                for i in 0..h.shells.len() { if h.shells[i].id == id { h.shells[i].input.push_bytes(bytes.view_range(0, bytes.len())) } }
-                h.flush()
-            }
-            .Interrupt { id } => for i in 0..h.shells.len() { if h.shells[i].id == id { let _ = h.shells[i].pty.write_some([3u8]) catch { _ => 0 } } }
-            .KillTerm { id } => {
-                let i: u64 = 0
-                while i < h.shells.len() {
-                    if h.shells[i].id == id { h.drop_shell(i) } else { i += 1 }
-                }
-                codepointer.term.ended(mut a, id, .None)
-            }
-            .ResizeTerm { id } => {
-                let size: Option<vt.GridSize> = if a.terms.find_index({ t => t.id == id }) is .Some(i) { .Some(a.terms[i].vt.size()) } else { .None }
-                if size is .Some(s) {
-                    for i in 0..h.shells.len() { if h.shells[i].id == id { h.shells[i].pty.resize(pty.WinSize { rows: s.rows.to_u16(), cols: s.cols.to_u16() }) catch { _ => () } } }
-                }
-            }
+            .Terminal { want } => h.terms.serve(mut a, move want)
             .Copy { text } => a.copying = .Some(move text)
             .Paste => a.pasting = true
             .Quit => ()
@@ -84,51 +28,17 @@ pub fn Host.serve(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, s
     }
     h.code.sync(mut a)
     // Windows has no file descriptor that tells when a terminal has output.
-    a.polling = h.programs.busy() || h.apart.busy() || std.os.windows() && !h.shells.is_empty()
-}
-
-/// Writes what fits. A program that does not read gets the rest later.
-fn Host.flush(mut h: Host) needs { pty.PtySys, std.os.Libc } {
-    for i in 0..h.shells.len() {
-        while h.shells[i].input.len() > 0 {
-            let waiting = h.shells[i].input.clone()
-            let n = h.shells[i].pty.write_some(waiting.view_range(0, waiting.len())) catch { _ => 0 }
-            if n == 0 { break }
-            let rest = std.bytes.Bytes.new()
-            rest.push_bytes(waiting.view_range(n, waiting.len()))
-            h.shells[i].input = move rest
-        }
-    }
+    a.polling = h.programs.busy() || h.apart.busy() || std.os.windows() && h.terms.busy()
 }
 
 /// Text waits for a program that does not read.
-pub fn Host.is_blocked(h: Host) -> bool {
-    for i in 0..h.shells.len() { if h.shells[i].input.len() > 0 { return true } }
-    false
-}
+pub fn Host.is_blocked(h: Host) -> bool { h.terms.is_blocked() }
 
 /// Reads what the programs wrote, and hands out the answers of those that ended.
 pub fn Host.poll(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } {
-    h.flush()
-    let i: u64 = 0
-    while i < h.shells.len() {
-        let id = h.shells[i].id
-        let output = std.bytes.Bytes.new()
-        // Not without end: a program that never stops writing must not stop the window.
-        for _ in 0..32u64 {
-            let n = h.shells[i].pty.read_within(mut output, std.time.millis(0)) catch { _ => 0 }
-            if n == 0 { break }
-        }
-        if output.len() > 0 { codepointer.term.fed(mut a, id, output.view_range(0, output.len())) }
-        let exit = h.shells[i].pty.try_wait()
-        if exit is .Some(status) && output.len() == 0 {
-            let code: Option<u64> = match status { .Exited(c) => .Some(c.to_u64()), .Signaled(s) => .Some(128 + s.to_u64()), .Unknown => .None }
-            h.drop_shell(i)
-            codepointer.term.ended(mut a, id, code)
-        } else { i += 1 }
-    }
-    while h.programs.poll() is .Some(done) { codepointer.gitui.answered(mut a, done.0.clone(), done.1) }
-    while h.apart.poll() is .Some(done) { codepointer.gitui.answered(mut a, done.0.clone(), done.1) }
+    h.terms.poll(mut a)
+    while h.programs.poll() is .Some(done) { codepointer.plugins.answered(mut a, done.0, done.1) }
+    while h.apart.poll() is .Some(done) { codepointer.plugins.answered(mut a, done.0, done.1) }
 }
 
 /// Ends every program, when the app closes.
@@ -138,6 +48,6 @@ pub fn Host.stop(move h: Host) needs { std.sys.Process, pty.PtySys, std.os.Libc,
     programs.stop()
     let apart = move h.apart
     apart.stop()
-    let shells = move h.shells
-    Vec.drain_with(move shells) { move s => finish(move s) }
+    let terms = move h.terms
+    terms.stop()
 }
