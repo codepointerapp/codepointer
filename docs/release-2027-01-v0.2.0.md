@@ -30,6 +30,7 @@ Major changes:
 * I am working on an upgrade to the markdown display (see it worked on https://youtu.be/2ZMacZoEf7M)  still not merged.
 * QtUI preview. You can edit Qt UIC files in the IDE. And if needed - you can
   open the QtDesigner from Qt to do a more visual editing.
+* Started workgin on [https://blood-lang.org/](Blood language support). Basic build, basic compilation.
 
 ## Changelog
 
@@ -46,3 +47,4 @@ Major changes:
 * KodoTerm- KodoTerm: fix scrolling: https://github.com/diegoiast/KodoTerm/commit/b36e30a25063ca4d86ab8b2608cc4d97c8832c44
 * LSP: when showing references - show the actual line: https://github.com/codepointerapp/codepointer/commit/98d8face92c93306ab9b377054a6dab454f73c0b
 * qmdiEditor: don't update markdown https://github.com/codepointerapp/codepointer/commit/3f0c189ae3b9ae4dcd00759a29f19fe6f36c0ba3
+* All: add Blood support - https://github.com/codepointerapp/codepointer/pull/269
