@@ -14,6 +14,8 @@ pub struct Panel {
     pub hash: str = ""
     pub details: codepointer.git.Details = codepointer.git.Details {}
     pub message: codepointer.editor.Editor = codepointer.editor.Editor.view("")
+    /// What is in the tabs to commit in.
+    pub pages: Vec<CommitPage> = []
 }
 
 pub struct Checked {
@@ -22,6 +24,8 @@ pub struct Checked {
 }
 
 pub struct CommitPage {
+    /// The tab it is in. The text editor keeps the diff in it.
+    pub id: u64 = 0
     pub root: str = ""
     pub status: codepointer.git.Status = codepointer.git.Status {}
     pub files: Vec<Checked> = []
@@ -39,9 +43,9 @@ pub struct CommitPage {
     pub kept: str = ""
 }
 
-pub fn CommitPage.open(root: str, f: codepointer.files.Flavor) -> CommitPage needs { std.sys.Fs, std.sys.Env } {
+pub fn CommitPage.open(id: u64, root: str, f: codepointer.files.Flavor) -> CommitPage needs { std.sys.Fs, std.sys.Env } {
     let draft = codepointer.files.read(codepointer.git.draft_path(root, f)) ?? ""
-    CommitPage { root: root.clone(), message: codepointer.editor.Editor.new(draft), kept: draft.clone() }
+    CommitPage { id, root: root.clone(), message: codepointer.editor.Editor.new(draft), kept: draft.clone() }
 }
 
 pub fn CommitPage.keep_draft(mut p: CommitPage, f: codepointer.files.Flavor) needs { std.sys.Fs, std.sys.Env } {
@@ -93,8 +97,8 @@ pub fn start(mut a: codepointer.app.App, command: Command) {
     let file = a.current_file()
     let whole = command is .LogProject
     let project = a.project_root()
-    let folder = if whole && !project.is_empty() { project.clone() } else if !file.is_empty() { codepointer.files.folder_of(file) } else if a.has_tab() && a.tabs[a.current].kind == .Commit {
-        a.tabs[a.current].key.clone()
+    let folder = if whole && !project.is_empty() { project.clone() } else if !file.is_empty() { codepointer.files.folder_of(file) } else if current(a) is .Some(i) {
+        a.git.pages[i].root.clone()
     } else { project.clone() }
     if folder.is_empty() {
         a.message("Git", "Open a file or a project first.", false)
@@ -116,7 +120,7 @@ fn root_found(mut a: codepointer.app.App, root: str, command: Command, file: str
             refresh(mut a)
         }
         .Commit | .Amend => {
-            let _ = codepointer.tabs.commit(mut a, root)
+            let _ = open_page(mut a, root)
             refresh_page(mut a, root)
             if command is .Amend { set_amend(mut a, true) }
         }
@@ -129,7 +133,7 @@ fn root_found(mut a: codepointer.app.App, root: str, command: Command, file: str
 // The panel
 
 pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) {
-    if e is .Saved { .. } && a.has_tab() && a.tabs[a.current].kind == .Commit { refresh_page(mut a, a.tabs[a.current].key.clone()) }
+    if (e is .Saved { .. } || e is .CameBack) && current(a) is .Some(i) { refresh_page(mut a, a.git.pages[i].root.clone()) }
 }
 
 pub fn toggle_panel(mut a: codepointer.app.App) {
@@ -306,10 +310,74 @@ pub fn revert(mut a: codepointer.app.App, root: str, restore: Vec<str>, clean: V
 
 // The commit tab
 
-fn page_at(a: codepointer.app.App, root: str) -> Option<u64> { a.tabs.find_index { t => t.kind == .Commit && t.key == root } }
+fn page_at(a: codepointer.app.App, root: str) -> Option<u64> { a.git.pages.find_index { p => p.root == root } }
+
+/// The commit page of a tab.
+pub fn page_of(a: codepointer.app.App, id: u64) -> Option<u64> { a.git.pages.find_index { p => p.id == id } }
 
 /// The commit page of the current tab.
-fn current(a: codepointer.app.App) -> Option<u64> { if a.has_tab() && a.tabs[a.current].kind == .Commit { .Some(a.current) } else { .None } }
+pub fn current(a: codepointer.app.App) -> Option<u64> { if a.has_tab() { page_of(a, a.tabs[a.current].id) } else { .None } }
+
+/// Opens the tab to commit in, one for each repository. Tells whether it is new.
+pub fn open_page(mut a: codepointer.app.App, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if page_at(a, root) is .Some(i) {
+        if a.tab_index(a.git.pages[i].id) is .Some(n) { codepointer.tabs.select(mut a, n) }
+        return false
+    }
+    let id = codepointer.tabs.new_id(mut a)
+    a.git.pages.push(CommitPage.open(id, root, a.settings.flavor))
+    codepointer.texteditor.add_part(mut a, id)
+    codepointer.tabs.add(mut a, codepointer.app.Tab { id, host: .Git })
+    true
+}
+
+// What the core asks a tab
+
+pub fn title(a: codepointer.app.App, id: u64) -> str { if page_of(a, id) is .Some(i) { "Commit: ${codepointer.files.name_of(a.git.pages[i].root)}" } else { "" } }
+
+pub fn tooltip(a: codepointer.app.App, id: u64) -> str { if page_of(a, id) is .Some(i) { "Commit in ${a.git.pages[i].root}" } else { "" } }
+
+pub fn session_name(a: codepointer.app.App, id: u64) -> Option<str> { if page_of(a, id) is .Some(i) { .Some("commit:${a.git.pages[i].root}") } else { .None } }
+
+/// Opens the tab of the last session. Tells whether the name is of one.
+pub fn restore(mut a: codepointer.app.App, name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let root = name.strip_prefix("commit:") catch { _ => return false }
+    if !a.enabled("git") { return true }
+    if codepointer.files.is_dir(root) {
+        let _ = open_page(mut a, root)
+        refresh_page(mut a, root)
+    } else { a.say("Not restored, missing: $root") }
+    true
+}
+
+/// The draft of the message is what is not saved.
+pub fn keep(mut a: codepointer.app.App, id: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if page_of(a, id) is .Some(i) { a.git.pages[i].keep_draft(a.settings.flavor) }
+    .None
+}
+
+pub fn closed(mut a: codepointer.app.App, id: u64) needs { std.sys.Fs, std.sys.Env } {
+    let _ = keep(mut a, id)
+    codepointer.texteditor.drop_part(mut a, id)
+    if page_of(a, id) is .Some(i) { let _ = a.git.pages.remove(i) catch { _ => return } }
+}
+
+pub fn arrange(mut a: codepointer.app.App, l: codepointer.layout.Layout) {
+    let .Some(i) = current(a) else { return }
+    let line = codepointer.layout.LINE
+    let head = codepointer.layout.HEAD
+    let split = codepointer.layout.SPLIT
+    let side = ((l.center - split) * a.commit_side).floor()
+    let top = ((l.content - split) * a.commit_top).floor()
+    codepointer.texteditor.place(mut a, a.git.pages[i].id, l.center - split - side, l.content - head)
+    a.lists[5].w = side
+    a.lists[5].h = top - 2.0 * line
+    a.git.pages[i].message.cell = a.cell
+    a.git.pages[i].message.w = side
+    a.git.pages[i].message.h = l.content - split - top - head - 2.0 * line
+}
+
+// Its changes
 
 pub fn refresh_page(mut a: codepointer.app.App, root: str) {
     if page_at(a, root).is_none() { return }
@@ -324,25 +392,23 @@ fn show_status(mut a: codepointer.app.App, root: str, output: str) {
     let widest: u64 = 0
     let count = status.changes.len()
     let selected: u64 = 0
-    if a.tabs[i].kind == .Commit {
-        let files: Vec<Checked> = []
-        for c in status.changes {
-            // A file that is still there keeps its mark; one that is new here gets it.
-            let before = a.tabs[i].page.files.find_index { f => f.change.path == c.path }
-            if c.path == old { selected = files.len() }
-            files.push(Checked { change: c.clone(), on: if before is .Some(b) { a.tabs[i].page.files[b].on } else { false } })
-            widest = std.num.max(widest, c.path.str_width() + 18)
-        }
-        a.tabs[i].page.files = move files
-        a.tabs[i].page.status = move status
+    let files: Vec<Checked> = []
+    for c in status.changes {
+        // A file that is still there keeps its mark; one that is new here gets it.
+        let before = a.git.pages[i].files.find_index { f => f.change.path == c.path }
+        if c.path == old { selected = files.len() }
+        files.push(Checked { change: c.clone(), on: if before is .Some(b) { a.git.pages[i].files[b].on } else { false } })
+        widest = std.num.max(widest, c.path.str_width() + 18)
     }
+    a.git.pages[i].files = move files
+    a.git.pages[i].status = move status
     a.lists[5].set_count(count, widest.to_f32() * 7.5)
     if count > 0 { a.lists[5].select(selected) }
     show_change(mut a, i)
 }
 
 fn selected_path(a: codepointer.app.App, i: u64, row: u64) -> str {
-    if a.tabs[i].kind == .Commit && row < a.tabs[i].page.files.len() { a.tabs[i].page.files[row].change.path.clone() } else { "" }
+    if row < a.git.pages[i].files.len() { a.git.pages[i].files[row].change.path.clone() } else { "" }
 }
 
 pub fn change_selected(mut a: codepointer.app.App) { if current(a) is .Some(i) { show_change(mut a, i) } }
@@ -350,15 +416,12 @@ pub fn change_selected(mut a: codepointer.app.App) { if current(a) is .Some(i) {
 /// Shows what has changed in the selected file.
 fn show_change(mut a: codepointer.app.App, i: u64) {
     let change: Option<codepointer.git.FileChange> = .None
-    let has_commits = true
-    if a.tabs[i].kind == .Commit {
-        if a.lists[5].selected is .Some(s) && s < a.tabs[i].page.files.len() { change = .Some(a.tabs[i].page.files[s].change.clone()) }
-        has_commits = a.tabs[i].page.status.has_commits
-        a.tabs[i].page.diff_title = if change is .Some(c) { "${c.kind.name()}: ${c.path}" } else { "No changes" }
-    }
-    let root = a.tabs[i].key.clone()
+    if a.lists[5].selected is .Some(s) && s < a.git.pages[i].files.len() { change = .Some(a.git.pages[i].files[s].change.clone()) }
+    let has_commits = a.git.pages[i].status.has_commits
+    a.git.pages[i].diff_title = if change is .Some(c) { "${c.kind.name()}: ${c.path}" } else { "No changes" }
+    let root = a.git.pages[i].root.clone()
     let .Some(c) = change else {
-        a.tabs[i].ed = codepointer.editor.Editor.view("")
+        codepointer.texteditor.show(mut a, a.git.pages[i].id, "", [])
         return
     }
     // A new file has no diff: git compares it with nothing.
@@ -371,81 +434,69 @@ fn show_change(mut a: codepointer.app.App, i: u64) {
 fn show_diff(mut a: codepointer.app.App, root: str, path: str, text: str) {
     let .Some(i) = page_at(a, root) else { return }
     if a.lists[5].selected is .Some(s) && selected_path(a, i, s) != path { return }
-    a.tabs[i].ed = codepointer.editor.Editor.view(text)
-    a.tabs[i].ed.tints = codepointer.git.diff_tints(text)
+    codepointer.texteditor.show(mut a, a.git.pages[i].id, text, codepointer.git.diff_tints(text))
 }
 
 pub fn flip_file(mut a: codepointer.app.App, row: u64) {
-    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { if row < a.tabs[i].page.files.len() { a.tabs[i].page.files[row].on = !a.tabs[i].page.files[row].on } } }
+    if current(a) is .Some(i) { if row < a.git.pages[i].files.len() { a.git.pages[i].files[row].on = !a.git.pages[i].files[row].on } }
 }
 
 pub fn check_all(mut a: codepointer.app.App, on: bool) {
-    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { for n in 0..a.tabs[i].page.files.len() { a.tabs[i].page.files[n].on = on } } }
+    if current(a) is .Some(i) { for n in 0..a.git.pages[i].files.len() { a.git.pages[i].files[n].on = on } }
 }
 
 pub fn open_file(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env } {
     let .Some(i) = current(a) else { return }
-    let path = codepointer.files.join(a.tabs[i].key, selected_path(a, i, row))
+    let path = codepointer.files.join(a.git.pages[i].root, selected_path(a, i, row))
     if codepointer.files.is_file(path) { codepointer.tabs.open(mut a, path) }
 }
 
 pub fn revert_checked(mut a: codepointer.app.App) {
     let .Some(i) = current(a) else { return }
+    if !a.git.pages[i].can_revert() { return }
     let changes: Vec<codepointer.git.FileChange> = []
-    let has_commits = true
-    if a.tabs[i].kind == .Commit {
-        if !a.tabs[i].page.can_revert() { return }
-        has_commits = a.tabs[i].page.status.has_commits
-        for f in a.tabs[i].page.files { if f.on { changes.push(f.change.clone()) } }
-    }
-    let root = a.tabs[i].key.clone()
+    let has_commits = a.git.pages[i].status.has_commits
+    for f in a.git.pages[i].files { if f.on { changes.push(f.change.clone()) } }
+    let root = a.git.pages[i].root.clone()
     ask_revert(mut a, root, has_commits, changes)
 }
 
 pub fn set_amend(mut a: codepointer.app.App, on: bool) {
     let .Some(i) = current(a) else { return }
-    if a.tabs[i].kind == .Commit {
-        if a.tabs[i].page.amend == on { return }
-        a.tabs[i].page.amend = on
-        // The message it loaded goes away with it, unless it was edited.
-        if !on && a.tabs[i].page.message.buf.text() == a.tabs[i].page.amended { a.tabs[i].page.message.set_text("") }
-    }
-    let root = a.tabs[i].key.clone()
+    if a.git.pages[i].amend == on { return }
+    a.git.pages[i].amend = on
+    // The message it loaded goes away with it, unless it was edited.
+    if !on && a.git.pages[i].message.buf.text() == a.git.pages[i].amended { a.git.pages[i].message.set_text("") }
+    let root = a.git.pages[i].root.clone()
     if on { run(mut a, root, .LastMessage { root: root.clone() }, "message", codepointer.git.last_message()) }
 }
 
 pub fn toggle_amend(mut a: codepointer.app.App) {
     let .Some(i) = current(a) else { return }
-    let on = if a.tabs[i].kind == .Commit { a.tabs[i].page.amend } else { false }
-    set_amend(mut a, !on)
+    set_amend(mut a, !a.git.pages[i].amend)
 }
 
 pub fn toggle_force(mut a: codepointer.app.App) {
-    if current(a) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.force = !a.tabs[i].page.force } }
+    if current(a) is .Some(i) { a.git.pages[i].force = !a.git.pages[i].force }
 }
 
 /// Commits the checked files, as they are on the disk.
 pub fn commit(mut a: codepointer.app.App) {
     let .Some(i) = current(a) else { return }
+    if !a.git.pages[i].can_commit() { return }
     let names: Vec<str> = []
     let new: Vec<str> = []
-    let text = ""
-    let amend = false
-    let merging = false
-    if a.tabs[i].kind == .Commit {
-        if !a.tabs[i].page.can_commit() { return }
-        for f in a.tabs[i].page.files {
-            if !f.on { continue }
-            for n in f.change.names() { names.push(n.clone()) }
-            if f.change.kind == .Untracked { new.push(f.change.path.clone()) }
-        }
-        text = a.tabs[i].page.message.buf.text()
-        amend = a.tabs[i].page.amend
-        merging = a.tabs[i].page.merging
-        a.tabs[i].page.busy = true
-        a.tabs[i].page.result = ""
+    for f in a.git.pages[i].files {
+        if !f.on { continue }
+        for n in f.change.names() { names.push(n.clone()) }
+        if f.change.kind == .Untracked { new.push(f.change.path.clone()) }
     }
-    let root = a.tabs[i].key.clone()
+    let text = a.git.pages[i].message.buf.text()
+    let amend = a.git.pages[i].amend
+    let merging = a.git.pages[i].merging
+    a.git.pages[i].busy = true
+    a.git.pages[i].result = ""
+    let root = a.git.pages[i].root.clone()
     // Git commits a merge as a whole, so there the files are staged first.
     let add = if merging { names.clone() } else { move new }
     if add.is_empty() { commit_files(mut a, root, names, text, amend, merging) } else {
@@ -459,28 +510,22 @@ fn commit_files(mut a: codepointer.app.App, root: str, files: Vec<str>, text: st
 
 pub fn ask_push(mut a: codepointer.app.App) {
     let .Some(i) = current(a) else { return }
-    let root = a.tabs[i].key.clone()
+    if a.git.pages[i].pushing { return }
+    let root = a.git.pages[i].root.clone()
     let question = ""
-    let force = false
-    if a.tabs[i].kind == .Commit {
-        if a.tabs[i].page.pushing { return }
-        force = a.tabs[i].page.force
-        if !a.tabs[i].page.status.branch.is_empty() {
-            question = if a.tabs[i].page.status.upstream.is_empty() { "Publish the branch ${a.tabs[i].page.status.branch}?" } else { "Push ${a.tabs[i].page.status.branch} to ${a.tabs[i].page.status.upstream}?" }
-            if force { question.push("\n\nCommits on the server that are not in this branch are lost. Those that were not fetched are kept.") }
-        }
+    let force = a.git.pages[i].force
+    if !a.git.pages[i].status.branch.is_empty() {
+        question = if a.git.pages[i].status.upstream.is_empty() { "Publish the branch ${a.git.pages[i].status.branch}?" } else { "Push ${a.git.pages[i].status.branch} to ${a.git.pages[i].status.upstream}?" }
+        if force { question.push("\n\nCommits on the server that are not in this branch are lost. Those that were not fetched are kept.") }
     }
     if question.is_empty() { a.message("Push", "No branch is checked out.", true) } else { a.ask("Push", question, "Push", force, .Git { then: .Push { root: move root } }) }
 }
 
 pub fn push(mut a: codepointer.app.App, root: str) {
     let .Some(i) = page_at(a, root) else { return }
-    let force = false
-    if a.tabs[i].kind == .Commit {
-        a.tabs[i].page.pushing = true
-        a.tabs[i].page.result = ""
-        force = a.tabs[i].page.force
-    }
+    a.git.pages[i].pushing = true
+    a.git.pages[i].result = ""
+    let force = a.git.pages[i].force
     run(mut a, root, .Pushed { root: root.clone() }, "", codepointer.git.push(force))
 }
 
@@ -488,7 +533,7 @@ pub fn push(mut a: codepointer.app.App, root: str) {
 fn finish(mut a: codepointer.app.App, root: str, title: str, o: codepointer.proc.Outcome) {
     let text = o.message()
     a.say("$title: ${if text.is_empty() { "done" } else { text.clone() }}")
-    if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.result = if o.ok() { "$title: ${if text.is_empty() { "done" } else { first_line(text) }}" } else { "$title failed" } } }
+    if page_at(a, root) is .Some(i) { a.git.pages[i].result = if o.ok() { "$title: ${if text.is_empty() { "done" } else { first_line(text) }}" } else { "$title failed" } }
     if !o.ok() { a.message(title, if text.is_empty() { "Git gave no reason." } else { text }, true) }
     refresh_page(mut a, root)
     if a.git.root == root { refresh(mut a) }
@@ -505,15 +550,16 @@ pub fn answered(mut a: codepointer.app.App, tag: Tag, o: codepointer.proc.Outcom
             if !o.ok() { return }
             let folder = o.output.trim()
             let merging = codepointer.files.is_file(codepointer.files.join(folder, "MERGE_HEAD")) || codepointer.files.is_file(codepointer.files.join(folder, "CHERRY_PICK_HEAD"))
-            if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.merging = merging } }
+            if page_at(a, root) is .Some(i) { a.git.pages[i].merging = merging }
         }
         .Status { root } => {
-            if o.ok() { show_status(mut a, root, o.output) } else if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.result = first_line(o.message()) } }
+            if o.ok() { show_status(mut a, root, o.output) } else if page_at(a, root) is .Some(i) { a.git.pages[i].result = first_line(o.message()) }
         }
         .FileStatus { root, file, command } => if o.ok() { file_status(mut a, root, file, command, o.output) } else { a.message("Git", o.message(), true) }
         .Diff { key, title, tooltip } => {
             if !o.ok() && !o.truncated { a.message("Diff", o.message(), true) } else {
-                codepointer.tabs.view(mut a, key, title, tooltip, "${o.output}${if o.truncated { "\n(cut)\n" } else { "" }}")
+                let text = "${o.output}${if o.truncated { "\n(cut)\n" } else { "" }}"
+                codepointer.texteditor.view(mut a, key, title, tooltip, text, codepointer.git.diff_tints(text))
             }
         }
         // Comparing with nothing gives the code 1 when there is a difference.
@@ -528,35 +574,31 @@ pub fn answered(mut a: codepointer.app.App, tag: Tag, o: codepointer.proc.Outcom
         .Details { root, hash } => if a.git.root == root && o.ok() { show_details(mut a, hash, o.output) }
         .LastMessage { root } => {
             if page_at(a, root) is .Some(i) && o.ok() {
-                if a.tabs[i].kind == .Commit {
-                    if a.tabs[i].page.amend && a.tabs[i].page.message.buf.text().trim().is_empty() {
-                        a.tabs[i].page.amended = o.output.trim_end()
-                        a.tabs[i].page.message.set_text(a.tabs[i].page.amended)
-                    }
+                if a.git.pages[i].amend && a.git.pages[i].message.buf.text().trim().is_empty() {
+                    a.git.pages[i].amended = o.output.trim_end()
+                    a.git.pages[i].message.set_text(a.git.pages[i].amended)
                 }
             }
         }
         .Added { root, files, text, amend, merging } => {
             if o.ok() { commit_files(mut a, root, files, text, amend, merging) } else {
-                if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.busy = false } }
+                if page_at(a, root) is .Some(i) { a.git.pages[i].busy = false }
                 finish(mut a, root, "Commit", o)
             }
         }
         .Committed { root, text } => {
             if page_at(a, root) is .Some(i) {
-                if a.tabs[i].kind == .Commit {
-                    a.tabs[i].page.busy = false
-                    if o.ok() {
-                        a.tabs[i].page.amend = false
-                        for n in 0..a.tabs[i].page.files.len() { a.tabs[i].page.files[n].on = false }
-                        if a.tabs[i].page.message.buf.text() == text { a.tabs[i].page.message.set_text("") }
-                    }
+                a.git.pages[i].busy = false
+                if o.ok() {
+                    a.git.pages[i].amend = false
+                    for n in 0..a.git.pages[i].files.len() { a.git.pages[i].files[n].on = false }
+                    if a.git.pages[i].message.buf.text() == text { a.git.pages[i].message.set_text("") }
                 }
             }
             finish(mut a, root, "Commit", o)
         }
         .Pushed { root } => {
-            if page_at(a, root) is .Some(i) { if a.tabs[i].kind == .Commit { a.tabs[i].page.pushing = false } }
+            if page_at(a, root) is .Some(i) { a.git.pages[i].pushing = false }
             finish(mut a, root, "Push", o)
         }
         .Changed { root, title, tell } => {
