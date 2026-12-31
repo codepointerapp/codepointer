@@ -615,7 +615,8 @@ qmdiEditor::qmdiEditor(QWidget *p, CodeEditorFactory *factory)
         // changes, is the user's choice. How we ask depends on whether this
         // editor is in front of them.
         if (QFileInfo::exists(fileName)) {
-            promptReload(tr("File has been modified outside the editor.\nDo you want to reload it?"));
+            promptReload(
+                tr("File has been modified outside the editor.\nDo you want to reload it?"));
         } else {
             // There is nothing to reload here, so the banner is informational
             // and only offers a way to dismiss it.
