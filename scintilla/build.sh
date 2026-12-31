@@ -35,7 +35,10 @@ if [ "${1:-}" = --update ]; then
 fi
 
 case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) windows=1; library=cpscintilla.lib ;;
+    MINGW* | MSYS* | CYGWIN*)
+        windows=1; library=cpscintilla.lib
+        # The installer of LLVM does not add it to PATH by default.
+        command -v clang++ > /dev/null || PATH="$PATH:$(cygpath -u "$PROGRAMFILES")/LLVM/bin" ;;
     *) windows=; library=libcpscintilla.a ;;
 esac
 cxx=${CXX:-clang++}

@@ -24,6 +24,24 @@ Pictures without a screen, of a window in a given state (see the steps in `app/s
     blood build codepointer.shot.main --dev -o build/shot
     build/shot FOLDER "md find" --headless-render out.png --frames 4
 
+### Windows
+
+Needs LLVM (`clang++`), Visual Studio with its C++ tools and Windows SDK, and Git, whose Bash runs the script.
+wgpu-native and `BLOOD_CC` are not needed. In PowerShell:
+
+    & "C:\Program Files\Git\bin\bash.exe" scintilla/build.sh
+    blood build codepointer.main --dev -o build/codepointer-dev.exe
+
+The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
+
+- `clang++: command not found`: LLVM is not in PATH. The script also looks in `C:\Program Files\LLVM\bin`, where the
+  installer of LLVM puts it. For another place, add its `bin` folder to PATH.
+- `expected class name` at `std::runtime_error`, in `CellBuffer.h` or `Document.h`: a file in `scintilla/native/`
+  includes the headers of Scintilla without `#include <stdexcept>` before them. They use it but do not include it,
+  and the C++ library of Microsoft does not bring it in by itself. Fix the file in `native/`, not the one in
+  `download/`, which is not in the repo.
+- To build all of it again, delete `scintilla/lib/stamp`. To download it again too, delete `scintilla/download/`.
+
 ## Packages
 
 A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image on GitHub
@@ -52,4 +70,4 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   plain editor; View > Code Editor changes it.
 - No fallback fonts: Chinese, for example, shows as boxes. No input method on Wayland.
 - No slanted letters: they are told by the colour in the Markdown page.
-- Tried on Linux only.
+- Used mostly on Linux. On Windows it builds and starts, but 8 tests of `app` fail there.
