@@ -1,4 +1,4 @@
-/* What the toolkit does not tell of the window: whether it is maximized. Only Windows is asked so far. */
+/* What the toolkit does not do with the window: tell whether it is maximized, and turn it off for a dialog. Only Windows is asked so far. */
 
 #ifdef _WIN32
 #include <windows.h>
@@ -35,7 +35,16 @@ unsigned cp_window_maximize(void) {
     ShowWindow(window, SW_MAXIMIZE);
     return 1;
 }
+
+/* Another window may have come to the front while this one was off. */
+void cp_window_enable(unsigned on) {
+    HWND window = own();
+    if (!window) return;
+    EnableWindow(window, on != 0);
+    if (on) SetForegroundWindow(window);
+}
 #else
 unsigned cp_window_state(void) { return 0; }
 unsigned cp_window_maximize(void) { return 1; }
+void cp_window_enable(unsigned on) { (void)on; }
 #endif

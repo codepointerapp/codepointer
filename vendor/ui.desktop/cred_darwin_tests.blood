@@ -1,0 +1,121 @@
+/// Unit tests for `CredentialHost.Live` and Darwin Keychain status mapping.
+/// Never invokes the live Keychain with valid keys or secrets.
+namespace ui.desktop
+
+priv fn darwin_cred_with_nul(prefix: str, suffix: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(prefix)
+    raw.push_byte(0u8)
+    raw.push_str(suffix)
+    raw.to_str() ?? ""
+}
+
+priv fn darwin_cred_repeated_str(len: u64, ch: u8) -> str {
+    let raw = std.bytes.Bytes.with_capacity(len)
+    raw.resize(len, ch)
+    raw.to_str() ?? ""
+}
+
+test "cred_status_to_error maps every Darwin status code" {
+    assert cred_status_to_error(CRED_ERR_NOT_FOUND) == CredentialError.NotFound
+    assert cred_status_to_error(CRED_ERR_ACCESS_DENIED) == CredentialError.AccessDenied
+    assert cred_status_to_error(CRED_ERR_INVALID_KEY) == CredentialError.InvalidKey
+    assert cred_status_to_error(CRED_ERR_INVALID_SECRET) == CredentialError.InvalidSecret
+    assert cred_status_to_error(CRED_ERR_BUFFER_TOO_SMALL) == CredentialError.Failed
+    assert cred_status_to_error(CRED_ERR_FAILED) == CredentialError.Failed
+    assert cred_status_to_error(CRED_OK) == CredentialError.Failed
+    assert cred_status_to_error(1i32) == CredentialError.Failed
+    assert cred_status_to_error(-99i32) == CredentialError.Failed
+    assert cred_status_to_error(std.i32.MIN) == CredentialError.Failed
+    assert cred_status_to_error(std.i32.MAX) == CredentialError.Failed
+}
+
+test "CredentialHost.Live rejects invalid keys and secrets before touching Keychain" {
+    let nul_s: str = darwin_cred_with_nul("svc", "tail")
+    let over_key: str = darwin_cred_repeated_str(MAX_CREDENTIAL_KEY_BYTES + 1u64, 'k')
+    let empty_secret: [u8; 0] = []
+    let over_secret = std.bytes.Bytes.zeroed(MAX_CREDENTIAL_SECRET_BYTES + 1u64)
+    let ok_secret: [u8; 2] = [0x11u8, 0x22u8]
+
+    provide { KeychainSys, CredentialHost.Live } {
+        assert (try CredentialHost.get("", "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.get("svc", "")) is .Err(.InvalidKey)
+        assert (try CredentialHost.get("", "")) is .Err(.InvalidKey)
+        assert (try CredentialHost.get(nul_s, "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.get("svc", nul_s)) is .Err(.InvalidKey)
+        assert (try CredentialHost.get(over_key, "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.get("svc", over_key)) is .Err(.InvalidKey)
+
+        assert (try CredentialHost.set("", "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set("svc", "", ok_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set(nul_s, "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set("svc", nul_s, ok_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set(over_key, "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set("svc", over_key, ok_secret)) is .Err(.InvalidKey)
+        // Key validation runs before secret validation.
+        assert (try CredentialHost.set("", "acct", empty_secret)) is .Err(.InvalidKey)
+        assert (try CredentialHost.set("svc", "acct", empty_secret)) is .Err(.InvalidSecret)
+        assert (try CredentialHost.set("svc", "acct", over_secret.view_of())) is .Err(.InvalidSecret)
+
+        assert (try CredentialHost.delete("", "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.delete("svc", "")) is .Err(.InvalidKey)
+        assert (try CredentialHost.delete(nul_s, "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.delete("svc", nul_s)) is .Err(.InvalidKey)
+        assert (try CredentialHost.delete(over_key, "acct")) is .Err(.InvalidKey)
+        assert (try CredentialHost.delete("svc", over_key)) is .Err(.InvalidKey)
+    }
+}
+
+test "KeychainSys FFI rejects invalid inputs before Security.framework on Darwin" {
+    if !(std.os.target() is .MacOs) {
+        return
+    }
+    let empty: [u8; 0] = []
+    let bad_utf8: [u8; 2] = [0xffu8, 0xfeu8]
+    let with_nul: [u8; 3] = [0x61u8, 0u8, 0x62u8]
+    let over_key = std.bytes.Bytes.with_capacity(MAX_CREDENTIAL_KEY_BYTES + 1u64)
+    over_key.resize(MAX_CREDENTIAL_KEY_BYTES + 1u64, 0x61u8)
+    let over_secret = std.bytes.Bytes.zeroed(MAX_CREDENTIAL_SECRET_BYTES + 1u64)
+    let ok_secret: [u8; 1] = [0x42u8]
+
+    provide { KeychainSys } {
+        provide { std.mem.Arena } {
+            let buf: [u8] = std.slice.new<u8>(16u64, 0u8)
+            let out_len: u64 = 999u64
+            assert KeychainSys.cred_get(empty, "acct", mut buf, mut out_len) == CRED_ERR_INVALID_KEY
+            assert out_len == 0u64
+            out_len = 777u64
+            assert KeychainSys.cred_get("svc", empty, mut buf, mut out_len) == CRED_ERR_INVALID_KEY
+            assert out_len == 0u64
+            out_len = 555u64
+            assert KeychainSys.cred_get(bad_utf8, "acct", mut buf, mut out_len) == CRED_ERR_INVALID_KEY
+            assert out_len == 0u64
+            assert KeychainSys.cred_get("svc", with_nul, mut buf, mut out_len) == CRED_ERR_INVALID_KEY
+            assert KeychainSys.cred_get(over_key.view_of(), "acct", mut buf, mut out_len) == CRED_ERR_INVALID_KEY
+        }
+
+        assert KeychainSys.cred_set(empty, "acct", ok_secret) == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_set("svc", bad_utf8, ok_secret) == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_set(with_nul, "acct", ok_secret) == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_set("svc", over_key.view_of(), ok_secret) == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_set("svc", "acct", empty) == CRED_ERR_INVALID_SECRET
+        assert KeychainSys.cred_set("svc", "acct", over_secret.view_of()) == CRED_ERR_INVALID_SECRET
+
+        assert KeychainSys.cred_delete(empty, "acct") == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_delete("svc", bad_utf8) == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_delete(with_nul, "acct") == CRED_ERR_INVALID_KEY
+        assert KeychainSys.cred_delete("svc", over_key.view_of()) == CRED_ERR_INVALID_KEY
+    }
+}
+
+test "CredentialHost.Live returns Unsupported off Darwin" {
+    if std.os.target() is .MacOs {
+        return
+    }
+    let secret: [u8; 3] = [1u8, 2u8, 3u8]
+    provide { KeychainSys, CredentialHost.Live } {
+        assert (try CredentialHost.get("svc", "acct")) is .Err(.Unsupported)
+        assert (try CredentialHost.set("svc", "acct", secret)) is .Err(.Unsupported)
+        assert (try CredentialHost.delete("svc", "acct")) is .Err(.Unsupported)
+    }
+}

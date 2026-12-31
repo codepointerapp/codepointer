@@ -89,12 +89,14 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.
 - `flavors/`: the CE and official programs. `Flavor` in `app/files.blood` has what differs. The `package.blood` in
   the root is there because Blood refuses the `main` of a package that others depend on, unless the root names it.
-- `vendor/`: copies of Blood's own packages `ui`, `vt` and those they need (MIT). Two of their
+- `vendor/`: copies of Blood's own packages `ui`, `ui.desktop`, `vt` and those they need (MIT). Two of their
   test files are not loaded, because they need packages that are not here.
 
 ## Limits
 
-- The toolkit has no dialogs for files on Linux, so the app has its own.
+- Files and projects are chosen in the dialogs of the system, unless "Use native dialogs" is off in the settings.
+  The toolkit has none on Linux, so there the app shows its own. While a dialog of the system is open the app
+  stands still, also what a terminal or a build writes.
 - The code editor has one cursor, and no completion or marks yet. An empty or new file opens in the
   plain editor; View > Code Editor changes it.
 - No fallback fonts: Chinese, for example, shows as boxes. No input method on Wayland.
