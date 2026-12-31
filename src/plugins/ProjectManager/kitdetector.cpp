@@ -267,7 +267,7 @@ auto static findBloodSetup(std::vector<KitDetector::ExtraPath> &detected, bool u
     -> void {
     // Assumption - blood language is installed into `~/.blood`
     // If user installed into a normal path (or already modified it) it will get
-    // cought already, and he can use the system kit, which does not modify the
+    // caught already, and he can use the system kit, which does not modify the
     // environment.
     // No BLOOD_DIR yet it seems.
 
