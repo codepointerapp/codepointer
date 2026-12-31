@@ -48,3 +48,4 @@ Major changes:
 * LSP: when showing references - show the actual line: https://github.com/codepointerapp/codepointer/commit/98d8face92c93306ab9b377054a6dab454f73c0b
 * qmdiEditor: don't update markdown https://github.com/codepointerapp/codepointer/commit/3f0c189ae3b9ae4dcd00759a29f19fe6f36c0ba3
 * All: add Blood support - https://github.com/codepointerapp/codepointer/pull/269
+* Windows: mica enabled on WinUI3 - https://github.com/codepointerapp/codepointer/commit/db5ec5760a9505221e773c71ee2d48adddcadc71
