@@ -539,6 +539,9 @@ class Port : public ScintillaBase {
     bool quiet = false;
     bool indenting = false;
     unsigned int clock = 100000;
+    // In milliseconds, and zero while the caret does not blink.
+    int blink = 0;
+    uint64_t blink_at = 0;
     const Language *language = nullptr;
     ILexer5 *lexer = nullptr;
     std::array<ColourRGBA, COLOURS> colours{};
@@ -552,7 +555,8 @@ public:
         Send(Message::SetBufferedDraw, 0);
         Send(Message::SetEOLMode, SC_EOL_LF);
         Send(Message::SetPasteConvertEndings, 1);
-        Send(Message::SetCaretPeriod, 0);
+        // As `ui.FieldBlink`, which the other texts of the app blink with.
+        Send(Message::SetCaretPeriod, 530);
         Send(Message::SetHScrollBar, 0);
         Send(Message::SetVScrollBar, 0);
         Send(Message::SetEndAtLastLine, 1);
@@ -584,6 +588,32 @@ public:
     // The parts of a window
 
     void Initialise() override {}
+    // Scintilla has other timers too, but the app scrolls by itself.
+    void FineTickerStart(TickReason reason, int millis, int) override {
+        if (reason == TickReason::caret) {
+            blink = millis;
+            blink_at = 0;
+        }
+    }
+    void FineTickerCancel(TickReason reason) override {
+        if (reason == TickReason::caret) {
+            blink = 0;
+        }
+    }
+    // Shows or hides the caret when it is time. Returns when to call again, in nanoseconds, or 0 for never.
+    uint64_t Blink(uint64_t now) {
+        if (blink == 0) {
+            return 0;
+        }
+        if (blink_at != 0 && now < blink_at) {
+            return blink_at;
+        }
+        if (blink_at != 0) {
+            TickFor(TickReason::caret);
+        }
+        blink_at = now + static_cast<uint64_t>(blink) * 1000000;
+        return blink_at;
+    }
     PRectangle GetClientRectangle() const override { return canvas.client; }
     void SetHorizontalScrollPos() override {}
     bool ModifyScrollBars(Sci::Line, Sci::Line) override { return false; }
@@ -1036,6 +1066,10 @@ void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab) { SAFE(port(h)->Opt
 void cp_sci_state(uint64_t h, State *s) { SAFE(port(h)->Now(*s);) }
 void cp_sci_select(uint64_t h, const State *s) { SAFE(port(h)->SelectPlaces(*s);) }
 void cp_sci_scroll(uint64_t h, uint64_t first, float left) { SAFE(port(h)->Scroll(first, left);) }
+uint64_t cp_sci_blink(uint64_t h, uint64_t now) {
+    SAFE(return port(h)->Blink(now);)
+    return 0;
+}
 void cp_sci_reveal(uint64_t h) { SAFE(port(h)->Reveal();) }
 
 // How many changes there are, or the largest number when the whole text has to be taken.
