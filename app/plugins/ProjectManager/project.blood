@@ -240,58 +240,86 @@ pub fn load(root: str) -> (Project, str) needs { std.sys.Fs } {
     if project_file(root) is .Some(path) {
         match codepointer.document.read_text(path) {
             .Err(e) => problem = e.clone()
-            .Ok(text) => match codepointer.json.parse(text) {
-                .Ok(j) => {
-                    if j is .Object(_) { return (from_json(root, j), "") }
-                    problem = "$path: it is not a JSON object"
-                }
-                .Err(e) => problem = "$path: line ${e.line}: ${e.message}"
+            .Ok(text) => match try std.json.decode<ProjectFile>(text) {
+                .Ok(file) => return (from_file(root, file), "")
+                .Err(e) => problem = "$path: line ${e.location(std.bytes.of_str(text).view_of()).line}: ${e.expected} is expected${if e.field is .Some(f) { " in $f" } else { "" }}"
             }
         }
     }
     (detected(root, detect(root).0), move problem)
 }
 
-fn commands_of(j: codepointer.json.Json) -> Vec<str> {
-    if j is .Text(t) { return [t.clone()] }
-    let out: Vec<str> = []
-    for c in j.list() { if c.text() is .Some(t) { out.push(t.clone()) } }
+/// `codepointer.json`, as it is written.
+@derive(std.Json)
+struct ProjectFile {
+    name: str = ""
+    build_directory: str = ""
+    tasks: Vec<TaskFile> = []
+    executables: Vec<ProgramFile> = []
+    displayFilter: Option<str> = .None
+    hideFilter: Option<str> = .None
+    @std.Json(omit_empty) activeTaskName: str = ""
+    @std.Json(omit_empty) activeExecutableName: str = ""
+}
+
+@derive(std.Json)
+struct TaskFile {
+    name: str = ""
+    @std.Json(omit_empty) tooltip: str = ""
+    isBuild: bool = false
+    runDirectory: str = ""
+    /// A command, a list of them, or an object with one of these for each platform.
+    commands: std.json.Value = .Null
+}
+
+@derive(std.Json)
+struct ProgramFile {
+    name: str = ""
+    runDirectory: str = ""
+    executables: std.json.Value = .Null
+}
+
+fn commands_of(j: std.json.Value) -> Vec<str> {
+    match j {
+        .Str { value } => [value.clone()]
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { if items.get(i).as_str() is .Some(t) { out.push(t.clone()) } }
+            out
+        }
+        _ => []
+    }
+}
+
+fn platforms_of(j: std.json.Value) -> Vec<PlatformCommands> {
+    let out: Vec<PlatformCommands> = []
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(PlatformCommands { platform: keys.get(i).clone(), commands: commands_of(values.get(i)) }) }
+    }
     out
 }
 
-fn from_json(root: str, j: codepointer.json.Json) -> Project {
-    let name = j.get("name").str()
+fn from_file(root: str, f: ProjectFile) -> Project {
     let p = Project {
         kind: .File
-        name: if name.is_empty() { codepointer.files.name_of(root) } else { move name }
+        name: if f.name.is_empty() { codepointer.files.name_of(root) } else { f.name.clone() }
         source_dir: root.clone()
-        build_dir_text: j.get("build_directory").str()
-        active_task: j.get("activeTaskName").str()
-        active_executable: j.get("activeExecutableName").str()
-        show: j.get("displayFilter").text()
-        hide: j.get("hideFilter").text()
+        build_dir_text: f.build_directory.clone()
+        active_task: f.activeTaskName.clone()
+        active_executable: f.activeExecutableName.clone()
+        show: f.displayFilter.clone()
+        hide: f.hideFilter.clone()
     }
-    for t in j.get("tasks").list() {
-        let commands = t.get("commands")
-        let all: Vec<PlatformCommands> = []
-        if commands is .Object(members) {
-            for m in members { all.push(PlatformCommands { platform: m.key.clone(), commands: commands_of(m.value) }) }
-        } else { all = everywhere(commands_of(commands)) }
+    for t in f.tasks {
         p.tasks.push(Task {
-            name: t.get("name").str()
-            tooltip: t.get("tooltip").str()
-            commands: move all
-            run_dir: t.get("runDirectory").str()
-            is_build: t.get("isBuild") is .Bool(true)
+            name: t.name.clone()
+            tooltip: t.tooltip.clone()
+            commands: if t.commands.is_object() { platforms_of(t.commands) } else { everywhere(commands_of(t.commands)) }
+            run_dir: t.runDirectory.clone()
+            is_build: t.isBuild
         })
     }
-    for e in j.get("executables").list() {
-        let all: Vec<PlatformCommands> = []
-        if e.get("executables") is .Object(members) {
-            for m in members { all.push(PlatformCommands { platform: m.key.clone(), commands: commands_of(m.value) }) }
-        }
-        p.executables.push(Executable { name: e.get("name").str(), commands: move all, run_dir: e.get("runDirectory").str() })
-    }
+    for e in f.executables { p.executables.push(Executable { name: e.name.clone(), commands: platforms_of(e.executables), run_dir: e.runDirectory.clone() }) }
     p
 }
 
@@ -600,24 +628,54 @@ pub fn Project.executables_question(p: Project) -> Option<CommandLine> needs { s
     }
 }
 
+// The parts that are used of what other programs answer.
+
+@derive(std.Json)
+struct MesonTarget { name: str = "", type: str = "", filename: Vec<str> = [] }
+
+@derive(std.Json)
+struct CargoAnswer { target_directory: str = "", packages: Vec<CargoPackage> = [] }
+
+@derive(std.Json)
+struct CargoPackage { targets: Vec<CargoTarget> = [] }
+
+@derive(std.Json)
+struct CargoTarget { name: str = "", kind: Vec<str> = [] }
+
+@derive(std.Json)
+struct CMakeIndex { objects: Vec<CMakeFile> = [] }
+
+/// The name of another file, and what that file has.
+@derive(std.Json)
+struct CMakeFile { kind: str = "", jsonFile: str = "" }
+
+@derive(std.Json)
+struct CMakeModel { configurations: Vec<CMakeConfiguration> = [] }
+
+@derive(std.Json)
+struct CMakeConfiguration { targets: Vec<CMakeFile> = [] }
+
+@derive(std.Json)
+struct CMakeTarget { type: str = "", artifacts: Vec<CMakeArtifact> = [] }
+
+@derive(std.Json)
+struct CMakeArtifact { path: str = "" }
+
 /// Reads the executables from the answer to `executables_question`, or from the files of CMake.
 pub fn Project.find_executables(mut p: Project, answer: str) needs { std.sys.Fs } {
     let found: Vec<(str, str)> = []
-    let j: codepointer.json.Json = match codepointer.json.parse(answer) { .Ok(v) => v.clone(), .Err(_) => .Null }
     match p.kind {
         .CMake => found = cmake_programs(p.build_dir())
-        .Meson => for t in j.list() {
-            if t.get("type").str() == "executable" { found.push((t.get("name").str(), t.get("filename").at(0).str())) }
+        .Meson => {
+            let targets: Vec<MesonTarget> = std.json.decode<Vec<MesonTarget>>(answer) ?? []
+            for t in targets { if t.type == "executable" && !t.filename.is_empty() { found.push((t.name.clone(), t.filename[0].clone())) } }
         }
         .Cargo => {
-            let folder = codepointer.files.join(j.get("target_directory").str(), "debug")
-            for package in j.get("packages").list() {
-                for t in package.get("targets").list() {
-                    if t.get("kind").list().any({ k => k.str() == "bin" }) {
-                        let name = t.get("name").str()
-                        let path = codepointer.files.join(folder, if std.os.windows() { "$name.exe" } else { name.clone() })
-                        found.push((move name, move path))
-                    }
+            let all = std.json.decode<CargoAnswer>(answer) ?? CargoAnswer {}
+            let folder = codepointer.files.join(all.target_directory, "debug")
+            for package in all.packages {
+                for t in package.targets {
+                    if t.kind.contains("bin") { found.push((t.name.clone(), codepointer.files.join(folder, if std.os.windows() { "${t.name}.exe" } else { t.name.clone() }))) }
                 }
             }
         }
@@ -641,15 +699,16 @@ fn cmake_programs(build: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     let newest = ""
     for e in entries { if e.name.starts_with("index-") && newest < e.name { newest = e.name.clone() } }
     if newest.is_empty() { return [] }
-    let index = read_json(codepointer.files.join(folder, newest))
+    let index = std.json.decode<CMakeIndex>(codepointer.files.read(codepointer.files.join(folder, newest)) ?? "") ?? CMakeIndex {}
     let out: Vec<(str, str)> = []
-    for o in index.get("objects").list() {
-        if o.get("kind").str() != "codemodel" { continue }
-        let model = read_json(codepointer.files.join(folder, o.get("jsonFile").str()))
-        for t in model.get("configurations").at(0).get("targets").list() {
-            let target = read_json(codepointer.files.join(folder, t.get("jsonFile").str()))
-            if target.get("type").str() != "EXECUTABLE" { continue }
-            let path = target.get("artifacts").at(0).get("path").str()
+    for o in index.objects {
+        if o.kind != "codemodel" { continue }
+        let model = std.json.decode<CMakeModel>(codepointer.files.read(codepointer.files.join(folder, o.jsonFile)) ?? "") ?? CMakeModel {}
+        if model.configurations.is_empty() { break }
+        for t in model.configurations[0].targets {
+            let target = std.json.decode<CMakeTarget>(codepointer.files.read(codepointer.files.join(folder, t.jsonFile)) ?? "") ?? CMakeTarget {}
+            if target.type != "EXECUTABLE" || target.artifacts.is_empty() { continue }
+            let path = target.artifacts[0].path.clone()
             if !path.is_empty() {
                 let whole = codepointer.files.join(build, path)
                 out.push((move path, move whole))
@@ -660,59 +719,40 @@ fn cmake_programs(build: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
-fn read_json(path: str) -> codepointer.json.Json needs { std.sys.Fs } {
-    let text = codepointer.files.read(path) ?? ""
-    match codepointer.json.parse(text) { .Ok(j) => j.clone(), .Err(_) => .Null }
-}
-
-fn commands_json(c: Vec<str>) -> codepointer.json.Json {
-    if c.len() == 1 { return .Text { text: c[0].clone() } }
-    let items: Vec<codepointer.json.Json> = []
-    for t in c { items.push(.Text { text: t.clone() }) }
+fn commands_json(c: Vec<str>) -> std.json.Value {
+    if c.len() == 1 { return .Str { value: c[0].clone() } }
+    let items = std.buf.new<std.json.Value>()
+    for t in c { items.push(.Str { value: t.clone() }) }
     .List { items: move items }
 }
 
-fn platforms_json(all: Vec<PlatformCommands>) -> codepointer.json.Json {
-    let members: Vec<codepointer.json.Member> = []
-    for c in all { members.push(codepointer.json.Member { key: c.platform.clone(), value: commands_json(c.commands) }) }
-    .Object { members: move members }
-}
-
-fn member(key: str, value: str) -> codepointer.json.Member {
-    codepointer.json.Member { key: key.clone(), value: .Text { text: value.clone() } }
+fn platforms_json(all: Vec<PlatformCommands>) -> std.json.Value {
+    let o = std.json.object()
+    for c in all { o.push(c.platform, commands_json(c.commands)) }
+    o.finish()
 }
 
 pub fn Project.to_json(p: Project) -> str {
-    let tasks: Vec<codepointer.json.Json> = []
+    let f = ProjectFile {
+        name: p.name.clone()
+        build_directory: p.build_dir_text.clone()
+        displayFilter: .Some(p.show.clone() ?? "")
+        hideFilter: .Some(p.hide.clone() ?? DEFAULT_HIDE.clone())
+        activeTaskName: p.active_task.clone()
+        activeExecutableName: p.active_executable.clone()
+    }
     for t in p.tasks {
-        let m: Vec<codepointer.json.Member> = [member("name", t.name)]
-        if !t.tooltip.is_empty() { m.push(member("tooltip", t.tooltip)) }
-        m.push(codepointer.json.Member { key: "isBuild", value: .Bool { on: t.is_build } })
-        m.push(member("runDirectory", t.run_dir))
         let same = t.commands.len() == PLATFORMS.len() && t.commands.all({ c => c.commands == t.commands[0].commands })
-        m.push(codepointer.json.Member { key: "commands", value: if same { commands_json(t.commands[0].commands) } else { platforms_json(t.commands) } })
-        tasks.push(.Object { members: move m })
+        f.tasks.push(TaskFile {
+            name: t.name.clone()
+            tooltip: t.tooltip.clone()
+            isBuild: t.is_build
+            runDirectory: t.run_dir.clone()
+            commands: if same { commands_json(t.commands[0].commands) } else { platforms_json(t.commands) }
+        })
     }
-    let programs: Vec<codepointer.json.Json> = []
-    for e in p.executables {
-        programs.push(.Object { members: [
-            member("name", e.name),
-            member("runDirectory", e.run_dir),
-            codepointer.json.Member { key: "executables", value: platforms_json(e.commands) },
-        ] })
-    }
-    let all: Vec<codepointer.json.Member> = [
-        member("name", p.name),
-        member("build_directory", p.build_dir_text),
-        codepointer.json.Member { key: "tasks", value: .List { items: move tasks } },
-        codepointer.json.Member { key: "executables", value: .List { items: move programs } },
-        member("displayFilter", p.show ?? ""),
-        member("hideFilter", p.hide ?? DEFAULT_HIDE),
-    ]
-    if !p.active_task.is_empty() { all.push(member("activeTaskName", p.active_task)) }
-    if !p.active_executable.is_empty() { all.push(member("activeExecutableName", p.active_executable)) }
-    let j: codepointer.json.Json = .Object { members: move all }
-    "${j.write(0)}\n"
+    for e in p.executables { f.executables.push(ProgramFile { name: e.name.clone(), runDirectory: e.run_dir.clone(), executables: platforms_json(e.commands) }) }
+    "${std.json.encode_pretty(f)}\n"
 }
 
 /// The project file, written for a project that has none.
