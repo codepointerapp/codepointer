@@ -11,7 +11,7 @@ scintilla_sha256=cc9a20bb7ce9fdd8f4ef32a7ba69fa252fcab47f80a149acaa4f5dd597ea1d0
 lexilla=560
 lexilla_sha256=25a093ead6b57eb0babbc0b6726e2b6919b1449441a86c476184ee1d24ecd730
 
-# The languages the app knows, see app/languages.blood.
+# The languages the app knows, see app/plugins/ScintillaEditor/languages.blood.
 lexers="Asm Bash Batch CPP CSS Cmake Dart Diff HTML JSON Lua Make Markdown Pascal Perl PowerShell
     Props Python Ruby Rust SQL TOML YAML Zig"
 

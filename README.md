@@ -65,6 +65,20 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 
 - `app/`: everything of the app. One rule holds it together: `app.blood` is the state, `update.blood`
   changes it, `draw.blood` only draws it, and `host.blood` runs the programs.
+- `app/plugins/`: a folder for each plugin, with the names of the main IDE where it has the same one. A folder is
+  not a package, and not a part of a name either: `app/plugins/git/gitui.blood` is `codepointer.gitui`. The
+  `draw.blood` of a plugin goes on with the `codepointer.draw` of `app/draw.blood`, and its tests with those of
+  `app/core_tests.blood` and `app/window_tests.blood`.
+
+  | Folder | What is in it | In the settings |
+  |---|---|---|
+  | `ProjectManager` | projects, tasks, kits, issues, Quick Open, Find in Files | Projects, Find in Files, Build and Run |
+  | `git` | the Git panel, and the tab to commit in | Git |
+  | `Terminal` | the terminals | Terminal |
+  | `texteditor` | the find form, the minimap, the previews | Text Editor |
+  | `ScintillaEditor` | the code editor, in place of `QutepartEditor` | Code Editor |
+
+  What several plugins share stays in `app/`: the text widget, documents, tabs, lists, menus, dialogs, settings.
 - Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
 - Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Project > Recreate Kits writes one
   for the system and one for Blood. To build this app in itself, start it once with `BLOOD_CC` set and

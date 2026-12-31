@@ -1,0 +1,216 @@
+namespace codepointer.core_tests
+
+test "quick open prefers names, and pieces to scattered letters" {
+    let paths: Vec<str> = ["src/main.cpp", "docs/domain/readme.md", "src/mxaxixn.c", "main/other.txt"]
+    assert codepointer.fuzzy.filter(paths, "main", 10) == [0, 2, 3, 1]
+    assert codepointer.fuzzy.filter(paths, "", 2) == [0, 1]
+    assert codepointer.fuzzy.filter(paths, "zz", 2) == []
+}
+
+test "globs" {
+    assert codepointer.project.glob("*.cpp", "a.cpp") && !codepointer.project.glob("*.cpp", "a/b.cpp")
+    assert codepointer.project.glob("a?c", "aשc") && !codepointer.project.glob("a?c", "a/c")
+    assert codepointer.project.glob("[a-cx].h", "b.h") && codepointer.project.glob("[a-cx].h", "x.h") && !codepointer.project.glob("[a-cx].h", "d.h")
+    assert codepointer.project.glob("[ab", "[ab")
+    let f = codepointer.project.Filters.new("*.hpp;*.cpp, ./docs/*.md", " .git , build")
+    assert f.shows("x/y.hpp") && f.shows("docs/a.md") && !f.shows("other/a.md") && !f.shows("a.txt")
+    assert f.hides("sub/build") && !f.hides("sub/builder")
+}
+
+test "a detected project written to a file is the same project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/app")?
+        codepointer.files.write("/w/app/Cargo.toml", "")?
+        let loaded = codepointer.project.load("/w/app")
+        let p = loaded.0.clone()
+        assert p.name == "app (Cargo)" && p.tasks.len() == 4 && p.executables.len() == 1
+        assert p.build_dir() == "/w/app/target"
+        p.find_executables("{\"target_directory\": \"/w/app/target\", \"packages\": [{\"targets\": [{\"kind\": [\"bin\"], \"name\": \"tool\"}, {\"kind\": [\"lib\"], \"name\": \"no\"}]}]}")
+        assert p.executables.len() == 2 && p.expand(p.executables[1].commands[0].commands[0]) == "/w/app/target/debug/tool"
+        assert p.executable_command(1) is .Err(_)
+        codepointer.files.write("/w/app/target/debug/tool", "")?
+        assert p.executable_command(1) is .Ok(c) && c.program == "/w/app/target/debug/tool" && c.dir == "/w/app"
+        let path = p.write_file()?
+        assert path == "/w/app/codepointer.json"
+        let read = codepointer.project.load("/w/app")
+        assert read.1.is_empty() && read.0.kind == .File && read.0.to_json() == p.to_json()
+        codepointer.files.write(path, "{\n\"tasks\": [}")?
+        let broken = codepointer.project.load("/w/app")
+        assert broken.1.contains("line 2") && broken.0.kind == .Cargo
+    }
+}
+
+test "commands for one platform, and variables in variables" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        codepointer.files.write("/w/CodePointer.json", r#"{"build_directory": "${source_directory}/out", "tasks": [
+            {"name": "one", "commands": {"linux": ["a ${build_directory}", "b ${cpu_count} ${nope}${x"]}},
+            {"name": "two", "commands": {"windows": "c"}}], "activeTaskName": "two"}"#)?
+        let p = codepointer.project.load("/w").0.clone()
+        p.cpus = 8
+        assert p.task("") == .Some(1) && p.task("one") == .Some(0)
+        assert p.task_command(0) is .Ok(c) && c.args[1] == r"a /w/out && b 8 ${x"
+        assert p.task_command(1) is .Err(e) && e.contains("linux")
+        assert p.build_dir_to_clear().is_none()
+        std.sys.Fs.make_dir_all("/w/out")?
+        assert p.build_dir_to_clear() == .Some("/w/out")
+        p.build_dir_text = ".."
+        assert p.build_dir_to_clear().is_none()
+        p.build_dir_text = ""
+        assert p.build_dir_to_clear().is_none()
+    }
+}
+
+fn hits(q: codepointer.search.Query) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match codepointer.search.Search.start(q.clone()) {
+        .Err(e) => out.push(e.clone())
+        .Ok(started) => {
+            let s = started.clone()
+            s.step(std.perf.now_ns() + 5_000_000_000)
+            for h in s.hits { out.push("${s.files[h.file]}:${h.line}:${h.from}-${h.to} ${h.text}") }
+        }
+    }
+    std.text.join(out, "|")
+}
+
+test "find in files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/.git")?
+        codepointer.files.write("/p/a.c", "int Foo;\n  foo();\r\nfoobar\n")?
+        codepointer.files.write("/p/b.txt", "foo")?
+        codepointer.files.write("/p/.git/c", "foo")?
+        codepointer.files.write("/p/bin", "foo\0")?
+        let q = codepointer.search.Query { root: "/p", pattern: "foo", exclude: ".git" }
+        assert hits(q) == "a.c:0:4-7 int Foo;|a.c:1:2-5 foo();|a.c:2:0-3 foobar|b.txt:0:0-3 foo"
+        q.whole_words = true
+        q.case_sensitive = true
+        q.include = "*.c"
+        assert hits(q) == "a.c:1:2-5 foo();"
+        q.regex = true
+        q.whole_words = false
+        q.pattern = "^\\s*fo+[(b]"
+        assert hits(q) == "a.c:1:0-6 foo();|a.c:2:0-4 foobar"
+        q.pattern = "("
+        assert hits(q).starts_with("Not a valid regular expression")
+    }
+}
+
+test "issues of the compilers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        codepointer.files.write("/p/src/a.c", "")?
+        let d = codepointer.issues.Decoder.new()?
+        let lines: Vec<str> = [
+            "src/a.c:3:5: warning: unused variable 'x' [-Wunused]",
+            "src/a.c:3:5: warning: unused variable 'x' [-Wunused]",
+            "src/a.c:10:1: error: expected ';'",
+            "error[E0425]: cannot find value `y`",
+            "  --> src/main.rs:7:9",
+            "CMake Error at CMakeLists.txt:12 (find_package):",
+            "  Could not find X",
+            "C:\\w\\b.cpp(4,2): error C2065: 'z': undeclared",
+            "./m.go:5:2: undefined: w",
+            "src/a.c:44: undefined reference to `gone'",
+            "Compiling: 12:30: all fine",
+        ]
+        let found = d.decode(lines, ["/p"])
+        assert found.len() == 7 && codepointer.issues.summary(found) == "6 errors, 1 warning"
+        assert found[0].file == "/p/src/a.c" && found[0].line == 9 && found[0].column == 0 && found[0].output_line == 2
+        assert found[1].file == "src/main.rs" && found[1].message == "cannot find value `y`" && found[1].output_line == 3
+        assert found[2].message == "Could not find X" && found[2].line == 11
+        assert found[3].file == "C:\\w\\b.cpp" && found[4].file == "./m.go" && found[6].severity == .Warning
+    }
+}
+
+test "a Blood project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/one")?
+        codepointer.files.write("/w/one/package.blood", "/// name: \"no\"\nPackage {\n    deps: [Dep { name: \"ui\" }]\n    name: \"tool\" // entry: \"no\"\n    entry: \"tool.main\"\n}\n")?
+        let p = codepointer.project.load("/w/one").0
+        assert p.name == "one (Blood)" && p.tasks[0].name == "blood build" && p.executables.len() == 2
+        assert p.task_command(0) is .Ok(c) && c.text == "blood build tool.main --dev -o \"/w/one/build/tool\"" && c.dir == "/w/one"
+        assert p.executable_command(0) is .Ok(c) && c.text == "blood run tool.main"
+        // It is not built yet.
+        assert p.executable_command(1) is .Err(_)
+        // A workspace: a member with an entry, one without, and a folder that is no package.
+        for d in ["app", "vendor/b", "vendor/a", "vendor/none"] { std.sys.Fs.make_dir_all("/w/many/$d")? }
+        codepointer.files.write("/w/many/workspace.blood", "Workspace { members: [\"app\", \"vendor/*\"], toolchain: \"0.0.28\" }\n")?
+        codepointer.files.write("/w/many/app/package.blood", "Package { name: \"big\", entry: \"big.main\" }")?
+        codepointer.files.write("/w/many/vendor/a/package.blood", "Package { name: \"a\" }")?
+        codepointer.files.write("/w/many/vendor/b/package.blood", "Package { name: \"b\" }")?
+        let before = codepointer.project.stamp("/w/many")
+        let many = codepointer.project.load("/w/many").0
+        let names: Vec<str> = []
+        for t in many.tasks { names.push(t.name.clone()) }
+        assert std.text.join(names, ", ") == "blood build big, blood build big (release), blood test big, blood check, blood test, blood lint"
+        assert many.executables.len() == 2 && many.executables[1].name == "big"
+        // A library becomes a program.
+        codepointer.files.write("/w/many/vendor/a/package.blood", "Package { name: \"a\", entry: \"a.main\" }")?
+        assert codepointer.project.stamp("/w/many") != before && codepointer.project.load("/w/many").0.executables.len() == 4
+        // A library alone can still be checked.
+        assert codepointer.project.load("/w/many/vendor/b").0.tasks[0].name == "blood check"
+    }
+}
+
+test "what Blood finds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/app")?
+        codepointer.files.write("/p/app/a.blood", "")?
+        let d = codepointer.issues.Decoder.new()?
+        let lines: Vec<str> = [
+            "[check] rejected dot_call: no method `.x` on `str` (p.f) at app/a.blood:106:72 (expr 4)",
+            "   --> app/a.blood:106:72",
+            "    |",
+            "[load] rejected unbound_name: nothing (a.blood) at app/a.blood:5:5",
+            " --> app/a.blood:5:5",
+            "refused p.t: a name: [check] rejected type_mismatch: found `i64` at app/a.blood:6:12 (expr 3)",
+            "  fail cases=1: blood failure: assert failed in p:p.t: a name (app/a.blood:409)",
+            "  fail cases=1: blood trap: bounds_check in p:p.t at app/a.blood:13: index 3 out of bounds for len 0",
+            "error: 2 definition(s) refused",
+            "app/a.blood:33:43: warning lint[silent_catch] (p.f): the arm drops the failure",
+            "app/a.blood:34:1: advice lint[unmarked_copy] (p.S): it only copies",
+            "ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0",
+        ]
+        let found = d.decode(lines, ["/p"])
+        assert found.len() == 7 && codepointer.issues.summary(found) == "5 errors, 1 warning" && found[6].severity == .Other
+        assert found.all({ e => e.file == "/p/app/a.blood" })
+        assert found[0].line == 105 && found[0].column == 71 && found[0].message.starts_with("dot_call: no method")
+        assert found[2].line == 5 && found[3].line == 408 && found[3].column == 0
+        assert found[4].line == 12 && found[4].message.starts_with("index 3")
+    }
+}
+
+test "kits" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/x"), ("PATH", "/usr/bin:/bin"), ("BLOOD_CC", "/opt/it's/cc")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env) } {
+        std.sys.Fs.make_dir_all("/home/x/.blood/bin")?
+        let dir = codepointer.kits.folder(.Dev)
+        assert codepointer.kits.find(dir).is_empty()
+        // Without Blood there is only the kit that changes nothing.
+        codepointer.kits.recreate(dir, "")?
+        assert codepointer.kits.find(dir).len() == 1 && codepointer.kits.find(dir)[0].name == "System *"
+        codepointer.files.write("/home/x/.blood/bin/blood", "")?
+        assert codepointer.kits.in_path("blood", "").is_none() && codepointer.kits.in_path("blood", "/home/x/.blood/bin").is_some()
+        codepointer.kits.recreate(dir, "")?
+        let two = codepointer.kits.find(dir)
+        assert two.len() == 2 && two[0].name == "Blood *" && two[0].path == "/home/x/.codepointer-dev/kits/qtedit-kit-2.sh"
+        let text = codepointer.files.read(two[0].path) ?? ""
+        assert text.contains("export PATH='/home/x/.blood/bin':\"$${PATH}\"") && text.contains("export BLOOD_CC='/opt/it'\\''s/cc'")
+        // A kit that was changed stays, and so does one of the user, whatever its name.
+        codepointer.files.write(two[0].path, text.replace("Blood *", "Mine"))?
+        codepointer.files.write("$dir/qtedit-kit-1.sh", "#!/usr/bin/env bash\n# @@ name = Own\n# @@ author = auto generated - by CodePointer\n")?
+        codepointer.files.write("$dir/notes.sh", "echo no kit\n")?
+        codepointer.kits.recreate(dir, "")?
+        codepointer.kits.recreate(dir, "")?
+        let names: Vec<str> = []
+        for k in codepointer.kits.find(dir) { names.push(k.name.clone()) }
+        assert std.text.join(names, ", ") == "Blood *, Mine, Own, System *"
+        // What it starts.
+        let p = codepointer.project.Project { source_dir: "/w", build_dir_text: r"${source_directory}/build" }
+        let own = codepointer.kits.find(dir)[2].clone()
+        let c = codepointer.kits.wrap(own, p, codepointer.project.CommandLine { text: "/w/a b", program: "/w/a b", args: [], dir: "/w" })
+        assert c.program == "/usr/bin/env" && c.args == ["bash", "$dir/qtedit-kit-1.sh"] && c.env[1].1 == "/w/build" && c.env[3].1 == "'/w/a b'"
+        assert codepointer.kits.script("X", "", true).contains("rem @@ name = X\n") && codepointer.kits.is_generated(codepointer.kits.script("X", "", true), "rem @@ ")
+    }
+}
