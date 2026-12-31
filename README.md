@@ -77,6 +77,7 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   | `Terminal` | the terminals | Terminal |
   | `texteditor` | documents and the ends of their lines, the find form, the minimap, the previews | Text Editor |
   | `ScintillaEditor` | the code editor, in place of `QutepartEditor` | Code Editor |
+  | `Output` | the panel with the messages of the app | Output |
 
   What several plugins share stays in `app/`: the text widget, tabs, lists, menus, dialogs, settings.
 - Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
