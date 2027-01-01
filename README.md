@@ -16,7 +16,7 @@ development. Read more on its home page https://blood-lang.org/.
     1. Syntax highlighting, find replace, minimap.
     1. Makr modified line.
     1. Auto format on saving (if a formatter for your language is installed).
-    1. Auto save, and restore unsaved buffer.
+    1. Keep unsaved buffers on exit, and restore them.
     1. Restore cursor position, and selected text.
     1. Syntax can be updated from online repos.
     1. Completion (from language keywords+words in file - LSP will come soon)
