@@ -709,20 +709,29 @@ public:
         }
     }
 
+    // The bracket after the caret or else the one before it, and its other half. -1 is none.
+    std::pair<Sci::Position, Sci::Position> BracePair() {
+        Sci::Position alone = -1;
+        for (const Sci::Position at : {CurrentPosition(), CurrentPosition() - 1}) {
+            if (at < 0 || at >= pdoc->Length() || pdoc->CharAt(at) == 0 || !std::strchr("()[]{}", pdoc->CharAt(at))) {
+                continue;
+            }
+            const sptr_t other = Send(Message::BraceMatch, at, 0);
+            if (other >= 0) {
+                return {at, other};
+            }
+            if (alone < 0) {
+                alone = at;
+            }
+        }
+        return {alone, -1};
+    }
+
     void MatchBraces() {
-        const auto isBrace = [&](Sci::Position p) {
-            return p >= 0 && p < pdoc->Length() && std::strchr("()[]{}", pdoc->CharAt(p)) && pdoc->CharAt(p) != 0;
-        };
-        Sci::Position at = CurrentPosition();
-        if (isBrace(at - 1)) {
-            at -= 1;
-        }
-        if (!isBrace(at)) {
+        const auto [at, other] = BracePair();
+        if (at < 0) {
             Send(Message::BraceHighlight, static_cast<uptr_t>(-1), -1);
-            return;
-        }
-        const sptr_t other = Send(Message::BraceMatch, at, 0);
-        if (other >= 0) {
+        } else if (other >= 0) {
             Send(Message::BraceHighlight, at, other);
         } else {
             Send(Message::BraceBadLight, at);
@@ -990,6 +999,24 @@ public:
             }
         }
         return out;
+    }
+
+    // Goes to the other half of the bracket at the caret, or selects all from the one to the other.
+    void Match(bool select) {
+        pdoc->EnsureStyledTo(pdoc->Length());
+        const auto [at, other] = BracePair();
+        if (other < 0) {
+            return;
+        }
+        if (!select) {
+            SetEmptySelection(other);
+        } else if (other > at) {
+            SetSelection(other + 1, at);
+        } else {
+            SetSelection(other, at + 1);
+        }
+        SetLastXChosen();
+        Reveal();
     }
 
     void Type(std::string_view text) {
@@ -1356,6 +1383,7 @@ uint64_t cp_sci_blink(uint64_t h, uint64_t now) {
 }
 void cp_sci_reveal(uint64_t h) { SAFE(port(h)->Reveal();) }
 void cp_sci_fold(uint64_t h, uint32_t what) { SAFE(port(h)->Fold(what);) }
+void cp_sci_match(uint64_t h, uint32_t select) { SAFE(port(h)->Match(select != 0);) }
 
 // How many changes there are, or the largest number when the whole text has to be taken.
 uint32_t cp_sci_changes(uint64_t h) { return port(h)->TooMany() ? UINT32_MAX : static_cast<uint32_t>(port(h)->Changes().size()); }
