@@ -92,8 +92,14 @@ pub enum Msg {
     Term { ev: ui.InputEvent, cell: codepointer.editor.Cell }
     /// The mouse in the minimap.
     Map { ev: ui.InputEvent }
+    /// The mouse in something that a plugin draws itself.
+    Mouse { id: str, ev: ui.InputEvent }
     Tab { id: u64, button: ui.Button, x: f32, y: f32 }
     Hover { tab: u64, x: f32, y: f32 }
+    /// The mouse is over a button that tells only later what it does. An empty text when it left.
+    Hint { text: str, x: f32, y: f32 }
+    /// The mouse came to another row of a list whose texts can be cut. `tip` is all of the text, when it is.
+    Row { id: ListId, ev: ui.InputEvent, tip: str, x: f32, y: f32 }
     Tip
     Menu { i: Option<u64> }
     Entry { i: Option<u64> }
@@ -122,8 +128,24 @@ pub enum Msg {
 pub enum Tag {
     /// Whether the desktop is a light one.
     Desktop
+    /// Whether a file could be opened with another program.
+    Outside
+    /// Whether the system showed the properties of this file.
+    Properties { path: str }
+    /// Whether this file is in the trash now.
+    Trashed { path: str }
     /// The plugin keeps what it is for, under this number.
     Plugin { id: str, n: u64 }
+}
+
+/// What Windows does with a file.
+@derive(Copy, Eq)
+pub enum Deed { Open, Properties, Trash }
+
+/// A file for a call of Windows.
+pub struct Outside {
+    pub path: str
+    pub deed: Deed
 }
 
 pub enum Want {
@@ -132,6 +154,12 @@ pub enum Want {
     /// Something of a plugin, which its part in the host does.
     Plugin { id: str, want: Vec<u8> }
     Copy { text: str }
+    /// Opens a file or a folder with the program that the system has for it.
+    OpenOutside { path: str }
+    /// Puts a file or a folder into the trash of the system. Nobody asks the user any more.
+    Trash { path: str }
+    /// Shows what the system tells about a file or a folder.
+    Properties { path: str }
     Paste
     Quit
 }
@@ -148,6 +176,10 @@ pub enum Saving { Saved, Failed, Asking }
 
 pub enum Dialog {
     Message { title: str, text: str, error: bool }
+    /// A plugin asks for a name, which is in `App.dialog_name`.
+    Name { title: str, text: str, yes: str, plugin: str, problem: str }
+    /// Names, each with what belongs to it.
+    Facts { title: str, rows: Vec<(str, str)> }
     About { text: str }
     /// A question of a plugin, which knows what to do after a "yes".
     Ask { title: str, text: str, yes: str, danger: bool, plugin: str }
@@ -192,7 +224,7 @@ pub enum Popup {
 
 /// The plugin that a tab belongs to.
 @derive(Copy, Eq)
-pub enum Host { Editor, Git }
+pub enum Host { Editor, Git, Images }
 
 /// All that the core knows of a tab. Its plugin keeps what is in it, by the id, and `Plugins` asks
 /// that plugin for the title, for unsaved changes, to save and to close.
@@ -206,6 +238,19 @@ pub struct Tab {
 pub struct PanelId {
     pub plugin: str
     pub n: u64
+}
+
+/// A picture that a plugin wants to draw. Only the window can give it to the graphics card, and then `image` is its name there.
+pub struct Picture {
+    pub key: u64
+    pub w: u64
+    pub h: u64
+    /// From the left upper corner, four bytes for each dot. Empty once the graphics card has it.
+    pub rgba: Vec<u8>
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub refused: bool = false
+    /// The plugin needs it no more.
+    pub gone: bool = false
 }
 
 pub struct App {
@@ -255,7 +300,11 @@ pub struct App {
     /// The shape of the mouse, from what is under it and from the edge that is dragged.
     pub over: ui.PointerCursor = ui.PointerCursor.Default
     pub held: ui.PointerCursor = ui.PointerCursor.Default
+    /// The mouse holds something and moves it. Where there is no such hand, `held` is what is shown.
+    pub grabs: bool = false
     pub hover: u64 = 0
+    /// What the button under the mouse does, when it has only an icon.
+    pub hint: str = ""
     pub hover_x: f32 = 0.0
     pub hover_y: f32 = 0.0
     pub tip_at: u64 = 0
@@ -270,6 +319,10 @@ pub struct App {
     pub about_ms: u64 = 0
     /// What the plugins keep for themselves. The core carries it, and never looks inside.
     pub own: codepointer.plugins.Data = codepointer.plugins.Data {}
+    /// The plugin whose panel is in front at the left side, when several are open there.
+    pub front: str = ""
+    /// Pictures for the graphics card, or already there.
+    pub pictures: Vec<Picture> = []
     /// What the host has to do next.
     pub wants: Vec<Want> = []
     /// Set by the host: a program runs that has to be looked at.
@@ -278,6 +331,12 @@ pub struct App {
     pub cpus: u64 = 1
     /// Text on its way to and from the clipboard, which only the window can reach.
     pub copying: Option<str> = .None
+    /// What Windows has to open. Only the window asks it.
+    pub outside: Option<Outside> = .None
+    /// The file whose properties our own window shows next. Only the window knows the time zone.
+    pub facts: Option<str> = .None
+    /// A bit for each letter that has a drive, A first. Zero where drives have no letters.
+    pub drives: u32 = 0
     pub pasting: bool = false
     /// Tabs that were left since the last backup.
     pub left: Vec<u64> = []
@@ -378,8 +437,12 @@ pub service Plugins {
     fn input_left(mut a: App, which: InputId) -> ()
     /// A click on a row, `x` from its left edge.
     fn row_clicked(mut a: App, which: ListId, i: u64, x: f32, twice: bool) -> ()
+    /// The right button on a row, or below them. Tells whether the plugin has a menu for it, which is its list of choices "menu".
+    fn row_menu(mut a: App, which: ListId, i: Option<u64>) -> bool
     /// Enter or Space on the selected row.
     fn row_opened(mut a: App, which: ListId, i: u64, space: bool) -> ()
+    /// One of these keys on the selected row.
+    fn row_key(mut a: App, which: ListId, i: u64, key: RowKey) -> ()
     /// The keys have selected another row.
     fn row_selected(mut a: App, which: ListId, i: u64) -> ()
     /// Whether Space marks a row, also when it comes as a text.
@@ -446,6 +509,8 @@ pub service Plugins {
     fn term_paste(mut a: App, text: str) -> ()
     /// The mouse in the minimap.
     fn map_mouse(mut a: App, ev: ui.InputEvent) -> ()
+    /// The mouse in what a plugin draws itself.
+    fn mouse(mut a: App, id: str, ev: ui.InputEvent) -> ()
     /// How wide the panel at the right side wants to be, or zero while there is none.
     fn right_width(a: App) -> f32
     /// The edge of a panel of a plugin was dragged to this place.
@@ -459,6 +524,8 @@ pub service Plugins {
     fn set_term_cell(mut a: App, cell: codepointer.editor.Cell) -> ()
     /// The same for the panel at the left side.
     fn left_width(a: App) -> f32
+    /// The panels that are open at the left side, each with the plugin it is of. Only one of them is shown.
+    fn left_panels(a: App) -> Vec<(str, Panel)>
     /// The folder of the project that is open, or an empty text.
     fn project_root(a: App) -> str
     /// The projects for the session, and which one is the current one.
@@ -477,6 +544,23 @@ pub service Plugins {
     fn draw_tab(mut v: ui.View<Msg>, a: App, t: Tab, l: codepointer.layout.Layout) -> ()
 }
 
+/// The plugin whose panel is shown at the left side, or an empty text.
+pub fn App.left_front(a: App) -> str needs { Plugins } {
+    let all = Plugins.left_panels(a)
+    if all.is_empty() { return "" }
+    if all.any({ p => p.0 == a.front }) { a.front.clone() } else { all[0].0.clone() }
+}
+
+/// For the command that opens and closes a panel at the left side: one behind another comes to the front first.
+/// Returns whether it is open then.
+pub fn App.flip_left(mut a: App, id: str, on: bool) -> bool needs { Plugins } {
+    if on && a.left_front() == id { return false }
+    a.front = id.clone()
+    true
+}
+
+pub fn App.not_opened(mut a: App, why: str) { a.message("Open in OS", why, true) }
+
 pub fn App.request(mut a: App, r: Request) -> bool needs { Plugins } { Plugins.request(mut a, r) }
 
 pub fn App.event(mut a: App, e: Event) needs { Plugins } { Plugins.event(mut a, e) }
@@ -487,10 +571,18 @@ pub enum Request {
     RunCommand { line: codepointer.project.CommandLine }
 }
 
+/// Keys that do something with a row.
+@derive(Copy, Eq)
+pub enum RowKey { Delete, Rename }
+
 pub enum Event {
     Saved { path: str }
     /// Something else than the editor may have changed files.
     FilesChanged
+    /// A file or a folder was put into the trash.
+    Removed { path: str }
+    /// A file or a folder has another path now.
+    Renamed { from: str, to: str }
     /// The user came back from another program.
     CameBack
     /// A program in a terminal has ended, without a code when it was stopped. `job` is the key it was started with.
@@ -594,6 +686,19 @@ pub fn App.say(mut a: App, text: str) {
 pub fn App.message(mut a: App, title: str, text: str, error: bool) {
     a.popup = .None
     a.dialog = .Some(.Message { title: title.clone(), text: text.clone(), error })
+}
+
+/// Asks for a new name for a plugin, whose `dialog_done` takes it.
+pub fn App.ask_name(mut a: App, plugin: str, title: str, text: str, yes: str) needs { Plugins } {
+    a.popup = .None
+    a.dialog = .Some(.Name { title: title.clone(), text: text.clone(), yes: yes.clone(), plugin: plugin.clone(), problem: "" })
+    a.set_input(.Name, "")
+    a.focus_input(.Name)
+}
+
+/// The dialog stays, and tells why the name cannot be taken.
+pub fn App.refuse_name(mut a: App, why: str) {
+    if a.dialog.clone() is .Some(.Name { title, text, yes, plugin, .. }) { a.dialog = .Some(.Name { title, text, yes, plugin, problem: why.clone() }) }
 }
 
 /// Asks for a plugin, whose `go_on` is called after a "yes".

@@ -78,10 +78,14 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   | `texteditor` | documents and the ends of their lines, the find form, the minimap, the previews | Text Editor |
   | `ScintillaEditor` | the code editor, in place of `QutepartEditor` | Code Editor |
   | `Output` | the panel with the messages of the app | Output |
+  | `imageviewer` | the tab that shows a picture | Image Viewer |
+  | `filebrowser` | the panel with the files of a folder | File Browser |
 
   What several plugins share stays in `app/`: tabs, menus, dialogs, settings.
 - `app/widgets/`: what the window and the plugins are drawn with: the text widget and its text, lists, and the small
   parts (buttons, lines to type in, drop-downs, the head of a panel). No folder is a part of a name here either.
+- `app/native/window.c`: what Blood cannot do yet on Windows, such as the Recycle Bin and the closed hand that moves a
+  picture. Its first comment tells why each call is there, with the issue upstream where there is one.
 - Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
 - Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Project > Recreate Kits writes one
   for the system and one for Blood. To build this app in itself, start it once with `BLOOD_CC` set and
@@ -101,6 +105,8 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   stands still, also what a terminal or a build writes.
 - The code editor has one cursor, and no completion or marks yet. A new file, and an empty one
   whose name tells no language, opens in the plain editor; View > Code Editor changes it.
+- A picture that is larger than its tab is moved with the left button. The mouse is a closed hand meanwhile, but only on
+  Windows: Blood has no such shape (https://github.com/anomalyco/blood/issues/3251), so elsewhere it is a pointing finger.
 - No fallback fonts: Chinese, for example, shows as boxes. No input method on Wayland.
 - No slanted letters: they are told by the colour in the Markdown page.
 - Used mostly on Linux. On Windows it builds and starts, but 8 tests of `app` fail there.

@@ -1,0 +1,209 @@
+/// The image viewer as a plugin: a tab that shows a picture, which can be zoomed and moved.
+namespace codepointer.images
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Command { ZoomIn, ZoomOut, Fit, Original }
+
+/// One notch of the wheel, or one click on a button.
+const STEP: f32 = 1.25
+const LEAST: f32 = 0.02
+const MOST: f32 = 32.0
+
+/// The zoom and the place belong to the tab. The pixels are in `App.pictures`.
+pub struct Page {
+    pub id: u64
+    pub path: str
+    pub w: f32
+    pub h: f32
+    pub kind: str
+    pub bytes: u64
+    /// How many times smaller copies there are, each half as large, to draw it small without losing lines.
+    pub levels: u64
+    pub zoom: f32 = 1.0
+    /// It follows the size of the tab, but is never made larger than it is.
+    pub fit: bool = true
+    /// The part that is shown, when the picture is larger than the tab.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub view_w: f32 = 400.0
+    pub view_h: f32 = 300.0
+    /// Where the mouse holds it.
+    pub held: Option<(f32, f32)> = .None
+    /// The button went down for the second time, and the mouse has not moved since.
+    twice: bool = false
+}
+
+pub struct State { pub pages: Vec<Page> = [] }
+
+/// A command of this plugin, for a menu or a button of the core.
+pub fn cmd(command: Command) -> codepointer.app.Command { .Plugin { id: "images", command: codepointer.app.packed(command) } }
+
+pub fn plugin() -> codepointer.app.Plugin { codepointer.app.Plugin { id: "images", name: "Image Viewer", declare: codepointer.app.no_settings, menus, panels: codepointer.app.no_panels } }
+
+fn menus(a: codepointer.app.App, mut b: codepointer.menus.Bar) {
+    let .Some(i) = current(a) else { return }
+    b.add("View", 5, "Zoom In", cmd(.ZoomIn), [codepointer.menus.ctrl('='), codepointer.menus.ctrl('+'), codepointer.menus.ctrl_shift('+')])
+    b.add("View", 5, "Zoom Out", cmd(.ZoomOut), [codepointer.menus.ctrl('-')])
+    b.check("View", 5, "Fit to Window", cmd(.Fit), a.own.images.pages[i].fit, [codepointer.menus.ctrl('9')])
+    b.add("View", 5, "Original Size", cmd(.Original), [codepointer.menus.ctrl('0')])
+}
+
+pub fn perform(mut a: codepointer.app.App, command: Command) {
+    let .Some(i) = current(a) else { return }
+    let middle = (a.own.images.pages[i].view_w / 2.0, a.own.images.pages[i].view_h / 2.0)
+    match command {
+        .ZoomIn => a.own.images.pages[i].zoom_to(a.own.images.pages[i].zoom * STEP, middle)
+        .ZoomOut => a.own.images.pages[i].zoom_to(a.own.images.pages[i].zoom / STEP, middle)
+        .Original => a.own.images.pages[i].zoom_to(1.0, middle)
+        .Fit => {
+            a.own.images.pages[i].fit = true
+            a.own.images.pages[i].settle()
+        }
+    }
+}
+
+// The place and the size
+
+/// Shows it in another size. What is at this place of the tab stays there.
+fn Page.zoom_to(mut p: Page, zoom: f32, at: (f32, f32)) {
+    let from = p.corner()
+    let new = std.num.clamp(zoom, LEAST, MOST)
+    let x = (at.0 - from.0) / p.zoom
+    let y = (at.1 - from.1) / p.zoom
+    p.fit = false
+    p.zoom = new
+    p.left = x * new - at.0
+    p.top = y * new - at.1
+    p.settle()
+}
+
+/// Keeps the picture in the tab.
+fn Page.settle(mut p: Page) {
+    if p.fit { p.zoom = std.num.clamp(std.num.min(p.view_w / p.w, p.view_h / p.h), LEAST, 1.0) }
+    p.left = std.num.clamp(p.left, 0.0, std.num.max(p.w * p.zoom - p.view_w, 0.0))
+    p.top = std.num.clamp(p.top, 0.0, std.num.max(p.h * p.zoom - p.view_h, 0.0))
+}
+
+/// Whether some of it is outside of the tab.
+pub fn Page.movable(p: Page) -> bool { p.w * p.zoom > p.view_w || p.h * p.zoom > p.view_h }
+
+/// Where the left upper corner of the picture is in the tab. A small one is in the middle.
+pub fn Page.corner(p: Page) -> (f32, f32) {
+    let free_w = p.view_w - p.w * p.zoom
+    let free_h = p.view_h - p.h * p.zoom
+    (if free_w > 0.0 { (free_w / 2.0).floor() } else { 0.0 - p.left }, if free_h > 0.0 { (free_h / 2.0).floor() } else { 0.0 - p.top })
+}
+
+/// The smallest copy that has all the pixels this size can show.
+pub fn Page.level(p: Page) -> u64 {
+    let level: u64 = 0
+    let size = p.zoom
+    while level < p.levels && size <= 0.5 {
+        level += 1
+        size = size * 2.0
+    }
+    level
+}
+
+/// What is written over it.
+pub fn Page.facts(p: Page) -> str {
+    let size = if p.bytes < 1024 { "${p.bytes} bytes" } else if p.bytes < 1_048_576 { "${p.bytes / 1024} KB" } else { "${p.bytes / 1_048_576} MB" }
+    "${p.w.to_u64()} × ${p.h.to_u64()}   ${p.kind}   $size   ${(p.zoom * 100.0).round().to_u64()}%"
+}
+
+/// The shape of the mouse while it holds the picture. Only Windows has the closed hand, so the others show a finger.
+fn grab(mut a: codepointer.app.App, on: bool) {
+    a.held = if on { .Pointer } else { .Default }
+    a.grabs = on
+}
+
+pub fn mouse(mut a: codepointer.app.App, ev: ui.InputEvent) {
+    let .Some(i) = current(a) else { return }
+    match ev.kind {
+        .Wheel { dy, precise, .. } => {
+            let notches = codepointer.editor.wheel_rows(dy, precise, 20.0) / 3.0
+            a.own.images.pages[i].zoom_to(a.own.images.pages[i].zoom * std.f32.pow(STEP, 0.0 - notches), (ev.x, ev.y))
+        }
+        .Down { button, clicks } => if button is .Left {
+            a.own.images.pages[i].twice = clicks == 2
+            if a.own.images.pages[i].movable() {
+                a.own.images.pages[i].held = .Some((ev.x, ev.y))
+                grab(mut a, true)
+            }
+        }
+        .Move => if a.own.images.pages[i].held is .Some(from) {
+            // A second drag soon after the first is no double click.
+            if from != (ev.x, ev.y) { a.own.images.pages[i].twice = false }
+            a.own.images.pages[i].left += from.0 - ev.x
+            a.own.images.pages[i].top += from.1 - ev.y
+            a.own.images.pages[i].held = .Some((ev.x, ev.y))
+            a.own.images.pages[i].settle()
+        }
+        .Up { .. } | .Cancel => {
+            if a.own.images.pages[i].held.is_some() {
+                a.own.images.pages[i].held = .None
+                grab(mut a, false)
+            }
+            if a.own.images.pages[i].twice && ev.kind is .Up { .. } {
+                // Between the whole picture and its own size.
+                if a.own.images.pages[i].fit { a.own.images.pages[i].zoom_to(1.0, (ev.x, ev.y)) } else {
+                    a.own.images.pages[i].fit = true
+                    a.own.images.pages[i].settle()
+                }
+            }
+            a.own.images.pages[i].twice = false
+        }
+        _ => ()
+    }
+}
+
+// The tab
+
+pub fn at(a: codepointer.app.App, id: u64) -> Option<u64> { a.own.images.pages.find_index { p => p.id == id } }
+
+pub fn current(a: codepointer.app.App) -> Option<u64> { if a.has_tab() { at(a, a.tabs[a.current].id) } else { .None } }
+
+/// A picture that is renamed keeps its tab.
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) {
+    let .Renamed { from, to } = e else { return }
+    for i in 0..a.own.images.pages.len() { if codepointer.files.moved(a.own.images.pages[i].path, from, to) is .Some(path) { a.own.images.pages[i].path = path } }
+}
+
+pub fn file_of(a: codepointer.app.App, id: u64) -> str { if at(a, id) is .Some(i) { a.own.images.pages[i].path.clone() } else { "" } }
+
+pub fn title(a: codepointer.app.App, id: u64) -> str { codepointer.files.name_of(file_of(a, id)) }
+
+pub fn arrange(mut a: codepointer.app.App, l: codepointer.layout.Layout) {
+    let .Some(i) = current(a) else { return }
+    a.own.images.pages[i].view_w = l.center
+    a.own.images.pages[i].view_h = std.num.max(l.content - codepointer.layout.LINE, 20.0)
+    a.own.images.pages[i].settle()
+}
+
+pub fn closed(mut a: codepointer.app.App, id: u64) {
+    let .Some(i) = at(a, id) else { return }
+    if a.own.images.pages[i].held.is_some() { grab(mut a, false) }
+    a.own.images.pages.remove(i) catch { _ => return }
+    for n in 0..a.pictures.len() { if a.pictures[n].key / 8 == id { a.pictures[n].gone = true } }
+}
+
+/// The zoom, unless it fits itself to the tab.
+pub fn extra(a: codepointer.app.App, id: u64) -> codepointer.extra.Extra {
+    let e = codepointer.extra.Extra {}
+    if at(a, id) is .Some(i) && !a.own.images.pages[i].fit {
+        e.set("zoom", (a.own.images.pages[i].zoom * 100.0).round().to_u64())
+        e.set("left", a.own.images.pages[i].left.to_u64())
+        e.set("top", a.own.images.pages[i].top.to_u64())
+    }
+    e
+}
+
+pub fn set_extra(mut a: codepointer.app.App, id: u64, e: codepointer.extra.Extra) {
+    let .Some(i) = at(a, id) else { return }
+    let .Some(zoom) = e.get("zoom") else { return }
+    a.own.images.pages[i].fit = false
+    a.own.images.pages[i].zoom = std.num.clamp(zoom.to_f32() / 100.0, LEAST, MOST)
+    a.own.images.pages[i].left = (e.get("left") ?? 0).to_f32()
+    a.own.images.pages[i].top = (e.get("top") ?? 0).to_f32()
+    a.own.images.pages[i].settle()
+}

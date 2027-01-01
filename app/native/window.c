@@ -1,7 +1,32 @@
-/* What the toolkit does not do with the window: tell whether it is maximized, and turn it off for a dialog. Only Windows is asked so far. */
+/* Why this file is here: the toolkit (Blood 0.0.28) and the standard library lack these things, so Windows is asked
+   itself. Each part can go when Blood can do the same. Only Windows is asked; on the other systems the calls do nothing,
+   and where there is a program for it, proc.blood runs that.
+
+   cp_window_state, cp_window_maximize
+       The toolkit knows whether the window is maximized, to draw its buttons, but does not tell the app, and has no call
+       to maximize it. Without this a maximized window comes back after a restart as a normal one of nearly that size.
+       Upstream: https://github.com/anomalyco/blood/issues/10829 (open)
+   cp_window_enable
+       The file dialogs of `ui.desktop` have no owner, so Windows lets the user click in our window behind them.
+       Upstream: https://github.com/anomalyco/blood/issues/3081 (open)
+   cp_window_open
+       `ui.desktop.open_url` takes only web and mail addresses, and `reveal_file` only selects a file in the Explorer.
+       Neither opens a file with its program, or a folder.
+       Upstream: https://github.com/anomalyco/blood/issues/9477 asked for folders (closed as not planned)
+   cp_window_grab
+       `ui.PointerCursor` has an arrow, a pointing finger, a text bar and two edges, but no hand that holds something.
+       Windows has none either, so it is drawn here.
+       Upstream: https://github.com/anomalyco/blood/issues/3251 (open) asks for `Grab` and `Grabbing`, among others.
+   cp_window_properties, cp_window_trash, cp_window_drives
+       There is no call for the properties of a file, for the Recycle Bin (`std.sys.Fs.remove` deletes for good), or for
+       the letters of the drives. Upstream: no issue was found for any of these. */
+
+#include <stddef.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
+#include <string.h>
 
 static BOOL CALLBACK look(HWND window, LPARAM found) {
     DWORD process = 0;
@@ -43,8 +68,125 @@ void cp_window_enable(unsigned on) {
     EnableWindow(window, on != 0);
     if (on) SetForegroundWindow(window);
 }
+
+/* The path as Windows wants it. Returns 0 when it is none. */
+static int widen(const unsigned char *path, size_t n, WCHAR wide[32768]) {
+    if (n == 0 || n > 32000) return 0;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)n, wide, 32767);
+    if (len <= 0) return 0;
+    wide[len] = 0;
+    for (int i = 0; i < len; i++) {
+        if (wide[i] == 0) return 0;
+        if (wide[i] == L'/') wide[i] = L'\\';
+    }
+    return 1;
+}
+
+/* Opens a file or a folder as a double click in the Explorer does. Tells whether the system could. */
+unsigned cp_window_open(const unsigned char *path, size_t n) {
+    WCHAR wide[32768];
+    if (!widen(path, n, wide)) return 0;
+    return (INT_PTR)ShellExecuteW(own(), NULL, wide, NULL, NULL, SW_SHOWNORMAL) > 32;
+}
+
+/* Opens the window with the properties of a file or a folder. Tells whether the system could. */
+unsigned cp_window_properties(const unsigned char *path, size_t n) {
+    WCHAR wide[32768];
+    SHELLEXECUTEINFOW what;
+    if (!widen(path, n, wide)) return 0;
+    ZeroMemory(&what, sizeof what);
+    what.cbSize = sizeof what;
+    what.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+    what.hwnd = own();
+    what.lpVerb = L"properties";
+    what.lpFile = wide;
+    what.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&what) != 0;
+}
+
+/* Puts a file or a folder into the Recycle Bin. 0: it did not work, 1: done, 2: the user said no. Windows asks
+   by itself when there is no bin for that drive, because then it would be gone for good. */
+unsigned cp_window_trash(const unsigned char *path, size_t n) {
+    WCHAR wide[32768];
+    SHFILEOPSTRUCTW what;
+    if (!widen(path, n, wide)) return 0;
+    /* A list of names, which ends with an empty one. */
+    wide[lstrlenW(wide) + 1] = 0;
+    ZeroMemory(&what, sizeof what);
+    what.hwnd = own();
+    what.wFunc = FO_DELETE;
+    what.pFrom = wide;
+    what.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT;
+    int code = SHFileOperationW(&what);
+    if (what.fAnyOperationsAborted || code == ERROR_CANCELLED) return 2;
+    return code == 0;
+}
+
+/* A closed hand: X is black, . is white. */
+static const char *const HAND[16] = {
+    "                ",
+    "                ",
+    "                ",
+    "    XX XX XX    ",
+    "   X..X..X..XX  ",
+    "   X........X.X ",
+    "    X.........X ",
+    "   XX.........X ",
+    "  X...........X ",
+    "  X...........X ",
+    "  X..........X  ",
+    "   X.........X  ",
+    "    X.......X   ",
+    "     X......X   ",
+    "     X......X   ",
+    "                ",
+};
+
+/* The hand in the size that pointers have on a screen of this density, or NULL. */
+static HCURSOR hand(UINT dpi) {
+    static HCURSOR made = NULL;
+    static UINT made_for = 0;
+    static BYTE keep[128 * 16], ink[128 * 16];
+    if (made && made_for == dpi) return made;
+    int size = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
+    if (size < 16 || size > 128) size = 32;
+    /* A pointer is 32 wide, of which the hand takes the 16 in the middle. */
+    int wide = size / 2, from = (size - wide) / 2, row = (size + 15) / 16 * 2;
+    memset(keep, 0xff, sizeof keep);
+    memset(ink, 0, sizeof ink);
+    for (int y = 0; y < wide; y++) for (int x = 0; x < wide; x++) {
+        char c = HAND[y * 16 / wide][x * 16 / wide];
+        if (c == ' ') continue;
+        int at = (from + y) * row + (from + x) / 8;
+        BYTE bit = (BYTE)(0x80 >> ((from + x) % 8));
+        keep[at] &= (BYTE)~bit;
+        if (c == '.') ink[at] |= bit;
+    }
+    HCURSOR next = CreateCursor(NULL, size / 2, size / 2, size, size, keep, ink);
+    if (!next) return made;
+    if (made) DestroyCursor(made);
+    made = next;
+    made_for = dpi;
+    return made;
+}
+
+/* Shows the hand that holds something. While a button is down Windows does not ask for the shape, so it stays until
+   the toolkit sets another one. */
+void cp_window_grab(void) {
+    HWND window = own();
+    HCURSOR shape = window && GetCapture() == window ? hand(GetDpiForWindow(window)) : NULL;
+    if (shape) SetCursor(shape);
+}
+
+/* A bit for each letter that has a drive, A first. */
+unsigned cp_window_drives(void) { return GetLogicalDrives(); }
 #else
 unsigned cp_window_state(void) { return 0; }
 unsigned cp_window_maximize(void) { return 1; }
 void cp_window_enable(unsigned on) { (void)on; }
+unsigned cp_window_open(const unsigned char *path, size_t n) { (void)path; (void)n; return 0; }
+unsigned cp_window_properties(const unsigned char *path, size_t n) { (void)path; (void)n; return 0; }
+unsigned cp_window_trash(const unsigned char *path, size_t n) { (void)path; (void)n; return 0; }
+void cp_window_grab(void) { }
+unsigned cp_window_drives(void) { return 0; }
 #endif

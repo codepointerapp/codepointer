@@ -1,0 +1,394 @@
+/// The file browser as a plugin: a panel at the left side with all files of a folder, also without a project.
+namespace codepointer.browser
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Command {
+    Toggle
+    // The buttons
+    Back, Forward, Up, Home, Project
+    /// One of `drives`.
+    Drive { n: u64 }
+    // For the row that was clicked with the right button
+    Open, OpenOutside, OnlyThis, CopyName, CopyPath, NewFolder, Rename, Delete, Properties
+    Refresh, Hidden
+}
+
+pub struct Row {
+    pub path: str
+    pub dir: bool
+    pub depth: u64
+    pub icon: codepointer.icons.Icon = codepointer.icons.Icon.Folder
+}
+
+pub struct State {
+    pub on: bool = false
+    /// The folder at the top. It is that of the project, until the user goes elsewhere.
+    pub root: str = ""
+    /// The folders that were at the top before, and those that "Back" left. The last one is the nearest.
+    pub back: Vec<str> = []
+    pub forward: Vec<str> = []
+    /// What is mounted, where drives have no letters.
+    pub volumes: Vec<str> = []
+    /// The folders that are unfolded.
+    pub unfolded: Vec<str> = []
+    pub rows: Vec<Row> = []
+    pub list: codepointer.lists.List = codepointer.lists.List {}
+    /// What the menu of the right button is for.
+    pub menu: Row = Row { path: "", dir: true, depth: 0 }
+    /// Where a new folder goes. A dialog asks for its name.
+    pub new_in: str = ""
+    /// What gets another name, in a line in place of its row. It is there as long as the line has the keyboard, so a
+    /// click elsewhere leaves the old name.
+    pub renaming: str = ""
+    pub line: codepointer.editor.Editor = codepointer.editor.Editor.line("")
+    /// Why the name in the line cannot be taken.
+    pub refused: str = ""
+    /// What goes into the trash after a "yes".
+    pub doomed: str = ""
+    /// Why the folder at the top could not be read.
+    pub problem: str = ""
+}
+
+/// A command of this plugin, for a menu or a button of the core.
+pub fn cmd(command: Command) -> codepointer.app.Command { .Plugin { id: "browser", command: codepointer.app.packed(command) } }
+
+pub fn plugin() -> codepointer.app.Plugin { codepointer.app.Plugin { id: "browser", name: "File Browser", declare, menus, panels: codepointer.app.no_panels } }
+
+fn declare(mut s: codepointer.settings.Settings) {
+    s.declare("browser", "shown", "Show the panel", .Bool(false))
+    s.declare("browser", "hidden", "Show hidden files", .Bool(false))
+}
+
+fn menus(a: codepointer.app.App, mut b: codepointer.menus.Bar) { b.check("View", 0, "File Browser", cmd(.Toggle), a.own.browser.on, [codepointer.menus.ctrl_shift('b')]) }
+
+pub fn shown(a: codepointer.app.App) -> bool { a.own.browser.on && a.enabled("browser") }
+
+/// The settings say whether the panel is there, so that it comes back after a restart.
+pub fn apply_settings(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let on = a.enabled("browser") && a.settings.bool("browser", "shown")
+    a.own.browser.on = on
+    if on { read(mut a) }
+}
+
+pub fn perform(mut a: codepointer.app.App, command: Command) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let at = a.own.browser.menu.clone()
+    match command {
+        .Toggle => {
+            a.own.browser.on = a.flip_left("browser", a.own.browser.on)
+            a.settings.set_bool("browser", "shown", a.own.browser.on)
+            if a.own.browser.on {
+                read(mut a)
+                a.focus = .List { id: .Plugin { id: "browser", list: "files" } }
+            } else { a.focus_tab() }
+            codepointer.tabs.store_session(mut a)
+        }
+        .Back => if (try a.own.browser.back.pop()).ok() is .Some(to) {
+            a.own.browser.forward.push(a.own.browser.root.clone())
+            show(mut a, to)
+        }
+        .Forward => if (try a.own.browser.forward.pop()).ok() is .Some(to) {
+            a.own.browser.back.push(a.own.browser.root.clone())
+            show(mut a, to)
+        }
+        .Drive { n } => {
+            let all = drives(a)
+            if n < all.len() { go(mut a, all[n].clone()) }
+        }
+        .Up => go(mut a, codepointer.files.folder_of(a.own.browser.root))
+        .Home => go(mut a, codepointer.files.home())
+        .Project => go(mut a, codepointer.app.Plugins.project_root(a))
+        .Open => open(mut a, at)
+        .OpenOutside => a.wants.push(.OpenOutside { path: at.path.clone() })
+        .OnlyThis => go(mut a, at.path)
+        .CopyName => a.wants.push(.Copy { text: codepointer.files.name_of(at.path) })
+        .CopyPath => a.wants.push(.Copy { text: at.path.clone() })
+        .NewFolder => {
+            let dir = if at.dir { at.path.clone() } else { codepointer.files.folder_of(at.path) }
+            a.own.browser.new_in = dir.clone()
+            a.ask_name("browser", "New Folder", "The new folder will be in $dir", "Create")
+        }
+        .Rename => ask_rename(mut a, at)
+        .Delete => ask_delete(mut a, at)
+        .Properties => codepointer.dialogs.properties(mut a, at.path)
+        .Refresh => read(mut a)
+        .Hidden => {
+            a.settings.set_bool("browser", "hidden", !a.settings.bool("browser", "hidden"))
+            read(mut a)
+            codepointer.tabs.store_session(mut a)
+        }
+    }
+}
+
+/// The drives of Windows, or what is mounted elsewhere.
+pub fn drives(a: codepointer.app.App) -> Vec<str> {
+    if a.drives == 0 { return a.own.browser.volumes.clone() }
+    let out: Vec<str> = []
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..26u64 { if (a.drives >> i.to_u32()) & 1 == 1 { out.push("${letters[i..i + 1]}:/") } }
+    out
+}
+
+/// Which of the drives has the folder that is shown.
+pub fn drive_now(a: codepointer.app.App) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    let root = "${a.own.browser.root}/"
+    let all = drives(a)
+    for i in 0..all.len() {
+        let d = if all[i].ends_with("/") { all[i].clone() } else { "${all[i]}/" }
+        if d.len() > longest && root.ascii_lower_str().starts_with(d.ascii_lower_str()) {
+            best = .Some(i)
+            longest = d.len()
+        }
+    }
+    best
+}
+
+/// How a drive is called: `C:`, or the name of what is mounted.
+pub fn drive_name(path: str) -> str {
+    if path.len() == 3 && path.ends_with(":/") { return path[..2].clone() }
+    let name = codepointer.files.name_of(path)
+    if name.is_empty() { path.clone() } else { name }
+}
+
+fn mounted() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = ["/"]
+    let user = std.os.env("USER") ?? ""
+    let places: Vec<str> = if std.os.target() is .MacOs { ["/Volumes"] } else { ["/media/$user", "/run/media/$user"] }
+    for dir in places {
+        for e in codepointer.dialogs.list_dir(dir, false, true).0 { if e.name != ".." { out.push(codepointer.files.join(dir, e.name)) } }
+    }
+    out
+}
+
+/// What the button of the drives offers, or the right button, for a row or for the folder at the top.
+pub fn choices(a: codepointer.app.App, list: str) -> Vec<codepointer.popups.Entry> {
+    let at = a.own.browser.menu
+    let out: Vec<codepointer.popups.Entry> = []
+    if list == "drives" {
+        let all = drives(a)
+        let now = drive_now(a)
+        for n in 0..all.len() { out.push(codepointer.popups.Entry { title: drive_name(all[n]), command: cmd(.Drive { n }), on: .Some(now == .Some(n)) }) }
+        return out
+    }
+    if at.path != a.own.browser.root {
+        out.push(codepointer.popups.Entry { title: if !at.dir { "Open" } else if a.own.browser.unfolded.contains(at.path) { "Fold" } else { "Unfold" }, command: cmd(.Open) })
+        if at.dir { out.push(codepointer.popups.Entry { title: "Show Only This Folder", command: cmd(.OnlyThis) }) }
+    }
+    out.push(codepointer.popups.Entry { title: "Open in OS", command: cmd(.OpenOutside) })
+    out.push(codepointer.popups.Entry { title: if at.dir { "Copy Folder Name" } else { "Copy File Name" }, command: cmd(.CopyName), line: true })
+    out.push(codepointer.popups.Entry { title: "Copy Path", command: cmd(.CopyPath) })
+    out.push(codepointer.popups.Entry { title: "New Folder...", command: cmd(.NewFolder), line: true })
+    // Never the folder at the top, which the menu below the rows is for.
+    if at.path != a.own.browser.root {
+        out.push(codepointer.popups.Entry { title: "Rename...", command: cmd(.Rename), keys: "F2" })
+        out.push(codepointer.popups.Entry { title: "Delete...", command: cmd(.Delete), keys: "Delete" })
+    }
+    out.push(codepointer.popups.Entry { title: "Refresh", command: cmd(.Refresh), line: true })
+    out.push(codepointer.popups.Entry { title: "Hidden Files", command: cmd(.Hidden), on: .Some(a.settings.bool("browser", "hidden")) })
+    out.push(codepointer.popups.Entry { title: "Properties", command: cmd(.Properties), line: true })
+    out
+}
+
+// The rows
+
+/// Goes to another folder. "Back" returns from it.
+fn go(mut a: codepointer.app.App, to: str) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if to.is_empty() || to == a.own.browser.root { return }
+    if !a.own.browser.root.is_empty() { a.own.browser.back.push(a.own.browser.root.clone()) }
+    a.own.browser.forward = []
+    show(mut a, to)
+}
+
+fn show(mut a: codepointer.app.App, to: str) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    a.own.browser.root = to.clone()
+    a.own.browser.list = codepointer.lists.List {}
+    read(mut a)
+}
+
+/// Reads the folders that are shown. The selected row stays, when it is still there.
+pub fn read(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if a.own.browser.root.is_empty() {
+        let project = codepointer.app.Plugins.project_root(a)
+        a.own.browser.root = if project.is_empty() { codepointer.files.home() } else { project }
+    }
+    if !std.os.windows() { a.own.browser.volumes = mounted() }
+    let was = if a.own.browser.list.selected is .Some(i) && i < a.own.browser.rows.len() { a.own.browser.rows[i].path.clone() } else { "" }
+    let rows: Vec<Row> = []
+    let root = a.own.browser.root.clone()
+    a.own.browser.problem = add(mut rows, root, 0, a.own.browser.unfolded.clone(), a.settings.bool("browser", "hidden"))
+    let widest: f32 = 0.0
+    for r in rows { widest = std.num.max(widest, r.depth.to_f32() * INDENT + INDENT + ICON + codepointer.files.name_of(r.path).str_width().to_f32() * 8.0) }
+    a.own.browser.list.set_count(rows.len(), widest)
+    a.own.browser.list.selected = if was.is_empty() { .None } else { rows.find_index({ r => r.path == was }) }
+    a.own.browser.rows = move rows
+}
+
+/// How far what is in a folder stands to the right of it.
+pub const INDENT: f32 = 16.0
+/// The place of an icon before its name.
+pub const ICON: f32 = 21.0
+
+fn add(mut rows: Vec<Row>, dir: str, depth: u64, unfolded: Vec<str>, hidden: bool) -> str needs { std.sys.Fs } {
+    let found = codepointer.dialogs.list_dir(dir, hidden, false)
+    for e in found.0 {
+        if e.name == ".." { continue }
+        let path = codepointer.files.join(dir, e.name)
+        rows.push(Row { path: path.clone(), dir: e.dir, depth, icon: if e.dir { .Folder } else { codepointer.icons.of_file(e.name) } })
+        if e.dir && unfolded.contains(path) { let _ = add(mut rows, path, depth + 1, unfolded.clone(), hidden) }
+    }
+    found.1.clone()
+}
+
+fn open(mut a: codepointer.app.App, r: Row) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if !r.dir { return codepointer.tabs.open(mut a, r.path) }
+    let path = r.path.clone()
+    if a.own.browser.unfolded.contains(path) { a.own.browser.unfolded.retain { p => p != path } } else { a.own.browser.unfolded.push(move path) }
+    read(mut a)
+}
+
+pub fn row_opened(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if i < a.own.browser.rows.len() { open(mut a, a.own.browser.rows[i].clone()) }
+}
+
+pub fn row_key(mut a: codepointer.app.App, i: u64, key: codepointer.app.RowKey) needs { codepointer.app.Plugins } {
+    if i >= a.own.browser.rows.len() { return }
+    let r = a.own.browser.rows[i].clone()
+    match key {
+        .Delete => ask_delete(mut a, r)
+        .Rename => ask_rename(mut a, r)
+    }
+}
+
+/// The line for the new name, the only one of this plugin.
+pub fn name_line() -> codepointer.app.InputId { .Plugin { id: "browser", line: "name" } }
+
+/// The row that is a line to type in now.
+pub fn renamed_row(a: codepointer.app.App) -> Option<u64> {
+    if !(a.focus is .Edit { id } && id is .Input { id: line } && line == name_line()) { return .None }
+    a.own.browser.rows.find_index { r => r.path == a.own.browser.renaming }
+}
+
+fn ask_rename(mut a: codepointer.app.App, r: Row) needs { codepointer.app.Plugins } {
+    if r.path.is_empty() || r.path == a.own.browser.root { return }
+    let .Some(i) = a.own.browser.rows.find_index({ x => x.path == r.path }) else { return }
+    let name = codepointer.files.name_of(r.path)
+    a.own.browser.list.select(i)
+    a.own.browser.list.scroll_to(a.own.browser.list.top, 0.0)
+    a.own.browser.renaming = r.path.clone()
+    a.own.browser.refused = ""
+    a.own.browser.line = codepointer.editor.Editor.line("")
+    a.set_input(name_line(), name)
+    a.focus_input(name_line())
+    // The ending mostly stays. A name that starts with its only dot has none.
+    let stem = if r.dir { 0 } else { (try name.rfind(".")).ok() ?? 0 }
+    if stem > 0 { a.own.browser.line.buf.select(codepointer.text.Pos {}, codepointer.text.Pos { line: 0, col: stem }) }
+}
+
+pub fn with_input(mut a: codepointer.app.App, f: (mut codepointer.editor.Editor) -> ()) { f(mut a.own.browser.line) }
+
+pub fn input_changed(mut a: codepointer.app.App) { a.own.browser.refused = "" }
+
+/// Escape in the line, or the end of it.
+pub fn leave_line(mut a: codepointer.app.App) {
+    a.own.browser.renaming = ""
+    a.own.browser.refused = ""
+    a.focus = .List { id: .Plugin { id: "browser", list: "files" } }
+}
+
+/// Enter in the line. A name that cannot be taken leaves it open.
+pub fn rename(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let from = a.own.browser.renaming.clone()
+    let name = a.own.browser.line.buf.text()
+    if from.is_empty() || name == codepointer.files.name_of(from) { return leave_line(mut a) }
+    a.own.browser.refused = codepointer.files.name_problem(name)
+    if !a.own.browser.refused.is_empty() { return }
+    let to = codepointer.files.join(codepointer.files.folder_of(from), name)
+    // Other systems than Linux take "a" and "A" for the same file, which can still change from one to the other.
+    let same = !(std.os.target() is .Linux) && to.ascii_lower_str() == from.ascii_lower_str()
+    if !same && there(to) {
+        a.own.browser.refused = TAKEN
+        return
+    }
+    std.sys.Fs.rename(from, to) catch { e => {
+        a.own.browser.refused = codepointer.files.why(e)
+        return
+    } }
+    leave_line(mut a)
+    let b = a.own.browser.clone()
+    a.own.browser.unfolded = all_moved(b.unfolded, from, to)
+    a.own.browser.back = all_moved(b.back, from, to)
+    a.own.browser.forward = all_moved(b.forward, from, to)
+    a.event(.Renamed { from: from.clone(), to: to.clone() })
+    codepointer.tabs.store_session(mut a)
+    reveal(mut a, to)
+}
+
+const TAKEN: str = "There is already something with this name."
+
+/// The dialog has the name of the new folder. A wrong one leaves it open.
+pub fn named(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let name = a.dialog_name.buf.text()
+    let problem = codepointer.files.name_problem(name)
+    if !problem.is_empty() { return a.refuse_name(problem) }
+    let dir = a.own.browser.new_in.clone()
+    let path = codepointer.files.join(dir, name)
+    if there(path) { return a.refuse_name(TAKEN) }
+    std.sys.Fs.make_dir_all(path) catch { e => return a.refuse_name(codepointer.files.why(e)) }
+    a.dialog = .None
+    if dir != a.own.browser.root && !a.own.browser.unfolded.contains(dir) { a.own.browser.unfolded.push(dir.clone()) }
+    reveal(mut a, path)
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }
+
+fn all_moved(paths: Vec<str>, from: str, to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths { out.push(codepointer.files.moved(p, from, to) ?? p.clone()) }
+    out
+}
+
+/// Reads the folders again and selects this row.
+fn reveal(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    read(mut a)
+    if a.own.browser.rows.find_index({ r => r.path == path }) is .Some(i) { a.own.browser.list.select(i) }
+    a.focus = .List { id: .Plugin { id: "browser", list: "files" } }
+}
+
+fn ask_delete(mut a: codepointer.app.App, r: Row) {
+    if r.path.is_empty() || r.path == a.own.browser.root { return }
+    let bin = if std.os.windows() { "Recycle Bin" } else { "Trash" }
+    let name = codepointer.files.name_of(r.path)
+    let what = if r.dir { "the folder \"$name\" with everything in it" } else { "\"$name\"" }
+    a.own.browser.doomed = r.path.clone()
+    a.ask("browser", "Delete", "Move $what to the $bin?\n${r.path}", "Delete", true)
+}
+
+/// After a "yes".
+pub fn go_on(mut a: codepointer.app.App) {
+    let path = std.mem.replace(mut a.own.browser.doomed, "")
+    if !path.is_empty() { a.wants.push(.Trash { path }) }
+}
+
+/// The right button, on a row or below them.
+pub fn row_menu(mut a: codepointer.app.App, i: Option<u64>) {
+    a.own.browser.menu = Row { path: a.own.browser.root.clone(), dir: true, depth: 0 }
+    if i is .Some(n) && n < a.own.browser.rows.len() {
+        a.own.browser.menu = a.own.browser.rows[n].clone()
+        a.own.browser.list.select(n)
+    }
+}
+
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if !a.own.browser.on { return }
+    match e {
+        .ProjectShown => go(mut a, codepointer.app.Plugins.project_root(a))
+        .Saved { .. } | .Removed { .. } | .FilesChanged | .CameBack => read(mut a)
+        _ => ()
+    }
+}
+
+/// The rows above the list.
+pub const ABOVE: f32 = 56.0
+
+pub fn arrange(mut a: codepointer.app.App, l: codepointer.layout.Layout) { a.own.browser.list.resize(l.left, std.num.max(l.body - codepointer.layout.HEAD - ABOVE, 20.0)) }
