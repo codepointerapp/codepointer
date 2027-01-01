@@ -18,6 +18,10 @@ the program newer languages, for example with a new keyword.
 ```toml
 name = "Example"
 version = "1.0.0"
+author = "Your Name"
+email = "you@example.com"
+copyright = "Copyright (c) 2027 Your Name"
+license = "MIT"
 lexer = "cpp"
 files = ["*.example", "*.exm", "Examplefile"]
 keywords = [
@@ -43,6 +47,7 @@ The files are [TOML](https://toml.io), in UTF-8. The name of the file does not m
 | --- | --- | --- | --- |
 | `name` | yes | text | |
 | `version` | yes | text, three numbers | |
+| `author`, `email`, `copyright`, `license` | only for files here | text | |
 | `lexer` | yes | text, one of the lexers below | |
 | `files` | yes | list of texts | |
 | `keywords` | no | list of texts | no keywords |
@@ -62,6 +67,11 @@ Three numbers, as in `"1.2.0"`. Raise it with every change. The numbers are comp
 than `1.9.0`. Forms such as `1.2`, `v1.2.0` or `1.2.0-beta` are refused.
 
 When a file and the program have the same language, the higher version is used. With the same version it is the file.
+
+### `author`, `email`, `copyright` and `license`
+
+Who wrote the file, and under which license others may use it. The program does not read them, so a file of your own
+works without them. The files here need all four, and their license is `MIT`.
 
 ### `lexer`
 
@@ -106,6 +116,20 @@ between the sign and the text. Leave out what the language does not have:
 - `open` and `close`: stand around a block, such as `/*` and `*/`.
 
 With only one kind, both commands use that one. These signs do not change the colours: the lexer knows its own.
+
+## The index
+
+`index.ini` is not a language. It lists every language here with its name, version and file, so that a program can find
+out what is new without reading all files:
+
+```toml
+[rust]
+name = "Rust"
+version = "1.0.0"
+file = "rust.ini"
+```
+
+Do not edit it: `bash languages/index.sh` writes it from the other files.
 
 ## Lexers
 
@@ -167,7 +191,8 @@ built into the program first. If you need one, open an issue and give its name.
 ## Send a change
 
 - **To change a language,** edit its file and raise its `version`.
-- **To add one,** copy the file of a similar language, and give it its own `name` and the version `1.0.0`.
+- **To add one,** copy the file of a similar language, and give it its own `name` and the version `1.0.0`. Put your
+  own name and email in it.
 
-Try the file as described above, then send it. You do not have to change the code. When it is merged, the same change goes
+Try the file as described above, run `bash languages/index.sh`, then send the file and the index. You do not have to change the code. When it is merged, the same change goes
 into the languages that are built in, and a test compares the two: it fails until both are the same.
