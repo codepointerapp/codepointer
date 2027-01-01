@@ -1,0 +1,98 @@
+/// The messages of the Language Server Protocol, as they go through the pipes: a header with the length, and JSON.
+namespace codepointer.lsp
+
+/// A longer message is not believed.
+const MAX_MESSAGE: u64 = 268_435_456
+
+pub fn framed(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
+
+/// Cuts what comes from a server into messages.
+pub struct Reader {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What was taken already.
+    priv at: u64 = 0
+    /// The length of the message whose header was read.
+    priv want: Option<u64> = .None
+}
+
+pub fn Reader.new() -> Reader { Reader {} }
+
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) { r.bytes.push_bytes(bytes) }
+
+/// The length in a header, which ends with an empty line.
+fn length_of(header: str) -> Option<u64> {
+    for line in header.split("\r\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        if line[..colon].trim().ascii_lower_str() == "content-length" { return codepointer.files.parse_u64(line[colon + 1..].trim()) }
+    }
+    .None
+}
+
+/// The next message that is there as a whole. An error means that nothing after it can be read either.
+pub fn Reader.next(mut r: Reader) -> Result<Option<str>, str> {
+    if r.want.is_none() {
+        let i = r.at
+        while i + 3 < r.bytes.len() && !(r.bytes.byte(i) == '\r' && r.bytes.byte(i + 1) == '\n' && r.bytes.byte(i + 2) == '\r' && r.bytes.byte(i + 3) == '\n') { i += 1 }
+        if i + 3 >= r.bytes.len() {
+            return if r.bytes.len() - r.at > 4096 { .Err("it wrote something that is no message") } else { .Ok(.None) }
+        }
+        let .Some(n) = length_of(std.text.from_utf8_lossy(r.bytes.view_range(r.at, i))) else { return .Err("it wrote a message without a length") }
+        if n > MAX_MESSAGE { return .Err("it wrote a message that is too long") }
+        r.at = i + 4
+        r.want = .Some(n)
+    }
+    let n = r.want ?? 0
+    if r.bytes.len() - r.at < n { return .Ok(.None) }
+    let body = std.text.from_utf8_lossy(r.bytes.view_range(r.at, r.at + n))
+    r.at += n
+    r.want = .None
+    // The start goes only now and then, so many short messages are not moved again and again.
+    if r.at == r.bytes.len() || r.at > 1_048_576 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(r.bytes.view_range(r.at, r.bytes.len()))
+        r.bytes = move rest
+        r.at = 0
+    }
+    .Ok(.Some(body))
+}
+
+/// A text as JSON, with its quotes.
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+pub fn uri_of(path: str) -> str {
+    let out = "file://"
+    // The path of Windows begins with a drive.
+    if !path.starts_with("/") { out.push("/") }
+    std.enc.push_percent(mut out, path, .Path)
+    out
+}
+
+pub fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${quoted(method)},\"params\":$params}" }
+
+pub fn notice(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":${quoted(method)},\"params\":$params}" }
+
+/// `id` is JSON, as the server wrote it: a number or a text.
+pub fn answer(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+
+pub fn refusal(id: str, method: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${quoted("$method is not known here")}}}" }
+
+/// What the client can do. It says only what is there, so servers do not wait for more.
+pub fn hello(root: str) -> str {
+    let folder = if root.is_empty() { "null" } else { "[{\"uri\":${quoted(uri_of(root))},\"name\":${quoted(codepointer.files.name_of(root))}}]" }
+    let uri = if root.is_empty() { "null" } else { quoted(uri_of(root)) }
+    let can = "{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]},\"workspace\":{\"workspaceFolders\":true},\"textDocument\":{\"synchronization\":{\"didSave\":true},\"publishDiagnostics\":{}}}"
+    "{\"processId\":null,\"clientInfo\":{\"name\":\"CodePointer\"},\"rootUri\":$uri,\"workspaceFolders\":$folder,\"capabilities\":$can}"
+}
+
+pub fn opened(path: str, language: str, version: u64, text: str) -> str {
+    notice("textDocument/didOpen", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))},\"languageId\":${quoted(language)},\"version\":$version,\"text\":${quoted(text)}}}")
+}
+
+/// The whole text, which every server takes.
+pub fn changed(path: str, version: u64, text: str) -> str {
+    notice("textDocument/didChange", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))},\"version\":$version},\"contentChanges\":[{\"text\":${quoted(text)}}]}")
+}
+
+pub fn saved(path: str) -> str { notice("textDocument/didSave", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))}}}") }
+
+pub fn closed(path: str) -> str { notice("textDocument/didClose", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))}}}") }

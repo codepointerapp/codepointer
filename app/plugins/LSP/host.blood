@@ -1,0 +1,163 @@
+/// The programs of the language servers, and the pipes to them. Nothing here waits for one.
+namespace codepointer.lsp
+
+/// So long a server may take to end, and all of them together when the app closes.
+const PATIENCE_NS: u64 = 2_000_000_000
+const LAST_NS: u64 = 300_000_000
+/// So much of what one server wrote is read at once, and the window goes on.
+const AT_ONCE: u64 = 1_048_576
+
+struct Program {
+    id: u64
+    child: std.sys.IoChild
+    reader: Reader = Reader.new()
+    /// What it has not taken yet.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// What it wrote beside its messages, and the last whole line of that.
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+    last: str = ""
+    /// It was told to end, and has time until then.
+    until: u64 = 0
+}
+
+pub struct Host { programs: Vec<Program> }
+
+pub fn Host.new() -> Host { Host { programs: Vec.new_linear<Program>() } }
+
+fn Program.put(mut p: Program, text: str) { p.input.push_bytes(std.bytes.of_str(framed(text)).view_of()) }
+
+fn Program.say_goodbye(mut p: Program, now: u64, time: u64) {
+    if p.until != 0 { return }
+    p.put("{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"shutdown\"}")
+    p.put("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    p.until = now + time
+}
+
+/// Writes what fits. Tells whether the program still reads.
+fn Program.flush(mut p: Program) -> bool {
+    while p.sent < p.input.len() {
+        let to = std.num.min(p.sent + 32_768, p.input.len())
+        let n = p.child.write_some(p.input.view_range(p.sent, to)) catch { e => if e.kind is .WouldBlock { 0 } else { return false } }
+        if n == 0 { return true }
+        p.sent += n
+    }
+    p.input.clear()
+    p.sent = 0
+    true
+}
+
+/// The lines of `errors` that are there as a whole.
+fn Program.lines(mut p: Program) -> Vec<str> {
+    let whole: u64 = p.errors.len()
+    while whole > 0 && p.errors.byte(whole - 1) != '\n' { whole -= 1 }
+    if whole == 0 { return [] }
+    let text = std.text.from_utf8_lossy(p.errors.view_range(0, whole))
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(p.errors.view_range(whole, p.errors.len()))
+    p.errors = move rest
+    let out: Vec<str> = []
+    for line in text.split("\n") { if !line.trim().is_empty() { out.push(line.trim_end().clone()) } }
+    if !out.is_empty() { p.last = out[out.len() - 1].clone() }
+    out
+}
+
+fn finish(move p: Program) needs { std.sys.Process } {
+    let child = move p.child
+    child.abort()
+}
+
+fn Host.drop_program(mut h: Host, i: u64) needs { std.sys.Process } {
+    match move h.programs.try_remove(i) {
+        .Some(p) => finish(move p)
+        .None => ()
+    }
+}
+
+/// Does what the state asked for.
+pub fn Host.sync(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Process } {
+    while !a.own.lsp.wants.is_empty() {
+        let want = a.own.lsp.wants.remove(0) catch { _ => break }
+        match want {
+            .Start { id, program, arguments, dir } => {
+                // Windows starts a script only with its shell.
+                let script = program.ends_with(".cmd")
+                let cmd = std.sys.command(if script { "cmd.exe" } else { program.clone() })
+                if script { for arg in ["/d", "/c", program.replace("/", "\\")] { std.sys.arg(mut cmd, arg) } }
+                for arg in arguments { std.sys.arg(mut cmd, arg) }
+                if !dir.is_empty() { std.sys.in_dir(mut cmd, dir) }
+                let options = std.sys.SpawnOptions.piped()
+                options.own_group = true
+                let child = std.sys.spawn_io(cmd, options) catch { e => {
+                    ended(mut a, id, "$program: ${e.kind}")
+                    continue
+                } }
+                h.programs.push_linear(Program { id, child: move child })
+            }
+            .Send { id, text } => for i in 0..h.programs.len() { if h.programs[i].id == id { h.programs[i].put(text) } }
+            .Stop { id } => for i in 0..h.programs.len() { if h.programs[i].id == id { h.programs[i].say_goodbye(std.perf.now_ns(), PATIENCE_NS) } }
+        }
+    }
+    for i in 0..h.programs.len() { let _ = h.programs[i].flush() }
+}
+
+/// Some of them still end, also when the state does not know them any more.
+pub fn Host.busy(h: Host) -> bool { h.programs.any({ p => p.until != 0 }) }
+
+/// Hands out what the servers wrote.
+pub fn Host.poll(mut h: Host, mut a: codepointer.app.App) needs { std.sys.Process } {
+    let now = std.perf.now_ns()
+    let i: u64 = 0
+    while i < h.programs.len() {
+        let id = h.programs[i].id
+        let reads = h.programs[i].flush()
+        // Before the output is read, so that nothing is missed of one that has ended.
+        let exit = h.programs[i].child.try_wait() catch { _ => .Some(std.sys.Exit.Unknown) }
+        let wrong = if reads || exit.is_some() { "" } else { "it does not read any more" }
+        let output = std.bytes.Bytes.new()
+        while output.len() < AT_ONCE {
+            let n = h.programs[i].child.read_stdout_within(mut output, 0) catch { _ => 0 }
+            let e = h.programs[i].child.read_stderr_within(mut h.programs[i].errors, 0) catch { _ => 0 }
+            if n + e == 0 { break }
+        }
+        for line in h.programs[i].lines() { noted(mut a, id, line) }
+        h.programs[i].reader.feed(output.view_of())
+        loop {
+            match h.programs[i].reader.next() {
+                .Ok(.Some(text)) => received(mut a, id, text)
+                .Ok(.None) => break
+                .Err(why) => {
+                    wrong = why.clone()
+                    break
+                }
+            }
+        }
+        let until = h.programs[i].until
+        let gone = exit.is_some() && output.len() == 0
+        if !gone && wrong.is_empty() && (until == 0 || now < until) {
+            i += 1
+            continue
+        }
+        if until == 0 {
+            let last = h.programs[i].last.clone()
+            ended(mut a, id, if !wrong.is_empty() { wrong } else if last.is_empty() { "it has ended" } else { last })
+        }
+        h.drop_program(i)
+    }
+}
+
+/// Ends them all, when the app closes.
+pub fn Host.stop(move h: Host) needs { std.sys.Process } {
+    let programs = move h.programs
+    let now = std.perf.now_ns()
+    for i in 0..programs.len() {
+        programs[i].say_goodbye(now, LAST_NS)
+        let _ = programs[i].flush()
+    }
+    Vec.drain_with(move programs) { move p => {
+        let at = std.perf.now_ns()
+        // Each may take what is left of the time.
+        if at < now + LAST_NS { let _ = p.child.wait_within(now + LAST_NS - at) catch { _ => .None } }
+        finish(move p)
+    } }
+}

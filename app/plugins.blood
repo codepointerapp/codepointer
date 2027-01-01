@@ -24,6 +24,7 @@ pub struct Data {
     pub terminal: codepointer.term.State = codepointer.term.State {}
     pub browser: codepointer.browser.State = codepointer.browser.State {}
     pub images: codepointer.images.State = codepointer.images.State {}
+    pub lsp: codepointer.lsp.State = codepointer.lsp.State {}
 }
 
 /// A plugin calls the core, which may call the plugins again. So each of these provides the plugins to what it calls.
@@ -40,6 +41,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
                 codepointer.term.plugin()
                 codepointer.projects.build_plugin()
                 codepointer.gitui.plugin()
+                codepointer.lsp.plugin()
                 codepointer.output.plugin()
             ]
         }
@@ -64,6 +66,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
             codepointer.output.arrange(mut a, h)
             codepointer.projects.arrange_panels(mut a, h)
             codepointer.term.arrange(mut a, a.w, h)
+            codepointer.lsp.arrange(mut a, h)
         }
     }
 
@@ -158,6 +161,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
             if a.enabled("terminal") { codepointer.term.event(mut a, e) }
             if a.enabled("git") { codepointer.gitui.event(mut a, e) }
             if a.enabled("browser") { codepointer.browser.event(mut a, e) }
+            codepointer.lsp.event(mut a, e)
         }
     }
 
@@ -171,6 +175,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
                 "git" => if codepointer.app.unpacked<codepointer.gitui.Command>(command) is .Some(c) { codepointer.gitui.perform(mut a, c) }
                 "browser" => if codepointer.app.unpacked<codepointer.browser.Command>(command) is .Some(c) { codepointer.browser.perform(mut a, c) }
                 "images" => if codepointer.app.unpacked<codepointer.images.Command>(command) is .Some(c) { codepointer.images.perform(mut a, c) }
+                "lsp" => if codepointer.app.unpacked<codepointer.lsp.Command>(command) is .Some(c) { codepointer.lsp.perform(mut a, c) }
                 "output" => if codepointer.app.unpacked<codepointer.output.Command>(command) is .Some(c) { codepointer.output.perform(mut a, c) }
                 _ => ()
             }
@@ -221,6 +226,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
         provide { Live } {
             codepointer.languages.load(mut a)
             codepointer.projects.begin(mut a)
+            codepointer.lsp.load(mut a)
         }
     }
 
@@ -270,7 +276,11 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
 
     fn with_text(mut a: codepointer.app.App, id: str, text: str, f: (mut codepointer.editor.Editor) -> ()) -> () {
         provide { Live } {
-            if id == "git" { codepointer.gitui.with_text(mut a, text, f) }
+            match id {
+                "git" => codepointer.gitui.with_text(mut a, text, f)
+                "lsp" => f(mut a.own.lsp.log.view)
+                _ => ()
+            }
         }
     }
 
@@ -737,6 +747,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
         provide { Live } {
             let out = codepointer.term.wakes_at(a)
             for t in codepointer.code.wakes_at(a) { out.push(t) }
+            if a.own.lsp.wake != 0 { out.push(a.own.lsp.wake) }
             out
         }
     }
@@ -812,6 +823,7 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
                 "search" => codepointer.draw.search(mut v, a, h)
                 "build" => codepointer.draw.issues(mut v, a, h)
                 "terminal" => codepointer.draw.terminal(mut v, a, of.n, h)
+                "lsp" => codepointer.draw.servers(mut v, a, h)
                 _ => ()
             }
         }
@@ -832,11 +844,12 @@ pub layer Live: codepointer.app.Plugins needs { std.sys.Fs, std.sys.Env } {
 pub struct Running {
     terminal: codepointer.term.Host
     code: codepointer.code.Host = codepointer.code.Host {}
+    servers: codepointer.lsp.Host
 }
 
 /// These need more of the system than `Live`, so they are apart: a test of the window does without them.
-pub layer LiveRunners: codepointer.host.Runners needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, scintilla.Sys } {
-    fn start() -> Running { Running { terminal: codepointer.term.Host.new() } }
+pub layer LiveRunners: codepointer.host.Runners needs { std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc, scintilla.Sys } {
+    fn start() -> Running { Running { terminal: codepointer.term.Host.new(), servers: codepointer.lsp.Host.new() } }
 
     fn serve(mut r: Running, mut a: codepointer.app.App, id: str, want: Vec<u8>) -> () {
         provide { Live } {
@@ -847,16 +860,29 @@ pub layer LiveRunners: codepointer.host.Runners needs { std.sys.Fs, std.sys.Env,
         }
     }
 
-    fn sync(mut r: Running, mut a: codepointer.app.App) -> () { provide { Live } { r.code.sync(mut a) } }
+    fn sync(mut r: Running, mut a: codepointer.app.App) -> () {
+        provide { Live } {
+            r.code.sync(mut a)
+            codepointer.lsp.sync(mut a)
+            r.servers.sync(mut a)
+        }
+    }
 
     // Windows has no file descriptor that tells when a terminal has output.
-    fn busy(r: Running) -> bool { std.os.windows() && r.terminal.busy() }
+    fn busy(r: Running) -> bool { (std.os.windows() && r.terminal.busy()) || r.servers.busy() }
 
-    fn poll(mut r: Running, mut a: codepointer.app.App) -> () { provide { Live } { r.terminal.poll(mut a) } }
+    fn poll(mut r: Running, mut a: codepointer.app.App) -> () {
+        provide { Live } {
+            r.terminal.poll(mut a)
+            r.servers.poll(mut a)
+        }
+    }
 
     fn stop(move r: Running) -> () {
         r.code.close()
         let terminal = move r.terminal
         terminal.stop()
+        let servers = move r.servers
+        servers.stop()
     }
 }

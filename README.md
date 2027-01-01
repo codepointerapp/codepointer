@@ -137,6 +137,22 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
   `download/`, which is not in the repo.
 - To build all of it again, delete `scintilla/lib/stamp`. To download it again too, delete `scintilla/download/`.
 
+## Language servers
+
+The editor starts the language server of a file by itself when it is installed: `clangd`, `rust-analyzer`, `gopls`,
+`pylsp`, Blood's own and some more, see `app/plugins/LSP/servers.blood`. For now it only tells them about the open
+files; what they answer is in the log, "View > Language Server Log". Others, or other arguments, go into
+`~/.config/codepointer/lsp-servers.ini`:
+
+    [clangd]
+    program = "clangd"
+    arguments = ["--compile-commands-dir=${build_directory}", "--background-index"]
+    [clangd.languages]
+    c = "c"
+    cpp = "cpp"
+
+A section replaces the server of the program with the same name. "Project > Restart Language Servers" reads the file again.
+
 ## Packages
 
 A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image of the CE flavor on GitHub

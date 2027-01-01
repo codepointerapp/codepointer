@@ -1,0 +1,187 @@
+namespace codepointer.lsp_tests
+
+fn all(mut r: codepointer.lsp.Reader) -> Vec<str> {
+    let out: Vec<str> = []
+    while r.next() is .Ok(.Some(text)) { out.push(text.clone()) }
+    out
+}
+
+test "messages are cut out of what comes through the pipe" {
+    let r = codepointer.lsp.Reader.new()
+    let first = codepointer.lsp.framed("{\"a\":\"é\"}")
+    assert first.starts_with("Content-Length: 10\r\n\r\n")
+    let both = std.bytes.of_str("${first}Content-Type: x\r\ncontent-length:2\r\n\r\n{}")
+    // One byte after the other, and then two messages at once.
+    let got: Vec<str> = []
+    for i in 0..both.len() {
+        r.feed(both.view_range(i, i + 1))
+        for m in all(mut r) { got.push(m.clone()) }
+    }
+    assert got == ["{\"a\":\"é\"}", "{}"].to_vec()
+    r.feed(both.view_of())
+    assert all(mut r) == got
+    r.feed(std.bytes.of_str("X: 1\r\n\r\n").view_of())
+    assert r.next() is .Err(_)
+}
+
+test "the path of a file as the protocol has it" {
+    assert codepointer.lsp.uri_of("/p/a b.c") == "file:///p/a%20b.c"
+    assert codepointer.lsp.uri_of("C:/p/ä#.c") == "file:///C:/p/%C3%A4%23.c"
+}
+
+fn why(text: str) -> str { match codepointer.lsp.parsed(text) { .Ok(_) => "", .Err(e) => e.clone() } }
+
+test "a file with servers of the user" {
+    let text = "[clangd]\nprogram = \"/opt/clangd\"\narguments = [\"--log=error\"]\n[clangd.languages]\nC = \"c\"\n\n[mine]\nprogram = \"mine\"\n[mine.languages]\nrs = \"rust\"\n"
+    let .Ok(own) = codepointer.lsp.parsed(text) else { assert false; return }
+    let now = codepointer.lsp.together(own, codepointer.lsp.definitions())
+    assert now.len() == codepointer.lsp.definitions().len() + 1
+    assert codepointer.lsp.server_for(now, "/p/A.C") is .Some(d) && d.0.program == "/opt/clangd" && d.0.arguments == ["--log=error"].to_vec() && d.1 == "c"
+    // It is in the place of the known one, which had more files.
+    assert codepointer.lsp.server_for(now, "/p/a.cpp").is_none()
+    assert codepointer.lsp.server_for(now, "/p/a.rs") is .Some(m) && m.0.name == "mine"
+    assert codepointer.lsp.server_for(now, "/p/a.py") is .Some(p) && p.0.name == "pylsp"
+    assert codepointer.lsp.server_for(now, "/p.rs/Makefile").is_none()
+    assert why("[a]\n") == "\"a\" has no \"program\"" && why("a = 1") == "\"a\" has to be a section"
+    assert why("[a]\nprogram = \"a\"\n") == "\"a\" has no languages"
+    assert why("[a]\nprogram = \"a\"\narguments = \"b\"\n") == "the arguments of \"a\" have to be a list of texts"
+    assert why("a = = 1").starts_with("line 1: ")
+}
+
+/// What was asked of the host since the last time, in short.
+fn wants(mut a: codepointer.app.App) -> str needs { std.sys.Fs, std.sys.Env } {
+    codepointer.lsp.sync(mut a)
+    let out: Vec<str> = []
+    for w in std.mem.take(mut a.own.lsp.wants) {
+        match w {
+            .Start { id, dir, .. } => out.push("start $id $dir")
+            .Stop { id } => out.push("stop $id")
+            .Send { id, text } => {
+                let v = std.json.Value.parse(text) catch { _ => continue }
+                let method = if v.get_view("method") is .Some(m) { m.as_str() ?? "" } else { "answer" }
+                out.push("$id $method")
+            }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// As if the server had nothing more to wait for.
+fn let_time_pass(mut a: codepointer.app.App) { for i in 0..a.own.lsp.servers.len() { for n in 0..a.own.lsp.servers[i].docs.len() { if a.own.lsp.servers[i].docs[n].due != 0 { a.own.lsp.servers[i].docs[n].due = 1 } } } }
+
+const READY: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{}}}}}"
+
+/// A home with a server for C that is never really started.
+fn started() -> codepointer.app.App needs { std.sys.Fs, std.sys.Env, std.os.Libc, codepointer.app.Plugins } {
+    codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n") catch { _ => () }
+    for path in ["/bin/fake", "/p/a.c", "/p/b.c", "/else/c.c", "/p/notes.txt"] { codepointer.files.write(path, "int a;\n") catch { _ => () } }
+    codepointer.begin([])
+}
+
+fn home() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("HOME", "/home/x"), ("USERPROFILE", "/home/x")])? }
+
+test "a server hears of the files of its project, and only when it is ready" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), std.os.Libc, codepointer.plugins.Live } {
+        let a = started()
+        codepointer.app.Plugins.open_folder(mut a, "/p")
+        codepointer.tabs.open(mut a, "/p/notes.txt")
+        assert wants(mut a) == ""
+        codepointer.tabs.open(mut a, "/p/a.c")
+        assert wants(mut a) == "start 1 /p, 1 initialize"
+        codepointer.tabs.open(mut a, "/p/b.c")
+        assert wants(mut a) == "" && a.own.lsp.wake > 0
+        codepointer.lsp.received(mut a, 1, READY)
+        assert a.own.lsp.servers[0].phase is .Ready && a.own.lsp.servers[0].bytes && a.own.lsp.servers[0].saves
+        assert wants(mut a) == "1 initialized, 1 textDocument/didOpen, 1 textDocument/didOpen"
+        // A change waits until nothing was typed for a while, but not when the file is saved.
+        let n = a.own.editor.texts.len() - 1
+        a.own.editor.texts[n].ed.insert("x")
+        assert wants(mut a) == ""
+        let_time_pass(mut a)
+        assert wants(mut a) == "1 textDocument/didChange" && wants(mut a) == ""
+        a.own.editor.texts[n].ed.insert("y")
+        codepointer.lsp.event(mut a, .Saved { path: "/p/b.c" })
+        assert wants(mut a) == "1 textDocument/didChange, 1 textDocument/didSave" && a.own.lsp.servers[0].docs[1].version == 3
+        // A file of no project goes to the server of the current one.
+        codepointer.tabs.open(mut a, "/else/c.c")
+        assert wants(mut a) == "1 textDocument/didOpen"
+        // What the server asks has an answer, with its own number.
+        codepointer.lsp.received(mut a, 1, "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"workspace/foo\"}")
+        assert a.own.lsp.wants.len() == 1 && a.own.lsp.wants[0] is .Send { text, .. } && text.contains("\"id\":\"s1\"") && text.contains("-32601")
+        assert wants(mut a) == "1 answer"
+        // Off, and on again.
+        a.settings.set_bool("lsp", "enabled", false)
+        assert wants(mut a) == "stop 1" && a.own.lsp.servers.is_empty() && a.own.lsp.wake == 0
+        a.settings.set_bool("lsp", "enabled", true)
+        assert wants(mut a) == "start 2 /p, 2 initialize"
+        // The old one may still say something.
+        codepointer.lsp.received(mut a, 1, READY)
+        assert a.own.lsp.servers[0].phase is .Starting
+    }
+}
+
+test "a server that ends is started again, but not for ever" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), std.os.Libc, codepointer.plugins.Live } {
+        let a = started()
+        codepointer.tabs.open(mut a, "/p/a.c")
+        for n in 1..4u64 {
+            assert wants(mut a).starts_with("start $n ")
+            codepointer.lsp.ended(mut a, n, "it broke")
+            assert wants(mut a) == "" && a.own.lsp.servers[0].phase is .Waiting { .. }
+            a.own.lsp.servers[0].phase = .Waiting { at: 1 }
+        }
+        assert wants(mut a).starts_with("start 4 ")
+        codepointer.lsp.ended(mut a, 4, "it broke")
+        assert a.own.lsp.servers[0].phase is .Failed && wants(mut a) == "" && a.own.lsp.wake == 0
+        codepointer.lsp.restart(mut a)
+        assert wants(mut a).starts_with("start 5 ")
+        // One that is not there is told of once.
+        codepointer.files.remove("/bin/fake")
+        codepointer.lsp.restart(mut a)
+        assert wants(mut a) == "stop 5" && a.own.lsp.servers[0].phase is .Failed && wants(mut a) == ""
+        assert a.log.buf.text().contains("there is no /bin/fake")
+    }
+}
+
+test "the log cuts long messages and drops old ones" {
+    let l = codepointer.lsp.Log {}
+    l.add("ä".repeat(1000))
+    assert l.view.buf.line(0).contains("... (2000 bytes)") && l.view.buf.line(0).len() < 700
+    for i in 0..3000u64 { l.add("line $i") }
+    assert l.view.buf.line_count() <= 2001 && l.view.buf.text().trim_end().ends_with("line 2999") && !l.view.buf.can_undo()
+}
+
+test "a real server starts, reads a file and ends" {
+    provide { std.sys.Host, std.os.Libc, codepointer.plugins.Live } {
+        // The compiler is a server too. It does not tell a test where it is, so it has to be in PATH.
+        let .Some(program) = codepointer.lsp.program_path("blood", "") else { return std.sys.Stdio.eprintln("not tested: blood is not in PATH") }
+        let temp = std.test.TempDir.with_prefix("lsp")?
+        defer temp.close_quiet()
+        let dir = codepointer.files.slashes(temp.path())
+        codepointer.files.write(codepointer.files.join(dir, "a.blood"), "namespace a\n\nfn two() -> u64 { 2 }\n")?
+        let a = codepointer.app.App.new(.Dev)
+        a.own.lsp.definitions = [codepointer.lsp.Definition { name: "blood", program, arguments: ["lsp", "--stdio"], languages: [("blood", "blood")] }]
+        codepointer.tabs.open(mut a, codepointer.files.join(dir, "a.blood"))
+        let h = codepointer.lsp.Host.new()
+        for _ in 0..1500u64 {
+            codepointer.lsp.sync(mut a)
+            h.sync(mut a)
+            h.poll(mut a)
+            if a.own.lsp.servers[0].phase is .Ready && a.own.lsp.servers[0].docs.len() == 1 && a.own.lsp.wants.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert a.own.lsp.servers[0].phase is .Ready && a.own.lsp.servers[0].docs.len() == 1
+        // It ends when it is told to, before it would be ended by force.
+        codepointer.lsp.restart(mut a)
+        a.own.lsp.servers = []
+        h.sync(mut a)
+        assert h.busy()
+        for _ in 0..400u64 {
+            h.poll(mut a)
+            if !h.busy() { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert !h.busy()
+        h.stop()
+    }
+}

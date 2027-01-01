@@ -1,0 +1,370 @@
+/// The state of the language servers: which ones run, what they were told, and what they say. The programs themselves
+/// are in host.blood, which does what is in `State.wants`.
+namespace codepointer.lsp
+
+/// So long nothing is typed before a server gets the text.
+const QUIET_NS: u64 = 300_000_000
+/// So often a server is started again after it has ended by itself. One that has run so long begins to count again.
+const TRIES: u64 = 3
+const STEADY_NS: u64 = 60_000_000_000
+/// How often the servers are looked at: while an answer is due, and else.
+const SOON_NS: u64 = 20_000_000
+const LATER_NS: u64 = 1_000_000_000
+/// So long after the last message it is "soon".
+const BUSY_NS: u64 = 2_000_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Starting
+    Ready
+    /// It has ended by itself, and starts again at this time.
+    Waiting { at: u64 }
+    /// It cannot be started, or ends again and again. The user can try it again.
+    Failed
+}
+
+/// What is asked of a server.
+@derive(Copy, Eq)
+pub enum Ask { Initialize }
+
+/// A file that the server knows.
+pub struct Doc {
+    pub path: str
+    /// Whose text it has, and which one.
+    pub tab: u64
+    pub rev: u64
+    pub version: u64 = 1
+    /// The newer text that waits, and when it is sent.
+    pub next: u64 = 0
+    pub due: u64 = 0
+    pub saved: bool = false
+}
+
+pub struct Server {
+    pub id: u64
+    pub of: Definition
+    /// The folder of the project, or an empty text for files that are in none.
+    pub root: str
+    pub phase: Phase = Phase.Starting
+    pub docs: Vec<Doc> = []
+    /// What was asked, by its number.
+    pub asked: Vec<(u64, Ask)> = []
+    pub last: u64 = 0
+    pub tries: u64 = 0
+    pub ready_at: u64 = 0
+    /// What it says it can do, as JSON.
+    pub can: str = ""
+    /// Columns are counted in bytes, and not in the units of UTF-16.
+    pub bytes: bool = false
+    /// It wants to know of changes, and of saved files.
+    pub changes: bool = true
+    pub saves: bool = false
+}
+
+/// What the host has to do.
+pub enum Want {
+    Start { id: u64, program: str, arguments: Vec<str>, dir: str }
+    Send { id: u64, text: str }
+    Stop { id: u64 }
+}
+
+pub struct State {
+    pub definitions: Vec<Definition> = []
+    pub servers: Vec<Server> = []
+    pub last: u64 = 0
+    pub wants: Vec<Want> = []
+    /// When the servers are looked at next, or 0.
+    pub wake: u64 = 0
+    pub busy_until: u64 = 0
+    pub log: Log = Log {}
+}
+
+/// Reads the list of servers.
+pub fn load(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    a.own.lsp.definitions = definitions()
+    let path = own_file()
+    if !codepointer.files.is_file(path) { return }
+    match parsed(codepointer.files.read(path) ?? "") {
+        .Ok(own) => {
+            a.own.lsp.definitions = together(own, definitions())
+            let names: Vec<str> = []
+            for d in own { names.push(d.name.clone()) }
+            a.say("Language servers: loaded ${std.text.join(names, ", ")} from $path")
+        }
+        .Err(why) => a.say("Language servers: not loaded, $path: $why")
+    }
+}
+
+fn find(s: State, id: u64) -> Option<u64> { s.servers.find_index({ x => x.id == id }) }
+
+/// Sends a message, and writes it down.
+fn send(mut a: codepointer.app.App, i: u64, text: str) {
+    a.own.lsp.log.add("${a.own.lsp.servers[i].of.name} <- $text")
+    a.own.lsp.wants.push(.Send { id: a.own.lsp.servers[i].id, text: text.clone() })
+    a.own.lsp.busy_until = std.perf.now_ns() + BUSY_NS
+}
+
+fn ask(mut a: codepointer.app.App, i: u64, what: Ask, method: str, params: str) {
+    a.own.lsp.servers[i].last += 1
+    let n = a.own.lsp.servers[i].last
+    a.own.lsp.servers[i].asked.push((n, what))
+    send(mut a, i, request(n, method, params))
+}
+
+/// The arguments with the folders of the project in them.
+fn arguments_for(a: codepointer.app.App, d: Definition, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let build = ""
+    let project: Option<u64> = a.own.projects.all.find_index({ p => p.saved.root == root })
+    if project is .Some(p) { build = a.own.projects.all[p].project.build_dir() }
+    let out: Vec<str> = []
+    for arg in d.arguments {
+        // Before the first build there is no such folder, and the server looks for itself.
+        if arg.contains("$${build_directory}") && (build.is_empty() || !codepointer.files.is_dir(build)) { continue }
+        let text = arg.replace("$${build_directory}", build)
+        out.push(if project is .Some(p) { a.own.projects.all[p].project.expand(text) } else { text })
+    }
+    out
+}
+
+/// Starts the program of a server, for the first time or again.
+fn launch(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } {
+    let d = a.own.lsp.servers[i].of.clone()
+    let root = a.own.lsp.servers[i].root.clone()
+    let .Some(program) = program_path(d.program, a.settings.text("lsp", "extra_path")) else {
+        a.own.lsp.servers[i].phase = .Failed
+        return a.say("Language servers: there is no ${d.program} in PATH${if d.homepage.is_empty() { "" } else { ", get it from ${d.homepage}" }}")
+    }
+    a.own.lsp.last += 1
+    let id = a.own.lsp.last
+    a.own.lsp.servers[i].id = id
+    a.own.lsp.servers[i].phase = .Starting
+    a.own.lsp.servers[i].docs = []
+    a.own.lsp.servers[i].asked = []
+    let arguments = arguments_for(a, d, root)
+    a.own.lsp.log.add("${d.name}: $program ${std.text.join(arguments, " ")}")
+    a.own.lsp.wants.push(.Start { id, program, arguments, dir: root.clone() })
+    ask(mut a, i, .Initialize, "initialize", hello(root))
+}
+
+/// The folder whose server a file belongs to: the project it is in. A file outside of them stays with the server that
+/// has it, or goes to the one of the current project.
+fn root_for(a: codepointer.app.App, name: str, path: str) -> str {
+    let best = ""
+    for p in a.own.projects.all {
+        let root = p.saved.root
+        if root.len() > best.len() && codepointer.files.moved(path, root, root).is_some() { best = root.clone() }
+    }
+    if !best.is_empty() { return best }
+    for s in a.own.lsp.servers { if s.of.name == name && s.docs.any({ d => d.path == path }) { return s.root.clone() } }
+    codepointer.projects.root(a)
+}
+
+fn stop(mut a: codepointer.app.App, i: u64) {
+    let s = a.own.lsp.servers.remove(i) catch { _ => return }
+    if s.phase is .Starting | .Ready {
+        a.own.lsp.log.add("${s.of.name}: stopped")
+        a.own.lsp.wants.push(.Stop { id: s.id })
+    }
+}
+
+/// Stops them all. Those that are needed start again by themselves.
+pub fn restart(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    while !a.own.lsp.servers.is_empty() { stop(mut a, 0) }
+    load(mut a)
+}
+
+/// One file that is open, with the place of its text in the editor.
+struct Open {
+    path: str
+    text: u64
+    of: Definition
+    language: str
+    root: str
+}
+
+/// Brings the servers and the open files together: starts and stops servers, and tells them of files and changes.
+pub fn sync(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    let now = std.perf.now_ns()
+    let on = a.enabled("lsp")
+    let open: Vec<Open> = []
+    if on { for n in 0..a.own.editor.texts.len() {
+        let path = a.own.editor.texts[n].doc.path.clone()
+        // The same file may be in two panes.
+        if !(a.own.editor.texts[n].what is .File) || path.is_empty() || open.any({ o => o.path == path }) { continue }
+        let .Some(found) = server_for(a.own.lsp.definitions, path) else { continue }
+        open.push(Open { path: path.clone(), text: n, of: found.0.clone(), language: found.1.clone(), root: root_for(a, found.0.name, path) })
+    } }
+    // Those whose project is closed, and those without a project that have nothing to do any more.
+    let i: u64 = 0
+    while i < a.own.lsp.servers.len() {
+        let name = a.own.lsp.servers[i].of.name.clone()
+        let root = a.own.lsp.servers[i].root.clone()
+        let used = open.any({ o => o.root == root && o.of.name == name })
+        if on && (used || (!root.is_empty() && a.own.projects.all.any({ p => p.saved.root == root }))) { i += 1 } else { stop(mut a, i) }
+    }
+    for o in open {
+        if a.own.lsp.servers.any({ s => s.root == o.root && s.of.name == o.of.name }) { continue }
+        a.own.lsp.servers.push(Server { id: 0, of: o.of.clone(), root: o.root.clone() })
+        launch(mut a, a.own.lsp.servers.len() - 1)
+    }
+    let wake: u64 = 0
+    for i in 0..a.own.lsp.servers.len() {
+        if a.own.lsp.servers[i].phase is .Waiting { at } {
+            if at <= now { launch(mut a, i) } else { wake = sooner(wake, at) }
+        }
+        if a.own.lsp.servers[i].phase is .Starting | .Ready { wake = sooner(wake, now + LATER_NS) }
+        if !a.own.lsp.servers[i].asked.is_empty() { wake = sooner(wake, now + SOON_NS) }
+        if a.own.lsp.servers[i].phase is .Ready { wake = sooner(wake, tell(mut a, i, open, now)) }
+    }
+    if wake != 0 && a.own.lsp.busy_until > now { wake = sooner(wake, now + SOON_NS) }
+    // What happens in the window must not put it off again and again.
+    a.own.lsp.wake = if wake != 0 && a.own.lsp.wake > now { sooner(a.own.lsp.wake, wake) } else { wake }
+}
+
+/// The earlier one of two times, of which 0 is none.
+fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+/// Tells a server what has changed in the files. Returns when a text is due, or 0.
+fn tell(mut a: codepointer.app.App, i: u64, open: Vec<Open>, now: u64) -> u64 {
+    let root = a.own.lsp.servers[i].root.clone()
+    let name = a.own.lsp.servers[i].of.name.clone()
+    let n: u64 = 0
+    while n < a.own.lsp.servers[i].docs.len() {
+        let path = a.own.lsp.servers[i].docs[n].path.clone()
+        if open.any({ o => o.path == path && o.root == root && o.of.name == name }) {
+            n += 1
+            continue
+        }
+        send(mut a, i, closed(path))
+        a.own.lsp.servers[i].docs.retain { d => d.path != path }
+    }
+    let wake: u64 = 0
+    for o in open {
+        if o.root != root || o.of.name != name { continue }
+        let tab = a.own.editor.texts[o.text].id
+        let rev = a.own.editor.texts[o.text].ed.buf.rev
+        let .Some(n) = a.own.lsp.servers[i].docs.find_index({ d => d.path == o.path }) else {
+            send(mut a, i, opened(o.path, o.language, 1, a.own.editor.texts[o.text].ed.buf.text()))
+            a.own.lsp.servers[i].docs.push(Doc { path: o.path.clone(), tab, rev })
+            continue
+        }
+        let d = a.own.lsp.servers[i].docs[n].clone()
+        if d.tab != tab || d.rev != rev {
+            if d.next != rev {
+                a.own.lsp.servers[i].docs[n].next = rev
+                a.own.lsp.servers[i].docs[n].due = now + QUIET_NS
+            }
+            if d.saved || (d.next == rev && d.due <= now) {
+                catch_up(mut a, i, n, o.text)
+            } else { wake = sooner(wake, a.own.lsp.servers[i].docs[n].due) }
+        }
+        if d.saved {
+            a.own.lsp.servers[i].docs[n].saved = false
+            if a.own.lsp.servers[i].saves { send(mut a, i, saved(o.path)) }
+        }
+    }
+    wake
+}
+
+/// Gives a server the text as it is now.
+fn catch_up(mut a: codepointer.app.App, i: u64, n: u64, text: u64) {
+    a.own.lsp.servers[i].docs[n].version += 1
+    a.own.lsp.servers[i].docs[n].tab = a.own.editor.texts[text].id
+    a.own.lsp.servers[i].docs[n].rev = a.own.editor.texts[text].ed.buf.rev
+    a.own.lsp.servers[i].docs[n].next = 0
+    let d = a.own.lsp.servers[i].docs[n].clone()
+    if a.own.lsp.servers[i].changes { send(mut a, i, changed(d.path, d.version, a.own.editor.texts[text].ed.buf.text())) }
+}
+
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) {
+    match e {
+        .Saved { path } => for i in 0..a.own.lsp.servers.len() { for n in 0..a.own.lsp.servers[i].docs.len() {
+            if a.own.lsp.servers[i].docs[n].path == path { a.own.lsp.servers[i].docs[n].saved = true }
+        } }
+        // There may be another folder to look in.
+        .SettingsChanged => a.own.lsp.servers.retain { s => !(s.phase is .Failed) }
+        _ => ()
+    }
+}
+
+// What the servers say
+
+/// The text of a field, or nothing.
+fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+/// Takes over what a server can do.
+fn meet(mut a: codepointer.app.App, i: u64, result: std.json.Value) {
+    let who = ""
+    if result.get_view("serverInfo") is .Some(info) { who = "${text_of(info, "name")} ${text_of(info, "version")}".trim().clone() }
+    if result.get_view("capabilities") is .Some(can) {
+        a.own.lsp.servers[i].can = can.encode()
+        a.own.lsp.servers[i].bytes = text_of(can, "positionEncoding") == "utf-8"
+        if can.get_view("textDocumentSync") is .Some(how) {
+            // A number, or more than that.
+            let kind = if how.is_number() { how.as_u64() ?? 0 } else if how.get_view("change") is .Some(c) { c.as_u64() ?? 0 } else { 0 }
+            a.own.lsp.servers[i].changes = kind != 0
+            a.own.lsp.servers[i].saves = if how.get_view("save") is .Some(s) { s.is_object() || s.as_bool() == .Some(true) } else { false }
+        }
+    }
+    a.own.lsp.servers[i].phase = .Ready
+    a.own.lsp.servers[i].ready_at = std.perf.now_ns()
+    let root = a.own.lsp.servers[i].root.clone()
+    a.say("Language servers: ${if who.is_empty() { a.own.lsp.servers[i].of.name.clone() } else { who }} is ready${if root.is_empty() { "" } else { " for $root" }}")
+}
+
+/// A message of a server.
+pub fn received(mut a: codepointer.app.App, id: u64, text: str) {
+    let .Some(i) = find(a.own.lsp, id) else { return }
+    a.own.lsp.busy_until = std.perf.now_ns() + BUSY_NS
+    a.own.lsp.log.add("${a.own.lsp.servers[i].of.name} -> $text")
+    let m = std.json.Value.parse(text) catch { _ => return a.own.lsp.log.add("${a.own.lsp.servers[i].of.name}: that is no JSON") }
+    let method = text_of(m, "method")
+    let number: Option<str> = if m.get_view("id") is .Some(n) && !n.is_null() { .Some(n.encode()) } else { .None }
+    if !method.is_empty() {
+        // A server waits for the answer, also to what is not known here.
+        if number is .Some(n) { send(mut a, i, match method {
+            "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => answer(n, "null")
+            _ => refusal(n, method)
+        }) }
+        if method == "window/showMessage" && m.get_view("params") is .Some(p) { a.say("${a.own.lsp.servers[i].of.name}: ${text_of(p, "message")}") }
+        return
+    }
+    let answers = number ?? ""
+    let .Some(k) = a.own.lsp.servers[i].asked.find_index({ q => "${q.0}" == answers }) else { return }
+    let what = a.own.lsp.servers[i].asked[k].1
+    a.own.lsp.servers[i].asked.retain { q => "${q.0}" != answers }
+    match what {
+        .Initialize => if m.get_view("result") is .Some(r) {
+            meet(mut a, i, r)
+            send(mut a, i, notice("initialized", "{}"))
+        } else {
+            let why = if m.get_view("error") is .Some(e) { text_of(e, "message") } else { "" }
+            a.say("Language servers: ${a.own.lsp.servers[i].of.name} refused: $why")
+            a.own.lsp.wants.push(.Stop { id })
+            a.own.lsp.servers[i].phase = .Failed
+        }
+    }
+}
+
+/// A line that a server wrote beside its messages.
+pub fn noted(mut a: codepointer.app.App, id: u64, line: str) {
+    if find(a.own.lsp, id) is .Some(i) { a.own.lsp.log.add("${a.own.lsp.servers[i].of.name}: $line") }
+}
+
+/// A server has ended without being asked to, or could not start. It starts again, but not for ever.
+pub fn ended(mut a: codepointer.app.App, id: u64, why: str) {
+    let .Some(i) = find(a.own.lsp, id) else { return }
+    let now = std.perf.now_ns()
+    let name = a.own.lsp.servers[i].of.name.clone()
+    a.own.lsp.servers[i].asked = []
+    a.own.lsp.servers[i].docs = []
+    if a.own.lsp.servers[i].phase is .Ready && now - a.own.lsp.servers[i].ready_at > STEADY_NS { a.own.lsp.servers[i].tries = 0 }
+    a.own.lsp.servers[i].tries += 1
+    let n = a.own.lsp.servers[i].tries
+    if n > TRIES {
+        a.own.lsp.servers[i].phase = .Failed
+        return a.say("Language servers: $name has ended $n times, and is not started again: $why")
+    }
+    a.own.lsp.servers[i].phase = .Waiting { at: now + n * 2_000_000_000 }
+    a.say("Language servers: $name has ended, and starts again: $why")
+}
