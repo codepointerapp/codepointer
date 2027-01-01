@@ -8,6 +8,8 @@ development. Read more on its home page https://blood-lang.org/.
 
 ![Codepointer - blood rewrite, on windows](codepointer-blood.png)
 
+Download the build : https://github.com/codepointerapp/codepointer/releases/tag/blood-dev-3
+
 ## Features
 
 1. I am aiming for native look and feel on each platform.
