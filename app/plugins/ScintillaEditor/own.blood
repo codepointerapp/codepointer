@@ -1,0 +1,134 @@
+/// Languages from files in a folder of the user: others than those in the program, or newer ones.
+///
+///     name = "Blood"
+///     version = "1.0.0"            # a semantic version, goes up with every change
+///     lexer = "blood"              # one of `languages` in scintilla/native/port.cxx
+///     files = ["*.blood"]          # by their ends, or whole names as "Makefile"
+///     keywords = ["if else", "u8"] # the lists its lexer asks for, in its order
+///     any_case = false             # the keywords may have capital letters or not
+///
+///     [comments]
+///     line = "//"
+///     open = ""
+///     close = ""
+///
+/// It is TOML, as the settings are. Only the first four are needed.
+namespace codepointer.languages
+
+/// Why a file cannot be used.
+pub struct Wrong { pub why: str }
+
+/// The same for all flavors.
+pub fn folder() -> str needs { std.sys.Env } { codepointer.files.join(codepointer.files.home(), ".config/codepointer/languages") }
+
+fn text_in(v: toml.Value, key: str) -> str fails { Wrong } {
+    match v.get(key) {
+        .None => ""
+        .Some(.Str { v: text }) => text.clone()
+        _ => fail Wrong { why: "\"$key\" has to be a text" }
+    }
+}
+
+fn needed(v: toml.Value, key: str) -> str fails { Wrong } {
+    let text = text_in(v, key)?.trim().clone()
+    if text.is_empty() { fail Wrong { why: "\"$key\" is missing" } }
+    text
+}
+
+fn texts_in(v: toml.Value, key: str) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    match v.get(key) {
+        .None => ()
+        .Some(.Array { items }) => for i in items {
+            if i is .Str { v: text } { out.push(text.clone()) } else { fail Wrong { why: "\"$key\" has to be a list of texts" } }
+        }
+        _ => fail Wrong { why: "\"$key\" has to be a list of texts" }
+    }
+    out
+}
+
+fn together(all: Vec<str>) -> str {
+    let out = ""
+    for t in all { out.push(if out.is_empty() { t.clone() } else { " $t" }) }
+    out
+}
+
+fn on(v: toml.Value, key: str) -> bool fails { Wrong } {
+    match v.get(key) {
+        .None => false
+        .Some(.Bool { v: set }) => set
+        _ => fail Wrong { why: "\"$key\" has to be true or false" }
+    }
+}
+
+/// What the file of a language says, or why it cannot be used.
+pub fn parsed(text: str) -> Language fails { Wrong } {
+    let v = toml.parse(text) catch { e => fail Wrong { why: "line ${e.line}: ${e.msg}" } }
+    let name = needed(v, "name")?
+    let .Some(version) = version_of(needed(v, "version")?) else { fail Wrong { why: "\"version\" has to be three numbers, as \"1.0.0\"" } }
+    let lexer = needed(v, "lexer")?
+    let files: Vec<str> = []
+    for f in texts_in(v, "files")? { files.push(f.ascii_lower_str()) }
+    if files.is_empty() { fail Wrong { why: "\"files\" is missing" } }
+    let words: Vec<str> = []
+    // They may stand in several lines there.
+    for list in texts_in(v, "keywords")? { words.push(together(std.text.split_whitespace(list))) }
+    let any_case = on(v, "any_case")?
+    let comments = codepointer.comments.Signs {}
+    match v.get("comments") {
+        .None => ()
+        .Some(.Table { entries }) => {
+            let t = toml.Value.Table { entries: entries.clone() }
+            comments = signs(text_in(t, "line")?, text_in(t, "open")?, text_in(t, "close")?)
+        }
+        _ => fail Wrong { why: "\"comments\" has to be a section" }
+    }
+    if comments.open.is_empty() != comments.close.is_empty() { fail Wrong { why: "\"open\" and \"close\" need each other" } }
+    Language { name, version, lexer, files, words, any_case, comments }
+}
+
+/// Takes a language from a file, in place of an older one with the same name. Tells whether that was done.
+pub fn take(mut all: Vec<Language>, move l: Language) -> bool {
+    let name = l.name.ascii_lower_str()
+    if all.any({ x => x.name.ascii_lower_str() == name && x.version.is_newer(l.version) }) { return false }
+    all.retain { x => x.name.ascii_lower_str() != name }
+    // It comes first, so it also gets the files that another language has.
+    let out = [move l].to_vec()
+    for x in all { out.push(x.clone()) }
+    all = out
+    true
+}
+
+/// Puts the languages of the program and those of the folder together, and tells in the Output panel what was found.
+pub fn load(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env } {
+    a.own.code.languages = all()
+    let dir = folder()
+    a.say("Languages: ${a.own.code.languages.len()} in the program, looking for others in $dir")
+    if !codepointer.files.is_dir(dir) { return a.say("Languages: there is no such folder") }
+    let entries = std.sys.Fs.list(dir) catch { e => return a.say("Languages: it cannot be read: ${codepointer.files.why(e)}") }
+    entries.sort_by { x, y => x.name.cmp(y.name) }
+    let found = false
+    for e in entries {
+        if e.kind == .Dir || !e.name.ascii_lower_str().ends_with(".ini") { continue }
+        found = true
+        let path = codepointer.files.join(dir, e.name)
+        let .Some(text) = codepointer.files.read(path) else {
+            a.say("Languages: not loaded, $path: it cannot be read")
+            continue
+        }
+        match try parsed(text) {
+            .Ok(l) => {
+                l.path = path.clone()
+                let what = "${l.name}, version ${l.version.text()}"
+                let old = ""
+                for x in a.own.code.languages { if x.name.ascii_lower_str() == l.name.ascii_lower_str() { old = x.version.text() } }
+                let files = together(l.files)
+                if take(mut a.own.code.languages, move l) {
+                    a.say("Languages: loaded $what, for $files from $path${if !old.is_empty() { ", in place of version $old" } else { "" }}")
+                } else { a.say("Languages: not used, $path: it is $what, and version $old is there already") }
+            }
+            .Err(e) => a.say("Languages: not loaded, $path: ${e.why}")
+        }
+    }
+    if !found { a.say("Languages: no .ini files there") }
+}
