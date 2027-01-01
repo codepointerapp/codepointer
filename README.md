@@ -1,7 +1,39 @@
 # CodePointer (Blood port)
 
-CodePointer rebuilt in Blood, with the `ui` package of Blood as its toolkit. It follows
-`docs/redesign-architecture.md` in the codepointer repo: Stages 0, A, B, E, F, G and J, and parts of C and H.
+CodePointer rebuilt in Blood, with the `ui` package of Blood as its toolkit. This is an experiment,
+and not official version (yet? it tries to follow my phylosophy - smaller footprint, and faster).
+
+Blood is a new language, which aims to provide fast compilation and runtime. Its in early
+development. Read more on its home page https://blood-lang.org/.
+
+## Features
+
+1. I am aiming for native look and feel on each platform.
+    1. On windows - mica support
+    1. Light/dark theme autodeteced.
+2. Code editor facilities:
+    1. Basic editing commands (copy, paste, cut etc),
+    1. Syntax highlighting, find replace, minimap.
+    1. Makr modified line.
+    1. Auto format on saving (if a formatter for your language is installed).
+    1. Auto save, and restore unsaved buffer.
+    1. Restore cursor position, and selected text.
+    1. Syntax can be updated from online repos.
+    1. Completion (from language keywords+words in file - LSP will come soon)
+3. Inline preview: can preview markdown, toml/json/xml are previewed as trees.
+4. Search in files.
+5. Project mangement:
+    1. You open a dir, and `control+p` to navigate its files.
+    1. In project manager, you can choose which files to show/hide.
+    1. Kits - environments in which your code will run (compiler paths, environment.. etc).
+    2. Build facilities, automatically detect CMake, Rust, Go, Blood.
+6. Built in terminal.
+7. Git support
+    1. Show log current file or project .
+    2. Commit, with visible diff.
+    3. Create, delete and modify branche.
+    4. push/pull to remotes.
+
 
 ## Build
 
