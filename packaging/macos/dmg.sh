@@ -17,7 +17,7 @@ install -m 755 "$program" "$app/Contents/MacOS/codepointer-blood"
 install -m 644 "$here/../../scintilla/lib/License.txt" "$app/Contents/Resources/Scintilla-License.txt"
 sed "s/@VERSION@/$version/" "$here/Info.plist" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
-bash "$here/make-icns.sh" "$here/../codepointer-blood.svg" "$here/../../app/codepointer.ico" \
+bash "$here/make-icns.sh" "$here/../codepointer-blood.svg" "$here/../../flavors/ce/codepointer-ce.ico" \
     "$app/Contents/Resources/codepointer-blood.icns"
 
 # There is no Apple certificate, so this is an ad-hoc signature. Without any, an Apple silicon Mac

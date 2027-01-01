@@ -56,7 +56,7 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
 
 ## Packages
 
-A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image on GitHub
+A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image of the CE flavor on GitHub
 (`.github/workflows/build.yml`). They are the artifacts of the run. The scripts are in `packaging/`.
 On Linux, `packaging/linux/wgpu.sh FOLDER` gets wgpu-native, and `packaging/linux/appimage.sh PROGRAM OUTPUT`
 makes the AppImage. Nothing is signed with a certificate, so Windows and macOS warn at the first start.
