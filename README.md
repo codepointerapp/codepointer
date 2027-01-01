@@ -61,6 +61,12 @@ A push to `codepointer-blood` builds an AppImage, a Windows installer and a macO
 On Linux, `packaging/linux/wgpu.sh FOLDER` gets wgpu-native, and `packaging/linux/appimage.sh PROGRAM OUTPUT`
 makes the AppImage. Nothing is signed with a certificate, so Windows and macOS warn at the first start.
 
+The version is the tag that is built, or else the start of the SHA-1 of the commit: `packaging/version.sh` writes it into
+`app/version.blood` there. Every other build is "dev".
+
+On Linux, "Install Desktop File" in the Help menu puts a program that no package has installed into the menu of the
+desktop.
+
 ## Parts
 
 - `app/`: everything of the app. One rule holds it together: `app.blood` is the state, `update.blood`

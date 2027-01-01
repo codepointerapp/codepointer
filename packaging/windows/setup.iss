@@ -1,7 +1,7 @@
-; The installer. Run it with: iscc /DVersion=0.0.1 /DOutput=name packaging\windows\setup.iss
+; The installer. Run it with: iscc /DVersion=v0.0.1 /DOutput=name packaging\windows\setup.iss
 ; It needs build\codepointer-blood.exe and the three libraries of Visual C++ beside it, and writes to dist.
 #ifndef Version
-  #define Version "0.0.0"
+  #define Version "dev"
 #endif
 #ifndef Output
   #define Output "codepointer-blood-setup"
@@ -40,8 +40,12 @@ Source: "build\vcruntime140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "build\vcruntime140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "scintilla\lib\License.txt"; DestDir: "{app}"; DestName: "Scintilla-License.txt"; Flags: ignoreversion
 
+[InstallDelete]
+; The name has the version in it, so an update would leave the old one beside the new one.
+Type: files; Name: "{group}\{#Name}*.lnk"
+
 [Icons]
-Name: "{group}\{#Name}"; Filename: "{app}\{#Exe}"
+Name: "{group}\{#Name} - {#Version}"; Filename: "{app}\{#Exe}"
 Name: "{autodesktop}\{#Name}"; Filename: "{app}\{#Exe}"; Tasks: desktopicon
 
 [Registry]
