@@ -514,7 +514,7 @@ char letter_of(const Language &l, ILexer5 *lexer, int style) {
     return '.';
 }
 
-enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, COLOURS };
+enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, COLOURS };
 
 struct Change {
     uint64_t from_line, from_col, to_line, to_col, len;
@@ -533,6 +533,8 @@ constexpr size_t MOST_CHANGES = 64;
 constexpr int LINES_MARGIN = 0;
 constexpr int CHANGES_MARGIN = 1;
 constexpr int FOLD_MARGIN = 2;
+// The first indicator that no lexer uses.
+constexpr int SAME_WORD = INDICATOR_CONTAINER;
 
 class Port : public ScintillaBase {
     Canvas canvas;
@@ -583,6 +585,8 @@ public:
         for (const auto &m : marks) {
             Send(Message::MarkerDefine, m.first, m.second);
         }
+        Send(Message::IndicSetStyle, SAME_WORD, INDIC_STRAIGHTBOX);
+        Send(Message::IndicSetUnder, SAME_WORD, 1);
         // The app draws nothing behind a drag of text.
         dragDropEnabled = false;
     }
@@ -673,6 +677,10 @@ public:
     void NotifyParent(NotificationData scn) override {
         switch (scn.nmhdr.code) {
         case Notification::Modified:
+            if (FlagSet(scn.modificationType, ModificationFlags::InsertText) ||
+                FlagSet(scn.modificationType, ModificationFlags::DeleteText)) {
+                word_stale = true;
+            }
             // Before the text goes, while its places can still be found.
             if (FlagSet(scn.modificationType, ModificationFlags::BeforeDelete)) {
                 Note(scn.position, scn.position + scn.length, {});
@@ -686,6 +694,7 @@ public:
             break;
         case Notification::UpdateUI:
             MatchBraces();
+            MarkWord();
             break;
         default:
             break;
@@ -711,6 +720,54 @@ public:
             Send(Message::BraceBadLight, at);
         }
     }
+
+    // The word at the caret, or the one that is selected and nothing else.
+    std::string WordAtCaret() {
+        if (!same_words || sel.Count() != 1) {
+            return {};
+        }
+        const auto from = sel.RangeMain().Start().Position(), to = sel.RangeMain().End().Position();
+        const auto start = pdoc->ExtendWordSelect(from, -1, true);
+        const auto end = pdoc->ExtendWordSelect(from, 1, true);
+        if (start == end || (from != to && (from != start || to != end))) {
+            return {};
+        }
+        std::string out(static_cast<size_t>(end - start), '\0');
+        pdoc->GetCharRange(out.data(), start, end - start);
+        return out;
+    }
+
+    // Marks the word at the caret wherever it is a whole word. One that is there only once gets no mark.
+    void MarkWord() {
+        std::string now = WordAtCaret();
+        if (now == word && !(word_stale && !now.empty())) {
+            return;
+        }
+        word = std::move(now);
+        word_stale = false;
+        std::vector<Sci::Position> places;
+        if (!word.empty()) {
+            const std::string all = All();
+            const auto size = static_cast<Sci::Position>(word.size());
+            for (size_t at = all.find(word); at != std::string::npos; at = all.find(word, at + word.size())) {
+                const auto p = static_cast<Sci::Position>(at);
+                if (pdoc->IsWordStartAt(p) && pdoc->IsWordEndAt(p + size)) {
+                    places.push_back(p);
+                }
+            }
+        }
+        Send(Message::SetIndicatorCurrent, SAME_WORD);
+        Send(Message::IndicatorClearRange, 0, pdoc->Length());
+        if (places.size() > 1) {
+            for (const auto p : places) {
+                Send(Message::IndicatorFillRange, p, static_cast<sptr_t>(word.size()));
+            }
+        }
+        canvas.dirty = true;
+    }
+    bool same_words = false;
+    bool word_stale = false;
+    std::string word;
 
     bool Braces() const { return (Is("cpp") || Is("blood") || Is("rust") || Is("dart") || Is("zig") || Is("css") || Is("json")); }
     bool Is(const char *name) const { return language && std::strcmp(language->name, name) == 0; }
@@ -1035,10 +1092,14 @@ public:
         for (int m = SC_MARKNUM_HISTORY_REVERTED_TO_ORIGIN; m <= SC_MARKNUM_HISTORY_REVERTED_TO_MODIFIED; m++) {
             Send(Message::MarkerSetBack, m, colours[Changed].OpaqueRGB());
         }
+        Send(Message::IndicSetFore, SAME_WORD, colours[Same].OpaqueRGB());
+        Send(Message::IndicSetAlpha, SAME_WORD, colours[Same].GetAlpha());
+        Send(Message::IndicSetOutlineAlpha, SAME_WORD, std::min(255u, colours[Same].GetAlpha() * 2u));
         canvas.dirty = true;
     }
 
-    // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only, 128 changed lines.
+    // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only, 128 changed lines,
+    // 256 the word at the caret.
     void Options(uint32_t bits, uint32_t tab) {
         Send(Message::SetTabWidth, tab);
         Send(Message::SetMarginWidthN, FOLD_MARGIN, bits & 2 ? 16 : 0);
@@ -1058,6 +1119,9 @@ public:
             Send(Message::ResetElementColour, SC_ELEMENT_CARET_LINE_BACK);
         }
         numbers = bits & 1;
+        same_words = bits & 256;
+        // Scintilla tells about the caret only when it has moved.
+        MarkWord();
         Send(Message::SetReadOnly, bits & 64 ? 1 : 0);
         SetFocusState(bits & 32);
         canvas.dirty = true;
