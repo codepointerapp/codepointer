@@ -138,8 +138,9 @@ desktop.
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.
 - `flavors/`: the CE and official programs. `Flavor` in `app/files.blood` has what differs. The `package.blood` in
   the root is there because Blood refuses the `main` of a package that others depend on, unless the root names it.
-- `vendor/`: copies of Blood's own packages `ui`, `ui.desktop`, `vt` and those they need (MIT). Two of their
-  test files are not loaded, because they need packages that are not here.
+- `vendor/desktop`: a copy of Blood's package `ui.desktop` (MIT), for the file dialogs of the system. Its code is not
+  changed, only its name. It is here because Blood 0.0.28 does not build it on Windows as a package from outside: its C
+  file includes `intrin.h` of LLVM, which has inline assembly. All other packages of Blood are downloaded by `blood`.
 
 ## Limits
 
