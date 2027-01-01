@@ -103,8 +103,8 @@ has `*.txt`. If two languages have the same name here, the one from your folder 
 | `*.m` | Objective-C (in "C and C++"), MATLAB, Octave |
 | `*.mac` | Ansys APDL, Maxima |
 
-With more than one of these files in your folder, the last one by file name is used. To choose another, remove the name
-from `files` in the one you do not want.
+CodePointer guesses the language from the text, by the comments and the keywords of each. When it is not sure, a banner
+above the text lets you choose. The choice is kept with the tab. **View > Language** changes it later.
 
 ### `keywords`
 
