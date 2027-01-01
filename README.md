@@ -6,6 +6,8 @@ and not official version (yet? it tries to follow my phylosophy - smaller footpr
 Blood is a new language, which aims to provide fast compilation and runtime. Its in early
 development. Read more on its home page https://blood-lang.org/.
 
+![Codepointer - blood rewrite, on windows](codepointer-blood.png)
+
 ## Features
 
 1. I am aiming for native look and feel on each platform.
@@ -34,6 +36,51 @@ development. Read more on its home page https://blood-lang.org/.
     3. Create, delete and modify branche.
     4. push/pull to remotes.
 
+## Problems with the language
+
+Note - this is not "the next version of Codepointer", but a test of how good can
+I make this application using this language. So far, I am impressed by the speed
+of compilation, and the binary size (3mb download, wow). However, there are showstoppers:
+
+1. The language is still not stable, and probably will move a lot. This means
+   that each new compiler version (this port is 4 days old now, and I have seen
+   3 compiler versions by now), might bring a lot of rewrites.
+2. I have "vibe coded" this. Claude creatd horrible code, and I spent 8 hours
+   instructing it how to re-write it. The main page of the language shows demos,
+   but I have not easily (?) found documentation about the syntax and how
+   the UI works (its a immediate UI, more or less).
+3. No Windows ARM support. No Linux ARM support. Not FreeBSD support.
+4. UI: no i18n. I have seen 3rd parties.
+5. UI: no CTL. Arabic, Hebrew, CJK, Hindy are not supported, so users of those
+   languages cannot use the UI (it will be needed for writing the code, trust me).
+6. UI: Missing widgets. The code is reddled with forks of standard controls
+   since the official ones do not contain some feature (background color, accelerator
+   proper srollbars etc). This is by FAR THE WORST THING.
+7. UI: UI has no accesability yet.
+8. UI: does not even try to look native.
+9. Training of agent on this kind of lanaguge is .. non existant. .. so this type of
+   code is generated. This is an unmaintaniable mess:
+
+```
+   if t.preview.page[i].look is .Row { .. } && !(i + 1 < t.preview.page.len() && t.preview.page[i + 1].look is .Row { .. }) { gap(mut v, "after$i", w, 12.0) }`
+```
+10. Lack of runtime code dispatching. The language is designed to do lots of work
+    on compile time. But, on GUI programming, when loading 3rd party plugins (yes,
+    its planned) - you need runtime dispatching - a virtual table. Code does
+    workaround it now. But I am not confident of this being scalable.
+11. Basic windowing "Stuff" is missing. Things like maximized state. I fixed that
+    on windows by using Windows API. But, this is not something I should be doing
+    as an application developer.
+12. No native file dialogs. On linux - you get nothing. And on windows, when you use
+    the native ones - the main loop of the application is locked.
+
+I am not giving up on this, just giving it lower priority. I will update this port
+once in a while, but the main branch will be the next realase.
+
+Still - impressive work, I have been able to instruct an agent to create an IDE,
+that compares to the official one I am developing in a few days. I am also impressed
+of the speed - and how bad Qt actually is, even loading the full list of files
+on Qt is a complete pain. Here - poof, it just loads.
 
 ## Build
 
@@ -44,12 +91,12 @@ what `CXX` names; it has to run once, and does nothing when nothing has changed.
 
     scintilla/build.sh
     export BLOOD_CC=~/.local/wgpu-native/wgpu-clang
-    blood build codepointer.main --dev -o build/codepointer-dev
+    blood build codepointer.ce.main --dev -o build/codepointer-ce
     blood test scintilla
     blood test app
 
-Run it with files or a folder: `build/codepointer-dev FOLDER FILE...`. A folder opens as a project.
-The data folder is `~/.codepointer-dev/` (settings.ini and backups/).
+Run it with files or a folder: `build/codepointer-ce FOLDER FILE...`. A folder opens as a project.
+The data folder is `~/.codepointer-ce/` (settings.ini and backups/).
 
 There are three flavors, each with its own name, tint, icon and data folder:
 
