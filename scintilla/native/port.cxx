@@ -531,6 +531,8 @@ struct State {
     // In rows on the screen: folded lines have none, and wrapped lines have more than one.
     uint64_t first, rows;
     double left, gutter;
+    // 1 when there is something to undo, and 2 more to redo.
+    uint64_t steps;
 };
 
 // More than this in one go, and the app takes the whole text instead.
@@ -1058,6 +1060,13 @@ public:
 
     void Mouse(int kind, double x, double y, int clicks, int mods) {
         const Point at(x, y);
+        if (kind == 3) {
+            // A selection that was clicked stays, for the menu.
+            if (!PointInSelection(at) && !PointInSelMargin(at)) {
+                SetEmptySelection(PositionFromLocation(at));
+            }
+            return;
+        }
         // The app has counted the clicks already: this makes Scintilla count the same.
         clock += kind == 0 && clicks <= 1 ? 10000 : 1;
         const auto m = static_cast<KeyMod>(mods);
@@ -1228,6 +1237,7 @@ public:
         s = {a.first, a.second, c.first, c.second, static_cast<uint64_t>(std::max<Sci::Line>(topLine, 0)),
              static_cast<uint64_t>(pcs->LinesDisplayed()), xOffset / canvas.cell.w,
              static_cast<double>(vs.fixedColumnWidth)};
+        s.steps = (pdoc->CanUndo() ? 1 : 0) + (pdoc->CanRedo() ? 2 : 0);
     }
 
     void Scroll(uint64_t first, double left) {
