@@ -248,10 +248,16 @@ public:
     int DeviceHeightFont(int points) override { return points; }
 
     void LineDraw(Point a, Point b, Stroke stroke) override {
-        // Slanted lines are only used by marks that the app does not ask for.
         if (a.x == b.x || a.y == b.y) {
             Rect(PRectangle(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1),
                  stroke.colour);
+            return;
+        }
+        // The head of the arrow of a tab is slanted. Its end belongs to the line that goes on from there.
+        const int steps = static_cast<int>(std::lround(std::max(std::fabs(b.x - a.x), std::fabs(b.y - a.y))));
+        for (int i = 0; i < steps; i++) {
+            const double x = a.x + (b.x - a.x) * i / steps, y = a.y + (b.y - a.y) * i / steps;
+            Rect(PRectangle(x, y, x + 1, y + 1), stroke.colour);
         }
     }
     void PolyLine(const Point *pts, size_t npts, Stroke stroke) override {
@@ -514,7 +520,7 @@ char letter_of(const Language &l, ILexer5 *lexer, int style) {
     return '.';
 }
 
-enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, COLOURS };
+enum Colour { Text, Base, Dim, Line, Select, Accent, Space, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, COLOURS };
 
 struct Change {
     uint64_t from_line, from_col, to_line, to_col, len;
@@ -566,6 +572,8 @@ public:
         Send(Message::SetEndAtLastLine, 1);
         Send(Message::SetUseTabs, 0);
         Send(Message::SetTabIndents, 1);
+        // The dot of a space. One of 1 is hardly seen.
+        Send(Message::SetWhitespaceSize, 2);
         Send(Message::SetMarginLeft, 0, 6);
         Send(Message::SetMarginTypeN, FOLD_MARGIN, SC_MARGIN_SYMBOL);
         Send(Message::SetMarginMaskN, FOLD_MARGIN, SC_MASK_FOLDERS);
@@ -1080,7 +1088,7 @@ public:
         element(SC_ELEMENT_SELECTION_INACTIVE_ADDITIONAL_BACK, colours[Select]);
         element(SC_ELEMENT_CARET, colours[Accent]);
         element(SC_ELEMENT_CARET_ADDITIONAL, colours[Accent]);
-        element(SC_ELEMENT_WHITE_SPACE, colours[Border]);
+        element(SC_ELEMENT_WHITE_SPACE, colours[Space]);
         Send(Message::SetSelectionLayer, SC_LAYER_UNDER_TEXT);
         Send(Message::SetCaretLineLayer, SC_LAYER_UNDER_TEXT);
         Send(Message::SetFoldMarginColour, 1, colours[Base].OpaqueRGB());
