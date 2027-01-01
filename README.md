@@ -99,8 +99,8 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 - Files and projects are chosen in the dialogs of the system, unless "Use native dialogs" is off in the settings.
   The toolkit has none on Linux, so there the app shows its own. While a dialog of the system is open the app
   stands still, also what a terminal or a build writes.
-- The code editor has one cursor, and no completion or marks yet. An empty or new file opens in the
-  plain editor; View > Code Editor changes it.
+- The code editor has one cursor, and no completion or marks yet. A new file, and an empty one
+  whose name tells no language, opens in the plain editor; View > Code Editor changes it.
 - No fallback fonts: Chinese, for example, shows as boxes. No input method on Wayland.
 - No slanted letters: they are told by the colour in the Markdown page.
 - Used mostly on Linux. On Windows it builds and starts, but 8 tests of `app` fail there.
