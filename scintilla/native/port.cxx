@@ -543,6 +543,8 @@ constexpr int CHANGES_MARGIN = 1;
 constexpr int FOLD_MARGIN = 2;
 // The first indicator that no lexer uses.
 constexpr int SAME_WORD = INDICATOR_CONTAINER;
+// Shorter words, as "i" and "if", are everywhere and get no marks.
+constexpr Sci::Position LEAST_LETTERS = 3;
 
 class Port : public ScintillaBase {
     Canvas canvas;
@@ -749,6 +751,9 @@ public:
         const auto start = pdoc->ExtendWordSelect(from, -1, true);
         const auto end = pdoc->ExtendWordSelect(from, 1, true);
         if (start == end || (from != to && (from != start || to != end))) {
+            return {};
+        }
+        if (pdoc->CountCharacters(start, end) < LEAST_LETTERS) {
             return {};
         }
         std::string out(static_cast<size_t>(end - start), '\0');
