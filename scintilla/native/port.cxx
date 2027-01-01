@@ -979,6 +979,69 @@ public:
         EnsureCaretVisible();
     }
 
+    // The block that a line is in, or that begins there. -1 is none.
+    Sci::Line BlockOf(Sci::Line line) {
+        return LevelIsHeader(pdoc->GetFoldLevel(line)) ? line : pdoc->GetFoldParent(line);
+    }
+
+    // 0 the block of the caret, 1 opens it, 2 the one or the other, 3 the outer blocks, 4 opens all.
+    void Fold(uint32_t what) {
+        pdoc->EnsureStyledTo(pdoc->Length());
+        const auto caret = pdoc->SciLineFromPosition(CurrentPosition());
+        auto line = BlockOf(caret);
+        switch (what) {
+        case 0:
+            // Again on a folded block takes the one around it.
+            while (line >= 0 && !pcs->GetExpanded(line)) {
+                line = pdoc->GetFoldParent(line);
+            }
+            FoldLine(line, FoldAction::Contract);
+            break;
+        case 1:
+            for (line = caret; line >= 0 && pcs->GetExpanded(line);) {
+                line--;
+            }
+            FoldLine(line, FoldAction::Expand);
+            break;
+        case 2: FoldLine(line, FoldAction::Toggle); break;
+        case 3: {
+            const auto below = [&](Sci::Line parent) {
+                std::vector<Sci::Line> out;
+                for (Sci::Line l = 0; l < pdoc->LinesTotal(); l++) {
+                    if (LevelIsHeader(pdoc->GetFoldLevel(l)) && pdoc->GetFoldParent(l) == parent) {
+                        out.push_back(l);
+                    }
+                }
+                return out;
+            };
+            auto all = below(-1);
+            // A single one is a namespace or a class: what is in it says more.
+            if (all.size() == 1) {
+                auto inner = below(all[0]);
+                if (!inner.empty()) {
+                    all = std::move(inner);
+                }
+            }
+            for (const auto l : all) {
+                FoldLine(l, FoldAction::Contract);
+            }
+            break;
+        }
+        default: FoldAll(FoldAction::Expand);
+        }
+        // A caret in hidden text goes to the line that stands for it.
+        auto at = pdoc->SciLineFromPosition(CurrentPosition());
+        if (!pcs->GetVisible(at)) {
+            while (at > 0 && !pcs->GetVisible(at)) {
+                at = pdoc->GetFoldParent(at);
+            }
+            SetEmptySelection(pdoc->LineEndPosition(pdoc->LineStart(std::max<Sci::Line>(at, 0))));
+            SetLastXChosen();
+        }
+        EnsureCaretVisible();
+        canvas.dirty = true;
+    }
+
     // Whether there is something new to draw.
     bool Draw() {
         // The list of what to draw changes nothing by itself, but colouring can ask for another turn.
@@ -1071,6 +1134,7 @@ uint64_t cp_sci_blink(uint64_t h, uint64_t now) {
     return 0;
 }
 void cp_sci_reveal(uint64_t h) { SAFE(port(h)->Reveal();) }
+void cp_sci_fold(uint64_t h, uint32_t what) { SAFE(port(h)->Fold(what);) }
 
 // How many changes there are, or the largest number when the whole text has to be taken.
 uint32_t cp_sci_changes(uint64_t h) { return port(h)->TooMany() ? UINT32_MAX : static_cast<uint32_t>(port(h)->Changes().size()); }
