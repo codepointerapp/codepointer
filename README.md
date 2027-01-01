@@ -87,9 +87,11 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 - `app/native/window.c`: what Blood cannot do yet on Windows, such as the Recycle Bin and the closed hand that moves a
   picture. Its first comment tells why each call is there, with the issue upstream where there is one.
 - Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
-- Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Project > Recreate Kits writes one
-  for the system and one for Blood. To build this app in itself, start it once with `BLOOD_CC` set and
-  recreate the kits, or put `export BLOOD_CC=...` in the Blood kit. Other compilers are not looked for yet.
+- Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Tasks and programs run through the chosen one.
+  "Recreate Kits", in the Project menu and in the list of kits in the Project panel, looks for the toolchains and writes
+  one kit for the system, one for Rust, one for Blood, and one for each C++ compiler with each Qt that was made with it.
+  A kit that you changed is kept. To build this app in itself, start it once with `BLOOD_CC` set and recreate the kits,
+  or put `BLOOD_CC` in the Blood kit.
 - The minimap beside the text shows all lines, also folded ones, without the colours of the language.
 - `scintilla/`: Scintilla without a window. `native/` is ours, with the colours for Blood; Scintilla and Lexilla are not in
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.

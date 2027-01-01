@@ -3,6 +3,8 @@
 namespace codepointer.kits
 
 const PREFIX: str = "qtedit-kit-"
+/// The kit that changes nothing.
+pub const SYSTEM: str = "System *"
 const AUTHOR: str = "auto generated - by CodePointer"
 
 pub struct Kit {
@@ -99,6 +101,191 @@ pub fn is_generated(text: str, mark: str) -> bool {
     codepointer.files.hex(codepointer.files.hash(text.replace("${mark}generated = $hash\n", ""))) == hash
 }
 
+// What the other kits are made of, found as the main IDE does it
+
+/// What a compiler or a Qt was made for. Only two that fit go into one kit. `Any` fits all.
+@derive(Copy, Eq)
+enum Target { Any, Mingw, LlvmMingw, Msvc }
+
+/// A toolchain: the name for the kit and the lines that set it up.
+struct Tool {
+    name: str
+    lines: str
+    target: Target = .Any
+}
+
+fn native(path: str) -> str { if std.os.windows() { path.replace("/", "\\") } else { path.clone() } }
+
+/// The line that sets a variable.
+fn set_line(name: str, value: str) -> str { if std.os.windows() { "set \"$name=$value\"\n" } else { "export $name=${quoted(value)}\n" } }
+
+/// The line that puts a folder before the others in PATH.
+fn path_line(dir: str) -> str { if std.os.windows() { "set \"PATH=${native(dir)};%PATH%\"\n" } else { "export PATH=${quoted(dir)}:\"$${PATH}\"\n" } }
+
+fn note(text: str) -> str { if std.os.windows() { "@rem $text\n" } else { "# $text\n" } }
+
+fn exe(name: str) -> str { if std.os.windows() { "$name.exe" } else { name.clone() } }
+
+/// gcc and clang, also those with a version in their names, in every folder of PATH.
+fn compilers_in_path(extra: str) -> Vec<Tool> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Tool> = []
+    // `gcc` is often a link to one with a version.
+    let seen: Vec<str> = []
+    let path = search_path(extra)
+    for pair in [("gcc", "g++"), ("clang", "clang++")] {
+        // Clang works with every Qt of Windows, GCC only with the ones for MinGW.
+        let target: Target = if std.os.windows() && pair.0 == "gcc" { .Mingw } else { .Any }
+        let ends: Vec<str> = []
+        for version in 4..30 { ends.push("-$version") }
+        ends.push("")
+        for end in ends {
+            let cc = exe("${pair.0}$end")
+            for dir in path.split(if std.os.windows() { ";" } else { ":" }) {
+                let file = codepointer.files.join(dir, cc)
+                if dir.is_empty() || !codepointer.files.is_file(file) { continue }
+                let real = codepointer.files.resolve(file) catch { _ => file.clone() }
+                if seen.contains(real) { continue }
+                seen.push(real)
+                out.push(Tool { name: cc.clone(), lines: "${note("Found $file")}${set_line("CC", cc)}${set_line("CXX", exe("${pair.1}$end"))}", target })
+            }
+        }
+    }
+    out
+}
+
+/// The folders where Windows has its programs.
+fn program_folders() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["ProgramFiles", "ProgramFiles(x86)"] { if (try std.os.env(name)).ok() is .Some(dir) && !dir.is_empty() { out.push(codepointer.files.slashes(dir)) } }
+    out
+}
+
+fn visual_studios() -> Vec<Tool> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Tool> = []
+    for year in ["18", "2022", "2019"] {
+        for edition in ["Community", "Professional", "Enterprise", "BuildTools"] {
+            for base in program_folders() {
+                let file = "$base/Microsoft Visual Studio/$year/$edition/VC/Auxiliary/Build/vcvars64.bat"
+                if codepointer.files.is_file(file) { out.push(Tool { name: "MSVC $year $edition", lines: "${note("Visual Studio $year")}call \"${native(file)}\"\n", target: .Msvc }) }
+            }
+        }
+    }
+    out
+}
+
+/// CMake of Windows, which its installer need not put in PATH. It is part of every kit with a compiler.
+fn cmake_lines() -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = ""
+    for base in program_folders() { if codepointer.files.is_file("$base/CMake/bin/cmake.exe") { out.push("${note("CMake")}${path_line("$base/CMake/bin")}") } }
+    out
+}
+
+fn rust() -> Option<Tool> needs { std.sys.Fs, std.sys.Env } {
+    let home = codepointer.files.slashes(std.os.env("CARGO_HOME") ?? "")
+    if home.is_empty() { home = codepointer.files.join(codepointer.files.home(), ".cargo") }
+    let dir = codepointer.files.join(home, "bin")
+    if !codepointer.files.is_file(codepointer.files.join(dir, exe("cargo"))) { return .None }
+    .Some(Tool { name: "Rust - Cargo", lines: "${note("Rust")}${path_line(dir)}" })
+}
+
+/// The folders where an installer puts all its versions of Qt.
+fn qt_roots() -> Vec<str> needs { std.sys.Env } {
+    let home = codepointer.files.home()
+    let out: Vec<str> = if std.os.windows() { ["C:/Qt", "$home/Qt"] } else { ["/usr/local/Qt", "/opt/Qt", "$home/Qt", "$home/qt"] }
+    for name in ["QTDIR", "QT_DIR", "QT6DIR", "QT6_DIR"] { if (try std.os.env(name)).ok() is .Some(dir) && !dir.is_empty() { out.push(codepointer.files.slashes(dir)) } }
+    out
+}
+
+fn is_qt(dir: str) -> bool needs { std.sys.Fs } { codepointer.files.is_file(codepointer.files.join(dir, "bin/${exe("qmake")}")) }
+
+/// Every Qt in `dir`, or in folders up to `deep` levels below it. Nothing is looked for inside of a Qt.
+fn find_qt(dir: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if is_qt(dir) {
+        out.push(dir.clone())
+        return
+    }
+    if deep == 0 { return }
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        // They hold other programs, or many small files. The reduced Qt of the Design Studio is among them.
+        if e.kind != .Dir || e.name is ("Tools" | "Docs" | "Examples" | "Src" | "Licenses") { continue }
+        find_qt(codepointer.files.join(dir, e.name), deep - 1, mut out)
+    }
+}
+
+fn target_of_qt(dir: str) -> Target needs { std.sys.Fs } {
+    if !std.os.windows() { return .Any }
+    let name = dir.ascii_lower_str()
+    if name.contains("llvm-mingw") { return .LlvmMingw }
+    if name.contains("mingw") { return .Mingw }
+    if name.contains("msvc") { return .Msvc }
+    // Its runtime is beside it.
+    if codepointer.files.is_file(codepointer.files.join(dir, "bin/libstdc++-6.dll")) { return .Mingw }
+    .Any
+}
+
+fn qt_lines(dir: str) -> str {
+    let out = "${note("Qt")}${set_line("QTDIR", native(dir))}${set_line("QT_DIR", native(dir))}${set_line("QT6_DIR", native(dir))}${path_line(codepointer.files.join(dir, "bin"))}"
+    if !std.os.windows() {
+        out.push("if [ \"$$(uname)\" = \"Darwin\" ]; then\n  export DYLD_LIBRARY_PATH=\"$${QTDIR}/lib:$${DYLD_LIBRARY_PATH}\"\nelse\n  export LD_LIBRARY_PATH=\"$${QTDIR}/lib:$${LD_LIBRARY_PATH}\"\nfi\n")
+    }
+    out
+}
+
+/// The versions of Qt, and the MinGW compilers that were installed with them.
+fn qt_and_mingw(extra: str) -> (Vec<Tool>, Vec<Tool>) needs { std.sys.Fs, std.sys.Env } {
+    let found: Vec<Tool> = []
+    let compilers: Vec<Tool> = []
+    let seen: Vec<str> = []
+    let roots = qt_roots()
+    // A Qt itself can be in PATH too.
+    for dir in search_path(extra).split(if std.os.windows() { ";" } else { ":" }) { if !dir.is_empty() && is_qt(dir) { roots.push(codepointer.files.slashes(dir)) } }
+    for root in roots {
+        let all: Vec<str> = []
+        find_qt(root, 3, mut all)
+        for dir in all {
+            let real = codepointer.files.resolve(dir) catch { _ => dir.clone() }
+            if seen.contains(real) { continue }
+            seen.push(real)
+            found.push(Tool { name: "Qt - ${codepointer.files.name_of(codepointer.files.folder_of(dir))}/${codepointer.files.name_of(dir)}", lines: qt_lines(dir), target: target_of_qt(dir) })
+        }
+        if !std.os.windows() { continue }
+        let tools = codepointer.files.join(root, "Tools")
+        let entries = std.sys.Fs.list(tools) catch { _ => continue }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        for e in entries {
+            let dir = codepointer.files.join(tools, e.name)
+            if !e.name.contains("mingw") || seen.contains(dir) || !codepointer.files.is_file("$dir/bin/gcc.exe") { continue }
+            seen.push(dir.clone())
+            compilers.push(Tool {
+                name: if e.name.starts_with("llvm") { e.name.clone() } else { "MinGW ${e.name}" },
+                lines: "${note("MinGW, installed with Qt")}${set_line("MINGW_DIR", native(dir))}${path_line("$dir/bin")}${set_line("CC", "x86_64-w64-mingw32-gcc.exe")}${set_line("CXX", "x86_64-w64-mingw32-g++.exe")}${set_line("CMAKE_GENERATOR", "MinGW Makefiles")}",
+                target: if e.name.starts_with("llvm") { .LlvmMingw } else { .Mingw }
+            })
+        }
+    }
+    (found, compilers)
+}
+
+fn fits(a: Target, b: Target) -> bool { a == .Any || b == .Any || a == b }
+
+/// A kit for each compiler with each Qt that fits it. What fits nothing gets a kit of its own.
+fn pairs(compilers: Vec<Tool>, qts: Vec<Tool>, tools: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for cc in compilers {
+        let alone = true
+        for qt in qts {
+            if !fits(cc.target, qt.target) { continue }
+            alone = false
+            out.push(("${cc.name}, ${qt.name} *", "$tools${cc.lines}${qt.lines}"))
+        }
+        if alone { out.push(("${cc.name} *", "$tools${cc.lines}")) }
+    }
+    for qt in qts { if !compilers.any({ cc => fits(cc.target, qt.target) }) { out.push(("${qt.name} *", "$tools${qt.lines}")) } }
+    out
+}
+
 /// Deletes the kits it wrote before, and writes one for the system and one for each toolchain.
 pub fn recreate(dir: str, extra: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     for k in find(dir) {
@@ -107,8 +294,14 @@ pub fn recreate(dir: str, extra: str) needs { std.sys.Fs, std.sys.Env } fails { 
     }
     let windows = std.os.windows()
     // A star marks a kit that was made, as in the main IDE.
-    let all: Vec<(str, str)> = [("System *", "")]
+    let all: Vec<(str, str)> = [(SYSTEM, "")]
+    if rust() is .Some(r) { all.push(("${r.name} *", r.lines.clone())) }
     if blood(extra) is .Some(found) { all.push(("Blood *", blood_lines(found, std.os.env("BLOOD_CC") ?? "", windows))) }
+    let compilers = compilers_in_path(extra)
+    if windows { for t in visual_studios() { compilers.push(t.clone()) } }
+    let qt = qt_and_mingw(extra)
+    for t in qt.1 { compilers.push(t.clone()) }
+    for kit in pairs(compilers, qt.0, if windows { cmake_lines() } else { "" }) { all.push(kit.clone()) }
     let n: u64 = 1
     for kit in all {
         // The number of a kit that the user changed is taken.
@@ -129,7 +322,7 @@ pub fn wrap(k: Kit, p: codepointer.project.Project, line: codepointer.project.Co
     let bare = line.program == line.text
     let task = if !bare { line.text.clone() } else if windows { "\"${line.text}\"" } else { quoted(line.text) }
     let out = codepointer.project.CommandLine { text: line.text.clone(), program: "/bin/sh", args: [k.path.clone()], dir: line.dir.clone() }
-    out.env = [("source_directory", p.source_dir.clone()), ("build_directory", p.build_dir()), ("run_directory", line.dir.clone()), ("task", task)]
+    out.env = [("source_directory", native(p.source_dir)), ("build_directory", native(p.build_dir())), ("run_directory", native(line.dir)), ("task", task)]
     if windows {
         if k.path.ends_with(".ps1") {
             out.program = "powershell.exe"
