@@ -3,8 +3,12 @@
 Each `.ini` file here describes one language for the code editor: which files belong to it, its keywords, how it writes
 comments, and which lexer colours it. This page is all you need to change a language or add one.
 
-CodePointer has the same languages built in, so it runs without these files. They are for giving an older version of
-the program newer languages, for example with a new keyword.
+CodePointer has the most common languages built in, and runs without these files. They are for two things:
+
+- a language that is not built in, such as Haskell or Fortran;
+- a newer version of a language for an older program, for example with a new keyword.
+
+Take only the files you need: some languages use the same names, see [below](#files-of-two-languages).
 
 ## Try a file
 
@@ -90,6 +94,18 @@ The files of the language, by name. Capital letters make no difference.
 A name can have one `*`. Names that do not start with `*` go first: `CMakeLists.txt` is CMake, also when another language
 has `*.txt`. If two languages have the same name here, the one from your folder is used.
 
+#### Files of two languages
+
+| Name | Languages |
+| --- | --- |
+| `*.bas` | FreeBASIC, PowerBASIC, Visual Basic |
+| `*.e` | Eiffel, Specman e |
+| `*.m` | Objective-C (in "C and C++"), MATLAB, Octave |
+| `*.mac` | Ansys APDL, Maxima |
+
+With more than one of these files in your folder, the last one by file name is used. To choose another, remove the name
+from `files` in the one you do not want.
+
 ### `keywords`
 
 A list of word lists. Each text in it is one list, with spaces or new lines between its words; use `"""` for a long one.
@@ -139,7 +155,7 @@ The code editor is built on [Scintilla](https://www.scintilla.org), and its lexe
 
 ### Available lexers
 
-These are all the lexers in CodePointer, and the names to use in `lexer`, with the keyword lists they take, in order:
+The names to use in `lexer`, with the keyword lists they take, in order. These are for the languages that are built in:
 
 | Lexer | For | Keyword lists |
 | --- | --- | --- |
@@ -170,23 +186,128 @@ These are all the lexers in CodePointer, and the names to use in `lexer`, with t
 | `yaml` | YAML | keywords |
 | `zig` | Zig | keywords, second keywords, third keywords, types |
 
+These are needed less often, and their languages are only files:
+
+| Lexer | For | Keyword lists |
+| --- | --- | --- |
+| `a68k` | Motorola 68000 Assembler | CPU instructions, registers, directives, extended instructions, comment special words, Doxygen keywords |
+| `abaqus` | Abaqus | processors, commands, slash commands, star commands, arguments, functions |
+| `abl` | OpenEdge ABL | primary keywords and identifiers, keywords that opens a block, only when used to begin a syntactic line, keywords that opens a block anywhere in a syntactic line, task marker, END MODIFY START TODO |
+| `ada` | Ada | keywords |
+| `apdl` | Ansys APDL | processors, commands, slash commands, star commands, arguments, functions |
+| `as` | Assembler. Comments start with `#` | CPU instructions, FPU instructions, registers, directives, directive operands, extended instructions, directives4Foldstart, directives4Foldend |
+| `asciidoc` | AsciiDoc | none |
+| `asn1` | ASN.1 | keywords, attributes, descriptors, types |
+| `asy` | Asymptote | primary keywords and identifiers, secondary keywords and identifiers |
+| `au3` | AutoIt | keywords, functions, macros, sent keys, pre-processors, special, expand, UDF |
+| `ave` | ArcView Avenue | six lists, the first for the keywords |
+| `avs` | AviSynth | keywords, filters, plugins, functions, clip properties, user defined functions |
+| `baan` | Baan | Baan & BaanSQL reserved keywords, Baan standard functions, Baan functions abridged, Baan main sections, Baan sub sections, predefined variables, predefined attributes, enumerates |
+| `bib` | BibTeX | entry names |
+| `blitzbasic` | BlitzBasic | BlitzBasic keywords, user1, user2, user3 |
+| `bullant` | Bullant | keywords |
+| `caml` | OCaml | keywords, keywords2, optional, keywords3, optional |
+| `cil` | .NET IL | primary CIL keywords, metadata, opcode instructions |
+| `clarion` | As `clarionnocase`, but capital letters matter | Clarion keywords, compiler directives, built-in procedures and functions, runtime expressions, structure and data types, attributes, standard equates, reserved words (labels), reserved words (procedure labels) |
+| `clarionnocase` | Clarion | Clarion keywords, compiler directives, built-in procedures and functions, runtime expressions, structure and data types, attributes, standard equates, reserved words (labels), reserved words (procedure labels); in capital letters |
+| `COBOL` | COBOL | A keywords, B keywords, extended keywords |
+| `coffeescript` | CoffeeScript | keywords, secondary keywords, unused, global classes |
+| `conf` | Apache Configuration | directives, parameters |
+| `cppnocase` | As `cpp`, for a language where capital letters make no difference | primary keywords and identifiers, secondary keywords and identifiers, documentation comment keywords, global classes and typedefs, preprocessor definitions, task marker and error marker keywords |
+| `csound` | Csound | opcodes, header statements, user keywords |
+| `d` | D | primary keywords and identifiers, secondary keywords and identifiers, documentation comment keywords, type definitions and aliases, keywords 5, keywords 6, keywords 7 |
+| `dataflex` | DataFlex | keywords, scope open, scope close, operators |
+| `DMAP` | Nastran DMAP | primary keywords and identifiers, intrinsic functions, extended and user defined functions |
+| `DMIS` | DMIS | DMIS major words, DMIS minor words, unsupported DMIS major words, unsupported DMIS minor words, keywords for code folding start, corresponding keywords for code folding end |
+| `ecl` | ECL | keywords |
+| `edifact` | EDIFACT | none |
+| `eiffel` | Eiffel | keywords |
+| `eiffelkw` | As `eiffel`, but folds by keywords and not by indentation | keywords |
+| `erlang` | Erlang | Erlang reserved words, Erlang BIFs, Erlang preprocessor, Erlang module attributes, Erlang documentation, Erlang documentation macro |
+| `errorlist` | The output of compilers | none |
+| `escript` | POL eScript | primary keywords and identifiers, intrinsic functions, extended and user defined functions |
+| `escseq` | Text with the colour codes of a terminal | none |
+| `f77` | Fortran 77 | primary keywords and identifiers, intrinsic functions, extended and user defined functions |
+| `fcST` | Structured Text | keywords, types, functions, FB, local variables, local pragmas |
+| `flagship` | FlagShip | keywords commands, std library functions, procedure, return, exit, class (oop), Doxygen keywords |
+| `forth` | Forth | control keywords, keywords, definition words, prewords with one argument, prewords with two arguments, string definition keywords |
+| `fortran` | Fortran | primary keywords and identifiers, intrinsic functions, extended and user defined functions |
+| `freebasic` | FreeBASIC | FreeBasic keywords, FreeBasic preprocessor keywords, user defined 1, user defined 2 |
+| `fsharp` | F# | standard language keywords, core functions, including those in the FSharp.Collections namespace, built-in types, core namespaces, modules, optional, optional |
+| `gap` | GAP | keywords 1, keywords 2, keywords 3 (unused), keywords 4 (unused) |
+| `gdscript` | GDScript | keywords, highlighted identifiers |
+| `gui4cli` | Gui4Cli | globals, events, attributes, control, commands; in capital letters |
+| `haskell` | Haskell | keywords, FFI, reserved operators |
+| `hollywood` | Hollywood | Hollywood keywords, Hollywood standard API functions, Hollywood plugin API functions, Hollywood plugin methods |
+| `ihex` | Intel HEX | none |
+| `indent` | Text that only folds by its indentation | none |
+| `inno` | Inno Setup | sections, keywords, parameters, preprocessor directives, Pascal keywords, user defined keywords |
+| `julia` | Julia | primary keywords and identifiers, built in types, other keywords, built in functions |
+| `kix` | KiXtart | commands, functions, macros |
+| `kvirc` | KVIrc Script | primary, function keywords |
+| `latex` | LaTeX | none |
+| `lisp` | Lisp and Scheme | functions and special operators, keywords |
+| `literatehaskell` | Literate Haskell | keywords, FFI, reserved operators |
+| `lot` | MPT Log | none |
+| `lout` | Lout | predefined identifiers, predefined delimiters, predefined keywords |
+| `magiksf` | Magik | accessors (local, global, self, super, thisthread), pragmatic (pragma, private), containers (method, block, proc), flow (if, then, elif, else), characters (space, tab, newline, return), fold containers (method, proc, block, if, loop) |
+| `matlab` | MATLAB | keywords |
+| `maxima` | Maxima | none |
+| `metapost` | MetaPost | MetaPost, MetaFun |
+| `mmixal` | MMIX Assembler | operation codes, special register, predefined symbols |
+| `modula` | Modula-3 | keywords, reserved identifiers, operators, pragmas, escape codes, Doxygen keywords |
+| `mssql` | T-SQL | statements, data types, system tables, global variables, functions, system stored procedures, operators |
+| `mysql` | MySQL | major keywords, keywords, database objects, functions, system variables, procedure keywords, user keywords 1, user keywords 2, user keywords 3 |
+| `nim` | Nim | keywords |
+| `nimrod` | The old name of Nim; `nim` is newer | keywords |
+| `nix` | Nix | keywords 1, keywords 2, keywords 3, keywords 4 |
+| `nncrontab` | nnCron | section keywords and Forth words, nnCrontab keywords, modifiers |
+| `nsis` | NSIS | functions, variables, labels, user defined |
+| `octave` | Octave | keywords |
+| `opal` | Opal | keywords, sorts |
+| `oscript` | OScript | keywords and reserved words, literal constants, literal operators, built-in value and reference types, built-in global functions, built-in static objects |
+| `phpscript` | PHP without the HTML around it; `.php` files need `html` | PHP keywords, as the fifth list; the others stay empty |
+| `PL/M` | PL/M | keywords |
+| `po` | Gettext | none |
+| `pov` | POV-Ray | language directives, objects & CSG & appearance, types & modifiers & items, predefined identifiers, predefined functions, user defined 1, user defined 2, user defined 3 |
+| `powerbasic` | PowerBASIC | keywords |
+| `powerpro` | PowerPro | keyword list 1, keyword list 2, keyword list 3, keyword list 4 |
+| `ps` | PostScript | PS Level 1 operators, PS Level 2 operators, PS Level 3 operators, RIP-specific operators, user-defined operators |
+| `purebasic` | PureBasic | PureBasic keywords, PureBasic preprocessor keywords, user defined 1, user defined 2 |
+| `r` | R | language keywords, functions from base-priority R packages, functions from recommended-priority R packages |
+| `raku` | Raku | keywords and identifiers, functions, types basic, types composite, types domain-specific, types exception, adverbs |
+| `rebol` | REBOL | keywords |
+| `registry` | Windows Registry | none |
+| `sas` | SAS | macro keywords, block keywords, macro functions, statements |
+| `scriptol` | Scriptol | keywords |
+| `sinex` | SINEX | SNX |
+| `smalltalk` | Smalltalk | special selectors |
+| `SML` | Standard ML | keywords, keywords2, keywords3 |
+| `sorcins` | Sorcus assembler | command, parameter, constant |
+| `specman` | Specman e | primary keywords and identifiers, secondary keywords and identifiers, sequence keywords and identifiers, user defined keywords and identifiers, unused |
+| `spice` | SPICE | keywords, keywords2, keywords3 |
+| `srec` | Motorola S-Record | none |
+| `stata` | Stata | language keywords, types |
+| `TACL` | HPE TACL | builtins, labels, commands |
+| `tads3` | TADS 3 | TADS3 keywords, user defined 1, user defined 2, user defined 3 |
+| `TAL` | HPE TAL | keywords, builtins |
+| `tcl` | Tcl | TCL keywords, TK keywords, iTCL keywords, tkCommands, expand, user1, user2, user3, user4 |
+| `tcmd` | Take Command | internal commands, aliases |
+| `tehex` | Tektronix HEX | none |
+| `tex` | Plain TeX and ConTeXt | TeX, eTeX, pdfTeX, Omega, ConTeXt Dutch, ConTeXt English, ConTeXt German, ConTeXt Czech, ConTeXt Italian, ConTeXt Romanian |
+| `troff` | Troff | predefined requests, flow control requests/commands with conditionals, flow control requests/commands without conditionals, requests and commands, initiating ignore blocks, requests and commands with end-macros |
+| `txt2tags` | txt2tags | none |
+| `vb` | Visual Basic | keywords, user1, user2, user3 |
+| `vbscript` | VBScript | keywords, user1, user2, user3 |
+| `verilog` | Verilog and SystemVerilog | primary keywords and identifiers, secondary keywords and identifiers, system tasks, user defined tasks and identifiers, documentation comment keywords, preprocessor definitions |
+| `vhdl` | VHDL | keywords, operators, attributes, standard functions, standard packages, standard types, user words |
+| `visualprolog` | Visual Prolog | major keywords (class, predicates, ...), minor keywords (if, then, try, ...), directive keywords without the '#' (include, requires, ...), documentation keywords without the '@' (short, detail, ...) |
+| `x12` | X12 EDI | none |
+
 "Your own" lists have no fixed meaning: you choose the words.
 
-### Lexers that are not included
-
-Lexilla 5.6.0 also has the lexers below. They are not in CodePointer, and an ini file cannot turn them on: one has to be
-built into the program first. If you need one, open an issue and give its name.
-
-`a68k`, `abaqus`, `abl`, `ada`, `apdl`, `as`, `asciidoc`, `asn1`, `asy`, `au3`, `ave`, `avs`, `baan`, `bib`,
-`blitzbasic`, `bullant`, `caml`, `cil`, `clarion`, `clarionnocase`, `COBOL`, `coffeescript`, `conf`, `cppnocase`,
-`csound`, `d`, `dataflex`, `DMAP`, `DMIS`, `ecl`, `edifact`, `eiffel`, `eiffelkw`, `erlang`, `errorlist`, `escript`,
-`escseq`, `f77`, `fcST`, `flagship`, `forth`, `fortran`, `freebasic`, `fsharp`, `gap`, `gdscript`, `gui4cli`,
-`haskell`, `hollywood`, `hypertext`, `ihex`, `indent`, `inno`, `julia`, `kix`, `kvirc`, `latex`, `lisp`,
-`literatehaskell`, `lot`, `lout`, `magiksf`, `makefile`, `matlab`, `maxima`, `metapost`, `mmixal`, `modula`, `mssql`,
-`mysql`, `nim`, `nimrod`, `nix`, `nncrontab`, `nsis`, `octave`, `opal`, `oscript`, `phpscript`, `PL/M`, `po`, `pov`,
-`powerbasic`, `powerpro`, `ps`, `purebasic`, `r`, `raku`, `rebol`, `registry`, `sas`, `scriptol`, `sinex`,
-`smalltalk`, `SML`, `sorcins`, `specman`, `spice`, `srec`, `stata`, `TACL`, `tads3`, `TAL`, `tcl`, `tcmd`, `tehex`,
-`tex`, `troff`, `txt2tags`, `vb`, `vbscript`, `verilog`, `vhdl`, `visualprolog`, `x12`
+These are all the lexers of Lexilla 5.6.0. Two of them have another name here: `hypertext` is `html`, and `makefile` is
+`make`. `tex` and `metapost` give comments no colour.
 
 ## Send a change
 
@@ -194,5 +315,8 @@ built into the program first. If you need one, open an issue and give its name.
 - **To add one,** copy the file of a similar language, and give it its own `name` and the version `1.0.0`. Put your
   own name and email in it.
 
-Try the file as described above, run `bash languages/index.sh`, then send the file and the index. You do not have to change the code. When it is merged, the same change goes
-into the languages that are built in, and a test compares the two: it fails until both are the same.
+Try the file as described above, run `bash languages/index.sh`, then send the file and the index. You do not have to
+change the code.
+
+When the language is built in too, the same change goes there when yours is merged, and a test compares the two: it
+fails until both are the same.
