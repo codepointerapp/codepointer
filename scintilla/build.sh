@@ -47,7 +47,7 @@ flags=(-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -w)
 # Blood links the same C runtime.
 if [ -n "$windows" ]; then flags+=(-fms-runtime-lib=dll -D_CRT_SECURE_NO_WARNINGS); else flags+=(-fPIC); fi
 
-stamp="$scintilla $lexilla $lexers $cxx ${flags[*]} $(checksum "$here/native/port.cxx") $(checksum "$here/native/blood.cxx")"
+stamp="$scintilla $lexilla $lexers $cxx ${flags[*]} $(cat "$here"/native/* | checksum -)"
 if [ -f "$here/lib/$library" ] && [ "$(cat "$here/lib/stamp" 2> /dev/null)" = "$stamp" ]; then exit 0; fi
 
 fetch() {

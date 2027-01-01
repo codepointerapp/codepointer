@@ -30,6 +30,8 @@
 #include "ILexer.h"
 #include "Scintilla.h"
 
+#include "preprocessor.h"
+
 #include "Debugging.h"
 #include "Geometry.h"
 #include "Platform.h"
@@ -1094,7 +1096,8 @@ public:
         }
     }
 
-    bool SetLanguage(std::string_view name) {
+    // With `preprocessor`, what "#if 0" turns off looks like a comment.
+    bool SetLanguage(std::string_view name, bool preprocessor) {
         language = nullptr;
         ILexer5 *lexer = nullptr;
         for (const Language &l : languages) {
@@ -1102,6 +1105,10 @@ public:
                 language = &l;
                 lexer = l.module->Create();
             }
+        }
+        const bool off = preprocessor && Is("cpp");
+        if (off) {
+            lexer = with_off(lexer);
         }
         // Scintilla owns the lexer from here on.
         Send(Message::SetILexer, 0, reinterpret_cast<sptr_t>(lexer));
@@ -1112,11 +1119,11 @@ public:
                 Send(Message::SetProperty, reinterpret_cast<uptr_t>(p), reinterpret_cast<sptr_t>("1"));
             }
             Send(Message::SetProperty, reinterpret_cast<uptr_t>("fold.compact"), reinterpret_cast<sptr_t>("0"));
-            // Otherwise what an #if turns off is not coloured, from macros nobody has defined here.
+            // It would take every macro as not defined, see preprocessor.cxx.
             Send(Message::SetProperty, reinterpret_cast<uptr_t>("lexer.cpp.track.preprocessor"), reinterpret_cast<sptr_t>("0"));
         }
         for (int s = 0; language && s <= STYLE_MAX; s++) {
-            letters[s] = letter_of(*language, lexer, s);
+            letters[s] = off && (s & OFF_STYLE) ? 'c' : letter_of(*language, lexer, s);
         }
         Paints();
         return language != nullptr;
@@ -1438,8 +1445,8 @@ uint32_t cp_sci_key(uint64_t h, int32_t key, int32_t mods) {
     return 0;
 }
 void cp_sci_mouse(uint64_t h, int32_t kind, float x, float y, int32_t clicks, int32_t mods) { SAFE(port(h)->Mouse(kind, x, y, clicks, mods);) }
-uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n) {
-    SAFE(return port(h)->SetLanguage(view(name, n));)
+uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n, uint32_t preprocessor) {
+    SAFE(return port(h)->SetLanguage(view(name, n), preprocessor != 0);)
     return 0;
 }
 void cp_sci_words(uint64_t h, uint32_t list, const uint8_t *words, size_t n) { SAFE(port(h)->SendText(Message::SetKeyWords, list, std::string(view(words, n)));) }
