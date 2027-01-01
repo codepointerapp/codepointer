@@ -19,7 +19,10 @@
        Upstream: https://github.com/anomalyco/blood/issues/3251 (open) asks for `Grab` and `Grabbing`, among others.
    cp_window_properties, cp_window_trash, cp_window_drives
        There is no call for the properties of a file, for the Recycle Bin (`std.sys.Fs.remove` deletes for good), or for
-       the letters of the drives. Upstream: no issue was found for any of these. */
+       the letters of the drives. Upstream: no issue was found for any of these.
+   cp_window_fonts
+       The toolkit takes a font by its name, but does not tell which ones there are. It looks them up with DirectWrite,
+       so the names come from there too. The header of DirectWrite is only for C++, hence the numbers of its methods. */
 
 #include <stddef.h>
 
@@ -180,6 +183,77 @@ void cp_window_grab(void) {
 
 /* A bit for each letter that has a drive, A first. */
 unsigned cp_window_drives(void) { return GetLogicalDrives(); }
+
+HRESULT WINAPI DWriteCreateFactory(int type, const GUID *id, void **factory);
+
+/* Method number `n` of a COM object, with this type. */
+#define METHOD(object, n, type) ((type)(*(void ***)(object))[n])
+typedef HRESULT(WINAPI *Get)(void *, void *);
+typedef HRESULT(WINAPI *GetAt)(void *, UINT32, void *);
+typedef UINT32(WINAPI *Count)(void *);
+
+static void drop(void *object) {
+    if (object) METHOD(object, 2, ULONG(WINAPI *)(void *))(object);
+}
+
+/* Whether the letters of a family all have the same width. Symbols are no letters. */
+static int is_mono(void *family) {
+    static const GUID font1 = {0xacd16696, 0x8c14, 0x4f5d, {0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38}};
+    void *font = NULL, *more = NULL;
+    BOOL letter = FALSE;
+    int mono = 0;
+    /* GetFirstMatchingFont: normal weight, width and style. */
+    if (FAILED(METHOD(family, 7, HRESULT(WINAPI *)(void *, int, int, int, void **))(family, 400, 5, 0, &font)) || !font) return 0;
+    /* IsSymbolFont, HasCharacter, and IsMonospacedFont of IDWriteFont1. */
+    if (!METHOD(font, 7, BOOL(WINAPI *)(void *))(font) && SUCCEEDED(METHOD(font, 12, GetAt)(font, 'm', &letter)) && letter
+        && SUCCEEDED(METHOD(font, 0, HRESULT(WINAPI *)(void *, const GUID *, void **))(font, &font1, &more)) && more)
+        mono = METHOD(more, 17, BOOL(WINAPI *)(void *))(more) != 0;
+    drop(more);
+    drop(font);
+    return mono;
+}
+
+/* The name of a family in UTF-8, in English where it has one. Returns its length without the zero. */
+static int name_of(void *family, char *out, int room) {
+    void *names = NULL;
+    UINT32 i = 0;
+    BOOL there = FALSE;
+    WCHAR wide[128];
+    int n = 0;
+    if (FAILED(METHOD(family, 6, Get)(family, &names)) || !names) return 0;
+    if (FAILED(METHOD(names, 4, HRESULT(WINAPI *)(void *, const WCHAR *, UINT32 *, BOOL *))(names, L"en-us", &i, &there)) || !there) i = 0;
+    if (SUCCEEDED(METHOD(names, 8, HRESULT(WINAPI *)(void *, UINT32, WCHAR *, UINT32))(names, i, wide, 128)))
+        n = WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, room, NULL, NULL);
+    drop(names);
+    return n > 0 ? n - 1 : 0;
+}
+
+/* Writes the names of the fonts whose letters all have the same width, one in each line. */
+unsigned cp_window_fonts(unsigned char *out, size_t room) {
+    static const GUID id = {0xb859ee5a, 0xd838, 0x4b5b, {0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48}};
+    void *factory = NULL, *all = NULL;
+    size_t used = 0;
+    if (FAILED(DWriteCreateFactory(0, &id, &factory)) || !factory) return 0;
+    /* GetSystemFontCollection, GetFontFamilyCount, GetFontFamily. */
+    if (SUCCEEDED(METHOD(factory, 3, HRESULT(WINAPI *)(void *, void **, BOOL))(factory, &all, FALSE)) && all) {
+        UINT32 count = METHOD(all, 3, Count)(all);
+        for (UINT32 i = 0; i < count && used + 1 < room; i++) {
+            void *family = NULL;
+            if (FAILED(METHOD(all, 4, GetAt)(all, i, &family)) || !family) continue;
+            if (is_mono(family)) {
+                int n = name_of(family, (char *)out + used, (int)(room - used - 1));
+                if (n > 0) {
+                    used += (size_t)n;
+                    out[used++] = '\n';
+                }
+            }
+            drop(family);
+        }
+    }
+    drop(all);
+    drop(factory);
+    return (unsigned)used;
+}
 #else
 unsigned cp_window_state(void) { return 0; }
 unsigned cp_window_maximize(void) { return 1; }
@@ -189,4 +263,5 @@ unsigned cp_window_properties(const unsigned char *path, size_t n) { (void)path;
 unsigned cp_window_trash(const unsigned char *path, size_t n) { (void)path; (void)n; return 0; }
 void cp_window_grab(void) { }
 unsigned cp_window_drives(void) { return 0; }
+unsigned cp_window_fonts(unsigned char *out, size_t room) { (void)out; (void)room; return 0; }
 #endif
