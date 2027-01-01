@@ -533,6 +533,7 @@ struct State {
     double left, gutter;
     // 1 when there is something to undo, and 2 more to redo.
     uint64_t steps;
+    double caret_x, caret_y;
 };
 
 // More than this in one go, and the app takes the whole text instead.
@@ -1268,6 +1269,9 @@ public:
              static_cast<uint64_t>(pcs->LinesDisplayed()), xOffset / canvas.cell.w,
              static_cast<double>(vs.fixedColumnWidth)};
         s.steps = (pdoc->CanUndo() ? 1 : 0) + (pdoc->CanRedo() ? 2 : 0);
+        const Point caret = PointMainCaret();
+        s.caret_x = caret.x;
+        s.caret_y = caret.y;
     }
 
     void Scroll(uint64_t first, double left) {
