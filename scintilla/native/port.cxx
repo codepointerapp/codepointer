@@ -557,7 +557,8 @@ class Port : public ScintillaBase {
     int blink = 0;
     uint64_t blink_at = 0;
     const Language *language = nullptr;
-    ILexer5 *lexer = nullptr;
+    // What each style is, see `letter_of`. The lexer belongs to the document, which another editor may share.
+    std::array<char, STYLE_MAX + 1> letters{};
     std::array<ColourRGBA, COLOURS> colours{};
     std::vector<std::pair<Change, std::string>> changes;
     bool too_many = false;
@@ -763,10 +764,16 @@ public:
 
     // Marks the word at the caret wherever it is a whole word. One that is there only once gets no mark.
     void MarkWord() {
-        std::string now = WordAtCaret();
-        if (now == word && !(word_stale && !now.empty())) {
+        // The marks are in the text, so of two editors with the same one the one with the keyboard sets them.
+        if (shared && !hasFocus) {
+            word_lost = true;
             return;
         }
+        std::string now = WordAtCaret();
+        if (now == word && !word_lost && !(word_stale && !now.empty())) {
+            return;
+        }
+        word_lost = false;
         word = std::move(now);
         word_stale = false;
         std::vector<Sci::Position> places;
@@ -791,6 +798,8 @@ public:
     }
     bool same_words = false;
     bool word_stale = false;
+    bool shared = false;
+    bool word_lost = false;
     std::string word;
 
     bool Braces() const { return (Is("cpp") || Is("blood") || Is("rust") || Is("dart") || Is("zig") || Is("css") || Is("json")); }
@@ -1086,7 +1095,7 @@ public:
 
     bool SetLanguage(std::string_view name) {
         language = nullptr;
-        lexer = nullptr;
+        ILexer5 *lexer = nullptr;
         for (const Language &l : languages) {
             if (name == l.name) {
                 language = &l;
@@ -1105,6 +1114,9 @@ public:
             // Otherwise what an #if turns off is not coloured, from macros nobody has defined here.
             Send(Message::SetProperty, reinterpret_cast<uptr_t>("lexer.cpp.track.preprocessor"), reinterpret_cast<sptr_t>("0"));
         }
+        for (int s = 0; language && s <= STYLE_MAX; s++) {
+            letters[s] = letter_of(*language, lexer, s);
+        }
         Paints();
         return language != nullptr;
     }
@@ -1116,7 +1128,20 @@ public:
         Paints();
     }
 
-    char Letter(int style) { return language ? letter_of(*language, lexer, style) : '.'; }
+    // Shows the text of another editor. Both change it, undo what the other did, and keep their own caret and folding.
+    void Share(Port &other) {
+        Send(Message::SetDocPointer, 0, other.Send(Message::GetDocPointer));
+        language = other.language;
+        letters = other.letters;
+        shared = other.shared = true;
+        Told();
+        Paints();
+        if (other.Send(Message::GetChangeHistory) != SC_CHANGE_HISTORY_DISABLED) {
+            History();
+        }
+    }
+
+    char Letter(int style) { return language ? letters[style] : '.'; }
 
     void Paints() {
         const auto fore = [&](int style, ColourRGBA c) { Send(Message::StyleSetFore, style, c.OpaqueRGB()); };
@@ -1195,10 +1220,10 @@ public:
         }
         numbers = bits & 1;
         same_words = bits & 256;
-        // Scintilla tells about the caret only when it has moved.
-        MarkWord();
         Send(Message::SetReadOnly, bits & 64 ? 1 : 0);
         SetFocusState(bits & 32);
+        // Scintilla tells about the caret only when it has moved.
+        MarkWord();
         canvas.dirty = true;
     }
     bool numbers = false;
@@ -1394,6 +1419,7 @@ uint64_t cp_sci_new() {
     SAFE(return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new Port()));)
     return 0;
 }
+void cp_sci_share(uint64_t h, uint64_t other) { SAFE(port(h)->Share(*port(other));) }
 void cp_sci_free(uint64_t h) { SAFE(delete port(h);) }
 int64_t cp_sci_send(uint64_t h, uint32_t message, uint64_t w, int64_t l) {
     SAFE(return port(h)->Send(static_cast<Message>(message), static_cast<uptr_t>(w), static_cast<sptr_t>(l));)
