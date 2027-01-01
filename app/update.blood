@@ -5,6 +5,19 @@ pub fn update(mut a: codepointer.app.App, move msg: codepointer.app.Msg) needs {
     // An edge that goes away does not tell that the mouse left it, so what the user does forgets the shape. The next
     // move of the mouse brings it back.
     if !(msg is .Poll | .Work | .Tick | .Frame | .Tip | .Drag { .. } | .Hold { .. }) { a.over = .Default }
+    let back: Option<u64> = .None
+    // What happens in a pane is for its tab. Only what the user does there makes it the current one, and not the wheel.
+    while msg is .In { .. } {
+        let .In { tab, what } = move msg else { return }
+        msg = move what
+        if msg is .Key { .. } | .Text { .. } { continue }
+        let .Some(i) = a.tab_index(tab) else { return }
+        if i == a.current { continue }
+        if acts(msg) { codepointer.tabs.select(mut a, i) } else {
+            back = .Some(a.current)
+            a.current = i
+        }
+    }
     let used = msg is .Key { .. } | .Text { .. } | .Edit { .. } | .Do { .. }
     let focus = a.focus.clone()
     match move msg {
@@ -46,11 +59,15 @@ pub fn update(mut a: codepointer.app.App, move msg: codepointer.app.Msg) needs {
         .Map { ev } => codepointer.app.Plugins.map_mouse(mut a, ev)
         .Mouse { id, ev } => codepointer.app.Plugins.mouse(mut a, id, ev)
         .Tab { id, button, x, y } => match button {
-            .Left => if a.tab_index(id) is .Some(i) { codepointer.tabs.select(mut a, i) }
+            .Left => if a.tab_index(id) is .Some(i) {
+                codepointer.tabs.select(mut a, i)
+                a.carried = .Some(codepointer.app.Carried { id, from: x, edge: y })
+            }
             .Middle => codepointer.tabs.close(mut a, [id])
             // The tab that was clicked, which need not be the current one.
             .Right => open_popup(mut a, .Tab { id, x, y })
         }
+        .Carry { x, y, to, done } => carry(mut a, x, y, to, done)
         .Hover { tab, x, y } => {
             a.hover = tab
             a.hint = ""
@@ -101,12 +118,27 @@ pub fn update(mut a: codepointer.app.App, move msg: codepointer.app.Msg) needs {
         .Tick => codepointer.tabs.tick(mut a)
         .Frame => a.about_ms = (std.perf.now_ns() - a.about_from) / 1_000_000
         .Close => quit(mut a)
+        .In { .. } => ()
     }
+    if back is .Some(i) { a.current = i }
     if a.quitting { return }
     text_changed(mut a)
     codepointer.layout.arrange(mut a)
     let same = a.focus == focus
     blink(mut a, used || !same, std.perf.now_ns())
+}
+
+/// Whether the user does something with it, other than looking.
+fn acts(msg: codepointer.app.Msg) -> bool {
+    match msg {
+        .Do { .. } | .Drop { .. } => true
+        .Edit { ev, .. } => ev.kind is .Down { .. }
+        .List { ev, .. } => ev.kind is .Down { .. }
+        .Map { ev } => ev.kind is .Down { .. }
+        .Mouse { ev, .. } => ev.kind is .Down { .. }
+        .Hold { shape } => !(shape is .Default)
+        _ => false
+    }
 }
 
 /// Shows or hides the caret when it is time. What the user does shows it at once.
@@ -126,9 +158,42 @@ pub fn blink(mut a: codepointer.app.App, show: bool, now: u64) needs { codepoint
     a.blink_at = now + a.blink.period_ns - (now - a.blink.since) % a.blink.period_ns
 }
 
-/// What follows from the text of the current tab.
+/// What follows from the texts that are seen.
 pub fn text_changed(mut a: codepointer.app.App) needs { codepointer.app.Plugins } {
-    codepointer.app.Plugins.text_changed(mut a)
+    let now = a.current
+    for i in a.seen() {
+        a.current = i
+        codepointer.app.Plugins.text_changed(mut a)
+    }
+    a.current = now
+}
+
+/// How far the mouse goes before a click on a tab becomes a drag.
+const CARRY: f32 = 6.0
+
+/// Takes a tab along with the mouse, and puts it down where the mouse is let go.
+fn carry(mut a: codepointer.app.App, x: f32, y: f32, to: Option<codepointer.app.Drop>, done: bool) needs { codepointer.app.Plugins } {
+    let .Some(c) = a.carried else { return }
+    if done {
+        stop_carrying(mut a)
+        if c.on && to is .Some(d) { codepointer.tabs.drop(mut a, c.id, d.pane, d.before) }
+        return
+    }
+    c.on = c.on || (x - c.from).abs() > CARRY || y > c.edge || y < c.edge - codepointer.layout.TABS
+    c.x = x
+    c.y = y
+    c.to = to
+    a.carried = .Some(c)
+    if !c.on { return }
+    hide_tip(mut a)
+    a.held = .Pointer
+    a.grabs = true
+}
+
+fn stop_carrying(mut a: codepointer.app.App) {
+    a.carried = .None
+    a.held = .Default
+    a.grabs = false
 }
 
 /// Text from the clipboard.
@@ -208,6 +273,8 @@ fn escape(mut a: codepointer.app.App, now: u64) -> bool needs { codepointer.app.
 }
 
 fn on_key(mut a: codepointer.app.App, key: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    // A tab that is dragged stays where it was.
+    if a.carried is .Some(c) && c.on && key is .Escape { return stop_carrying(mut a) }
     if !(a.popup is .None) { return popup_key(mut a, key, mods) }
     if a.dialog.is_some() { return dialog_key(mut a, key, mods) }
     if !(key is .Escape) { a.escaped_at = 0 } else if !mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && escape(mut a, std.perf.now_ns()) { return }
@@ -394,6 +461,11 @@ fn list_key(mut a: codepointer.app.App, id: codepointer.app.ListId, key: ui.KeyI
 
 fn drag(mut a: codepointer.app.App, edge: codepointer.app.Edge, x: f32, y: f32) needs { codepointer.app.Plugins } {
     let l = codepointer.layout.of(a)
+    if edge is .Pane { id } {
+        let all = a.panes.place(id, codepointer.layout.all_panes(codepointer.layout.whole(a)))
+        if a.panes.halves(id) is .Some(h) { a.panes.set_share(id, if h.down { (y - all.y) / (all.h - codepointer.layout.SPLIT) } else { (x - all.x) / (all.w - codepointer.layout.SPLIT) }) }
+        return
+    }
     if edge is .Bottom { a.bottom_h = std.num.clamp(a.h - y, 80.0, a.h - 160.0) } else { codepointer.app.Plugins.drag(mut a, edge, x, y, l) }
 }
 
@@ -432,10 +504,21 @@ pub fn run(mut a: codepointer.app.App, command: codepointer.app.Command) needs {
             a.bottom = .None
             a.focus_tab()
         }
-        .Tab { n } => codepointer.tabs.select(mut a, n)
-        .LastTab => if a.has_tab() { codepointer.tabs.select(mut a, a.tabs.len() - 1) }
-        .NextTab => if a.has_tab() { codepointer.tabs.select(mut a, (a.current + 1) % a.tabs.len()) }
-        .PreviousTab => if a.has_tab() { codepointer.tabs.select(mut a, (a.current + a.tabs.len() - 1) % a.tabs.len()) }
+        .Tab { n } => {
+            let all = a.tabs_in(a.panes.active)
+            if n < all.len() { codepointer.tabs.select(mut a, all[n]) }
+        }
+        .LastTab => {
+            let all = a.tabs_in(a.panes.active)
+            if !all.is_empty() { codepointer.tabs.select(mut a, all[all.len() - 1]) }
+        }
+        .NextTab => codepointer.tabs.step(mut a, false)
+        .PreviousTab => codepointer.tabs.step(mut a, true)
+        .Split { id, down } => codepointer.tabs.split(mut a, id, down)
+        .ToPane { id, back } => codepointer.tabs.to_pane(mut a, id, back)
+        .Pane { id } => codepointer.tabs.go_to_pane(mut a, id)
+        .NextPane => codepointer.tabs.go_to_pane(mut a, a.panes.after(a.panes.active))
+        .RemoveSplit => codepointer.tabs.remove_split(mut a)
         .Close { id } => codepointer.tabs.close(mut a, [id])
         .CloseAll => {
             let ids: Vec<u64> = []
@@ -443,8 +526,10 @@ pub fn run(mut a: codepointer.app.App, command: codepointer.app.Command) needs {
             codepointer.tabs.close(mut a, move ids)
         }
         .CloseOthers { id } => {
+            // Those of the other panes stay.
+            let .Some(i) = a.tab_index(id) else { return }
             let ids: Vec<u64> = []
-            for t in a.tabs { if t.id != id { ids.push(t.id) } }
+            for t in a.tabs { if t.id != id && t.pane == a.tabs[i].pane { ids.push(t.id) } }
             codepointer.tabs.close(mut a, move ids)
         }
         .CopyName { id } => if a.tab_index(id) is .Some(i) { a.wants.push(.Copy { text: codepointer.files.name_of(codepointer.app.Plugins.file_of(a, a.tabs[i])) }) }
