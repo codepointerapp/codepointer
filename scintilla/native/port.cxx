@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "ScintillaTypes.h"
@@ -513,7 +514,7 @@ char letter_of(const Language &l, ILexer5 *lexer, int style) {
     return '.';
 }
 
-enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, COLOURS };
+enum Colour { Text, Base, Dim, Line, Select, Accent, Border, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, COLOURS };
 
 struct Change {
     uint64_t from_line, from_col, to_line, to_col, len;
@@ -530,6 +531,7 @@ struct State {
 constexpr size_t MOST_CHANGES = 64;
 
 constexpr int LINES_MARGIN = 0;
+constexpr int CHANGES_MARGIN = 1;
 constexpr int FOLD_MARGIN = 2;
 
 class Port : public ScintillaBase {
@@ -566,7 +568,11 @@ public:
         Send(Message::SetMarginTypeN, FOLD_MARGIN, SC_MARGIN_SYMBOL);
         Send(Message::SetMarginMaskN, FOLD_MARGIN, SC_MASK_FOLDERS);
         Send(Message::SetMarginSensitiveN, FOLD_MARGIN, 1);
-        Send(Message::SetMarginWidthN, 1, 0);
+        Send(Message::SetMarginWidthN, CHANGES_MARGIN, 0);
+        // A line that is the same as on the disk has no mark, also when it was changed and then saved.
+        for (int m = SC_MARKNUM_HISTORY_REVERTED_TO_ORIGIN; m <= SC_MARKNUM_HISTORY_REVERTED_TO_MODIFIED; m++) {
+            Send(Message::MarkerDefine, m, m == SC_MARKNUM_HISTORY_SAVED ? SC_MARK_EMPTY : SC_MARK_FULLRECT);
+        }
         Send(Message::SetAutomaticFold, SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE);
         const std::pair<int, int> marks[] = {
             {SC_MARKNUM_FOLDER, SC_MARK_BOXPLUS},        {SC_MARKNUM_FOLDEROPEN, SC_MARK_BOXMINUS},
@@ -760,38 +766,153 @@ public:
         canvas.dirty = true;
     }
 
-    // The text as the app has it. Only what differs is replaced, as one step to undo.
-    void Take(std::string_view text) {
-        const Sci::Position old = pdoc->Length();
-        const auto size = static_cast<Sci::Position>(text.size());
-        Sci::Position from = 0;
-        while (from < old && from < size && pdoc->CharAt(from) == text[from]) {
-            from++;
+    using Lines = std::vector<std::string_view>;
+    // Some lines of the text, and those that come in their place.
+    struct Patch {
+        size_t from, to, new_from, new_to;
+    };
+
+    // Each with its end.
+    static Lines Split(std::string_view text) {
+        Lines out;
+        while (!text.empty()) {
+            const size_t end = text.find('\n');
+            const size_t n = end == std::string_view::npos ? text.size() : end + 1;
+            out.push_back(text.substr(0, n));
+            text.remove_prefix(n);
         }
-        const auto inside = [](char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; };
-        while (from > 0 && ((from < old && inside(pdoc->CharAt(from))) || (from < size && inside(text[from])))) {
-            from--;
+        return out;
+    }
+
+    // What differs between the lines `p.from` to `p.to` of `a` and `p.new_from` to `p.new_to` of `b`, in order.
+    static void Compare(const Lines &a, const Lines &b, Patch p, std::vector<Patch> &out) {
+        while (p.from < p.to && p.new_from < p.new_to && a[p.from] == b[p.new_from]) {
+            p.from++;
+            p.new_from++;
         }
-        Sci::Position tail = 0;
-        while (tail < old - from && tail < size - from && pdoc->CharAt(old - 1 - tail) == text[size - 1 - tail]) {
-            tail++;
+        while (p.from < p.to && p.new_from < p.new_to && a[p.to - 1] == b[p.new_to - 1]) {
+            p.to--;
+            p.new_to--;
         }
-        while (tail > 0 && inside(pdoc->CharAt(old - tail))) {
-            tail--;
-        }
-        if (from == old && from == size) {
+        if (p.from == p.to || p.new_from == p.new_to) {
+            if (p.from != p.to || p.new_from != p.new_to) {
+                out.push_back(p);
+            }
             return;
         }
+        // Lines that are there once on each side are the same line. The longest row of them in the same order stays.
+        struct Seen {
+            size_t old_count = 0, new_count = 0, at = 0;
+        };
+        std::unordered_map<std::string_view, Seen> seen;
+        for (size_t i = p.from; i < p.to; i++) {
+            auto &line = seen[a[i]];
+            line.old_count++;
+            line.at = i;
+        }
+        for (size_t i = p.new_from; i < p.new_to; i++) {
+            seen[b[i]].new_count++;
+        }
+        struct Pair {
+            size_t old_line, new_line, before;
+        };
+        constexpr size_t NONE = static_cast<size_t>(-1);
+        std::vector<Pair> pairs;
+        std::vector<size_t> ends;
+        for (size_t i = p.new_from; i < p.new_to; i++) {
+            const Seen &line = seen[b[i]];
+            if (line.old_count != 1 || line.new_count != 1) {
+                continue;
+            }
+            const auto place = std::lower_bound(ends.begin(), ends.end(), line.at,
+                                                [&](size_t pair, size_t at) { return pairs[pair].old_line < at; });
+            pairs.push_back({line.at, i, place == ends.begin() ? NONE : *(place - 1)});
+            if (place == ends.end()) {
+                ends.push_back(pairs.size() - 1);
+            } else {
+                *place = pairs.size() - 1;
+            }
+        }
+        if (!ends.empty()) {
+            std::vector<Pair> kept;
+            for (size_t i = ends.back(); i != NONE; i = pairs[i].before) {
+                kept.push_back(pairs[i]);
+            }
+            size_t from = p.from, new_from = p.new_from;
+            for (auto k = kept.rbegin(); k != kept.rend(); ++k) {
+                Compare(a, b, {from, k->old_line, new_from, k->new_line}, out);
+                from = k->old_line + 1;
+                new_from = k->new_line + 1;
+            }
+            Compare(a, b, {from, p.to, new_from, p.new_to}, out);
+            return;
+        }
+        // As many lines as before are most likely the same ones, as after Replace All.
+        if (p.to - p.from == p.new_to - p.new_from) {
+            for (size_t i = 0; i < p.to - p.from; i++) {
+                if (a[p.from + i] != b[p.new_from + i]) {
+                    out.push_back({p.from + i, p.from + i + 1, p.new_from + i, p.new_from + i + 1});
+                }
+            }
+            return;
+        }
+        out.push_back(p);
+    }
+
+    // The text as the app has it. Only what differs is replaced, as one step to undo.
+    void Take(std::string_view text) {
+        const std::string now = All();
+        const Lines before = Split(now), after = Split(text);
+        std::vector<Patch> patches;
+        Compare(before, after, {0, before.size(), 0, after.size()}, patches);
+        if (patches.empty()) {
+            return;
+        }
+        const auto start = [](const Lines &lines, size_t i, std::string_view all) {
+            return i < lines.size() ? static_cast<size_t>(lines[i].data() - all.data()) : all.size();
+        };
         quiet = true;
         {
             const bool wasReadOnly = pdoc->IsReadOnly();
             pdoc->SetReadOnly(false);
             const UndoGroup group(pdoc);
-            pdoc->DeleteChars(from, old - tail - from);
-            pdoc->InsertString(from, text.substr(from, size - tail - from));
+            // From the end, so the places before it stay.
+            for (auto p = patches.rbegin(); p != patches.rend(); ++p) {
+                const size_t from = start(before, p->from, now);
+                const size_t new_from = start(after, p->new_from, text);
+                Replace(static_cast<Sci::Position>(from),
+                        std::string_view(now).substr(from, start(before, p->to, now) - from),
+                        text.substr(new_from, start(after, p->new_to, text) - new_from));
+            }
             pdoc->SetReadOnly(wasReadOnly);
         }
         quiet = false;
+    }
+
+    // Leaves out what both begin and end with, without cutting a letter.
+    void Replace(Sci::Position at, std::string_view old, std::string_view fresh) {
+        const auto inside = [](std::string_view s, size_t i) {
+            return i < s.size() && (static_cast<unsigned char>(s[i]) & 0xC0) == 0x80;
+        };
+        size_t from = 0;
+        while (from < old.size() && from < fresh.size() && old[from] == fresh[from]) {
+            from++;
+        }
+        while (from > 0 && (inside(old, from) || inside(fresh, from))) {
+            from--;
+        }
+        size_t tail = 0;
+        while (tail < old.size() - from && tail < fresh.size() - from &&
+               old[old.size() - 1 - tail] == fresh[fresh.size() - 1 - tail]) {
+            tail++;
+        }
+        while (tail > 0 && inside(old, old.size() - tail)) {
+            tail--;
+        }
+        at += static_cast<Sci::Position>(from);
+        pdoc->DeleteChars(at, static_cast<Sci::Position>(old.size() - tail - from));
+        const auto piece = fresh.substr(from, fresh.size() - tail - from);
+        pdoc->InsertString(at, piece);
     }
 
     static std::string Clean(std::string_view text) {
@@ -911,13 +1032,21 @@ public:
             Send(Message::MarkerSetFore, m, colours[Base].OpaqueRGB());
             Send(Message::MarkerSetBack, m, colours[Dim].OpaqueRGB());
         }
+        for (int m = SC_MARKNUM_HISTORY_REVERTED_TO_ORIGIN; m <= SC_MARKNUM_HISTORY_REVERTED_TO_MODIFIED; m++) {
+            Send(Message::MarkerSetBack, m, colours[Changed].OpaqueRGB());
+        }
         canvas.dirty = true;
     }
 
-    // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only.
+    // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only, 128 changed lines.
     void Options(uint32_t bits, uint32_t tab) {
         Send(Message::SetTabWidth, tab);
         Send(Message::SetMarginWidthN, FOLD_MARGIN, bits & 2 ? 16 : 0);
+        Send(Message::SetMarginWidthN, CHANGES_MARGIN, bits & 128 ? 3 : 0);
+        marks = bits & 128;
+        if (Send(Message::GetChangeHistory) != SC_CHANGE_HISTORY_DISABLED) {
+            History();
+        }
         if (!(bits & 2)) {
             Send(Message::FoldAll, SC_FOLDACTION_EXPAND);
         }
@@ -934,6 +1063,25 @@ public:
         canvas.dirty = true;
     }
     bool numbers = false;
+    bool marks = false;
+
+    // Without the marks the changes are still followed, for when they are wanted again.
+    void History() {
+        Send(Message::SetChangeHistory, SC_CHANGE_HISTORY_ENABLED | (marks ? SC_CHANGE_HISTORY_MARKERS : 0));
+        canvas.dirty = true;
+    }
+
+    // The text is the one on the disk. The first time also begins to follow the changes.
+    void Saved(bool first) {
+        if (first) {
+            Send(Message::EmptyUndoBuffer);
+        }
+        Send(Message::SetSavePoint);
+        if (first) {
+            History();
+        }
+        canvas.dirty = true;
+    }
 
     void Now(State &s) {
         // Wide enough for the last number, and it does not jump while a small file grows.
@@ -1113,6 +1261,7 @@ int64_t cp_sci_send(uint64_t h, uint32_t message, uint64_t w, int64_t l) {
 }
 void cp_sci_size(uint64_t h, float w, float height, float cell_w, float cell_h) { SAFE(port(h)->Size(w, height, cell_w, cell_h);) }
 void cp_sci_take(uint64_t h, const uint8_t *text, size_t n) { SAFE(port(h)->Take(view(text, n));) }
+void cp_sci_saved(uint64_t h, uint32_t first) { SAFE(port(h)->Saved(first != 0);) }
 void cp_sci_type(uint64_t h, const uint8_t *text, size_t n) { SAFE(port(h)->Type(view(text, n));) }
 uint32_t cp_sci_key(uint64_t h, int32_t key, int32_t mods) {
     SAFE(return port(h)->Key(key, mods);)
