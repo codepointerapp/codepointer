@@ -522,7 +522,7 @@ char letter_of(const Language &l, ILexer5 *lexer, int style) {
     return '.';
 }
 
-enum Colour { Text, Base, Dim, Line, Select, Accent, Space, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, COLOURS };
+enum Colour { Text, Base, Dim, Line, Select, Accent, Space, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, Guide, COLOURS };
 
 struct Change {
     uint64_t from_line, from_col, to_line, to_col, len;
@@ -1179,6 +1179,10 @@ public:
         }
         fore(STYLE_LINENUMBER, colours[Dim]);
         Send(Message::StyleSetBack, STYLE_LINENUMBER, colours[Base].OpaqueRGB());
+        // It is a picture with two colours in turn, and `GridSurface` keeps the first.
+        fore(STYLE_INDENTGUIDE, colours[Guide]);
+        Send(Message::StyleSetBack, STYLE_INDENTGUIDE, colours[Guide].OpaqueRGB());
+        Send(Message::SetEdgeColour, colours[Guide].OpaqueRGB());
         fore(STYLE_BRACELIGHT, colours[Accent]);
         fore(STYLE_BRACEBAD, colours[Error]);
         const auto element = [&](int e, ColourRGBA c) { Send(Message::SetElementColour, e, c.AsInteger()); };
@@ -1207,8 +1211,11 @@ public:
     }
 
     // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only, 128 changed lines,
-    // 256 the word at the caret.
-    void Options(uint32_t bits, uint32_t tab) {
+    // 256 the word at the caret, 512 lines for the indentation. `edge` is the column of a line, or 0.
+    void Options(uint32_t bits, uint32_t tab, uint32_t edge) {
+        Send(Message::SetIndentationGuides, bits & 512 ? SC_IV_LOOKBOTH : SC_IV_NONE);
+        Send(Message::SetEdgeMode, edge ? EDGE_LINE : EDGE_NONE);
+        Send(Message::SetEdgeColumn, edge);
         Send(Message::SetTabWidth, tab);
         Send(Message::SetMarginWidthN, FOLD_MARGIN, bits & 2 ? 16 : 0);
         Send(Message::SetMarginWidthN, CHANGES_MARGIN, bits & 128 ? 3 : 0);
@@ -1451,7 +1458,7 @@ uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n, uint32_t pre
 }
 void cp_sci_words(uint64_t h, uint32_t list, const uint8_t *words, size_t n) { SAFE(port(h)->SendText(Message::SetKeyWords, list, std::string(view(words, n)));) }
 void cp_sci_colours(uint64_t h, const uint32_t *colours, size_t n) { SAFE(port(h)->SetColours(colours, n);) }
-void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab) { SAFE(port(h)->Options(bits, tab);) }
+void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab, uint32_t edge) { SAFE(port(h)->Options(bits, tab, edge);) }
 void cp_sci_state(uint64_t h, State *s) { SAFE(port(h)->Now(*s);) }
 void cp_sci_select(uint64_t h, const State *s) { SAFE(port(h)->SelectPlaces(*s);) }
 void cp_sci_scroll(uint64_t h, uint64_t first, float left) { SAFE(port(h)->Scroll(first, left);) }
