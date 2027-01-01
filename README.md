@@ -84,13 +84,15 @@ on Qt is a complete pain. Here - poof, it just loads.
 
 ## Build
 
-Needs Blood 0.0.28 and wgpu-native. `BLOOD_CC` names a C compiler that finds wgpu-native.
+Needs Blood 0.0.28 and wgpu-native, which has to be in `/usr/local`: `packaging/linux/wgpu.sh` installs it there, with
+a C compiler that finds it. `BLOOD_CC` names that one.
 
 The code editor is Scintilla, which is C++. Its script downloads and builds it with `clang++`, or with
 what `CXX` names; it has to run once, and does nothing when nothing has changed.
 
+    packaging/linux/wgpu.sh
     scintilla/build.sh
-    export BLOOD_CC=~/.local/wgpu-native/wgpu-clang
+    export BLOOD_CC=/usr/local/bin/wgpu-clang
     blood build codepointer.ce.main --dev -o build/codepointer-ce
     blood test scintilla
     blood test app
@@ -137,8 +139,8 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
 
 A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image of the CE flavor on GitHub
 (`.github/workflows/build.yml`). They are the artifacts of the run. The scripts are in `packaging/`.
-On Linux, `packaging/linux/wgpu.sh FOLDER` gets wgpu-native, and `packaging/linux/appimage.sh PROGRAM OUTPUT`
-makes the AppImage. Nothing is signed with a certificate, so Windows and macOS warn at the first start.
+On Linux, `packaging/linux/appimage.sh PROGRAM OUTPUT` makes the AppImage. Nothing is signed with a certificate, so
+Windows and macOS warn at the first start.
 
 The version is the tag that is built, or else the start of the SHA-1 of the commit: `packaging/version.sh` writes it into
 `app/version.blood` there. Every other build is "dev".

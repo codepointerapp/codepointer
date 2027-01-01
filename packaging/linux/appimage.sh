@@ -26,3 +26,10 @@ LDAI_OUTPUT="$output" ./linuxdeploy --appdir AppDir \
     --desktop-file "$here/codepointer-blood.desktop" \
     --icon-file "$here/../codepointer-blood.svg" \
     --output appimage
+
+# The machine that builds has the library too, so a start there would not tell that it is missing.
+if ! compgen -G "AppDir/usr/lib*/libwgpu_native.so*" > /dev/null; then
+    echo "libwgpu_native.so is not in the AppImage" >&2
+    rm -f "$output"
+    exit 1
+fi
