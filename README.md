@@ -79,7 +79,9 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
   | `ScintillaEditor` | the code editor, in place of `QutepartEditor` | Code Editor |
   | `Output` | the panel with the messages of the app | Output |
 
-  What several plugins share stays in `app/`: the text widget, tabs, lists, menus, dialogs, settings.
+  What several plugins share stays in `app/`: tabs, menus, dialogs, settings.
+- `app/widgets/`: what the window and the plugins are drawn with: the text widget and its text, lists, and the small
+  parts (buttons, lines to type in, drop-downs, the head of a panel). No folder is a part of a name here either.
 - Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
 - Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Project > Recreate Kits writes one
   for the system and one for Blood. To build this app in itself, start it once with `BLOOD_CC` set and
