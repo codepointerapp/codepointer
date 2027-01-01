@@ -96,6 +96,9 @@ makes the AppImage. Nothing is signed with a certificate, so Windows and macOS w
 The version is the tag that is built, or else the start of the SHA-1 of the commit: `packaging/version.sh` writes it into
 `app/version.blood` there. Every other build is "dev".
 
+For a release, push a tag that starts with `blood-`, such as `blood-0.1.0`. When the three packages are built, they are
+attached to a draft on the releases page of GitHub, which is then published by hand.
+
 On Linux, "Install Desktop File" in the Help menu puts a program that no package has installed into the menu of the
 desktop.
 
