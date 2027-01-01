@@ -1001,6 +1001,29 @@ public:
         return out;
     }
 
+    // Puts a pair around all that is selected.
+    bool Wrap(char open) {
+        static constexpr std::string_view opens = "\"'`([{", closes = "\"'`)]}";
+        const auto pair = opens.find(open);
+        if (pair == std::string_view::npos || sel.Empty()) {
+            return false;
+        }
+        const UndoGroup group(pdoc);
+        for (size_t r = 0; r < sel.Count(); r++) {
+            if (sel.Range(r).Empty()) {
+                continue;
+            }
+            // Scintilla moves the other ranges along.
+            const auto from = sel.Range(r).Start().Position(), to = sel.Range(r).End().Position();
+            pdoc->InsertString(to, closes.substr(pair, 1));
+            pdoc->InsertString(from, opens.substr(pair, 1));
+            sel.Range(r) = SelectionRange(to + 2);
+        }
+        SetLastXChosen();
+        EnsureCaretVisible();
+        return true;
+    }
+
     // Goes to the other half of the bracket at the caret, or selects all from the one to the other.
     void Match(bool select) {
         pdoc->EnsureStyledTo(pdoc->Length());
@@ -1021,6 +1044,9 @@ public:
 
     void Type(std::string_view text) {
         const std::string clean = Clean(text);
+        if (clean.size() == 1 && Wrap(clean[0])) {
+            return;
+        }
         InsertCharacter(clean, CharacterSource::DirectInput);
     }
 
