@@ -1,0 +1,192 @@
+/// Text to a comment and back, for lines and for a part of the text. Each is one step to undo.
+namespace codepointer.comments
+
+/// How a language writes its comments. What it does not have is empty.
+pub struct Signs {
+    pub line: str = ""
+    pub open: str = ""
+    pub close: str = ""
+}
+
+pub fn Signs.any(s: Signs) -> bool { !s.line.is_empty() || !s.open.is_empty() }
+
+/// Returns false when nothing could be done, as a comment would end at one that is in the text.
+pub fn toggle(mut b: codepointer.text.Buffer, s: Signs, block: bool) -> bool {
+    if s.open.is_empty() || (!block && !s.line.is_empty()) { return toggle_lines(mut b, s) }
+    let r = if block { tight(b, b.selection()) } else { whole_lines(b) }
+    if around(b, s, r) is .Some(found) {
+        uncover(mut b, found.0, found.1, s)
+        return true
+    }
+    if b.slice(r).contains(s.close) { return !s.line.is_empty() && toggle_lines(mut b, s) }
+    cover(mut b, r, s)
+    true
+}
+
+// Lines
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Where the text of a line begins.
+fn indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && is_space(line.byte(n)) { n += 1 }
+    n
+}
+
+/// The first and the last line of the selection. A line that it only touches the start of is not one of them.
+fn chosen(b: codepointer.text.Buffer) -> (u64, u64) {
+    let r = b.selection()
+    (r.from.line, if r.to.line > r.from.line && r.to.col == 0 { r.to.line - 1 } else { r.to.line })
+}
+
+/// How much of the line is the sign of a comment, with the space behind it, or 0. The comments for documentation
+/// ("///", "//!") and a "#!" are text like any other: without the sign they would be something else.
+fn sign_at(line: str, s: Signs) -> u64 {
+    let from = indent(line)
+    let n = s.line.len()
+    if line.len() < from + n || line[from..from + n].clone().ascii_lower_str() != s.line { return 0 }
+    if !s.open.is_empty() && s.open.len() > n && line[from..].starts_with(s.open) { return 0 }
+    if line.len() == from + n { return n }
+    let next = line.byte(from + n)
+    if is_space(next) { return n + 1 }
+    let last = s.line.byte(n - 1)
+    // "rem" is a word, "remove" is another one.
+    if codepointer.text.is_word(last) { return 0 }
+    if next == last || next == '!' { 0 } else { n }
+}
+
+/// A place in a line where `gone` bytes at `col` made room for `new` ones.
+fn moved(p: codepointer.text.Pos, line: u64, col: u64, gone: u64, new: u64, stays: bool) -> codepointer.text.Pos {
+    if p.line != line || p.col < col || (stays && p.col == col) { return p }
+    codepointer.text.Pos { line, col: std.num.max(p.col, col + gone) - gone + new }
+}
+
+fn toggle_lines(mut b: codepointer.text.Buffer, s: Signs) -> bool {
+    let (first, last) = chosen(b)
+    let empty = true
+    for n in first..last + 1 { if indent(b.line(n)) < b.line(n).len() { empty = false } }
+    // The empty lines between others stay as they are.
+    let lines: Vec<u64> = []
+    for n in first..last + 1 { if empty || indent(b.line(n)) < b.line(n).len() { lines.push(n) } }
+    let off = lines.all({ n => sign_at(b.line(n), s) > 0 })
+    // All signs stand in one column.
+    let col = std.u64.MAX
+    for n in lines { col = std.num.min(col, indent(b.line(n))) }
+    let anchor = b.anchor
+    let caret = b.caret
+    let start = b.selection().from
+    let selected = b.has_selection()
+    let out = ""
+    for n in first..last + 1 {
+        if n > first { out.push("\n") }
+        let line = b.line(n).clone()
+        if !lines.contains(n) {
+            out.push(line)
+            continue
+        }
+        let at = if off { indent(line) } else { col }
+        let gone = if off { sign_at(line, s) } else { 0 }
+        let new = if off { 0 } else { s.line.len() + 1 }
+        out.push(line[..at])
+        if !off { out.push("${s.line} ") }
+        out.push(line[at + gone..])
+        // A selection from the start of a line still has all of it.
+        anchor = moved(anchor, n, at, gone, new, selected && b.anchor == start)
+        caret = moved(caret, n, at, gone, new, selected && b.caret == start)
+    }
+    let end = codepointer.text.Pos { line: last, col: b.line(last).len() }
+    put(mut b, codepointer.text.Range { from: codepointer.text.Pos { line: first, col: 0 }, to: end }, out, anchor, caret)
+    true
+}
+
+fn put(mut b: codepointer.text.Buffer, r: codepointer.text.Range, text: str, anchor: codepointer.text.Pos, caret: codepointer.text.Pos) {
+    b.new_group()
+    b.replace(r, text)
+    b.new_group()
+    b.select(anchor, caret)
+}
+
+// Parts
+
+/// The text of the chosen lines, without the spaces around it.
+fn whole_lines(b: codepointer.text.Buffer) -> codepointer.text.Range {
+    let (first, last) = chosen(b)
+    let r = tight(b, codepointer.text.Range { from: codepointer.text.Pos { line: first, col: 0 }, to: codepointer.text.Pos { line: last, col: b.line(last).len() } })
+    // There is no text: behind the spaces.
+    if r.is_empty() {
+        let at = codepointer.text.Pos { line: first, col: b.line(first).len() }
+        return codepointer.text.Range { from: at, to: at }
+    }
+    r
+}
+
+/// Without the spaces and ends of lines at both sides.
+fn tight(b: codepointer.text.Buffer, r: codepointer.text.Range) -> codepointer.text.Range {
+    let from = r.from
+    let to = r.to
+    while from != to {
+        let line = b.line(from.line)
+        if from.col == line.len() { from = codepointer.text.Pos { line: from.line + 1, col: 0 } } else if is_space(line.byte(from.col)) { from.col += 1 } else { break }
+    }
+    if from == to { return codepointer.text.Range { from: r.from, to: r.from } }
+    while true {
+        if to.col == 0 { to = codepointer.text.Pos { line: to.line - 1, col: b.line(to.line - 1).len() } } else if is_space(b.line(to.line).byte(to.col - 1)) { to.col -= 1 } else { break }
+    }
+    codepointer.text.Range { from, to }
+}
+
+fn find(line: str, sign: str, from: u64) -> Option<u64> { (try line.find_from(sign, from)).ok() }
+
+fn before(a: codepointer.text.Pos, b: codepointer.text.Pos) -> bool { a.line < b.line || (a.line == b.line && a.col < b.col) }
+
+/// Where the signs of the comment that has this part in it begin.
+fn around(b: codepointer.text.Buffer, s: Signs, r: codepointer.text.Range) -> Option<(codepointer.text.Pos, codepointer.text.Pos)> {
+    let open: Option<codepointer.text.Pos> = .None
+    let n = r.from.line + 1
+    while n > 0 && open.is_none() {
+        n -= 1
+        let at: u64 = 0
+        while find(b.line(n), s.open, at) is .Some(hit) {
+            if n == r.from.line && hit > r.from.col { break }
+            open = .Some(codepointer.text.Pos { line: n, col: hit })
+            at = hit + s.open.len()
+        }
+    }
+    let .Some(start) = open else { return .None }
+    for n in start.line..b.line_count() {
+        let at = if n == start.line { start.col + s.open.len() } else { 0 }
+        let end = find(b.line(n), s.close, at)
+        // One that begins before this one ends: this one is no comment, but for example in a string.
+        if find(b.line(n), s.open, at) is .Some(other) && (end.is_none() || end is .Some(e) && other < e) { return .None }
+        if end is .Some(e) {
+            if before(codepointer.text.Pos { line: n, col: e + s.close.len() }, r.to) { return .None }
+            return .Some((start, codepointer.text.Pos { line: n, col: e }))
+        }
+    }
+    .None
+}
+
+fn cover(mut b: codepointer.text.Buffer, r: codepointer.text.Range, s: Signs) {
+    let new = s.open.len() + 1
+    let anchor = moved(b.anchor, r.from.line, r.from.col, 0, new, false)
+    let caret = moved(b.caret, r.from.line, r.from.col, 0, new, false)
+    // What was behind the text is now behind the comment, which the selection ends before.
+    let end = moved(r.to, r.from.line, r.from.col, 0, new, false)
+    if before(end, anchor) { anchor = end }
+    if before(end, caret) { caret = end }
+    put(mut b, r, "${s.open} ${b.slice(r)} ${s.close}", anchor, caret)
+}
+
+fn uncover(mut b: codepointer.text.Buffer, open: codepointer.text.Pos, close: codepointer.text.Pos, s: Signs) {
+    let from = codepointer.text.Pos { line: open.line, col: open.col + s.open.len() }
+    let to = close
+    // The spaces that came with the signs.
+    if before(from, to) && from.col < b.line(from.line).len() && b.line(from.line).byte(from.col) == ' ' { from.col += 1 }
+    if before(from, to) && to.col > 0 && b.line(to.line).byte(to.col - 1) == ' ' { to.col -= 1 }
+    let anchor = if before(to, b.anchor) { to } else { b.anchor }
+    let caret = if before(to, b.caret) { to } else { b.caret }
+    let gone = from.col - open.col
+    let all = codepointer.text.Range { from: open, to: codepointer.text.Pos { line: close.line, col: close.col + s.close.len() } }
+    put(mut b, all, b.slice(codepointer.text.Range { from, to }), moved(anchor, open.line, open.col, gone, 0, false), moved(caret, open.line, open.col, gone, 0, false))
+}
