@@ -144,6 +144,8 @@ The editor starts the language server of a file by itself when it is installed: 
 underlined, marked beside the line numbers and listed in the Issues panel; the mouse over the number of a line shows its
 text. They are asked while you type, so the file need not be saved. What they know also completes words, and the members
 after `.`, `->` or `::`. The mouse on a name shows what it is, and F12 or a click with Ctrl goes where it is defined.
+Shift+F12 lists every place where it is used.
+While the arguments of a function are typed, its parameters are shown above the line; Ctrl+Shift+Space shows them again.
 The Project panel tells what a server is doing: `rust-analyzer` may load a big project for a minute before it
 finds anything. All that they say is in "View > Language Server Log". Others, or other arguments, go into
 `~/.config/codepointer/lsp-servers.ini`:

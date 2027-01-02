@@ -47,12 +47,15 @@ test "a word is completed while it is typed, in both editors" {
             assert listed(w) == "contents "
             press(mut w, .Tab)
             assert w.a.own.editor.texts[0].ed.buf.text() == "contents$start"
-            // After a whole word Enter is for a new line.
-            write(mut w, " int")
-            press(mut w, .Backspace)
-            write(mut w, "t")
+            // A whole word, which others go on from: Enter still takes the first one, and with Shift it is a new line.
+            write(mut w, " const")
+            assert listed(w).starts_with("const_cast ")
             press(mut w, .Enter)
-            assert w.a.own.editor.texts[0].ed.buf.text() == "contents int\n$start"
+            assert w.a.own.editor.texts[0].ed.buf.text() == "contents const_cast$start" && listed(w) == ""
+            write(mut w, " const")
+            assert listed(w).starts_with("const_cast ")
+            press(mut w, .Enter, false, true)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "contents const_cast const\n$start" && listed(w) == ""
             w.a.own.editor.texts[0].ed.set_text(start)
             w.code.sync(mut w.a)
             assert w.a.own.editor.texts[0].ed.buf.text() == start
@@ -232,6 +235,164 @@ test "a word tells what it is, and where it comes from" {
             assert w.a.tip && w.a.hint == "No definition is known here"
             press(mut w, .Left)
             assert w.a.hint.is_empty()
+            w.code.close()
+        }
+    }
+}
+
+/// A place as a server tells it.
+fn spot(path: str, line: u64, from: u64, to: u64) -> str { "{\"uri\":\"file://$path\",\"range\":{\"start\":{\"line\":$line,\"character\":$from},\"end\":{\"line\":$line,\"character\":$to}}}" }
+
+test "every place where a name is used is listed" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+        for dir in ["/home/x/.config/codepointer", "/p", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n")?
+        codepointer.files.write("/bin/fake", "")?
+        codepointer.files.write("/p/a.c", "int one;\n\n")?
+        codepointer.files.write("/p/b.c", "\n    /* é */ two = one + one;\n")?
+        let w = open()
+        codepointer.app.Plugins.open_folder(mut w.a, "/p")
+        open_code(mut w, "/p/a.c")
+        codepointer.lsp.sync(mut w.a)
+        // This one counts in the units of UTF-16.
+        codepointer.lsp.received(mut w.a, 1, codepointer.lsp_tests.READY.replace("\"positionEncoding\":\"utf-8\"", "\"referencesProvider\":true"))
+        codepointer.lsp.sync(mut w.a)
+        // What is typed and not saved is listed as well.
+        w.a.own.editor.texts[0].ed.go_to(1, 0)
+        w.code.sync(mut w.a)
+        write(mut w, "  one = 1;")
+        w.a.own.editor.texts[0].ed.go_to(0, 5)
+        w.code.sync(mut w.a)
+        let _ = told(mut w)
+        press(mut w, .F { n: 12 }, false, true)
+        codepointer.lsp.sync(mut w.a)
+        let q = told(mut w)
+        assert q.0 == "didChange references"
+        assert w.a.panel_of("lsp") == .Some(1) && w.a.own.lsp.uses.status == "Looking for one..."
+        reply(mut w, q.1, "[${spot("/p/b.c", 1, 24, 27)},${spot("/p/a.c", 1, 2, 5)},${spot("/p/b.c", 1, 18, 21)},${spot("/p/a.c", 0, 4, 7)},${spot("/p/a.c", 0, 4, 7)}]")
+        let rows = ""
+        for r in w.a.own.lsp.uses.rows { rows.push(if r.head { "${w.a.own.lsp.uses.all[r.at].path}|" } else { "${w.a.own.lsp.uses.all[r.at].line + 1} ${w.a.own.lsp.uses.all[r.at].text}|" }) }
+        assert rows == "/p/a.c|1 int one;|2 one = 1;|/p/b.c|2 /* é */ two = one + one;|2 /* é */ two = one + one;|"
+        assert w.a.own.lsp.uses.status == "one: 4 in 2 files" && w.a.own.lsp.uses.list.count == 6
+        // A row goes to its place, and selects the name. One of a file goes to the first place there.
+        for row in [4u64, 3] {
+            codepointer.app.Plugins.row_clicked(mut w.a, .Plugin { id: "lsp", list: "uses" }, row, 0.0, false)
+            w.code.sync(mut w.a)
+            assert w.a.current_file() == "/p/b.c"
+            let .Some(t) = codepointer.texteditor.current_file(w.a) else { assert false; return }
+            let b = w.a.own.editor.texts[t].ed.buf
+            assert b.selection().from == codepointer.text.Pos { line: 1, col: 19 } && b.slice(b.selection()) == "one"
+            codepointer.app.Plugins.row_clicked(mut w.a, .Plugin { id: "lsp", list: "uses" }, 1, 0.0, false)
+            w.code.sync(mut w.a)
+            assert w.a.current_file() == "/p/a.c"
+        }
+        // The log is another panel, and both can be there.
+        codepointer.update.run(mut w.a, codepointer.lsp.cmd(.Toggle))
+        assert w.a.panel_of("lsp") == .Some(0)
+        let of_it: Vec<str> = []
+        for p in codepointer.app.Plugins.panels(w.a) { if p.0 == "lsp" { of_it.push(p.1.title.clone()) } }
+        assert std.text.join(of_it, ",") == "References,Language Servers"
+        codepointer.update.run(mut w.a, codepointer.lsp.cmd(.CloseUses))
+        assert w.a.panel_of("lsp") == .Some(0) && !w.a.own.lsp.uses.on
+        // Without a name nothing is asked, and a server that ends says so.
+        w.a.own.editor.texts[0].ed.go_to(1, 7)
+        w.code.sync(mut w.a)
+        codepointer.lsp.sync(mut w.a)
+        let _ = told(mut w)
+        press(mut w, .F { n: 12 }, false, true)
+        codepointer.lsp.sync(mut w.a)
+        assert told(mut w).0 == "" && w.a.hint == "There is no name here"
+        w.a.own.editor.texts[0].ed.go_to(0, 5)
+        w.code.sync(mut w.a)
+        press(mut w, .F { n: 12 }, false, true)
+        codepointer.lsp.sync(mut w.a)
+        codepointer.lsp.ended(mut w.a, 1, "it broke")
+        assert w.a.own.lsp.uses.status == "one: the server has ended"
+        w.code.close()
+    }
+}
+
+/// The functions that are shown, each with its parameter of now in brackets.
+fn called(w: Win) -> str needs { codepointer.app.Plugins } {
+    if codepointer.texteditor.calling(w.a).is_none() { return "" }
+    let .Some(c) = w.a.own.editor.call else { return "" }
+    let out: Vec<str> = []
+    for x in c.calls { out.push(if x.to > x.from { "${x.text[..x.from]}[${x.text[x.from..x.to]}]${x.text[x.to..]}" } else { x.text.clone() }) }
+    std.text.join(out, "|")
+}
+
+test "the parameters of a function are shown while it is called" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+        for dir in ["/home/x/.config/codepointer", "/p", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n")?
+        codepointer.files.write("/bin/fake", "")?
+        codepointer.files.write("/p/a.c", "\n\n\n")?
+        let add = "{\"label\":\"add(int a, int b)\",\"parameters\":[{\"label\":\"int a\"},{\"label\":[11,16]}]}"
+        let other = "{\"label\":\"add(int a)\",\"parameters\":[{\"label\":\"int a\"}]}"
+        for coded in [true, false] {
+            let w = open()
+            open_code(mut w, "/p/a.c")
+            if w.a.own.editor.texts[0].ed.coded != coded { codepointer.update.run(mut w.a, codepointer.code.cmd(.SwitchEditor)) }
+            show(mut w)
+            // It does not need the list of words.
+            w.a.settings.set_bool("editor", "complete", coded)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            codepointer.lsp.received(mut w.a, 1, codepointer.lsp_tests.READY.replace("\"positionEncoding\"", "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"positionEncoding\""))
+            codepointer.lsp.sync(mut w.a)
+            w.a.own.editor.texts[0].ed.go_to(2, 0)
+            w.code.sync(mut w.a)
+            let _ = told(mut w)
+            write(mut w, "add")
+            codepointer.lsp.sync(mut w.a)
+            assert told(mut w).0 == ""
+            write(mut w, "(")
+            codepointer.lsp.sync(mut w.a)
+            let q = told(mut w)
+            assert q.0 == "didChange signatureHelp" && called(w) == ""
+            reply(mut w, q.1, "{\"signatures\":[$other,$add],\"activeSignature\":1,\"activeParameter\":0}")
+            assert called(w) == "add([int a], int b)|add([int a])"
+            assert told(mut w).0 == ""
+            // It is above the line.
+            let .Some(tip) = w.a.own.editor.call else { assert false; return }
+            assert tip.line == 2 && tip.col == 4
+            // A letter asks nothing, and a comma does.
+            write(mut w, "x")
+            codepointer.lsp.sync(mut w.a)
+            assert !told(mut w).0.contains("signatureHelp") && !called(w).is_empty()
+            write(mut w, ",")
+            codepointer.lsp.sync(mut w.a)
+            let second = told(mut w)
+            assert second.0.ends_with("signatureHelp")
+            reply(mut w, second.1, "{\"signatures\":[$other,$add],\"activeSignature\":1,\"activeParameter\":1}")
+            assert called(w) == "add(int a, [int b])|add(int a)"
+            // It follows the cursor, and goes when there is no function any more.
+            press(mut w, .Left)
+            codepointer.lsp.sync(mut w.a)
+            let moved = told(mut w)
+            assert moved.0 == "signatureHelp"
+            press(mut w, .Right)
+            codepointer.lsp.sync(mut w.a)
+            write(mut w, "1)")
+            codepointer.lsp.sync(mut w.a)
+            let end = told(mut w)
+            reply(mut w, end.1, "null")
+            assert called(w) == "" && w.a.own.editor.call.is_none()
+            // It can be asked for, and Escape closes it, also when an answer is still to come.
+            press(mut w, .Left)
+            press(mut w, .Space, true, true)
+            codepointer.lsp.sync(mut w.a)
+            let asked = told(mut w)
+            assert asked.0 == "signatureHelp"
+            reply(mut w, asked.1, "{\"signatures\":[$add],\"activeParameter\":1}")
+            assert called(w) == "add(int a, [int b])"
+            press(mut w, .Left)
+            codepointer.lsp.sync(mut w.a)
+            let late = told(mut w)
+            press(mut w, .Escape)
+            assert called(w) == ""
+            reply(mut w, late.1, "{\"signatures\":[$add],\"activeParameter\":0}")
+            assert called(w) == ""
             w.code.close()
         }
     }

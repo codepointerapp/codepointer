@@ -1,0 +1,97 @@
+/// The parameters of the function whose arguments are being written.
+namespace codepointer.lsp
+
+/// A place in a text of now: the tab, its revision and the cursor.
+@derive(Copy, Eq)
+pub struct Spot { tab: u64 = 0, rev: u64 = 0, line: u64 = 0, col: u64 = 0 }
+
+fn spot_of(a: codepointer.app.App, t: u64) -> Spot {
+    let b = a.own.editor.texts[t].ed.buf
+    Spot { tab: a.own.editor.texts[t].id, rev: b.rev, line: b.caret.line, col: b.caret.col }
+}
+
+/// The letters after which the server of the current file tells the parameters, when it does that.
+fn call_letters(a: codepointer.app.App) -> Option<Vec<str>> {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return .None }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return .None }
+    if a.enabled("lsp") { a.own.lsp.servers[h.0].calls.clone() } else { .None }
+}
+
+pub fn tells_calls(a: codepointer.app.App) -> bool { call_letters(a).is_some() }
+
+/// Something was typed: it may begin the arguments, or go on to the next one.
+fn call_typed(mut a: codepointer.app.App, tab: u64) {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    if a.own.editor.texts[t].id != tab { return }
+    let .Some(letters) = call_letters(a) else { return }
+    let b = a.own.editor.texts[t].ed.buf
+    let col = b.caret.col
+    let line = b.line(b.caret.line)
+    if col == 0 || col > line.len() { return }
+    for l in letters { if !l.is_empty() && col >= l.len() && line.is_char_boundary(col - l.len()) && line[col - l.len()..col] == l { return ask_call(mut a, l) } }
+    // A letter of a word changes nothing, so the server is left alone.
+    if codepointer.text.is_word(line.byte(col - 1)) && a.own.editor.call.is_some() { a.own.lsp.call_at = spot_of(a, t) }
+}
+
+/// Asks for the functions at the cursor. Without a letter the user has asked, or the cursor has moved.
+fn ask_call(mut a: codepointer.app.App, letter: str) {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return }
+    let i = h.0
+    if a.own.lsp.servers[i].calls.is_none() { return }
+    drop_asked(mut a, i) { q => q is .Call { .. } }
+    let again = a.own.editor.call.is_some()
+    let at = a.own.editor.texts[t].ed.buf.caret
+    let params = place(mut a, i, h.1, t, at.line, at.col)
+    a.own.lsp.call_at = spot_of(a, t)
+    let how = if !letter.is_empty() { "2,\"triggerCharacter\":${quoted(letter)}" } else if again { "3" } else { "1" }
+    ask(mut a, i, .Call { tab: a.own.editor.texts[t].id, line: at.line, again }, "textDocument/signatureHelp", "{$params,\"context\":{\"triggerKind\":$how,\"isRetrigger\":$again}}")
+}
+
+/// Keeps what is shown right when the cursor moves or the text changes.
+fn follow_call(mut a: codepointer.app.App) {
+    if std.mem.replace(mut a.own.lsp.find_call, false) { return ask_call(mut a, "") }
+    if a.own.editor.call.is_none() { return }
+    let .Some(t) = codepointer.texteditor.calling(a) else { return codepointer.texteditor.close_call(mut a) }
+    if spot_of(a, t) != a.own.lsp.call_at { ask_call(mut a, "") }
+}
+
+/// The functions have come.
+fn call_came(mut a: codepointer.app.App, tab: u64, line: u64, again: bool, m: std.json.Value) {
+    // The user has closed it, or is elsewhere by now.
+    if again && a.own.editor.call.is_none() { return }
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    if a.own.editor.texts[t].id != tab || a.own.editor.texts[t].ed.buf.caret.line != line || a.focus != (.Edit { id: .Editor }) { return }
+    if m.get_view("error").is_some() { return }
+    let calls: Vec<codepointer.texteditor.Call> = []
+    let best: u64 = 0
+    if m.get_view("result") is .Some(r) && r.get_view("signatures") is .Some(list) {
+        best = number(r, "activeSignature")
+        for n in 0..list.len() { if list.at_view(n) is .Some(one) { calls.push(call_of(one.to_owned(), if one.get_view("activeParameter") is .Some(p) && p.is_number() { p.as_u64() } else if r.get_view("activeParameter") is .Some(p) && !p.is_number() { .None } else { .Some(number(r, "activeParameter")) })) } }
+    }
+    codepointer.texteditor.show_call(mut a, tab, move calls, best)
+}
+
+/// The text of a function, with the place of parameter `now` in it.
+fn call_of(one: std.json.Value, now: Option<u64>) -> codepointer.texteditor.Call {
+    let text = text_of(one, "label").replace("\n", " ")
+    let whole = codepointer.texteditor.Call { text: text.clone() }
+    let .Some(n) = now else { return whole }
+    let .Some(all) = one.get_view("parameters") else { return whole }
+    if n >= all.len() { return whole }
+    let from: u64 = text.find("(") ?? 0
+    for k in 0..n + 1 {
+        let .Some(p) = all.at_view(k) else { return whole }
+        let .Some(label) = p.get_view("label") else { return whole }
+        // It is a part of the text, or tells where that is.
+        if label.as_str() is .Some(part) {
+            let at = text[from..].find(part) catch { _ => return whole }
+            if k == n { return codepointer.texteditor.Call { text, from: from + at, to: from + at + part.len() } }
+            from += at + part.len()
+        } else if k == n && label.at_view(0) is .Some(start) && label.at_view(1) is .Some(end) {
+            let begin = byte_column(text, start.as_u64() ?? 0)
+            return codepointer.texteditor.Call { text, from: begin, to: std.num.max(byte_column(text, end.as_u64() ?? 0), begin) }
+        }
+    }
+    whole
+}

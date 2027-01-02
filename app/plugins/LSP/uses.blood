@@ -1,0 +1,133 @@
+/// Every place where a name is used, for a panel at the bottom.
+namespace codepointer.lsp
+
+/// More are not shown.
+const MOST_USES: u64 = 5000
+
+pub struct Use {
+    pub path: str
+    pub line: u64
+    pub from: u64
+    pub to: u64
+    /// The line, without the spaces before it.
+    pub text: str
+}
+
+/// A row of the panel: a file, or one of the places in it.
+@derive(Copy)
+pub struct UseRow {
+    /// For a file it is the first place in it.
+    pub at: u64
+    pub head: bool
+}
+
+pub struct Uses {
+    /// The panel is there.
+    pub on: bool = false
+    pub status: str = ""
+    pub root: str = ""
+    pub all: Vec<Use> = []
+    pub rows: Vec<UseRow> = []
+    pub list: codepointer.lists.List = codepointer.lists.List {}
+}
+
+/// Whether the server of the current file can tell where a name is used.
+pub fn finds_uses(a: codepointer.app.App) -> bool {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return false }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return false }
+    a.enabled("lsp") && a.own.lsp.servers[h.0].lists_uses
+}
+
+/// Asks where the name at the cursor is used, and shows the panel.
+fn ask_uses(mut a: codepointer.app.App) needs { codepointer.app.Plugins } {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return }
+    let i = h.0
+    if !a.own.lsp.servers[i].lists_uses { return }
+    let at = a.own.editor.texts[t].ed.buf.caret
+    let word = a.own.editor.texts[t].ed.buf.word_at(at)
+    let name = a.own.editor.texts[t].ed.buf.slice(word)
+    if name.is_empty() || !codepointer.text.is_word(name.byte(0)) { return codepointer.texteditor.note(mut a, a.own.editor.texts[t].id, "There is no name here") }
+    for s in 0..a.own.lsp.servers.len() { drop_asked(mut a, s) { q => q is .Uses { .. } } }
+    let params = place(mut a, i, h.1, t, at.line, at.col)
+    a.own.lsp.uses = Uses { on: true, status: "Looking for $name...", root: a.own.lsp.servers[i].root.clone() }
+    a.show_panel("lsp", 1)
+    ask(mut a, i, .Uses { name }, "textDocument/references", "{$params,\"context\":{\"includeDeclaration\":true}}")
+}
+
+/// The lines of a file: as they are in the editor, or else on the disk.
+fn lines_of(a: codepointer.app.App, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = if a.own.editor.texts.find_index({ t => t.what is .File && t.doc.path == path }) is .Some(t) { a.own.editor.texts[t].ed.buf.text() } else { codepointer.files.read(path) ?? "" }
+    let out: Vec<str> = []
+    for l in text.split("\n") { out.push(l.trim_end().clone()) }
+    out
+}
+
+/// The places have come.
+fn uses_came(mut a: codepointer.app.App, i: u64, name: str, m: std.json.Value) needs { std.sys.Fs } {
+    if m.get_view("error") is .Some(e) {
+        a.own.lsp.uses.status = "$name: ${text_of(e, "message")}"
+        return
+    }
+    let bytes = a.own.lsp.servers[i].bytes
+    let found: Vec<Use> = []
+    let more = false
+    if m.get_view("result") is .Some(list) && !list.is_null() { for n in 0..list.len() {
+        if found.len() == MOST_USES {
+            more = true
+            break
+        }
+        let .Some(one) = list.at_view(n) else { continue }
+        let path = path_of(text_of(one, "uri"))
+        let .Some(range) = one.get_view("range") else { continue }
+        let .Some(start) = range.get_view("start") else { continue }
+        let .Some(end) = range.get_view("end") else { continue }
+        if path.is_empty() { continue }
+        let line = number(start, "line")
+        found.push(Use { path, line, from: number(start, "character"), to: if number(end, "line") == line { number(end, "character") } else { number(start, "character") }, text: "" })
+    } }
+    found.sort_by { x, y => if x.path != y.path { x.path.cmp(y.path) } else if x.line != y.line { x.line.cmp(y.line) } else { x.from.cmp(y.from) } }
+    let all: Vec<Use> = []
+    let rows: Vec<UseRow> = []
+    let lines: Vec<str> = []
+    let files: u64 = 0
+    let widest: u64 = 0
+    for f in found {
+        let fresh = all.is_empty() || all[all.len() - 1].path != f.path
+        if !fresh && all[all.len() - 1].line == f.line && all[all.len() - 1].from == f.from { continue }
+        if fresh {
+            lines = lines_of(a, f.path)
+            files += 1
+            rows.push(UseRow { at: all.len(), head: true })
+            widest = std.num.max(widest, f.path.str_width())
+        }
+        let u = f.clone()
+        if u.line < lines.len() {
+            let line = lines[u.line].clone()
+            if !bytes {
+                u.from = byte_column(line, u.from)
+                u.to = byte_column(line, u.to)
+            }
+            u.text = line.trim().clone()
+        }
+        widest = std.num.max(widest, u.text.str_width() + 10)
+        rows.push(UseRow { at: all.len(), head: false })
+        all.push(move u)
+    }
+    a.own.lsp.uses.status = if all.is_empty() { "$name is used nowhere" } else { "$name: ${all.len()}${if more { " and more" } else { "" }} in $files ${if files == 1 { "file" } else { "files" }}" }
+    a.own.lsp.uses.list = codepointer.lists.List {}
+    a.own.lsp.uses.list.set_count(rows.len(), widest.to_f32() * 8.0)
+    a.own.lsp.uses.all = move all
+    a.own.lsp.uses.rows = move rows
+}
+
+/// The server that was asked is gone.
+fn uses_lost(mut a: codepointer.app.App, i: u64) {
+    for q in a.own.lsp.servers[i].asked { if q.1 is .Uses { name } { a.own.lsp.uses.status = "$name: the server has ended" } }
+}
+
+pub fn open_use(mut a: codepointer.app.App, row: u64) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if row >= a.own.lsp.uses.rows.len() { return }
+    let u = a.own.lsp.uses.all[a.own.lsp.uses.rows[row].at].clone()
+    codepointer.tabs.open_at(mut a, u.path, u.line, u.from, u.to)
+}
