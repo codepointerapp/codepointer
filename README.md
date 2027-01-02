@@ -145,6 +145,12 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
   `download/`, which is not in the repo.
 - To build all of it again, delete `scintilla/lib/stamp`. To download it again too, delete `scintilla/download/`.
 
+## Keys
+
+The menus show the shortcuts. Those of Git are two keys, Ctrl+G and then a letter: C commits, A amends the last commit, D
+shows the changes of the file, F its log and L that of the project, and R reverts the file. After Ctrl+G a list shows
+them, and Escape leaves it. Ctrl+L goes to a line.
+
 ## Keys on a Mac
 
 Where this page says Ctrl, a Mac has Cmd, and Option is its Alt. macOS keeps some keys to itself, so these differ there:
