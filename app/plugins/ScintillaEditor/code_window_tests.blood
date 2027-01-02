@@ -48,6 +48,148 @@ test "the code editor and the text of the app stay the same" {
     }
 }
 
+fn first_text(w: Win) -> str { w.a.own.editor.texts[0].ed.buf.text() }
+
+/// How many cursors the first text has.
+fn cursors(w: Win) -> u64 { w.a.own.editor.texts[0].ed.code.cursors }
+
+fn code_file(text: str) -> Win needs { std.sys.Fs, std.sys.Env, std.os.Libc, scintilla.Sys, codepointer.app.Plugins, Screen } {
+    for dir in ["/home/x", "/p"] { let _ = (try std.sys.Fs.make_dir_all(dir)).ok() }
+    let _ = (try codepointer.files.write("/p/a.c", text)).ok()
+    let w = open()
+    open_code(mut w, "/p/a.c")
+    w
+}
+
+test "several cursors: the same word, typing, undo and Escape" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
+        let w = code_file("one = one;\nones;\none;\n")
+        // The word, and then each other place where it is a word.
+        ctrl(mut w, 100u32)
+        assert w.a.own.editor.texts[0].ed.selected() == "one" && cursors(w) == 1
+        ctrl(mut w, 100u32)
+        assert cursors(w) == 2
+        ctrl(mut w, 100u32)
+        ctrl(mut w, 100u32)
+        assert cursors(w) == 3
+        write(mut w, "a")
+        write(mut w, "b")
+        assert first_text(w) == "ab = ab;\nones;\nab;\n" && cursors(w) == 3
+        press(mut w, .Backspace)
+        press(mut w, .Left)
+        write(mut w, "é")
+        assert first_text(w) == "éa = éa;\nones;\néa;\n"
+        let steps: u64 = 0
+        while first_text(w) != "one = one;\nones;\none;\n" && steps < 9 {
+            ctrl(mut w, 122u32)
+            steps += 1
+        }
+        assert steps < 9 && cursors(w) == 3
+        // Escape leaves the main one.
+        press(mut w, .Escape)
+        assert cursors(w) == 1
+        write(mut w, "x")
+        assert first_text(w) == "one = one;\nones;\nx;\n"
+        w.code.close()
+    }
+}
+
+test "several cursors: all matches, copy, cut and paste" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
+        let w = code_file("aa 1\nbb aa\ncc aa\n")
+        press(mut w, .Char { ch: std.text.Char(108u32) }, true, true)
+        assert cursors(w) == 3
+        press(mut w, .End, false, true)
+        ctrl(mut w, 99u32)
+        w.code.sync(mut w.a)
+        assert w.a.copying == .Some("aa 1\naa\naa")
+        ctrl(mut w, 120u32)
+        w.code.sync(mut w.a)
+        assert first_text(w) == "\nbb \ncc \n" && w.a.copying == .Some("aa 1\naa\naa")
+        // As many lines as cursors: one for each. Else all of it everywhere.
+        codepointer.update.paste(mut w.a, "x\r\ny\r\nz")
+        w.code.sync(mut w.a)
+        assert first_text(w) == "x\nbb y\ncc z\n" && cursors(w) == 3
+        codepointer.update.paste(mut w.a, "--")
+        w.code.sync(mut w.a)
+        assert first_text(w) == "x--\nbb y--\ncc z--\n"
+        // A change of the app is for one place, and so is the cursor then.
+        codepointer.update.run(mut w.a, codepointer.texteditor.cmd(.MoveLines { down: true }))
+        w.code.sync(mut w.a)
+        assert cursors(w) == 1 && first_text(w) == "bb y--\nx--\ncc z--\n"
+        w.code.close()
+    }
+}
+
+test "several cursors: above and below, new lines and completion" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
+        let w = code_file("    abcd;\n  x\n    abcd;\n")
+        press(mut w, .End)
+        // The short line in between does not move the column.
+        press(mut w, .Down, true, false, true)
+        press(mut w, .Down, true, false, true)
+        assert cursors(w) == 3
+        write(mut w, "!")
+        assert first_text(w) == "    abcd;!\n  x!\n    abcd;!\n"
+        // There is nothing above the first line.
+        press(mut w, .Up, true, false, true)
+        assert cursors(w) == 3
+        press(mut w, .Enter)
+        write(mut w, "y")
+        assert first_text(w) == "    abcd;!\n    y\n  x!\n  y\n    abcd;!\n    y\n"
+        // A word of the list goes to all of them.
+        write(mut w, " abc")
+        assert w.a.own.editor.completion.words.any { o => o.text == "abcd" }
+        codepointer.texteditor.complete(mut w.a, w.a.own.editor.completion.words.find_index({ o => o.text == "abcd" }) ?? 99)
+        w.code.sync(mut w.a)
+        assert first_text(w) == "    abcd;!\n    y abcd\n  x!\n  y abcd\n    abcd;!\n    y abcd\n" && cursors(w) == 3
+        w.code.close()
+    }
+}
+
+/// A click with the left button at a letter of the first text, and with `to` the mouse goes on to another one.
+fn click_letter(mut w: Win, line: u64, col: u64, mods: ui.Mods, to: Option<(u64, u64)> = .None) needs { std.sys.Fs, std.sys.Env, scintilla.Sys, codepointer.app.Plugins } {
+    let ed = w.a.own.editor.texts[0].ed.clone()
+    let end = to ?? (line, col)
+    for step in [(ui.InputKind.Down { button: .Left, clicks: 1 }, line, col), (ui.InputKind.Move, end.0, end.1), (ui.InputKind.Up { button: .Left }, end.0, end.1)] {
+        if step.0 is .Move && to.is_none() { continue }
+        let ev = ui.InputEvent { kind: step.0.clone(), x: ed.code.gutter + step.2.to_f32() * ed.cell.w + 1.0, y: (step.1.to_f32() + 0.5) * ed.cell.h, rect: ui.Rect.new(0.0, 0.0, ed.w, ed.h), mods, time_ns: 0 }
+        codepointer.update.update(mut w.a, .Edit { id: .Editor, ev, cell: ed.cell })
+        w.code.sync(mut w.a)
+    }
+}
+
+test "several cursors with the mouse" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
+        let w = code_file("abcd\nabcd\nabcd\n")
+        let alt = ui.Mods { opt: true }
+        click_letter(mut w, 0, 1, ui.Mods {})
+        click_letter(mut w, 1, 2, alt)
+        click_letter(mut w, 2, 3, alt)
+        assert cursors(w) == 3
+        // On a cursor it takes that one away.
+        click_letter(mut w, 1, 2, alt)
+        assert cursors(w) == 2
+        write(mut w, "-")
+        assert first_text(w) == "a-bcd\nabcd\nabc-d\n"
+        // Ctrl is for going to a definition, and adds none.
+        click_letter(mut w, 1, 1, ui.Mods { cmd: true })
+        assert cursors(w) == 1
+        // With Shift too it selects a rectangle, which begins at the cursor.
+        click_letter(mut w, 0, 1, ui.Mods {})
+        click_letter(mut w, 1, 2, ui.Mods { opt: true, shift: true }, .Some((2, 3)))
+        assert cursors(w) == 3
+        ctrl(mut w, 99u32)
+        w.code.sync(mut w.a)
+        assert w.a.copying == .Some("-b\nbc\nbc")
+        write(mut w, "(")
+        assert first_text(w) == "a(-b)cd\na(bc)d\na(bc)-d\n"
+        click_letter(mut w, 0, 0, ui.Mods {})
+        assert cursors(w) == 1
+        w.code.close()
+    }
+}
+
 /// The circles at the side, by their rows, and how many thin pieces there are under the text.
 fn problems(w: Win, i: u64) -> (Vec<u64>, u64) {
     let ed = w.a.own.editor.texts[i].ed

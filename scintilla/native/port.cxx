@@ -664,6 +664,7 @@ struct State {
     // 1 when there is something to undo, and 2 more to redo.
     uint64_t steps;
     double caret_x, caret_y;
+    uint64_t cursors;
 };
 
 // More than this in one go, and the app takes the whole text instead.
@@ -681,6 +682,8 @@ constexpr int SAME_WORD = INDICATOR_CONTAINER;
 constexpr int PROBLEM_LINE = SAME_WORD + 1;
 // Shorter words, as "i" and "if", are everywhere and get no marks.
 constexpr Sci::Position LEAST_LETTERS = 3;
+// Each cursor has to move with every letter, so a very common word in a large text does not get one everywhere.
+constexpr size_t MOST_CURSORS = 2000;
 
 class Port : public ScintillaBase {
     Canvas canvas;
@@ -748,6 +751,10 @@ public:
         }
         Send(Message::IndicSetStyle, SAME_WORD, INDIC_STRAIGHTBOX);
         Send(Message::IndicSetUnder, SAME_WORD, 1);
+        Send(Message::SetMultipleSelection, 1);
+        Send(Message::SetAdditionalSelectionTyping, 1);
+        // Undo brings the cursors back too.
+        Send(Message::SetUndoSelectionHistory, SC_UNDO_SELECTION_HISTORY_ENABLED);
         // The app draws nothing behind a drag of text.
         dragDropEnabled = false;
     }
@@ -893,7 +900,8 @@ public:
 
     // The word at the caret, or the one that is selected and nothing else.
     std::string WordAtCaret() {
-        if (!same_words || sel.Count() != 1) {
+        // While the same word is selected in several places, the marks show where else it is.
+        if (!same_words || (sel.Count() != 1 && sel.RangeMain().Empty())) {
             return {};
         }
         const auto from = sel.RangeMain().Start().Position(), to = sel.RangeMain().End().Position();
@@ -963,13 +971,50 @@ public:
         return 0;
     }
 
-    // A new line starts below the one before it, and deeper after what opens a block.
+    // The numbers of the cursors, in the order of the text.
+    std::vector<size_t> InOrder() const {
+        std::vector<size_t> out(sel.Count());
+        for (size_t r = 0; r < out.size(); r++) {
+            out[r] = r;
+        }
+        std::ranges::sort(out, [&](size_t a, size_t b) { return sel.Range(a) < sel.Range(b); });
+        return out;
+    }
+
+    // A rectangle becomes a cursor in each line, which then goes its own way.
+    void Loosen() {
+        if (sel.IsRectangular()) {
+            sel.selType = Selection::SelTypes::stream;
+        }
+    }
+
     void Added(int ch) {
-        if (indenting || sel.Count() != 1) {
+        if (indenting || (ch != '\n' && ch != '}')) {
             return;
         }
         indenting = true;
-        const Sci::Line line = pdoc->SciLineFromPosition(CurrentPosition());
+        Loosen();
+        {
+            const UndoGroup group(pdoc, sel.Count() > 1);
+            for (const size_t r : InOrder()) {
+                Indent(ch, r);
+            }
+        }
+        indenting = false;
+    }
+
+    void PutCursor(size_t r, Sci::Position to) {
+        if (sel.Count() == 1) {
+            SetEmptySelection(to);
+        } else {
+            sel.Range(r) = SelectionRange(to);
+        }
+    }
+
+    // A new line starts below the one before it, and deeper after what opens a block.
+    void Indent(int ch, size_t r) {
+        const Sci::Position caret = sel.Range(r).caret.Position();
+        const Sci::Line line = pdoc->SciLineFromPosition(caret);
         const int step = static_cast<int>(Send(Message::GetTabWidth));
         if (ch == '\n' && line > 0) {
             int depth = pdoc->GetLineIndentation(line - 1);
@@ -979,17 +1024,16 @@ public:
             }
             if (depth > 0) {
                 const Sci::Position to = pdoc->SetLineIndentation(line, depth);
-                SetEmptySelection(to);
+                PutCursor(r, to);
             }
         }
-        if (ch == '}' && Braces() && pdoc->GetLineIndentPosition(line) == CurrentPosition() - 1) {
-            const sptr_t open = Send(Message::BraceMatch, CurrentPosition() - 1, 0);
+        if (ch == '}' && Braces() && pdoc->GetLineIndentPosition(line) == caret - 1) {
+            const sptr_t open = Send(Message::BraceMatch, caret - 1, 0);
             if (open >= 0) {
                 pdoc->SetLineIndentation(line, pdoc->GetLineIndentation(pdoc->SciLineFromPosition(open)));
-                SetEmptySelection(pdoc->GetLineIndentPosition(line) + 1);
+                PutCursor(r, pdoc->GetLineIndentPosition(line) + 1);
             }
         }
-        indenting = false;
     }
 
     // What the app asks for
@@ -1172,6 +1216,7 @@ public:
         if (pair == std::string_view::npos || sel.Empty()) {
             return false;
         }
+        Loosen();
         const UndoGroup group(pdoc);
         for (size_t r = 0; r < sel.Count(); r++) {
             if (sel.Range(r).Empty()) {
@@ -1211,8 +1256,205 @@ public:
         if (clean.size() == 1 && Wrap(clean[0])) {
             return;
         }
+        // Scintilla joins letters to one step to undo only for a single cursor.
+        const bool several = sel.Count() > 1;
+        if (several) {
+            pdoc->BeginUndoAction(!typed_at.empty() && typed_at == Carets() && typed_length == pdoc->Length() && !pdoc->IsSavePoint());
+        }
         InsertCharacter(clean, CharacterSource::DirectInput);
+        typed_at.clear();
+        if (several) {
+            pdoc->EndUndoAction();
+            typed_at = Carets();
+            typed_length = pdoc->Length();
+        }
     }
+
+    // Empty when something is selected.
+    std::vector<Sci::Position> Carets() const {
+        std::vector<Sci::Position> out;
+        for (size_t r = 0; r < sel.Count(); r++) {
+            if (!sel.Range(r).Empty()) {
+                return {};
+            }
+            out.push_back(sel.Range(r).caret.Position());
+        }
+        return out;
+    }
+    // Where the last letter has left the cursors, and how long the text was then.
+    std::vector<Sci::Position> typed_at;
+    Sci::Position typed_length = 0;
+
+    // Several cursors
+
+    std::string TextOf(const SelectionRange &r) const { return RangeText(r.Start().Position(), r.End().Position()); }
+
+    void One() {
+        if (sel.IsRectangular()) {
+            SetEmptySelection(CurrentPosition());
+        } else {
+            sel.DropAdditionalRanges();
+        }
+        canvas.dirty = true;
+    }
+
+    // Selects the word at the cursor, and after that the next place, or `all` places, with the same text. A word that
+    // was found so is looked for as a whole word.
+    void AddSame(bool all) {
+        Loosen();
+        if (sel.RangeMain().Empty()) {
+            const auto at = CurrentPosition();
+            const auto start = pdoc->ExtendWordSelect(at, -1, true), end = pdoc->ExtendWordSelect(at, 1, true);
+            if (start == end) {
+                return;
+            }
+            sel.RangeMain() = SelectionRange(end, start);
+            whole = TextOf(sel.RangeMain());
+            canvas.dirty = true;
+            if (!all) {
+                return;
+            }
+        }
+        const auto from = sel.RangeMain().Start().Position(), to = sel.RangeMain().End().Position();
+        const std::string text = TextOf(sel.RangeMain());
+        const bool words = text == whole && pdoc->IsWordStartAt(from) && pdoc->IsWordEndAt(to);
+        const auto flags = words ? FindOption::MatchCase | FindOption::WholeWord : FindOption::MatchCase;
+        const size_t main = sel.Main();
+        std::vector<Sci::Position> taken;
+        for (size_t r = 0; r < sel.Count(); r++) {
+            taken.push_back(sel.Range(r).Start().Position());
+        }
+        std::ranges::sort(taken);
+        // Behind the last one that was added, and then from the start of the text.
+        for (const auto &part : {std::pair{to, pdoc->Length()}, std::pair{Sci::Position{0}, from}}) {
+            for (auto at = part.first; sel.Count() < MOST_CURSORS;) {
+                auto length = static_cast<Sci::Position>(text.size());
+                const auto found = pdoc->FindText(at, part.second, text.c_str(), flags, &length);
+                if (found < 0) {
+                    break;
+                }
+                at = found + length;
+                if (std::ranges::binary_search(taken, found)) {
+                    continue;
+                }
+                sel.AddSelectionWithoutTrim(SelectionRange(at, found));
+                if (!all) {
+                    sel.RemoveDuplicates();
+                    Shown();
+                    return;
+                }
+            }
+        }
+        sel.SetMain(main);
+        canvas.dirty = true;
+    }
+
+    void Shown() {
+        SetLastXChosen();
+        Reveal();
+        canvas.dirty = true;
+    }
+
+    // One more cursor in the line above the first one, or below the last one. It keeps to the same column past lines
+    // that are shorter.
+    void AddLine(bool down) {
+        Loosen();
+        const auto order = InOrder();
+        const SelectionPosition at = sel.Range(down ? order.back() : order.front()).caret;
+        const SelectionPosition to = PositionUpOrDown(at, down ? 1 : -1, lastXChosen);
+        if (pcs->DisplayFromDoc(pdoc->SciLineFromPosition(to.Position())) == pcs->DisplayFromDoc(pdoc->SciLineFromPosition(at.Position())) && !Wrapping()) {
+            return;
+        }
+        if (to == at) {
+            return;
+        }
+        sel.AddSelection(SelectionRange(to));
+        sel.RemoveDuplicates();
+        Reveal();
+        canvas.dirty = true;
+    }
+
+    // 0 the next place with the same text, 1 all of them, 2 a cursor above, 3 one below, 4 only the main one.
+    void Several(uint32_t what) {
+        switch (what) {
+        case 0: AddSame(false); break;
+        case 1: AddSame(true); break;
+        case 2: AddLine(false); break;
+        case 3: AddLine(true); break;
+        default: One();
+        }
+    }
+
+    // All that is selected, each part in a line of its own.
+    void Gather() {
+        gathered.clear();
+        bool first = true;
+        for (const size_t r : InOrder()) {
+            if (!sel.Range(r).Empty()) {
+                if (!first) {
+                    gathered += '\n';
+                }
+                gathered += TextOf(sel.Range(r));
+                first = false;
+            }
+        }
+    }
+
+    // Each cursor gets the whole text, or its own line when there are as many.
+    void PasteText(std::string_view text) {
+        if (pdoc->IsReadOnly()) {
+            return;
+        }
+        Loosen();
+        const std::string clean = Clean(text);
+        std::vector<std::string_view> lines;
+        for (size_t from = 0;;) {
+            const auto end = clean.find('\n', from);
+            lines.push_back(std::string_view(clean).substr(from, end == std::string::npos ? end : end - from));
+            if (end == std::string::npos) {
+                break;
+            }
+            from = end + 1;
+        }
+        if (lines.size() == sel.Count() + 1 && lines.back().empty()) {
+            lines.pop_back();
+        }
+        const bool each = lines.size() == sel.Count();
+        const UndoGroup group(pdoc);
+        size_t n = 0;
+        for (const size_t r : InOrder()) {
+            Put(r, sel.Range(r).Start().Position(), each ? lines[n] : std::string_view(clean));
+            n++;
+        }
+        Shown();
+    }
+
+    // Puts a text in place of all from there to the end of a selection. The other cursors move along.
+    void Put(size_t r, Sci::Position from, std::string_view text) {
+        pdoc->DeleteChars(from, sel.Range(r).End().Position() - from);
+        const auto length = pdoc->InsertString(from, text);
+        sel.Range(r) = SelectionRange(from + length);
+    }
+
+    // Completes the word at each cursor that stands behind the same letters as the main one.
+    void Complete(std::string_view typed, std::string_view word) {
+        if (pdoc->IsReadOnly()) {
+            return;
+        }
+        Loosen();
+        const UndoGroup group(pdoc);
+        for (const size_t r : InOrder()) {
+            const auto at = sel.Range(r).caret.Position(), from = at - static_cast<Sci::Position>(typed.size());
+            if (sel.Range(r).Empty() && from >= 0 && RangeText(from, at) == typed) {
+                Put(r, from, word);
+            }
+        }
+        Shown();
+    }
+
+    std::string gathered;
+    // The word that `AddSame` has selected itself.
+    std::string whole;
 
     bool Key(int key, int mods) {
         bool consumed = false;
@@ -1231,6 +1473,12 @@ public:
         }
         // The app has counted the clicks already: this makes Scintilla count the same.
         clock += kind == 0 && clicks <= 1 ? 10000 : 1;
+        // Alt adds a cursor, for which Scintilla has Ctrl, and with Shift it selects a rectangle. What Ctrl does in the
+        // text is up to the app.
+        constexpr int SHIFT = 1, CTRL = 2, ALT = 4;
+        if (!PointInSelMargin(at)) {
+            mods = (mods & ALT) == 0 ? mods & SHIFT : (mods & SHIFT) != 0 ? SHIFT | ALT : CTRL;
+        }
         const auto m = static_cast<KeyMod>(mods);
         if (kind == 0) {
             ButtonDownWithModifiers(at, clock, m);
@@ -1472,6 +1720,7 @@ public:
         const Point caret = PointMainCaret();
         s.caret_x = caret.x;
         s.caret_y = caret.y;
+        s.cursors = sel.Count();
     }
 
     void Scroll(uint64_t first, double left) {
@@ -1480,6 +1729,7 @@ public:
     }
 
     void SelectPlaces(const State &s) {
+        sel.Clear();
         SetSelection(Offset(s.caret_line, s.caret_col), Offset(s.anchor_line, s.anchor_col));
         SetLastXChosen();
         canvas.dirty = true;
@@ -1662,6 +1912,14 @@ void cp_sci_fold(uint64_t h, uint32_t what) { SAFE(port(h)->Fold(what);) }
 void cp_sci_match(uint64_t h, uint32_t select) { SAFE(port(h)->Match(select != 0);) }
 
 // How many changes there are, or the largest number when the whole text has to be taken.
+void cp_sci_several(uint64_t h, uint32_t what) { SAFE(port(h)->Several(what);) }
+void cp_sci_paste(uint64_t h, const uint8_t *text, size_t n) { SAFE(port(h)->PasteText(view(text, n));) }
+void cp_sci_complete(uint64_t h, const uint8_t *typed, size_t n, const uint8_t *word, size_t m) { SAFE(port(h)->Complete(view(typed, n), view(word, m));) }
+size_t cp_sci_gather(uint64_t h) {
+    SAFE(port(h)->Gather(); return port(h)->gathered.size();)
+    return 0;
+}
+size_t cp_sci_gathered(uint64_t h, uint8_t *to, size_t room) { return give(port(h)->gathered, to, room); }
 uint32_t cp_sci_changes(uint64_t h) { return port(h)->TooMany() ? UINT32_MAX : static_cast<uint32_t>(port(h)->Changes().size()); }
 void cp_sci_change(uint64_t h, uint32_t i, Change *c) { *c = port(h)->Changes()[i].first; }
 size_t cp_sci_change_text(uint64_t h, uint32_t i, uint8_t *to, size_t room) { return give(port(h)->Changes()[i].second, to, room); }

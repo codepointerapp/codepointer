@@ -159,6 +159,12 @@ Ctrl+Shift+P opens the command palette, which lists every command of the menus w
 name, as "save as", the first letters of its words, or a shortcut, as "alt+left", and press Enter.
 "+r" is short for "ctrl+r".
 
+The code editor can have several cursors, with the keys of VS Code. Ctrl+D selects the word, and each time after that also
+the next place where it is; Ctrl+Shift+L selects all of them, up to 2000. Ctrl+Alt+Up and Ctrl+Alt+Down add a cursor in
+the next line, Alt and a click adds one there or takes it away, and Shift+Alt with the mouse selects a rectangle. What is
+copied from several cursors goes back to as many, a line for each. Escape leaves only the main one. Moving lines,
+comments and Replace are for the main one too.
+
 ## Keys on a Mac
 
 Where this page says Ctrl, a Mac has Cmd, and Option is its Alt. macOS keeps some keys to itself, so these differ there:
