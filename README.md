@@ -165,10 +165,15 @@ the next line, Alt and a click adds one there or takes it away, and Shift+Alt wi
 copied from several cursors goes back to as many, a line for each. Escape leaves only the main one. Moving lines,
 comments and Replace are for the main one too.
 
-## Changes of Git
+## Changes and terminals
 
 Changes of Git are shown in the code editor. Those of a commit with several files show only the names of the files at
 first; Alt+0 folds them again, and Alt+Shift+0 unfolds all. Two clicks on a line open the file there, as it is now.
+
+"+ New", beside the tabs of the terminals, opens another one with the default shell. Held down, or clicked with the right
+button, it lists the shells, and the one you choose is the default from then on. The list is a line in the settings of
+the terminal, `name = program arguments; ...`, with quotes around a path with spaces. An empty one is filled in with the
+shells that are found. Ctrl+W closes a terminal whose program has ended; one that runs gets that key itself.
 
 ## Keys on a Mac
 
