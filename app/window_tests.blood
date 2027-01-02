@@ -47,7 +47,7 @@ struct Box {
 /// that is provided, so this is a service too.
 service Screen { fn input(mut w: Win, ev: ui.Input) -> Vec<codepointer.app.Msg> }
 
-layer Unseen: Screen needs { std.sys.Fs, std.sys.Env } {
+layer Unseen: Screen needs { std.sys.Fs, std.sys.Env, litehtml.Sys } {
     fn input(mut w: Win, ev: ui.Input) -> Vec<codepointer.app.Msg> {
         // Drawing uses no files, so it gets empty ones.
         provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.empty()), codepointer.plugins.Live } {
@@ -81,7 +81,7 @@ fn write(mut w: Win, text: str) needs { std.sys.Fs, std.sys.Env, scintilla.Sys, 
 fn home() -> std.sys.EnvMap { std.sys.EnvMap.from([("HOME", "/home/x"), ("USERPROFILE", "/home/x")]) catch { _ => std.sys.EnvMap.empty() } }
 
 test "a click on the text, typing and the shortcuts" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         ctrl(mut w, 110u32)
@@ -111,7 +111,7 @@ test "a click on the text, typing and the shortcuts" {
 }
 
 test "the boxes of the find form search again, and replacing follows them" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         ctrl(mut w, 110u32)
@@ -135,8 +135,73 @@ test "the boxes of the find form search again, and replacing follows them" {
     }
 }
 
+/// The middle of a word on the page of a Markdown text, in the window.
+fn on_page(w: Win, word: str) -> (f32, f32) needs { litehtml.Sys, codepointer.app.Plugins } {
+    let l = codepointer.layout.of(w.a)
+    let d = litehtml.drawing(w.a.tabs[w.a.current].id)
+    for op in d.ops {
+        if op.kind == litehtml.TEXT && d.text[op.from.to_u64()..(op.from + op.len).to_u64()] == word { return (w.a.w - l.page + op.x + op.w / 2.0, w.a.h - l.content + op.y + op.h / 2.0) }
+    }
+    (0.0, 0.0)
+}
+
+test "the page of a Markdown file: pictures, links and selected text" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
+        std.sys.Fs.make_dir_all("/home/x")?
+        std.sys.Fs.make_dir_all("/p")?
+        codepointer.files.write("/p/a.svg", "<svg viewBox=\"0 0 20 10\"><rect width=\"9\" height=\"9\"/></svg>")?
+        codepointer.files.write("/p/b.md", "# Other")?
+        codepointer.files.write("/p/a.md", "one two three\n\n[there](b.md) [web](https://x.org/)\n\n![p](a.svg) ![q](no.png)\n\n```\n${"/long/path".repeat(40)}\n```\n")?
+        let w = open()
+        codepointer.tabs.open(mut w.a, "/p/a.md")
+        show(mut w)
+        // The picture that is not there stays a text, and is not looked for again.
+        for _ in 0..5 { codepointer.update.update(mut w.a, .Work) }
+        assert w.a.own.editor.texts[0].preview.pictures.len() == 1 && !codepointer.texteditor.has_work(w.a)
+        show(mut w)
+        assert litehtml.drawing(w.a.tabs[0].id).ops.any({ op => op.kind == litehtml.PICTURE && op.w > 0.0 })
+        // A long path goes on in the next line.
+        for op in litehtml.drawing(w.a.tabs[0].id).ops { assert op.x + op.w <= codepointer.layout.of(w.a).page }
+        // A drag selects, and Ctrl+C copies that and not the text of the editor.
+        let from = on_page(w, "two")
+        let to = on_page(w, "three")
+        send(mut w, .Move { x: from.0, y: from.1 })
+        assert w.a.over is .Text
+        send(mut w, .Down { x: from.0, y: from.1 })
+        send(mut w, .Move { x: to.0, y: to.1 })
+        send(mut w, .Up { x: to.0, y: to.1 })
+        ctrl(mut w, 'c')
+        assert w.a.wants.any({ x => x is .Copy { text } && text == "two three" })
+        // Two clicks select a word. Each event has a new scene here, which cannot count them.
+        let l = codepointer.layout.of(w.a)
+        let page = ui.Rect.new(w.a.w - l.page, w.a.h - l.content, l.page, l.content)
+        for kind in [ui.InputKind.Down { button: .Left, clicks: 2 }, .Up { button: .Left }] { codepointer.update.update(mut w.a, .Mouse { id: "page", ev: ui.InputEvent { kind: kind.clone(), x: from.0 - page.x, y: from.1 - page.y, rect: page, mods: ui.Mods {}, time_ns: 0 } }) }
+        ctrl(mut w, 'c')
+        assert w.a.wants.any({ x => x is .Copy { text } && text == "two" })
+        ctrl(mut w, 'a')
+        ctrl(mut w, 'c')
+        assert w.a.wants.any({ x => x is .Copy { text } && text.starts_with("one two three\n") && text.contains("there web") })
+        // Typing goes to the editor again after a click there.
+        click(mut w, w.a.w - codepointer.layout.of(w.a).page - 200.0, 200.0)
+        ctrl(mut w, 'a')
+        ctrl(mut w, 'c')
+        assert w.a.wants.any({ x => x is .Copy { text } && text.contains("[there](b.md)") })
+        // A link tells where it goes, and opens there.
+        let web = on_page(w, "web")
+        // The editor is left at the first move, which takes the hint away.
+        send(mut w, .Move { x: web.0, y: web.1 })
+        send(mut w, .Move { x: web.0 + 1.0, y: web.1 })
+        assert w.a.over is .Pointer && w.a.hint == "https://x.org/"
+        click(mut w, web.0, web.1)
+        assert w.a.wants.any({ x => x is .OpenOutside { path } && path == "https://x.org/" })
+        let there = on_page(w, "there")
+        click(mut w, there.0, there.1)
+        assert w.a.current_file() == "/p/b.md"
+    }
+}
+
 test "the picture of an SVG file is beside the text and follows it" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.svg", "<svg viewBox=\"0 0 20 10\"><rect width=\"9\" height=\"9\"/></svg>")?
@@ -160,7 +225,7 @@ test "the picture of an SVG file is beside the text and follows it" {
 }
 
 test "the menus open, change and close" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         let menus = codepointer.menus.build(w.a)
@@ -187,7 +252,7 @@ test "the menus open, change and close" {
 }
 
 test "tabs close, and ask when there are changes" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.txt", "one\n")?
@@ -217,7 +282,7 @@ test "tabs close, and ask when there are changes" {
 }
 
 test "a text from a backup says so, and the file can be had back" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         for coded in [false, true] { for way in 0..4u64 {
@@ -282,7 +347,7 @@ test "a text from a backup says so, and the file can be had back" {
 }
 
 test "every way to close a changed file asks, yes or no" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         for coded in [false, true] { for way in 0..6u64 { for save in [false, true] {
@@ -334,7 +399,7 @@ test "every way to close a changed file asks, yes or no" {
 }
 
 test "the keys of a question: letters, Tab and the arrows" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         for way in 0..12u64 {
@@ -383,7 +448,7 @@ test "the keys of a question: letters, Tab and the arrows" {
 }
 
 test "closing never asks, and everything comes back" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.txt", "one\n")?
@@ -405,7 +470,7 @@ test "closing never asks, and everything comes back" {
 }
 
 test "settings change only with OK" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         codepointer.update.run(mut w.a, .Settings)
@@ -426,7 +491,7 @@ test "settings change only with OK" {
 }
 
 test "the mouse in the panels, and the tree of a JSON file" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.json", "{\"a\": 1, \"b\": [1, 2]}")?
@@ -476,7 +541,7 @@ test "the mouse in the panels, and the tree of a JSON file" {
 }
 
 test "a text that cannot be kept stops the closing once" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x/.codepointer-dev")?
         let w = open()
         // A file is where the folder of the backups should be.
@@ -492,7 +557,7 @@ test "a text that cannot be kept stops the closing once" {
 }
 
 test "the editor and the terminal have a font each" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x/.codepointer-dev")?
         // Older settings had 0 for the size of the editor.
         codepointer.files.write("/home/x/.codepointer-dev/settings.ini", "[editor]\nfont_size = 17\n\n[terminal]\nfont_size = 0\n")?
@@ -553,7 +618,7 @@ test "the editor and the terminal have a font each" {
 }
 
 test "Alt arrives as text" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         ctrl(mut w, 110u32)
@@ -569,7 +634,7 @@ test "Alt arrives as text" {
 }
 
 test "the menu of all menus is nested" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         assert codepointer.begin([]).hide_menus
         let w = open()
@@ -607,7 +672,7 @@ test "the menu of all menus is nested" {
 }
 
 test "texts are kept on exit, and not before" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         for f in ["a.txt", "b.txt"] { codepointer.files.write("/p/$f", "one\n")? }
@@ -642,7 +707,7 @@ test "texts are kept on exit, and not before" {
 }
 
 test "tabs of every kind after a restart" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p/repo")?
         codepointer.files.write("/p/a.txt", "one\n")?
@@ -670,7 +735,7 @@ test "tabs of every kind after a restart" {
 }
 
 test "images and binary files are refused, and a restart goes on without them" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.txt", "one\n")?
@@ -699,7 +764,7 @@ test "images and binary files are refused, and a restart goes on without them" {
 
 test "a path of Windows after a restart" {
     if !std.os.windows() { return }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("C:/new work")?
         codepointer.files.write("C:/new work/table é.txt", "one\r\n")?
         let s = codepointer.settings.Settings.new()
@@ -715,7 +780,7 @@ test "a path of Windows after a restart" {
 }
 
 test "Ctrl+, opens the settings, and the theme comes from a list" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         // Also from a terminal, where Ctrl and a letter belong to the program.
@@ -755,7 +820,7 @@ test "Ctrl+, opens the settings, and the theme comes from a list" {
 }
 
 test "each plugin brings its own menus" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         codepointer.update.run(mut w.a, .New)
@@ -776,7 +841,7 @@ test "each plugin brings its own menus" {
 }
 
 test "whether a plugin is used is only in the file" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x/.codepointer-dev")?
         codepointer.files.write("/home/x/.codepointer-dev/settings.ini", "[git]\nenabled = false\n")?
         let w = open()
@@ -799,7 +864,7 @@ test "whether a plugin is used is only in the file" {
 }
 
 test "a yes goes back to the plugin that asked" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         w.a.wants = []
@@ -824,7 +889,7 @@ test "a yes goes back to the plugin that asked" {
 }
 
 test "a tab says itself how it is saved" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/old.txt", "old\n")?
@@ -856,7 +921,7 @@ test "a tab says itself how it is saved" {
 }
 
 test "the system is asked for a file, and the app where it cannot" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen, desktop.Host.Memory } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen, desktop.Host.Memory } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/old.txt", "old\n")?
         codepointer.files.write("/p/a.txt", "a\n")?
@@ -900,7 +965,7 @@ test "the system is asked for a file, and the app where it cannot" {
 }
 
 test "the native dialogs can be turned off, where there are any" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         let g = codepointer.settings.GLOBAL
@@ -943,7 +1008,7 @@ fn closed_files(a: codepointer.app.App) -> Vec<str> needs { codepointer.app.Plug
 }
 
 test "closed files can be opened again" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let deep = "/p/a_folder_with_a_long_name/and_another_one_with_a_long_name"
         std.sys.Fs.make_dir_all(deep)?
@@ -1032,7 +1097,7 @@ test "closed files can be opened again" {
 }
 
 test "a closed tab leaves nothing behind in its plugin" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.txt", "one\n")?
@@ -1057,7 +1122,7 @@ test "a closed tab leaves nothing behind in its plugin" {
 }
 
 test "the log is a file, which the Help menu opens at its end" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let file = "/home/x/.codepointer-dev/log.txt"
         let w = open()
@@ -1098,7 +1163,7 @@ test "the log is a file, which the Help menu opens at its end" {
 fn panel_titles(a: codepointer.app.App) -> str needs { codepointer.app.Plugins } { std.text.join(codepointer.app.Plugins.panels(a).map({ p => p.1.title.clone() }), ", ") }
 
 test "each plugin brings its own panels" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         assert panel_titles(w.a).is_empty() && w.a.bottom.is_none()
@@ -1135,7 +1200,7 @@ test "each plugin brings its own panels" {
 }
 
 test "every line and list is one of its own" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         codepointer.update.run(mut w.a, .New)
@@ -1187,7 +1252,7 @@ test "every line and list is one of its own" {
 }
 
 test "a yes is only for the question that is open" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/one.txt", "one\n")?
         codepointer.files.write("/p/two.txt", "two\n")?
@@ -1210,7 +1275,7 @@ test "a yes is only for the question that is open" {
 }
 
 test "a chosen path goes to the one that asks now" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/old.txt", "old\n")?
         let w = open()
@@ -1238,7 +1303,7 @@ test "a chosen path goes to the one that asks now" {
 }
 
 test "every button with a list offers something" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/CMakeLists.txt", "project(p)\nadd_executable(one a.c)\n")?
         let w = open()
@@ -1295,7 +1360,7 @@ fn sweep(mut w: Win, mut seen: Vec<str>) needs { std.sys.Fs, std.sys.Env, scinti
 }
 
 test "every line and list on the window is known to its plugin" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/a.json", "{\"a\": 1}")?
         let w = open()
@@ -1340,7 +1405,7 @@ test "what a plugin seals comes out as it went in" {
 }
 
 test "a command of every plugin arrives there" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         codepointer.files.write("/p/a.c", "int a;\n")?
         let w = open()
@@ -1366,7 +1431,7 @@ test "a command of every plugin arrives there" {
 }
 
 test "the edges of the panels can be dragged" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p/repo")?
         let w = open()
@@ -1386,7 +1451,7 @@ test "the edges of the panels can be dragged" {
 }
 
 test "Alt and an arrow go to the tab beside" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         for _ in 0..3u64 { ctrl(mut w, 110u32) }
@@ -1403,7 +1468,7 @@ test "Alt and an arrow go to the tab beside" {
 }
 
 test "a maximized window stays so, and keeps its other size" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         codepointer.update.update(mut w.a, .Size { info: ui.WindowInfo { w: 900.0, h: 600.0, focused: true } })
@@ -1426,7 +1491,7 @@ test "a maximized window stays so, and keeps its other size" {
 }
 
 test "the mouse shows which way the edge of a panel moves" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         let w = open()
@@ -1459,7 +1524,7 @@ test "the mouse shows which way the edge of a panel moves" {
 }
 
 test "the caret of an input line blinks" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         ctrl(mut w, 110u32)
@@ -1494,7 +1559,7 @@ fn written_at(path: str, text: str, ns: i64) needs { std.sys.Fs } fails { std.sy
 }
 
 test "a file changed by another program is read again, and asked about only with unsaved text" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         for f in ["a.txt", "b.txt"] { written_at("/p/$f", "one\n", 1000)? }
@@ -1520,7 +1585,7 @@ test "a file changed by another program is read again, and asked about only with
 }
 
 test "the cursor, the selection and the edges of each tab come back" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p/repo")?
         codepointer.files.write("/p/a.c", "int one;\n".repeat(300))?
@@ -1559,7 +1624,7 @@ test "the cursor, the selection and the edges of each tab come back" {
 }
 
 test "the search line tells that nothing was found" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         codepointer.files.write("/p/a.txt", "one two\n")?
@@ -1580,7 +1645,7 @@ test "the search line tells that nothing was found" {
 }
 
 test "the Help menu installs a desktop file" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         let w = open()
         w.a.program = ""
@@ -1606,7 +1671,7 @@ fn escapes(a: codepointer.app.App) -> u64 {
 }
 
 test "Escape brings the keyboard back to the editor, and two of them from a terminal" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?
         std.sys.Fs.make_dir_all("/p")?
         let w = open()
@@ -1669,7 +1734,7 @@ test "on a Mac Cmd is for the app, and Control for the terminal" {
     let cmd = ui.Mods { cmd: true }
     assert codepointer.term.mods_of(control, true).ctrl && !codepointer.term.mods_of(cmd, true).ctrl
     assert codepointer.term.mods_of(cmd, false).ctrl && !codepointer.term.mods_of(control, false).ctrl
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/p")?
         std.sys.Fs.write("/p/a.txt", std.bytes.of_str("one\n"))?
         let w = open()
@@ -1692,7 +1757,7 @@ test "on a Mac Cmd is for the app, and Control for the terminal" {
 }
 
 test "on a Mac nothing is under the buttons of the window" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/p")?
         std.sys.Fs.write("/p/a.txt", std.bytes.of_str("one\n"))?
         let w = open()
@@ -1727,7 +1792,7 @@ test "Ctrl+G and a letter are one shortcut" {
     assert codepointer.menus.ctrl_then('g', 'c').text_on(false) == "Ctrl+G, C" && codepointer.menus.ctrl_then('g', 'c').text_on(true) == "Cmd+G, C"
     assert codepointer.menus.latin(67u32) == 'c' && codepointer.menus.latin(99u32) == 'c' && codepointer.menus.latin(0x5d1u32) == 'c'
     assert codepointer.menus.latin(0x5d6u32) == 'z' && codepointer.menus.latin(49u32) == 0
-    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, litehtml.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/p")?
         std.sys.Fs.write("/p/a.txt", std.bytes.of_str("one\n"))?
         let w = open()

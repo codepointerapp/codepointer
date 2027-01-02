@@ -96,14 +96,16 @@ on Qt is a complete pain. Here - poof, it just loads.
 Needs Blood 0.0.28 and wgpu-native, which has to be in `/usr/local`: `packaging/linux/wgpu.sh` installs it there, with
 a C compiler that finds it. `BLOOD_CC` names that one.
 
-The code editor is Scintilla, which is C++. Its script downloads and builds it with `clang++`, or with
-what `CXX` names; it has to run once, and does nothing when nothing has changed.
+The code editor is Scintilla, and litehtml lays out the preview of Markdown. Both are C++. Their scripts download and
+build them with `clang++`, or with what `CXX` names; they have to run once, and do nothing when nothing has changed.
 
     packaging/linux/wgpu.sh
     scintilla/build.sh
+    litehtml/build.sh
     export BLOOD_CC=/usr/local/bin/wgpu-clang
     blood build codepointer.ce.main --dev -o build/codepointer-ce
     blood test scintilla
+    blood test litehtml
     blood test app
 
 Run it with files or a folder: `build/codepointer-ce FOLDER FILE...`. A folder opens as a project.
@@ -129,13 +131,14 @@ Pictures without a screen, of a window in a given state (see the steps in `app/s
 
 ### Windows
 
-Needs LLVM (`clang++`), Visual Studio with its C++ tools and Windows SDK, and Git, whose Bash runs the script.
+Needs LLVM (`clang++`), Visual Studio with its C++ tools and Windows SDK, and Git, whose Bash runs the scripts.
 wgpu-native and `BLOOD_CC` are not needed. In PowerShell:
 
     & "C:\Program Files\Git\bin\bash.exe" scintilla/build.sh
+    & "C:\Program Files\Git\bin\bash.exe" litehtml/build.sh
     blood build codepointer.main --dev -o build/codepointer-dev.exe
 
-The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
+The scripts write `scintilla/lib/cpscintilla.lib` and `litehtml/lib/cplitehtml.lib`. When one fails:
 
 - `clang++: command not found`: LLVM is not in PATH. The script also looks in `C:\Program Files\LLVM\bin`, where the
   installer of LLVM puts it. For another place, add its `bin` folder to PATH.
@@ -144,6 +147,7 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
   and the C++ library of Microsoft does not bring it in by itself. Fix the file in `native/`, not the one in
   `download/`, which is not in the repo.
 - To build all of it again, delete `scintilla/lib/stamp`. To download it again too, delete `scintilla/download/`.
+  The same goes for `litehtml/`.
 
 ## Keys
 
@@ -240,6 +244,8 @@ desktop.
 - The minimap beside the text shows all lines, also folded ones, without the colours of the language.
 - `scintilla/`: Scintilla without a window. `native/` is ours, with the colours for Blood; Scintilla and Lexilla are not in
   the repo. `scintilla/build.sh --update` moves to their newest versions; run the tests after it.
+- `litehtml/`: litehtml, built in the same way. Blood's package `md` makes HTML of a Markdown text, litehtml says where
+  each word, line and picture of it goes, and the app draws that.
 - `flavors/`: the CE and official programs. `Flavor` in `app/files.blood` has what differs. The `package.blood` in
   the root is there because Blood refuses the `main` of a package that others depend on, unless the root names it.
 - `vendor/desktop`: a copy of Blood's package `ui.desktop` (MIT), for the file dialogs of the system. Its code is not
