@@ -1,0 +1,98 @@
+/// The words that the language servers offer while one is typed.
+namespace codepointer.lsp
+
+/// More are not worth a look.
+const MOST_WORDS: u64 = 2000
+
+/// What the protocol calls the kinds of a word, from 1.
+const KINDS: [str; 25] = ["text", "method", "function", "constructor", "field", "variable", "class", "interface", "module", "property", "unit", "value", "enum", "keyword", "snippet", "color", "file", "reference", "folder", "enum member", "constant", "struct", "event", "operator", "type parameter"]
+
+/// Asks the server of a file for the words at a place, when it has some there.
+fn ask_words(mut a: codepointer.app.App, tab: u64, path: str, line: u64, from: u64, word: str, sure: bool) {
+    let .Some(t) = a.own.editor.texts.find_index({ x => x.id == tab }) else { return }
+    let at: Option<(u64, u64)> = .None
+    for i in 0..a.own.lsp.servers.len() {
+        if !(a.own.lsp.servers[i].phase is .Ready) { continue }
+        if a.own.lsp.servers[i].docs.find_index({ d => d.path == path }) is .Some(n) { at = .Some((i, n)) }
+    }
+    let .Some(place) = at else { return }
+    let i = place.0
+    let .Some(letters) = a.own.lsp.servers[i].words.clone() else { return }
+    if line >= a.own.editor.texts[t].ed.buf.line_count() { return }
+    let text = a.own.editor.texts[t].ed.buf.line(line).clone()
+    let col = from + word.len()
+    if col > text.len() { return }
+    let begun = ""
+    if word.is_empty() { for l in letters { if !l.is_empty() && col >= l.len() && text.is_char_boundary(col - l.len()) && text[col - l.len()..col] == l { begun = l.clone() } } }
+    if !sure && begun.is_empty() { return }
+    let old: Vec<u64> = []
+    for q in a.own.lsp.servers[i].asked { if q.1 is .Words { tab: was, line: l, from: f, word: w } {
+        // Its answer is on the way, and tells whether to ask again.
+        if was == tab && l == line && f == from && codepointer.offers.begins(word, w) { return }
+        old.push(q.0)
+    } }
+    for id in old {
+        send(mut a, i, notice("$/cancelRequest", "{\"id\":$id}"))
+        a.own.lsp.servers[i].asked.retain { q => q.0 != id }
+    }
+    // It has to know the letter that was just typed.
+    let d = a.own.lsp.servers[i].docs[place.1].clone()
+    if d.tab != tab || d.rev != a.own.editor.texts[t].ed.buf.rev { catch_up(mut a, i, place.1, t) }
+    let column = if a.own.lsp.servers[i].bytes { col } else { unit_column(text, col) }
+    let how = if begun.is_empty() { "{\"triggerKind\":1}" } else { "{\"triggerKind\":2,\"triggerCharacter\":${quoted(begun)}}" }
+    ask(mut a, i, .Words { tab, line, from, word: word.clone() }, "textDocument/completion", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))}},\"position\":{\"line\":$line,\"character\":$column},\"context\":$how}")
+}
+
+/// What is put into the text for an item, as a word that begins at `from`, or nothing when it cannot be that.
+fn word_of(item: std.json.Value, text: str, line: u64, from: u64, bytes: bool) -> str {
+    let edit: Option<std.json.Value> = if item.get_view("textEdit") is .Some(e) { .Some(e.to_owned()) } else { .None }
+    let .Some(e) = edit else {
+        let plain = text_of(item, "insertText")
+        return if plain.is_empty() { text_of(item, "label").trim().clone() } else { plain }
+    }
+    let new = text_of(e, "newText")
+    let range: Option<std.json.Value> = if e.get_view("range") is .Some(r) { .Some(r.to_owned()) } else if e.get_view("insert") is .Some(r) { .Some(r.to_owned()) } else { .None }
+    let .Some(r) = range else { return "" }
+    let .Some(start) = r.get_view("start") else { return "" }
+    if number(start, "line") != line { return "" }
+    let units = number(start, "character")
+    let col = if bytes { units } else { byte_column(text, units) }
+    if col == from { return new }
+    // One that also changes what is before the word, as "." into "->", is no word.
+    if col > from || from > text.len() || !text.is_char_boundary(col) { return "" }
+    let before = text[col..from].clone()
+    if new.starts_with(before) { new[before.len()..].clone() } else { "" }
+}
+
+/// The words that a server has found.
+fn words_came(mut a: codepointer.app.App, i: u64, tab: u64, line: u64, from: u64, word: str, m: std.json.Value) {
+    // After an error, the next letter asks again.
+    if m.get_view("error").is_some() { return }
+    let .Some(t) = a.own.editor.texts.find_index({ x => x.id == tab }) else { return }
+    if line >= a.own.editor.texts[t].ed.buf.line_count() { return }
+    let text = a.own.editor.texts[t].ed.buf.line(line).clone()
+    let path = a.own.editor.texts[t].doc.path.clone()
+    let partial = false
+    let found: Vec<(str, codepointer.offers.Word)> = []
+    if m.get_view("result") is .Some(r) {
+        if r.get_view("isIncomplete") is .Some(p) { partial = p.as_bool() == .Some(true) }
+        let list = if r.get_view("items") is .Some(l) { l.to_owned() } else { r.to_owned() }
+        for n in 0..list.len() {
+            if found.len() == MOST_WORDS { break }
+            let .Some(item) = list.at_view(n) else { continue }
+            let new = word_of(item, text, line, from, a.own.lsp.servers[i].bytes)
+            if new.is_empty() || new.contains("\n") || !codepointer.offers.begins(new, word) { continue }
+            let kind = number(item, "kind")
+            let sort = text_of(item, "sortText")
+            found.push((if sort.is_empty() { text_of(item, "label") } else { sort }, codepointer.offers.Word { text: new, label: if kind > 0 && kind <= KINDS.len() { KINDS[kind - 1].clone() } else { "" } }))
+        }
+    }
+    found.sort_by { x, y => x.0.cmp(y.0) }
+    let words: Vec<codepointer.offers.Word> = []
+    for f in found {
+        let w = f.1.clone()
+        w.order = words.len() + 1
+        words.push(move w)
+    }
+    if codepointer.texteditor.offered(mut a, tab, line, from, word, move words, partial) is .Some(longer) { ask_words(mut a, tab, path, line, from, longer, true) }
+}

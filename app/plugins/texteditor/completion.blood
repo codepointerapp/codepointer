@@ -3,6 +3,8 @@ namespace codepointer.texteditor
 
 /// So many letters open the list.
 const LEAST: u64 = 3
+/// Who knows the language comes before who only knows words.
+const LATE: u64 = 10
 /// So many rows are seen at once.
 pub const SHOWN: u64 = 10
 /// What is longer is data, and no word.
@@ -19,9 +21,21 @@ pub struct Completion {
     /// Where the word begins.
     from: codepointer.text.Pos = codepointer.text.Pos {}
     pub word: str = ""
-    /// What the plugins were asked for, and their answers. They hold as long as the word goes on from there.
+    /// The word when the list began. The list stays as long as it goes on from there.
     base: str = ""
+    /// What the plugins have at once, and the word that they were asked for.
     offers: Vec<codepointer.offers.Offer> = []
+    near: Option<str> = .None
+    /// What came later, see `offered`. When that is not all, it is asked again for a longer word.
+    late: codepointer.offers.Offer = codepointer.offers.Offer {}
+    answered: bool = false
+    partial: bool = false
+    /// It began without a letter, as after a ".": other words are wrong there.
+    member: bool = false
+    /// The user has asked for it.
+    forced: bool = false
+    /// There are letters enough for the words that are there at once.
+    open: bool = false
     pub words: Vec<codepointer.offers.Word> = []
     pub now: u64 = 0
     pub top: u64 = 0
@@ -73,7 +87,7 @@ pub fn completing(a: codepointer.app.App) -> Option<u64> {
     let .Some(i) = current_file(a) else { return .None }
     let t = a.own.editor.texts[i]
     let c = a.own.editor.completion
-    if c.tab == t.id && c.rev == t.ed.buf.rev && a.focus == (.Edit { id: .Editor }) && a.dialog.is_none() && a.popup is .None { .Some(i) } else { .None }
+    if !c.words.is_empty() && c.tab == t.id && c.rev == t.ed.buf.rev && a.focus == (.Edit { id: .Editor }) && a.dialog.is_none() && a.popup is .None { .Some(i) } else { .None }
 }
 
 /// A letter is about to come into the text, or to go.
@@ -90,13 +104,13 @@ pub fn complete_typed(mut a: codepointer.app.App, i: u64) needs { codepointer.ap
     if a.own.editor.completion.typing is .Some(t) && t.0 == id {
         if t.1 == rev { return }
         a.own.editor.completion.typing = .None
-        return look_up(mut a, i, LEAST)
+        return look_up(mut a, i, false)
     }
     if a.own.editor.completion.tab == id && a.own.editor.completion.rev != rev { close_completion(mut a) }
 }
 
-/// The list for the word before the cursor, when that has at least so many letters.
-fn look_up(mut a: codepointer.app.App, i: u64, least: u64) needs { codepointer.app.Plugins } {
+/// The list for the word before the cursor, when that has enough letters or is asked for.
+fn look_up(mut a: codepointer.app.App, i: u64, forced: bool) needs { codepointer.app.Plugins } {
     let t = a.own.editor.texts[i]
     let b = t.ed.buf
     let at = b.caret
@@ -108,20 +122,78 @@ fn look_up(mut a: codepointer.app.App, i: u64, least: u64) needs { codepointer.a
         if line.byte(start) < 128 || line.byte(start) >= 192 { letters += 1 }
     }
     let inside = at.col < line.len() && codepointer.text.is_word(line.byte(at.col))
-    if t.ed.read_only || b.has_selection() || inside || letters < least || (letters > 0 && is_digit(line.byte(start))) { return close_completion(mut a) }
+    if t.ed.read_only || b.has_selection() || inside || (letters > 0 && is_digit(line.byte(start))) { return close_completion(mut a) }
     let word = line[start..at.col].clone()
-    let c = Completion { tab: t.id, rev: b.rev, from: codepointer.text.Pos { line: at.line, col: start }, word: word.clone(), base: word.clone() }
+    let c = Completion { tab: t.id, rev: b.rev, from: codepointer.text.Pos { line: at.line, col: start }, word: word.clone(), base: word.clone(), forced }
     let old = std.mem.take(mut a.own.editor.completion)
     if old.tab == c.tab && old.from == c.from && codepointer.offers.begins(word, old.base) {
         c.base = old.base.clone()
         c.offers = std.mem.take(mut old.offers)
-    } else { c.offers = codepointer.app.Plugins.offers(a, codepointer.offers.Ask { path: a.own.editor.texts[i].doc.path.clone(), word: word.clone() }) }
-    c.words = codepointer.offers.merge(c.offers, word)
-    if !c.words.is_empty() { a.own.editor.completion = move c }
+        c.near = old.near.clone()
+        c.late = std.mem.take(mut old.late)
+        c.answered = old.answered
+        c.partial = old.partial
+        c.member = old.member
+        c.forced = forced || old.forced
+    }
+    c.open = c.forced || letters >= LEAST
+    let path = a.own.editor.texts[i].doc.path.clone()
+    let has = if c.near is .Some(n) { codepointer.offers.begins(word, n) } else { false }
+    if c.open && !has {
+        c.offers = codepointer.app.Plugins.offers(a, codepointer.offers.Ask { path: path.clone(), word: word.clone() })
+        c.near = .Some(word.clone())
+    }
+    c.fill()
+    let more = c.open || (c.answered && c.partial)
+    let ask = !c.answered || c.partial || (c.open && c.late.words.is_empty())
+    let e = codepointer.app.Event.Completing { tab: c.tab, path, line: at.line, from: start, word, sure: more }
+    a.own.editor.completion = move c
+    if ask { codepointer.app.Plugins.event(mut a, e) }
+}
+
+/// Puts the words of all sources together.
+fn Completion.fill(mut c: Completion) {
+    let late = codepointer.offers.merge([c.late.clone()], c.word)
+    if !c.open || (c.member && !late.is_empty()) {
+        c.words = move late
+        return
+    }
+    let all = c.offers.clone()
+    all.push(c.late.clone())
+    c.words = codepointer.offers.merge(all, c.word)
+}
+
+/// The words that a plugin has found for an earlier `Completing`, where the word was `word`. Without `partial` these are
+/// all that go on from it. Returns the word of now when the plugin should look again for that.
+pub fn offered(mut a: codepointer.app.App, tab: u64, line: u64, from: u64, word: str, move words: Vec<codepointer.offers.Word>, partial: bool) -> Option<str> {
+    let .Some(i) = current_file(a) else { return .None }
+    let place = codepointer.text.Pos { line, col: from }
+    let c = std.mem.take(mut a.own.editor.completion)
+    let b = a.own.editor.texts[i].ed.buf
+    let same = a.own.editor.texts[i].id == tab && c.tab == tab && c.from == place && codepointer.offers.begins(c.word, word)
+    // The cursor may have gone elsewhere, without a letter.
+    if !same || b.rev != c.rev || b.caret != (codepointer.text.Pos { line, col: from + c.word.len() }) {
+        a.own.editor.completion = move c
+        return .None
+    }
+    let row: Option<str> = if c.chosen && c.now < c.words.len() { .Some(c.words[c.now].text.clone()) } else { .None }
+    if word.is_empty() && !c.forced && !words.is_empty() { c.member = true }
+    c.late = codepointer.offers.Offer { rank: LATE, words: move words }
+    c.answered = true
+    c.partial = partial
+    c.fill()
+    c.now = 0
+    c.top = 0
+    c.chosen = false
+    // The row that the user went to stays the chosen one.
+    if row is .Some(r) && c.words.find_index({ w => w.text == r }) is .Some(n) { c.go(n) }
+    let more: Option<str> = if partial && c.word != word { .Some(c.word.clone()) } else { .None }
+    a.own.editor.completion = move c
+    more
 }
 
 /// The word is complete as it is: others have it too.
-fn Completion.is_known(c: Completion) -> bool { c.offers.any({ o => o.words.any({ w => w.text == c.word }) }) }
+fn Completion.is_known(c: Completion) -> bool { c.late.words.any({ w => w.text == c.word }) || c.offers.any({ o => o.words.any({ w => w.text == c.word }) }) }
 
 fn Completion.go(mut c: Completion, to: u64) {
     c.now = to
@@ -152,10 +224,14 @@ pub fn complete(mut a: codepointer.app.App, n: u64) {
 pub fn completion_key(mut a: codepointer.app.App, key: ui.KeyIn, mods: ui.Mods) -> bool needs { codepointer.app.Plugins } {
     a.own.editor.completion.typing = .None
     if key is .Space && mods.cmd && !mods.shift && !mods.opt && !mods.ctrl && a.focus == (.Edit { id: .Editor }) && current_file(a) is .Some(i) {
-        look_up(mut a, i, 0)
+        look_up(mut a, i, true)
         return true
     }
-    if completing(a).is_none() { return false }
+    if completing(a).is_none() {
+        // A list that is still waited for is not wanted any more, unless this is a letter.
+        if !(key is .Char { .. } | .Space) { close_completion(mut a) }
+        return false
+    }
     let plain = !mods.cmd && !mods.opt && !mods.ctrl
     // Letters come again as a text.
     if plain && key is .Char { .. } | .Space { return false }

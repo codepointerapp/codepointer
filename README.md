@@ -142,7 +142,8 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
 The editor starts the language server of a file by itself when it is installed: `clangd`, `rust-analyzer`, `gopls`,
 `pylsp`, Blood's own and some more, see `app/plugins/LSP/servers.blood`. Their errors and warnings are
 underlined, marked beside the line numbers and listed in the Issues panel; the mouse over the number of a line shows its
-text. The Project panel tells what a server is doing: `rust-analyzer` may load a big project for a minute before it
+text. They are asked while you type, so the file need not be saved. What they know also completes words, and the members
+after `.`, `->` or `::`. The Project panel tells what a server is doing: `rust-analyzer` may load a big project for a minute before it
 finds anything. All that they say is in "View > Language Server Log". Others, or other arguments, go into
 `~/.config/codepointer/lsp-servers.ini`:
 
@@ -152,8 +153,11 @@ finds anything. All that they say is in "View > Language Server Log". Others, or
     [clangd.languages]
     c = "c"
     cpp = "cpp"
+    [clangd.options]
+    fallbackFlags = ["-std=c++20"]
 
-A section replaces the server of the program with the same name. "Project > Restart Language Servers" reads the file again.
+The options are what the server takes as `initializationOptions`. A section replaces the server of the program with the
+same name, with its options too: see `app/plugins/LSP/servers.blood` for those of `rust-analyzer`. "Project > Restart Language Servers" reads the file again.
 
 ## Packages
 
