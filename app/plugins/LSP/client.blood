@@ -59,6 +59,8 @@ pub struct Server {
     /// It wants to know of changes, and of saved files.
     pub changes: bool = true
     pub saves: bool = false
+    /// What it is busy with, by its tokens. Until that is done it may not tell of errors.
+    pub work: Vec<(str, str)> = []
 }
 
 /// What the host has to do.
@@ -76,6 +78,9 @@ pub struct State {
     /// When the servers are looked at next, or 0.
     pub wake: u64 = 0
     pub busy_until: u64 = 0
+    pub reports: Vec<Report> = []
+    /// Of the last report.
+    pub stamp: u64 = 0
     pub log: Log = Log {}
 }
 
@@ -140,6 +145,7 @@ fn launch(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } 
     a.own.lsp.servers[i].phase = .Starting
     a.own.lsp.servers[i].docs = []
     a.own.lsp.servers[i].asked = []
+    a.own.lsp.servers[i].work = []
     let arguments = arguments_for(a, d, root)
     a.own.lsp.log.add("${d.name}: $program ${std.text.join(arguments, " ")}")
     a.own.lsp.wants.push(.Start { id, program, arguments, dir: root.clone() })
@@ -161,6 +167,7 @@ fn root_for(a: codepointer.app.App, name: str, path: str) -> str {
 
 fn stop(mut a: codepointer.app.App, i: u64) {
     let s = a.own.lsp.servers.remove(i) catch { _ => return }
+    forget(mut a, s.id)
     if s.phase is .Starting | .Ready {
         a.own.lsp.log.add("${s.of.name}: stopped")
         a.own.lsp.wants.push(.Stop { id: s.id })
@@ -312,6 +319,34 @@ fn meet(mut a: codepointer.app.App, i: u64, result: std.json.Value) {
     a.say("Language servers: ${if who.is_empty() { a.own.lsp.servers[i].of.name.clone() } else { who }} is ready${if root.is_empty() { "" } else { " for $root" }}")
 }
 
+/// Follows what a server is busy with.
+fn progress(mut a: codepointer.app.App, i: u64, p: std.json.Value) {
+    let .Some(t) = p.get_view("token") else { return }
+    let .Some(v) = p.get_view("value") else { return }
+    let token = t.encode()
+    let kind = text_of(v, "kind")
+    if kind == "begin" {
+        a.own.lsp.servers[i].work.retain { w => w.0 != token }
+        a.own.lsp.servers[i].work.push((token, text_of(v, "title")))
+    } else if kind == "end" { a.own.lsp.servers[i].work.retain { w => w.0 != token } }
+}
+
+/// How the servers of a project are, in one line, or nothing when it has none.
+pub fn status_of(a: codepointer.app.App, root: str) -> str {
+    let out: Vec<str> = []
+    if a.enabled("lsp") { for s in a.own.lsp.servers {
+        if s.root != root { continue }
+        let how = match s.phase {
+            .Starting => "starting"
+            .Waiting { .. } => "has ended, starts again"
+            .Failed => "does not run, see the Output"
+            .Ready => if s.work.is_empty() { "ready" } else { s.work[s.work.len() - 1].1.clone() }
+        }
+        out.push("${s.of.name}: $how")
+    } }
+    std.text.join(out, ", ")
+}
+
 /// A message of a server.
 pub fn received(mut a: codepointer.app.App, id: u64, text: str) {
     let .Some(i) = find(a.own.lsp, id) else { return }
@@ -326,6 +361,8 @@ pub fn received(mut a: codepointer.app.App, id: u64, text: str) {
             "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => answer(n, "null")
             _ => refusal(n, method)
         }) }
+        if method == "textDocument/publishDiagnostics" && m.get_view("params") is .Some(p) { report(mut a, i, p) }
+        if method == "$/progress" && m.get_view("params") is .Some(p) { progress(mut a, i, p) }
         if method == "window/showMessage" && m.get_view("params") is .Some(p) { a.say("${a.own.lsp.servers[i].of.name}: ${text_of(p, "message")}") }
         return
     }
@@ -358,6 +395,7 @@ pub fn ended(mut a: codepointer.app.App, id: u64, why: str) {
     let name = a.own.lsp.servers[i].of.name.clone()
     a.own.lsp.servers[i].asked = []
     a.own.lsp.servers[i].docs = []
+    forget(mut a, id)
     if a.own.lsp.servers[i].phase is .Ready && now - a.own.lsp.servers[i].ready_at > STEADY_NS { a.own.lsp.servers[i].tries = 0 }
     a.own.lsp.servers[i].tries += 1
     let n = a.own.lsp.servers[i].tries

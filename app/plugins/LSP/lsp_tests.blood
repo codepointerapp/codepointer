@@ -29,6 +29,14 @@ test "the path of a file as the protocol has it" {
     assert codepointer.lsp.uri_of("C:/p/ä#.c") == "file:///C:/p/%C3%A4%23.c"
 }
 
+test "a path comes back from the protocol" {
+    for p in ["/p/a b.c", "C:/p/ä#.c"] { assert codepointer.lsp.path_of(codepointer.lsp.uri_of(p)) == p }
+    assert codepointer.lsp.path_of("file:///c%3A/p/a.rs") == "C:/p/a.rs"
+    assert codepointer.lsp.path_of("untitled:1") == ""
+    // "é" is one unit of UTF-16 and two bytes, and the face is two units and four bytes.
+    for (units, bytes) in [(0u64, 0u64), (1, 1), (2, 3), (4, 7), (9, 8)] { assert codepointer.lsp.byte_column("aé😀b", units) == bytes }
+}
+
 fn why(text: str) -> str { match codepointer.lsp.parsed(text) { .Ok(_) => "", .Err(e) => e.clone() } }
 
 test "a file with servers of the user" {
@@ -69,7 +77,7 @@ fn wants(mut a: codepointer.app.App) -> str needs { std.sys.Fs, std.sys.Env } {
 /// As if the server had nothing more to wait for.
 fn let_time_pass(mut a: codepointer.app.App) { for i in 0..a.own.lsp.servers.len() { for n in 0..a.own.lsp.servers[i].docs.len() { if a.own.lsp.servers[i].docs[n].due != 0 { a.own.lsp.servers[i].docs[n].due = 1 } } } }
 
-const READY: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{}}}}}"
+pub const READY: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{}}}}}"
 
 /// A home with a server for C that is never really started.
 fn started() -> codepointer.app.App needs { std.sys.Fs, std.sys.Env, std.os.Libc, codepointer.app.Plugins } {
@@ -117,6 +125,68 @@ test "a server hears of the files of its project, and only when it is ready" {
         // The old one may still say something.
         codepointer.lsp.received(mut a, 1, READY)
         assert a.own.lsp.servers[0].phase is .Starting
+    }
+}
+
+/// What a server says of a file: each has a line, a severity and a message.
+pub fn said(path: str, all: Vec<(u64, u64, str)>) -> str {
+    let out: Vec<str> = []
+    for d in all { out.push("{\"range\":{\"start\":{\"line\":${d.0},\"character\":4},\"end\":{\"line\":${d.0},\"character\":5}},\"severity\":${d.1},\"message\":\"${d.2}\"}") }
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${codepointer.lsp.uri_of(path)}\",\"diagnostics\":[${std.text.join(out, ",")}]}}"
+}
+
+test "errors and warnings come into the list of issues" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), std.os.Libc, codepointer.plugins.Live } {
+        let a = started()
+        codepointer.tabs.open(mut a, "/p/a.c")
+        let _ = wants(mut a)
+        codepointer.lsp.received(mut a, 1, READY)
+        codepointer.lsp.received(mut a, 1, said("/p/b.c", [(7, 2, "b")]))
+        codepointer.lsp.received(mut a, 1, said("/p/a.c", [(3, 2, "late"), (0, 1, "bad\\nmore")]))
+        let rows = a.own.projects.issues.all.clone()
+        assert rows.len() == 3 && rows[0].file == "/p/a.c" && rows[0].line == 0 && rows[0].column == 4 && rows[0].message == "bad"
+        assert rows[1].message == "late" && rows[1].severity == .Warning && rows[2].file == "/p/b.c" && rows[2].output_line.is_none()
+        let marks = codepointer.lsp.marks_of(a, "/p/a.c")
+        assert marks.0 > 0 && marks.1.len() == 2 && marks.1[0].message == "bad\nmore"
+        // The compiler found one of them too, and another one.
+        a.own.projects.issues.built = [codepointer.issues.Issue { severity: .Error, file: "/p/a.c", line: 3, column: 0, message: "Late", output_line: .Some(1) }, codepointer.issues.Issue { severity: .Error, file: "/p/z.c", line: 0, column: 0, message: "z", output_line: .Some(2) }]
+        // The last word of the server is what counts.
+        codepointer.lsp.received(mut a, 1, said("/p/b.c", []))
+        assert a.own.projects.issues.all.len() == 3 && a.own.projects.issues.all[2].file == "/p/z.c"
+        codepointer.lsp.received(mut a, 1, said("/p/a.c", []))
+        assert a.own.projects.issues.all.len() == 2 && codepointer.lsp.stamp_of(a, "/p/a.c") == 0
+        // What a server has said goes with it.
+        codepointer.lsp.received(mut a, 1, said("/p/a.c", [(0, 1, "bad")]))
+        assert a.own.projects.issues.all.len() == 3
+        codepointer.lsp.ended(mut a, 1, "it broke")
+        assert a.own.projects.issues.all.len() == 2 && a.own.lsp.reports.is_empty()
+    }
+}
+
+/// What a server says of its work.
+fn works(token: str, value: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":$token,\"value\":$value}}" }
+
+test "the project tells how its server is" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()?), std.os.Libc, codepointer.plugins.Live } {
+        let a = started()
+        codepointer.app.Plugins.open_folder(mut a, "/p")
+        assert codepointer.lsp.status_of(a, "/p") == ""
+        let above = codepointer.projects.rows(a).0
+        codepointer.tabs.open(mut a, "/p/a.c")
+        let _ = wants(mut a)
+        assert codepointer.lsp.status_of(a, "/p") == "fake: starting" && codepointer.projects.rows(a).0 == above + 22.0
+        codepointer.lsp.received(mut a, 1, READY)
+        assert codepointer.lsp.status_of(a, "/p") == "fake: ready" && codepointer.lsp.status_of(a, "/else") == ""
+        codepointer.lsp.received(mut a, 1, works("1", "{\"kind\":\"begin\",\"title\":\"Loading\"}"))
+        codepointer.lsp.received(mut a, 1, works("\"x\"", "{\"kind\":\"begin\",\"title\":\"Indexing\"}"))
+        codepointer.lsp.received(mut a, 1, works("\"x\"", "{\"kind\":\"report\",\"percentage\":5}"))
+        assert codepointer.lsp.status_of(a, "/p") == "fake: Indexing"
+        codepointer.lsp.received(mut a, 1, works("\"x\"", "{\"kind\":\"end\"}"))
+        assert codepointer.lsp.status_of(a, "/p") == "fake: Loading"
+        codepointer.lsp.received(mut a, 1, works("1", "{\"kind\":\"end\"}"))
+        assert codepointer.lsp.status_of(a, "/p") == "fake: ready"
+        a.own.lsp.servers[0].phase = .Failed
+        assert codepointer.lsp.status_of(a, "/p") == "fake: does not run, see the Output"
     }
 }
 

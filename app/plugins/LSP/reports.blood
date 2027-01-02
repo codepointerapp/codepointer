@@ -1,0 +1,131 @@
+/// The errors and warnings that the language servers find, for each file the last ones.
+namespace codepointer.lsp
+
+/// More in one file are not shown.
+const MOST_MARKS: u64 = 1000
+
+pub struct Mark {
+    pub severity: codepointer.issues.Severity
+    /// Lines count from 0, and columns in bytes.
+    pub line: u64
+    pub col: u64
+    pub to_line: u64
+    pub to_col: u64
+    pub message: str
+}
+
+pub struct Report {
+    /// The server that made it.
+    pub server: u64
+    pub path: str
+    /// Tells it from the one before.
+    pub stamp: u64
+    pub marks: Vec<Mark>
+}
+
+/// The path of a URI, as the app has it, or an empty text for what is no file.
+pub fn path_of(uri: str) -> str {
+    let rest = uri.strip_prefix("file://") catch { _ => return "" }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest)
+    with_drive(path)
+}
+
+/// The path of Windows begins with a drive, which some servers write as a small letter.
+fn with_drive(path: str) -> str {
+    if path.len() < 3 || path.byte(0) != '/' || path.byte(2) != ':' { return path.clone() }
+    let loud = path.ascii_upper_str()
+    "${loud[1..2]}${path[2..]}"
+}
+
+/// The column in bytes of one that counts as UTF-16 does.
+pub fn byte_column(line: str, units: u64) -> u64 {
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < line.len() && seen < units {
+        let c = line.byte(at)
+        let size: u64 = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+        // A letter of four bytes is two units.
+        seen += if size == 4 { 2 } else { 1 }
+        at += size
+    }
+    at
+}
+
+fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+/// Takes what a server says of a file, in place of what it said before.
+fn report(mut a: codepointer.app.App, i: u64, p: std.json.Value) {
+    let path = path_of(text_of(p, "uri"))
+    if path.is_empty() { return }
+    let .Some(list) = p.get_view("diagnostics") else { return }
+    // Windows makes no difference between capital and small letters.
+    if std.os.windows() { for d in a.own.lsp.servers[i].docs { if d.path.ascii_lower_str() == path.ascii_lower_str() { path = d.path.clone() } } }
+    let text: Option<u64> = if a.own.lsp.servers[i].bytes { .None } else { a.own.editor.texts.find_index({ t => t.doc.path == path }) }
+    let marks: Vec<Mark> = []
+    for n in 0..std.num.min(list.len(), MOST_MARKS) {
+        let .Some(d) = list.at_view(n) else { continue }
+        let .Some(r) = d.get_view("range") else { continue }
+        let places: Vec<(u64, u64)> = []
+        for key in ["start", "end"] {
+            let .Some(at) = r.get_view(key) else { continue }
+            let line = number(at, "line")
+            let col = number(at, "character")
+            if text is .Some(t) && line < a.own.editor.texts[t].ed.buf.line_count() { col = byte_column(a.own.editor.texts[t].ed.buf.line(line), col) }
+            places.push((line, col))
+        }
+        if places.len() != 2 { continue }
+        // Without a word about it, it is an error.
+        let severity: codepointer.issues.Severity = match number(d, "severity") { 0 | 1 => .Error, 2 => .Warning, _ => .Other }
+        marks.push(Mark { severity, line: places[0].0, col: places[0].1, to_line: places[1].0, to_col: places[1].1, message: text_of(d, "message").trim().clone() })
+    }
+    marks.sort_by { x, y => if x.line != y.line { x.line.cmp(y.line) } else if x.severity != y.severity { x.severity.cmp(y.severity) } else { x.col.cmp(y.col) } }
+    let known = a.own.lsp.reports.any({ r => r.path == path })
+    if marks.is_empty() && !known { return }
+    let server = a.own.lsp.servers[i].id
+    a.own.lsp.reports.retain { r => r.path != path }
+    if !marks.is_empty() {
+        a.own.lsp.stamp += 1
+        a.own.lsp.reports.push(Report { server, path, stamp: a.own.lsp.stamp, marks: move marks })
+    }
+    tell_issues(mut a)
+}
+
+/// Forgets what a server has said, which runs no more.
+fn forget(mut a: codepointer.app.App, server: u64) {
+    if !a.own.lsp.reports.any({ r => r.server == server }) { return }
+    a.own.lsp.reports.retain { r => r.server != server }
+    tell_issues(mut a)
+}
+
+/// Brings them into the list of issues, in the order of the files.
+fn tell_issues(mut a: codepointer.app.App) {
+    let out: Vec<codepointer.issues.Issue> = []
+    for r in a.own.lsp.reports { for m in r.marks {
+        // A row has room for one line.
+        let end = (try m.message.find("\n")).ok() ?? m.message.len()
+        let first = m.message[..end].clone()
+        out.push(codepointer.issues.Issue { severity: m.severity, file: r.path.clone(), line: m.line, column: m.col, message: first })
+    } }
+    // The sort keeps the order of those of one file.
+    out.sort_by { x, y => x.file.cmp(y.file) }
+    codepointer.projects.found_live(mut a, move out)
+}
+
+/// What is known of a file: a number that changes with it, and the marks. The number is 0 when there are none.
+pub fn marks_of(a: codepointer.app.App, path: str) -> (u64, Vec<Mark>) {
+    for r in a.own.lsp.reports { if r.path == path { return (r.stamp, r.marks.clone()) } }
+    (0, [])
+}
+
+pub fn stamp_of(a: codepointer.app.App, path: str) -> u64 {
+    for r in a.own.lsp.reports { if r.path == path { return r.stamp } }
+    0
+}
+
+/// Whether a server looks after a file, so there may be marks any time.
+pub fn watched(a: codepointer.app.App, path: str) -> bool {
+    if a.own.lsp.servers.is_empty() || path.is_empty() { return false }
+    let .Some(found) = server_for(a.own.lsp.definitions, path) else { return false }
+    a.own.lsp.servers.any({ s => s.of.name == found.0.name && !(s.phase is .Failed) })
+}

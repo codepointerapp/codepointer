@@ -34,7 +34,16 @@ pub enum Ask {
     Start { line: u64 }
 }
 
+/// What is wrong in a line that is not folded away, for the mouse at its side.
+@derive(Eq)
+pub struct Problem {
+    /// The row on the screen, from the first one of the text.
+    pub row: u64
+    pub text: str
+}
+
 pub struct Code {
+    pub problems: Vec<Problem> = []
     pub asks: Vec<Ask> = []
     pub drawing: scintilla.Drawing = scintilla.Drawing {}
     /// The rows on the screen: a folded line has none, a wrapped one has more.
@@ -118,7 +127,19 @@ struct Shown {
     left: f32 = 0.0
 }
 
-pub struct Host { shown: Vec<Shown> = [] }
+/// The marks of a file. They are in the text, so all editors that share it have the same ones.
+struct Marked {
+    path: str
+    /// Of the report that they show.
+    stamp: u64
+    /// Each with the number that finds its line.
+    marks: Vec<(i64, str)> = []
+}
+
+pub struct Host {
+    shown: Vec<Shown> = []
+    marked: Vec<Marked> = []
+}
 
 /// Brings the editors of the tabs that are seen and the state together.
 pub fn Host.sync(mut h: Host, mut a: codepointer.app.App) needs { scintilla.Sys, codepointer.app.Plugins } {
@@ -130,6 +151,8 @@ pub fn Host.sync(mut h: Host, mut a: codepointer.app.App) needs { scintilla.Sys,
             h.shown.remove(n) catch { _ => break }
         }
     }
+    let shown = h.shown.clone()
+    h.marked.retain { m => shown.any({ s => s.path == m.path }) }
     for n in a.seen() { h.sync_one(mut a, a.tabs[n].id) }
     // One before could have the text of one behind it.
     for n in a.seen() {
@@ -171,7 +194,9 @@ fn Host.sync_one(mut h: Host, mut a: codepointer.app.App, tab: u64) needs { scin
         }
     }
     let before = a.own.editor.texts[i].ed.buf.rev
-    sync_tab(mut h.shown[at], mut a, i, fresh)
+    let marked = std.mem.take(mut h.marked)
+    sync_tab(mut h.shown[at], mut a, i, fresh, mut marked)
+    h.marked = move marked
     if a.own.editor.texts[i].ed.buf.rev != before { codepointer.update.text_changed(mut a) }
 }
 
@@ -193,6 +218,7 @@ fn dress(mut s: Shown, mut a: codepointer.app.App, i: u64) needs { scintilla.Sys
     if a.settings.bool("code", "changes") { bits += 128 }
     if a.settings.bool("code", "same_words") { bits += 256 }
     if a.settings.bool("code", "guides") { bits += 512 }
+    if codepointer.lsp.watched(a, path) { bits += 1024 }
     let edge = if a.settings.bool("code", "column_line") { line_column(a) } else { 0 }
     a.own.editor.texts[i].ed.code.wrap = a.settings.bool("code", "wrap")
     let ed = a.own.editor.texts[i].ed
@@ -212,7 +238,33 @@ fn dress(mut s: Shown, mut a: codepointer.app.App, i: u64) needs { scintilla.Sys
     s.ed.size(std.num.max(ed.w - ed.side(), 1.0), std.num.max(ed.h - codepointer.editor.SCROLL_BAR, 1.0), ed.cell.w, ed.cell.h)
 }
 
-fn sync_tab(mut s: Shown, mut a: codepointer.app.App, i: u64, fresh: bool) needs { scintilla.Sys } {
+/// Shows the last report on the file, and finds out where its marks are by now.
+fn mark(mut marked: Vec<Marked>, s: Shown, mut a: codepointer.app.App, i: u64) needs { scintilla.Sys } {
+    let path = s.path.clone()
+    let stamp = codepointer.lsp.stamp_of(a, path)
+    let n = marked.find_index({ m => m.path == path }) ?? marked.len()
+    // The text may have marks from when it had another name.
+    if n == marked.len() { marked.push(Marked { path: path.clone(), stamp: std.u64.MAX }) }
+    if marked[n].stamp != stamp {
+        marked[n].stamp = stamp
+        marked[n].marks = []
+        s.ed.no_problems()
+        for m in codepointer.lsp.marks_of(a, path).1 {
+            let kind: (u32, str) = match m.severity { .Error => (0, "Error"), .Warning => (1, "Warning"), .Other => (2, "Note") }
+            let id = s.ed.problem(kind.0, scintilla.Change { from_line: m.line, from_col: m.col, to_line: m.to_line, to_col: m.to_col })
+            marked[n].marks.push((id, "${kind.1}: ${m.message}"))
+        }
+    }
+    let out: Vec<Problem> = []
+    for m in marked[n].marks {
+        let .Some(line) = s.ed.mark_line(m.0) else { continue }
+        let row = s.ed.row_of(line)
+        if out.find_index({ o => o.row == row }) is .Some(k) { out[k].text = "${out[k].text}\n${m.1}" } else { out.push(Problem { row, text: m.1.clone() }) }
+    }
+    a.own.editor.texts[i].ed.code.problems = move out
+}
+
+fn sync_tab(mut s: Shown, mut a: codepointer.app.App, i: u64, fresh: bool, mut marked: Vec<Marked>) needs { scintilla.Sys } {
     dress(mut s, mut a, i)
     // First what the app did to the text, for example with Replace.
     if fresh || s.rev != a.own.editor.texts[i].ed.buf.rev {
@@ -262,6 +314,7 @@ fn sync_tab(mut s: Shown, mut a: codepointer.app.App, i: u64, fresh: bool) needs
         }
         .Whole { text } => a.own.editor.texts[i].ed.buf.follow(codepointer.text.Range { from: codepointer.text.Pos {}, to: a.own.editor.texts[i].ed.buf.end() }, text)
     }
+    mark(mut marked, s, mut a, i)
     let now = s.ed.state()
     a.own.editor.texts[i].ed.buf.select(codepointer.text.Pos { line: now.anchor_line, col: now.anchor_col }, codepointer.text.Pos { line: now.caret_line, col: now.caret_col })
     a.own.editor.texts[i].ed.code.rows = now.rows
@@ -334,7 +387,7 @@ pub fn paint<Msg>(mut v: ui.View<Msg>, c: Code, cell: codepointer.editor.Cell, b
     for op in c.drawing.ops {
         if op.kind == 0 && op.color == ground { continue }
         let color = unpacked(op.color)
-        if op.kind == 0 { v.paint_rect(ui.PaintRect { at: ui.Rect.new(op.x, op.y, op.w, op.h), fill: color }) } else {
+        if op.kind != 1 { v.paint_rect(ui.PaintRect { at: ui.Rect.new(op.x, op.y, op.w, op.h), fill: color, radius: if op.kind == 2 { op.w / 2.0 } else { 0.0 } }) } else {
             let from = op.from.to_u64()
             v.paint_text(c.drawing.text[from..from + op.len.to_u64()], ui.PaintText { at: ui.Rect.new(op.x, op.y, op.w * 2.0 + 40.0, op.h), color, font })
         }

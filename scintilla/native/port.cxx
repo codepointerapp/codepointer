@@ -77,7 +77,7 @@ namespace {
 // What the app draws
 
 struct Op {
-    // 0 is a rectangle, 1 is a text.
+    // 0 is a rectangle, 1 is a text, 2 is a circle.
     uint32_t kind;
     float x, y, w, h;
     uint32_t color;
@@ -289,7 +289,10 @@ public:
         }
     }
     void DrawRGBAImage(PRectangle, int, int, const unsigned char *) override {}
-    void Ellipse(PRectangle rc, FillStroke fs) override { RectangleDraw(rc, fs); }
+    void Ellipse(PRectangle rc, FillStroke fs) override {
+        canvas->ops.push_back({2, static_cast<float>(rc.left), static_cast<float>(rc.top), static_cast<float>(rc.Width()),
+                               static_cast<float>(rc.Height()), static_cast<uint32_t>(fs.fill.colour.AsInteger()), 0, 0});
+    }
     void Stadium(PRectangle rc, FillStroke fs, Ends) override { RectangleDraw(rc, fs); }
     void Copy(PRectangle rc, Point, Surface &other) override { FillRectangle(rc, other); }
 
@@ -666,11 +669,16 @@ struct State {
 // More than this in one go, and the app takes the whole text instead.
 constexpr size_t MOST_CHANGES = 64;
 
-constexpr int LINES_MARGIN = 0;
-constexpr int CHANGES_MARGIN = 1;
-constexpr int FOLD_MARGIN = 2;
+constexpr int PROBLEMS_MARGIN = 0;
+constexpr int LINES_MARGIN = 1;
+constexpr int CHANGES_MARGIN = 2;
+constexpr int FOLD_MARGIN = 3;
+// Errors, warnings and notes, in this order. A mark with a higher number covers the others of its line.
+constexpr int PROBLEMS = 3;
+constexpr int problem_mark(int kind) { return PROBLEMS - 1 - kind; }
 // The first indicator that no lexer uses.
 constexpr int SAME_WORD = INDICATOR_CONTAINER;
+constexpr int PROBLEM_LINE = SAME_WORD + 1;
 // Shorter words, as "i" and "if", are everywhere and get no marks.
 constexpr Sci::Position LEAST_LETTERS = 3;
 
@@ -708,6 +716,14 @@ public:
         // The dot of a space. One of 1 is hardly seen.
         Send(Message::SetWhitespaceSize, 2);
         Send(Message::SetMarginLeft, 0, 6);
+        Send(Message::SetMargins, FOLD_MARGIN + 1);
+        Send(Message::SetMarginTypeN, PROBLEMS_MARGIN, SC_MARGIN_SYMBOL);
+        Send(Message::SetMarginMaskN, PROBLEMS_MARGIN, (1 << PROBLEMS) - 1);
+        Send(Message::SetMarginWidthN, PROBLEMS_MARGIN, 0);
+        Send(Message::SetMarginTypeN, LINES_MARGIN, SC_MARGIN_NUMBER);
+        Send(Message::SetMarginMaskN, LINES_MARGIN, 0);
+        Send(Message::SetMarginTypeN, CHANGES_MARGIN, SC_MARGIN_SYMBOL);
+        Send(Message::SetMarginMaskN, CHANGES_MARGIN, SC_MASK_HISTORY);
         Send(Message::SetMarginTypeN, FOLD_MARGIN, SC_MARGIN_SYMBOL);
         Send(Message::SetMarginMaskN, FOLD_MARGIN, SC_MASK_FOLDERS);
         Send(Message::SetMarginSensitiveN, FOLD_MARGIN, 1);
@@ -725,6 +741,10 @@ public:
         };
         for (const auto &m : marks) {
             Send(Message::MarkerDefine, m.first, m.second);
+        }
+        for (int kind = 0; kind < PROBLEMS; kind++) {
+            Send(Message::MarkerDefine, problem_mark(kind), SC_MARK_CIRCLE);
+            Send(Message::IndicSetStyle, PROBLEM_LINE + kind, INDIC_SQUIGGLE);
         }
         Send(Message::IndicSetStyle, SAME_WORD, INDIC_STRAIGHTBOX);
         Send(Message::IndicSetUnder, SAME_WORD, 1);
@@ -1329,6 +1349,12 @@ public:
         for (int m = SC_MARKNUM_HISTORY_REVERTED_TO_ORIGIN; m <= SC_MARKNUM_HISTORY_REVERTED_TO_MODIFIED; m++) {
             Send(Message::MarkerSetBack, m, colours[Changed].OpaqueRGB());
         }
+        const Colour problems[PROBLEMS] = {Error, Changed, Dim};
+        for (int kind = 0; kind < PROBLEMS; kind++) {
+            Send(Message::MarkerSetFore, problem_mark(kind), colours[problems[kind]].OpaqueRGB());
+            Send(Message::MarkerSetBack, problem_mark(kind), colours[problems[kind]].OpaqueRGB());
+            Send(Message::IndicSetFore, PROBLEM_LINE + kind, colours[problems[kind]].OpaqueRGB());
+        }
         Send(Message::IndicSetFore, SAME_WORD, colours[Same].OpaqueRGB());
         Send(Message::IndicSetAlpha, SAME_WORD, colours[Same].GetAlpha());
         Send(Message::IndicSetOutlineAlpha, SAME_WORD, std::min(255u, colours[Same].GetAlpha() * 2u));
@@ -1336,12 +1362,13 @@ public:
     }
 
     // Bits: 1 line numbers, 2 folding, 4 wrap, 8 white space, 16 current line, 32 the keyboard, 64 read only, 128 changed lines,
-    // 256 the word at the caret, 512 lines for the indentation. `edge` is the column of a line, or 0.
+    // 256 the word at the caret, 512 lines for the indentation, 1024 a place for the marks of problems. `edge` is the column of a line, or 0.
     void Options(uint32_t bits, uint32_t tab, uint32_t edge) {
         Send(Message::SetIndentationGuides, bits & 512 ? SC_IV_LOOKBOTH : SC_IV_NONE);
         Send(Message::SetEdgeMode, edge ? EDGE_LINE : EDGE_NONE);
         Send(Message::SetEdgeColumn, edge);
         Send(Message::SetTabWidth, tab);
+        Send(Message::SetMarginWidthN, PROBLEMS_MARGIN, bits & 1024 ? 12 : 0);
         Send(Message::SetMarginWidthN, FOLD_MARGIN, bits & 2 ? 16 : 0);
         Send(Message::SetMarginWidthN, CHANGES_MARGIN, bits & 128 ? 3 : 0);
         marks = bits & 128;
@@ -1368,6 +1395,40 @@ public:
     }
     bool numbers = false;
     bool marks = false;
+
+    void NoProblems() {
+        for (int kind = 0; kind < PROBLEMS; kind++) {
+            Send(Message::MarkerDeleteAll, problem_mark(kind));
+            Send(Message::SetIndicatorCurrent, PROBLEM_LINE + kind);
+            Send(Message::IndicatorClearRange, 0, pdoc->Length());
+        }
+        canvas.dirty = true;
+    }
+
+    // Marks a range and its line, and returns the handle of the mark. Both move with the text. Of a range with more
+    // lines only the first one is underlined: some are as long as a function.
+    sptr_t Problem(uint32_t kind, const Change &c) {
+        if (kind >= PROBLEMS) {
+            return -1;
+        }
+        auto from = Offset(c.from_line, c.from_col);
+        const auto line = pdoc->SciLineFromPosition(from);
+        const auto end = pdoc->LineEnd(line);
+        auto to = std::min(Offset(c.to_line, c.to_col), end);
+        if (to <= from) {
+            // A place without a width: the word there, or else the letter before it.
+            to = std::min(pdoc->ExtendWordSelect(from, 1), end);
+            if (to <= from) {
+                from = std::max(pdoc->LineStart(line), pdoc->NextPosition(from, -1));
+            }
+        }
+        if (to > from) {
+            Send(Message::SetIndicatorCurrent, PROBLEM_LINE + kind);
+            Send(Message::IndicatorFillRange, from, to - from);
+        }
+        canvas.dirty = true;
+        return Send(Message::MarkerAdd, line, problem_mark(static_cast<int>(kind)));
+    }
 
     // Without the marks the changes are still followed, for when they are wanted again.
     void History() {
@@ -1584,6 +1645,11 @@ uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n, uint32_t pre
 void cp_sci_words(uint64_t h, uint32_t list, const uint8_t *words, size_t n) { SAFE(port(h)->SendText(Message::SetKeyWords, list, std::string(view(words, n)));) }
 void cp_sci_colours(uint64_t h, const uint32_t *colours, size_t n) { SAFE(port(h)->SetColours(colours, n);) }
 void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab, uint32_t edge) { SAFE(port(h)->Options(bits, tab, edge);) }
+void cp_sci_no_problems(uint64_t h) { SAFE(port(h)->NoProblems();) }
+int64_t cp_sci_problem(uint64_t h, uint32_t kind, const Change *c) {
+    SAFE(return port(h)->Problem(kind, *c);)
+    return -1;
+}
 void cp_sci_state(uint64_t h, State *s) { SAFE(port(h)->Now(*s);) }
 void cp_sci_select(uint64_t h, const State *s) { SAFE(port(h)->SelectPlaces(*s);) }
 void cp_sci_scroll(uint64_t h, uint64_t first, float left) { SAFE(port(h)->Scroll(first, left);) }
