@@ -1,0 +1,171 @@
+/// The fixes that a server has for an error. The user chooses one from a list.
+namespace codepointer.lsp
+
+pub struct Fix {
+    pub title: str
+    /// As the server wrote it.
+    raw: str
+}
+
+/// The list that is shown, and the text it is for.
+pub struct Fixes {
+    server: u64 = 0
+    tab: u64 = 0
+    revs: Vec<(str, u64)> = []
+    pub all: Vec<Fix> = []
+}
+
+/// Whether the server of the current file has fixes.
+pub fn fixes(a: codepointer.app.App) -> bool {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return false }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return false }
+    a.enabled("lsp") && a.own.lsp.servers[h.0].fixes
+}
+
+/// How far a mark is from a place, in the lines and columns of the text.
+fn distance(m: Mark, p: codepointer.text.Pos) -> u64 {
+    if p.line < m.line || p.line > m.to_line { return std.u64.MAX }
+    if p.line == m.line && p.col < m.col { return m.col - p.col }
+    if p.line == m.to_line && p.col > m.to_col { return p.col - m.to_col }
+    0
+}
+
+/// Asks for the fixes of what is wrong at the cursor, or else nearest to it in its line.
+fn ask_fixes(mut a: codepointer.app.App) needs { codepointer.app.Plugins } {
+    if !fixes(a) { return }
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    let path = a.own.editor.texts[t].doc.path.clone()
+    let .Some(h) = holder(a.own.lsp, path) else { return }
+    let i = h.0
+    let tab = a.own.editor.texts[t].id
+    let at = a.own.editor.texts[t].ed.buf.caret
+    let marks: Vec<Mark> = []
+    for r in a.own.lsp.reports { if r.path == path && r.server == a.own.lsp.servers[i].id { for m in r.pushed { marks.push(m.clone()) }
+        for m in r.pulled { marks.push(m.clone()) } } }
+    let near: u64 = std.u64.MAX
+    for m in marks { near = std.num.min(near, distance(m, at)) }
+    if near == std.u64.MAX { return codepointer.texteditor.note(mut a, tab, "Nothing is known to be wrong in this line") }
+    // There may be more about the same place, and each may have its own fixes.
+    let told: Vec<str> = []
+    let range = ""
+    for m in marks { if distance(m, at) == near {
+        told.push(m.raw.clone())
+        let v = std.json.Value.parse(m.raw) catch { _ => continue }
+        if range.is_empty() && v.get_view("range") is .Some(r) { range = r.encode() }
+    } }
+    let revs = tell_all(mut a, i)
+    drop_asked(mut a, i) { q => q is .Fixes { .. } | .Fix { .. } }
+    ask(mut a, i, .Fixes { tab, revs }, "textDocument/codeAction", "{\"textDocument\":{\"uri\":${quoted(uri_of(path))}},\"range\":$range,\"context\":{\"diagnostics\":[${std.text.join(told, ",")}],\"only\":[\"quickfix\"],\"triggerKind\":1}}")
+}
+
+/// They have come, and are shown below the cursor.
+fn fixes_came(mut a: codepointer.app.App, i: u64, tab: u64, revs: Vec<(str, u64)>, m: std.json.Value) needs { codepointer.app.Plugins } {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    // The user does something else by now.
+    if a.own.editor.texts[t].id != tab || !revs.any({ r => r.1 == a.own.editor.texts[t].ed.buf.rev && r.0 == a.own.editor.texts[t].doc.path }) { return }
+    if a.focus != (.Edit { id: .Editor }) || a.dialog.is_some() || !(a.popup is .None) { return }
+    if m.get_view("error") is .Some(e) { return codepointer.texteditor.note(mut a, tab, text_of(e, "message")) }
+    let all: Vec<Fix> = []
+    let edits: Vec<str> = []
+    // Those that it prefers are the first.
+    if m.get_view("result") is .Some(list) && !list.is_null() { for first in [true, false] { for n in 0..list.len() {
+        let .Some(one) = list.at_view(n) else { continue }
+        let kind = text_of(one, "kind")
+        if (one.get_view("isPreferred") is .Some(p) && p.as_bool() == .Some(true)) != first || one.get_view("disabled").is_some() { continue }
+        if !kind.is_empty() && kind != "quickfix" && !kind.starts_with("quickfix.") { continue }
+        let text = text_of(one, "title").trim()
+        let title = text[..(try text.find("\n")).ok() ?? text.len()].clone()
+        if title.is_empty() { continue }
+        // Two errors at one place may have the same fix.
+        let edit = if one.get_view("edit") is .Some(e) { e.encode() } else { "" }
+        if all.find_index({ f => f.title == title }) is .Some(k) && edits[k] == edit { continue }
+        edits.push(edit)
+        all.push(Fix { title, raw: one.encode() })
+    } } }
+    if all.is_empty() { return codepointer.texteditor.note(mut a, tab, "No fix is known for this") }
+    let .Some(at) = a.own.editor.texts[t].ed.caret_at() else { return }
+    let l = codepointer.layout.of(a)
+    let line = l.y + codepointer.layout.TABS + l.banner + at.1
+    let high = all.len().to_f32() * codepointer.popups.ROW + 16.0
+    let below = line + a.own.editor.texts[t].ed.cell.h + 2.0
+    let y = if below + high > a.h && line - high > 0.0 { line - high } else { below }
+    a.own.lsp.fixes = Fixes { server: a.own.lsp.servers[i].id, tab, revs: revs.clone(), all: move all }
+    a.beside = []
+    a.entry = .Some(0)
+    a.popup = .Choice { of: .Plugin { id: "lsp", list: "fixes" }, x: l.x + at.0, y, w: 0.0 }
+}
+
+pub fn choices(a: codepointer.app.App, list: str) -> Vec<codepointer.popups.Entry> {
+    let out: Vec<codepointer.popups.Entry> = []
+    if list == "fixes" { for n in 0..a.own.lsp.fixes.all.len() { out.push(codepointer.popups.Entry { title: a.own.lsp.fixes.all[n].title.clone(), command: cmd(.Fix { n }) }) } }
+    out
+}
+
+/// The user has chosen one. Some servers tell only now what it changes.
+fn fix(mut a: codepointer.app.App, n: u64) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let f = std.mem.replace(mut a.own.lsp.fixes, Fixes {})
+    let .Some(i) = find(a.own.lsp, f.server) else { return }
+    if n >= f.all.len() { return }
+    let title = f.all[n].title.clone()
+    let v = std.json.Value.parse(f.all[n].raw) catch { _ => return }
+    if a.own.lsp.servers[i].resolves && v.get_view("edit").is_none() && !(v.get_view("command") is .Some(c) && c.is_str()) { return ask(mut a, i, .Fix { tab: f.tab, title, revs: f.revs.clone() }, "codeAction/resolve", f.all[n].raw) }
+    make(mut a, i, f.tab, title, f.revs, v)
+}
+
+/// What it changes has come.
+fn fix_came(mut a: codepointer.app.App, i: u64, tab: u64, title: str, revs: Vec<(str, u64)>, m: std.json.Value) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if m.get_view("error") is .Some(e) { return refuse(mut a, tab, title, text_of(e, "message")) }
+    if m.get_view("result") is .Some(r) { make(mut a, i, tab, title, revs, r.to_owned()) }
+}
+
+fn refuse(mut a: codepointer.app.App, tab: u64, title: str, why: str) needs { codepointer.app.Plugins } {
+    a.say("Language servers: \"$title\" was not done: $why")
+    codepointer.texteditor.note(mut a, tab, "Not done: $why")
+}
+
+/// Makes the changes of a fix. After them, or instead, it may have a command that the server runs itself.
+fn make(mut a: codepointer.app.App, i: u64, tab: u64, title: str, revs: Vec<(str, u64)>, v: std.json.Value) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let server = a.own.lsp.servers[i].id
+    let edits = v.get_view("edit") is .Some(e) && e.is_object()
+    if edits && v.get_view("edit") is .Some(e) {
+        match apply(mut a, i, e, revs, "", false) {
+            .Ok(d) => tell_done(mut a, tab, title, d)
+            .Err(why) => return refuse(mut a, tab, title, why)
+        }
+    }
+    // A command alone has its name right there.
+    let c: Option<std.json.Value> = if v.get_view("command") is .Some(c) { .Some(if c.is_str() { v.clone() } else { c.to_owned() }) } else { .None }
+    let .Some(run) = c else { return if !edits { refuse(mut a, tab, title, "the server told no changes") } }
+    let name = text_of(run, "command")
+    let .Some(k) = find(a.own.lsp, server) else { return }
+    if !a.own.lsp.servers[k].runs.contains(name) { return if !edits { refuse(mut a, tab, title, "the server does not know $name itself") } }
+    let _ = tell_all(mut a, k)
+    ask(mut a, k, .Run { tab, title: title.clone() }, "workspace/executeCommand", "{\"command\":${quoted(name)},\"arguments\":${if run.get_view("arguments") is .Some(x) { x.encode() } else { "[]" }}}")
+}
+
+fn tell_done(mut a: codepointer.app.App, tab: u64, title: str, d: Done) needs { codepointer.app.Plugins } {
+    a.say("Language servers: $title: ${d.size()}${d.moved}")
+    // What is in this file is seen.
+    if d.files > 1 || !d.moved.is_empty() { codepointer.texteditor.note(mut a, tab, "$title: ${d.size()}${d.moved}${d.left()}") }
+}
+
+/// A server changes files by itself. It may do that only while a command runs that the user has chosen.
+fn server_changes(mut a: codepointer.app.App, i: u64, id: str, p: std.json.Value) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let server = a.own.lsp.servers[i].id
+    let run: Option<(u64, str)> = .None
+    for q in a.own.lsp.servers[i].asked { if q.1 is .Run { tab, title } { run = .Some((tab, title.clone())) } }
+    let why = ""
+    if run is .Some(r) && p.get_view("edit") is .Some(e) {
+        // It knows the texts that it was told.
+        let revs: Vec<(str, u64)> = []
+        for d in a.own.lsp.servers[i].docs { revs.push((d.path.clone(), d.rev)) }
+        match apply(mut a, i, e, revs, "", false) {
+            .Ok(d) => tell_done(mut a, r.0, r.1, d)
+            .Err(w) => {
+                why = w.clone()
+                refuse(mut a, r.0, r.1, w)
+            }
+        }
+    } else { why = "nobody has asked for it" }
+    if find(a.own.lsp, server) is .Some(k) { send(mut a, k, answer(id, if why.is_empty() { "{\"applied\":true}" } else { "{\"applied\":false,\"failureReason\":${quoted(why)}}" })) }
+}

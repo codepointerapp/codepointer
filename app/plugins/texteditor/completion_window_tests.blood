@@ -152,6 +152,7 @@ fn reply(mut w: Win, id: u64, result: str) needs { std.sys.Fs, std.sys.Env, scin
     w.code.sync(mut w.a)
     codepointer.lsp.sync(mut w.a)
     show(mut w)
+    focus(mut w)
 }
 
 test "a word tells what it is, and where it comes from" {
@@ -435,6 +436,143 @@ test "a name gets another one everywhere at once" {
             w.code.sync(mut w.a)
             assert w.a.own.editor.texts[0].ed.buf.text() == "int by;\nint x = one + one;\n" && w.a.own.editor.texts[0].ed.buf.caret.col == 6
             assert w.a.hint == "one is now by: 1 place in 1 file. Still to be saved, with what was changed there before: a.c" && codepointer.files.read("/p/a.c") == .Some("int total;\nint x = total + total;\n")
+            w.code.close()
+        }
+    }
+}
+
+/// The fixes in the list that is open.
+fn fixes_shown(w: Win) -> str needs { codepointer.app.Plugins } {
+    if !(w.a.popup is .Choice { .. }) { return "" }
+    let out: Vec<str> = []
+    for e in codepointer.popups.entries(w.a) { out.push(e.title.clone()) }
+    std.text.join(out, "|")
+}
+
+/// Asks for the fixes at the cursor, and returns what was sent and the number of the question.
+fn ask_fix(mut w: Win) -> (str, u64) needs { std.sys.Fs, std.sys.Env, scintilla.Sys, codepointer.app.Plugins, Screen } {
+    press(mut w, .Enter, false, false, true)
+    codepointer.lsp.sync(mut w.a)
+    told(mut w)
+}
+
+test "a fix of a server is chosen from a list" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+        for coded in [true, false] {
+            for dir in ["/home/x/.config/codepointer", "/p", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+            codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n")?
+            codepointer.files.write("/bin/fake", "")?
+            codepointer.files.write("/p/a.c", "int on = 1\nint x = on;\n\n")?
+            codepointer.files.write("/p/c.c", "old\n")?
+            let w = open()
+            open_code(mut w, "/p/a.c")
+            if w.a.own.editor.texts[0].ed.coded != coded { codepointer.update.run(mut w.a, codepointer.code.cmd(.SwitchEditor)) }
+            show(mut w)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            codepointer.lsp.received(mut w.a, 1, codepointer.lsp_tests.READY.replace("\"positionEncoding\"", "\"codeActionProvider\":{\"resolveProvider\":true},\"executeCommandProvider\":{\"commands\":[\"do.it\"]},\"positionEncoding\""))
+            codepointer.lsp.sync(mut w.a)
+            w.a.own.editor.texts[0].ed.go_to(0, 2)
+            w.code.sync(mut w.a)
+            let _ = told(mut w)
+            // Nothing is wrong there, so nothing is asked.
+            assert ask_fix(mut w).0 == "" && w.a.hint.starts_with("Nothing is known")
+            codepointer.lsp.received(mut w.a, 1, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/a.c\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":10}},\"severity\":1,\"message\":\"no end\",\"data\":{\"its\":7}},{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":6}},\"severity\":2,\"message\":\"short\"}]}}")
+            show(mut w)
+
+            // The nearest one in the line is asked about, as the server told it.
+            press(mut w, .Enter, false, false, true)
+            codepointer.lsp.sync(mut w.a)
+            let sent = ""
+            for x in w.a.own.lsp.wants { if x is .Send { text, .. } { sent = text.clone() } }
+            assert sent.contains("short") && !sent.contains("no end")
+            let _ = told(mut w)
+            w.a.own.editor.texts[0].ed.go_to(0, 10)
+            w.code.sync(mut w.a)
+            press(mut w, .Enter, false, false, true)
+            codepointer.lsp.sync(mut w.a)
+            for x in w.a.own.lsp.wants { if x is .Send { text, .. } { if text.contains("codeAction") { sent = text.clone() } } }
+            assert sent.contains("\"data\":{\"its\":7}") && !sent.contains("short")
+            let q = told(mut w)
+            let semi = "{\"title\":\"insert ';'\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{\"file:///p/a.c\":[${put_there(0, 10, 10, ";")}]}}}"
+            let later = "{\"title\":\"ask later\\nmore\",\"data\":1}"
+            let run = "{\"title\":\"run\",\"command\":\"do.it\",\"arguments\":[5]}"
+            let list = "[$later,{\"title\":\"move\",\"kind\":\"refactor\"},{\"title\":\"not now\",\"disabled\":{\"reason\":\"x\"}},$semi,$semi,$run,{\"title\":\"other\",\"command\":{\"title\":\"\",\"command\":\"of.another\"}}]"
+            reply(mut w, q.1, list)
+            assert fixes_shown(w) == "insert ';'|ask later|run|other"
+            // Escape leaves all as it is, and Enter takes the first.
+            press(mut w, .Escape)
+            codepointer.lsp.sync(mut w.a)
+            assert fixes_shown(w) == "" && told(mut w).0 == ""
+            let q = ask_fix(mut w)
+            reply(mut w, q.1, list)
+            press(mut w, .Enter)
+            codepointer.lsp.sync(mut w.a)
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int on = 1;\nint x = on;\n\n"
+            // It is as if it was typed: not saved, and undone in one step.
+            assert codepointer.files.read("/p/a.c") == .Some("int on = 1\nint x = on;\n\n")
+            ctrl(mut w, 122)
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int on = 1\nint x = on;\n\n"
+
+            // One that tells its changes later. It may have another file too, and then both are saved.
+            w.a.own.editor.texts[0].ed.go_to(0, 10)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            let _ = told(mut w)
+            let q = ask_fix(mut w)
+            reply(mut w, q.1, list)
+            press(mut w, .Down)
+            press(mut w, .Enter)
+            codepointer.lsp.sync(mut w.a)
+            let more = told(mut w)
+            assert more.0 == "codeAction/resolve"
+            reply(mut w, more.1, "{\"title\":\"ask later\",\"edit\":{\"documentChanges\":[${in_file("/p/a.c", [put_there(0, 10, 10, ";")])},${in_file("/p/c.c", [put_there(0, 0, 3, "new")])}]}}")
+            w.code.sync(mut w.a)
+            assert codepointer.files.read("/p/c.c") == .Some("new\n") && codepointer.files.read("/p/a.c") == .Some("int on = 1;\nint x = on;\n\n")
+            assert w.a.hint == "ask later: 2 places in 2 files"
+
+            // One that the server does itself. By itself it may change nothing.
+            codepointer.lsp.sync(mut w.a)
+            let _ = told(mut w)
+            let change = "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"workspace/applyEdit\",\"params\":{\"edit\":{\"changes\":{\"file:///p/a.c\":[${put_there(2, 0, 0, "run")}]}}}}"
+            codepointer.lsp.received(mut w.a, 1, change)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int on = 1;\nint x = on;\n\n"
+            let _ = told(mut w)
+            w.a.own.editor.texts[0].ed.go_to(0, 10)
+            w.code.sync(mut w.a)
+            let q = ask_fix(mut w)
+            reply(mut w, q.1, list)
+            press(mut w, .Down)
+            press(mut w, .Down)
+            press(mut w, .Enter)
+            codepointer.lsp.sync(mut w.a)
+            let runs = told(mut w)
+            assert runs.0 == "workspace/executeCommand"
+            codepointer.lsp.received(mut w.a, 1, change)
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int on = 1;\nint x = on;\nrun\n"
+            assert told(mut w).0 == "answer"
+            reply(mut w, runs.1, "null")
+
+            // A command that the server does not know itself, no fixes, and an answer for an older text.
+            codepointer.lsp.sync(mut w.a)
+            let _ = told(mut w)
+            let q = ask_fix(mut w)
+            reply(mut w, q.1, "[{\"title\":\"other\",\"command\":{\"title\":\"\",\"command\":\"of.another\"}}]")
+            press(mut w, .Enter)
+            codepointer.lsp.sync(mut w.a)
+            let m = told(mut w)
+            reply(mut w, m.1, "{\"title\":\"other\",\"command\":{\"title\":\"\",\"command\":\"of.another\"}}")
+            assert w.a.hint.starts_with("Not done: ")
+            let q = ask_fix(mut w)
+            reply(mut w, q.1, "[]")
+            assert w.a.hint == "No fix is known for this"
+            let q = ask_fix(mut w)
+            write(mut w, "z")
+            reply(mut w, q.1, list)
+            assert fixes_shown(w) == ""
             w.code.close()
         }
     }

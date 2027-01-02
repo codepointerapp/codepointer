@@ -1,10 +1,6 @@
 /// Gives a name another one, everywhere in the project at once. Either all of it is changed, or nothing.
 namespace codepointer.lsp
 
-/// So long a server is shown a file that was written, and not more files than these.
-const SHOWN_NS: u64 = 60_000_000_000
-const SHOWN_FILES: u64 = 30
-
 /// The line for the new name, which stands over the old one in the text.
 pub struct Rename {
     pub line: codepointer.editor.Editor = codepointer.editor.Editor.line("")
@@ -15,16 +11,6 @@ pub struct Rename {
     pub name: str = ""
     /// Why the new name cannot be taken.
     pub refused: str = ""
-}
-
-/// What is going to change in one file.
-struct Changed {
-    path: str
-    /// Its text in the editor, when it is open.
-    text: Option<u64>
-    doc: codepointer.document.Document
-    buf: codepointer.text.Buffer
-    edits: Vec<codepointer.text.Edit>
 }
 
 pub fn rename_line() -> codepointer.app.InputId { .Plugin { id: "lsp", line: "rename" } }
@@ -74,12 +60,7 @@ pub fn rename_done(mut a: codepointer.app.App) needs { codepointer.app.Plugins }
     let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return }
     let i = h.0
     // All that is typed has to be there, as the name may be used in each of the files.
-    for n in 0..a.own.lsp.servers[i].docs.len() {
-        let d = a.own.lsp.servers[i].docs[n].clone()
-        if a.own.editor.texts.find_index({ x => x.what is .File && x.doc.path == d.path }) is .Some(x) && a.own.editor.texts[x].ed.buf.rev != d.rev { catch_up(mut a, i, n, x) }
-    }
-    let revs: Vec<(str, u64)> = []
-    for x in a.own.editor.texts { if x.what is .File { revs.push((x.doc.path.clone(), x.ed.buf.rev)) } }
+    let revs = tell_all(mut a, i)
     for s in 0..a.own.lsp.servers.len() { drop_asked(mut a, s) { q => q is .Rename { .. } } }
     let at = a.own.lsp.rename.at
     let params = place(mut a, i, h.1, t, at.line, at.col)
@@ -89,195 +70,11 @@ pub fn rename_done(mut a: codepointer.app.App) needs { codepointer.app.Plugins }
 
 /// The changes have come.
 fn rename_came(mut a: codepointer.app.App, i: u64, tab: u64, from: str, to: str, revs: Vec<(str, u64)>, m: std.json.Value) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
-    let told = match renamed(mut a, i, from, to, revs, m) {
-        .Ok(t) => t.clone()
+    let done: Result<Done, str> = if m.get_view("error") is .Some(e) { .Err(text_of(e, "message")) } else if m.get_view("result") is .Some(r) { apply(mut a, i, r, revs, from, true) } else { .Err("the server has not answered") }
+    let told = match done {
+        .Ok(d) => "$from is now $to: ${d.size()}${d.moved}${d.left()}"
         .Err(why) => "$from was not renamed: $why"
     }
     a.say("Language servers: $told")
     codepointer.texteditor.note(mut a, tab, told)
 }
-
-/// Looks at all of the changes first, and then makes them. Returns what was done, or why nothing was.
-fn renamed(mut a: codepointer.app.App, i: u64, from: str, to: str, revs: Vec<(str, u64)>, m: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
-    if m.get_view("error") is .Some(e) { return .Err(text_of(e, "message")) }
-    let files: Vec<(str, std.json.Value)> = []
-    let moves: Vec<(str, str)> = []
-    if m.get_view("result") is .Some(r) && r.is_object() {
-        if r.get_view("documentChanges") is .Some(list) && !list.is_null() {
-            for n in 0..list.len() {
-                let .Some(one) = list.at_view(n) else { continue }
-                let kind = text_of(one, "kind")
-                if kind == "rename" {
-                    moves.push((path_of(text_of(one, "oldUri")), path_of(text_of(one, "newUri"))))
-                } else if !kind.is_empty() { return .Err("the server wants to $kind a file, which is not known here") } else if one.get_view("textDocument") is .Some(d) && one.get_view("edits") is .Some(edits) {
-                    let path = path_of(text_of(d, "uri"))
-                    // It may have its new path already.
-                    for k in moves { if codepointer.files.moved(path, k.1, k.0) is .Some(old) { path = old.clone() } }
-                    files.push((path, edits.to_owned()))
-                }
-            }
-        } else if r.get_view("changes") is .Some(c) && c.to_owned() is .Object { keys, values } {
-            for n in 0..keys.len() { files.push((path_of(keys[n]), values[n].clone())) }
-        }
-    }
-    let all: Vec<Changed> = []
-    for f in files {
-        let k = match all.find_index({ c => c.path == f.0 }) {
-            .Some(k) => k
-            .None => match looked_up(a, f.0, revs) {
-                .Ok(c) => {
-                    all.push(c.clone())
-                    all.len() - 1
-                }
-                .Err(why) => return .Err(why.clone())
-            }
-        }
-        for n in 0..f.1.len() {
-            let .Some(one) = f.1.at_view(n) else { continue }
-            let .Some(e) = edit_of(all[k].buf, one.to_owned(), a.own.lsp.servers[i].bytes, from) else { return .Err("${f.0} is not as the server knows it. Save it, or try again in a moment") }
-            all[k].edits.push(e.clone())
-        }
-    }
-    let places: u64 = 0
-    for k in 0..all.len() {
-        if !in_order(mut all[k].edits) { return .Err("the changes of ${all[k].path} overlap") }
-        places += all[k].edits.len()
-    }
-    for k in moves {
-        if k.0.is_empty() || k.1.is_empty() || !is_there(k.0) { return .Err("there is no ${k.0}") }
-        if is_there(k.1) { return .Err("there is already a ${k.1}") }
-    }
-    if places == 0 && moves.is_empty() { return .Err("the server found nothing to change") }
-
-    // From here on it happens.
-    let failed: Vec<str> = []
-    let unsaved: Vec<str> = []
-    let written: Vec<(str, str)> = []
-    for c in all {
-        if c.edits.is_empty() { continue }
-        if c.text is .Some(t) {
-            let id = a.own.editor.texts[t].id
-            a.own.editor.texts[t].doc.check(c.buf)
-            let clean = !a.own.editor.texts[t].doc.is_modified(c.buf)
-            a.own.editor.texts[t].ed.buf.change(c.edits)
-            codepointer.texteditor.tell_twins(mut a, t)
-            // The files go together, so they are all saved. Only what the user has not saved stays so.
-            if !clean { unsaved.push(codepointer.files.name_of(c.path)) } else if !(codepointer.texteditor.save(mut a, id, []) is .Saved) { failed.push("${c.path} is not saved") }
-            continue
-        }
-        let buf = c.buf.clone()
-        let doc = c.doc.clone()
-        buf.change(c.edits)
-        doc.save_to(c.path, buf, a.settings.flavor) catch { e => {
-            failed.push(codepointer.files.why(e))
-            continue
-        } }
-        written.push((c.path.clone(), buf.text()))
-        a.say("Language servers: changed ${c.path}")
-    }
-    let told = "$from is now $to: $places ${if places == 1 { "place" } else { "places" }} in ${all.len()} ${if all.len() == 1 { "file" } else { "files" }}"
-    let news: Vec<(str, u64)> = []
-    for w in written { news.push((w.0.clone(), 2)) }
-    for k in moves {
-        std.sys.Fs.rename(k.0, k.1) catch { e => {
-            failed.push(codepointer.files.why(e))
-            continue
-        } }
-        a.say("Language servers: renamed ${k.0} to ${k.1}")
-        news.push((k.0.clone(), 3))
-        news.push((k.1.clone(), 1))
-        told.push(", and ${codepointer.files.name_of(k.0)} is now ${codepointer.files.name_of(k.1)}")
-        for n in 0..written.len() { if codepointer.files.moved(written[n].0, k.0, k.1) is .Some(new) { written[n].0 = new.clone() } }
-        a.event(.Renamed { from: k.0.clone(), to: k.1.clone() })
-    }
-    // A server does not see by itself what was written to files that are not open.
-    if !news.is_empty() {
-        let list: Vec<str> = []
-        for w in news { list.push("{\"uri\":${quoted(uri_of(w.0))},\"type\":${w.1}}") }
-        send(mut a, i, notice("workspace/didChangeWatchedFiles", "{\"changes\":[${std.text.join(list, ",")}]}"))
-        show_files(mut a, i, written)
-    }
-    if !failed.is_empty() { a.message("Rename", "$from is only partly renamed to $to:\n${std.text.join(failed, "\n")}", true) }
-    if !unsaved.is_empty() { told.push(". Still to be saved, with what was changed there before: ${std.text.join(unsaved, ", ")}") }
-    .Ok(told)
-}
-
-/// Shows a server the files that were written behind its back. Some, as clangd, read them again only when they are
-/// opened, and would miss the places in them the next time. That takes them a while, so they are closed later.
-fn show_files(mut a: codepointer.app.App, i: u64, files: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Env } {
-    if files.len() > SHOWN_FILES {
-        // So many at once would be too much for it. It starts again by itself, and reads all of them.
-        a.say("Language servers: ${a.own.lsp.servers[i].of.name} starts again, as ${files.len()} files have changed")
-        return stop(mut a, i)
-    }
-    let until = std.perf.now_ns() + SHOWN_NS
-    for f in files {
-        hide(mut a, i, f.0)
-        let .Some(found) = server_for(a.own.lsp.definitions, f.0) else { continue }
-        if found.0.name != a.own.lsp.servers[i].of.name { continue }
-        send(mut a, i, opened(f.0, found.1, 1, f.1))
-        a.own.lsp.servers[i].shown.push((f.0.clone(), until))
-    }
-}
-
-/// Closes such a file again, when it is open.
-fn hide(mut a: codepointer.app.App, i: u64, path: str) {
-    if !a.own.lsp.servers[i].shown.any({ f => f.0 == path }) { return }
-    a.own.lsp.servers[i].shown.retain { f => f.0 != path }
-    send(mut a, i, closed(path))
-    keep(mut a, i, path, true, [])
-}
-
-/// A file that is to be changed, as it is in the editor or else on the disk.
-fn looked_up(a: codepointer.app.App, path: str, revs: Vec<(str, u64)>) -> Result<Changed, str> needs { std.sys.Fs } {
-    if path.is_empty() { return .Err("a place is in no file") }
-    if a.own.editor.texts.find_index({ t => t.what is .File && t.doc.path == path }) is .Some(t) {
-        let x = a.own.editor.texts[t]
-        if x.locked { return .Err("$path is read-only") }
-        // The server has answered for the text of then.
-        if !revs.any({ r => r.0 == path && r.1 == x.ed.buf.rev }) { return .Err("$path has changed meanwhile") }
-        return .Ok(Changed { path: path.clone(), text: .Some(t), doc: codepointer.document.Document.nothing(), buf: x.ed.buf.clone(), edits: [] })
-    }
-    if codepointer.files.is_read_only(path) { return .Err("$path is read-only") }
-    match codepointer.document.Document.open(path) {
-        .Ok(found) => .Ok(Changed { path: path.clone(), text: .None, doc: found.0.clone(), buf: codepointer.text.Buffer.new(found.1), edits: [] })
-        .Err(why) => .Err(why.clone())
-    }
-}
-
-/// A change as the text knows it. What it takes away has the old name in it, or else the server has read another text.
-fn edit_of(b: codepointer.text.Buffer, one: std.json.Value, bytes: bool, name: str) -> Option<codepointer.text.Edit> {
-    let .Some(range) = one.get_view("range") else { return .None }
-    let ends: Vec<codepointer.text.Pos> = []
-    for key in ["start", "end"] {
-        let .Some(p) = range.get_view(key) else { return .None }
-        let line = number(p, "line")
-        let col = number(p, "character")
-        if line >= b.line_count() { return .None }
-        let text = b.line(line)
-        if bytes { if col > text.len() || !text.is_char_boundary(col) { return .None } } else {
-            if col > unit_column(text, text.len()) { return .None }
-            col = byte_column(text, col)
-        }
-        ends.push(codepointer.text.Pos { line, col })
-    }
-    if ends[1] < ends[0] { return .None }
-    let at = codepointer.text.Range { from: ends[0], to: ends[1] }
-    if !at.is_empty() && !b.slice(at).contains(name) { return .None }
-    .Some(codepointer.text.Edit { at, text: codepointer.endings.plain(text_of(one, "newText")) })
-}
-
-/// Puts the changes in the order of the text. Those at the same place stay as they came. Tells whether none goes into another.
-fn in_order(mut edits: Vec<codepointer.text.Edit>) -> bool {
-    let out: Vec<codepointer.text.Edit> = []
-    for e in edits {
-        let n = out.len()
-        while n > 0 && e.at.from < out[n - 1].at.from { n -= 1 }
-        out.insert(n, e.clone()) catch { _ => return false }
-    }
-    edits = move out
-    for n in 1..edits.len() { if edits[n].at.from < edits[n - 1].at.to { return false } }
-    true
-}
-
-fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => false } }

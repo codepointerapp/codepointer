@@ -148,6 +148,7 @@ after `.`, `->` or `::`. The mouse on a name shows what it is, and F12 or a clic
 Shift+F12 lists every place where it is used.
 F2 gives it another name everywhere in the project at once, also in files that are not open. The changed files are saved,
 except for open ones that had other unsaved changes.
+Alt+Enter on an error lists the fixes that the server has for it.
 While the arguments of a function are typed, its parameters are shown above the line; Ctrl+Shift+Space shows them again.
 The Project panel tells what a server is doing: `rust-analyzer` may load a big project for a minute before it
 finds anything. All that they say is in "View > Language Server Log". Others, or other arguments, go into
