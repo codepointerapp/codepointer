@@ -101,6 +101,7 @@ what `CXX` names; it has to run once, and does nothing when nothing has changed.
 
 Run it with files or a folder: `build/codepointer-ce FOLDER FILE...`. A folder opens as a project.
 The data folder is `~/.codepointer-ce/` (settings.ini and backups/).
+Changes that are not saved on exit are kept there, and come back with a banner that can restore the file on disk.
 
 There are three flavors, each with its own name, tint, icon and data folder:
 
