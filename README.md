@@ -181,10 +181,14 @@ same name, with its options too: see `app/plugins/LSP/servers.blood` for those o
 
 ## Packages
 
-A push to `codepointer-blood` builds an AppImage, a Windows installer and a macOS disk image of the CE flavor on GitHub
+A push to `codepointer-blood` builds an AppImage, a Windows installer (MSI) and a macOS disk image of the CE flavor on GitHub
 (`.github/workflows/build.yml`). They are the artifacts of the run. The scripts are in `packaging/`.
-On Linux, `packaging/linux/appimage.sh PROGRAM OUTPUT` makes the AppImage. Nothing is signed with a certificate, so
+On Linux, `packaging/linux/appimage.sh PROGRAM OUTPUT` makes the AppImage, and on
+Windows `packaging/windows/msi.sh` makes the installer, with WiX 5. Nothing is signed with a certificate, so
 Windows and macOS warn at the first start.
+
+The MSI installs for one user and needs no administrator. For all users, run
+`msiexec /i NAME.msi MSIINSTALLPERUSER=""` as administrator. The installers before it were not MSI: remove such a one first.
 
 The version is the tag that is built, or else the start of the SHA-1 of the commit: `packaging/version.sh` writes it into
 `app/version.blood` there. Every other build is "dev".
