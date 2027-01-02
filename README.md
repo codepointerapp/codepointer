@@ -26,6 +26,9 @@ Download the build : https://github.com/codepointerapp/codepointer/releases/tag/
     1. Completion (from language keywords+words in file - LSP will come soon)
     1. Complex splites (sideways, bottom-up - with nesting).
 3. Inline preview: can preview markdown, toml/json/xml are previewed as trees.
+    1. Markdown preview using github themes
+    1. SVG preview
+    1. XML, JSON, TOML are previewd as a treeview.
 4. Search in files.
 5. Project mangement:
     1. You open a dir, and `control+p` to navigate its files.
