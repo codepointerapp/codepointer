@@ -221,7 +221,6 @@ desktop.
   | `Terminal` | the terminals | Terminal |
   | `texteditor` | documents and the ends of their lines, the find form, the minimap, the previews | Text Editor |
   | `ScintillaEditor` | the code editor, in place of `QutepartEditor` | Code Editor |
-  | `Output` | the panel with the messages of the app | Output |
   | `imageviewer` | the tab that shows a picture | Image Viewer |
   | `filebrowser` | the panel with the files of a folder | File Browser |
 

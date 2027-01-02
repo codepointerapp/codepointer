@@ -15,7 +15,7 @@ Take only the files you need: some languages use the same names, see [below](#fi
 1. Put the file in `~/.config/codepointer/languages`. On Windows that is
    `C:\Users\<you>\.config\codepointer\languages`. Create the folder if it is not there.
 2. Start CodePointer again. The files are only read at the start.
-3. Open **View > Output Panel**. It names the folder, each file that was loaded, and why a file was not.
+3. Open **Help > Open Log File**. It names the folder, each file that was loaded, and why a file was not.
 
 ## Example
 
@@ -81,7 +81,7 @@ works without them. The files here need all four, and their license is `MIT`.
 
 The part of the program that knows the grammar and gives the colours. A file cannot bring its own, so a new language
 takes the lexer of the most similar one, see [Lexers](#lexers). With a name that is not there the text has no colours,
-and the Output panel says so.
+and the log says so.
 
 ### `files`
 
