@@ -243,7 +243,7 @@ QString TaskInfo::getTooltip() const {
 
     auto platform = PLATFORM_CURRENT;
     auto platFormCommands = commands.value(platform);
-    return commands.isEmpty() ? "" : platFormCommands.first();
+    return platFormCommands.isEmpty() ? "" : platFormCommands.first();
 }
 
 auto ProjectBuildConfig::tryGuessFromCMake(const QString &fileName)
@@ -673,6 +673,7 @@ ProjectBuildConfig::buildFromJsonFile(const QString &jsonFileName) {
                     auto cmd = QStringList(value.toString());
                     taskInfo.commands.insert(PLATFORM_LINUX, cmd);
                     taskInfo.commands.insert(PLATFORM_WINDOWS, cmd);
+                    taskInfo.commands.insert(PLATFORM_MACOS, cmd);
 
                 } else if (value.isArray()) {
                     auto cmdList = QStringList();
@@ -682,6 +683,7 @@ ProjectBuildConfig::buildFromJsonFile(const QString &jsonFileName) {
                     }
                     taskInfo.commands.insert(PLATFORM_LINUX, cmdList);
                     taskInfo.commands.insert(PLATFORM_WINDOWS, cmdList);
+                    taskInfo.commands.insert(PLATFORM_MACOS, cmdList);
 
                 } else if (value.isObject()) {
                     auto commandsObj = value.toObject();
@@ -692,6 +694,7 @@ ProjectBuildConfig::buildFromJsonFile(const QString &jsonFileName) {
                             auto cmd = QStringList(innerVal.toString());
                             taskInfo.commands.insert(PLATFORM_LINUX, cmd);
                             taskInfo.commands.insert(PLATFORM_WINDOWS, cmd);
+                            taskInfo.commands.insert(PLATFORM_MACOS, cmd);
                         } else if (innerVal.isArray()) {
                             QStringList cmdList;
                             auto const pp = innerVal.toArray();
@@ -700,6 +703,7 @@ ProjectBuildConfig::buildFromJsonFile(const QString &jsonFileName) {
                             }
                             taskInfo.commands.insert(PLATFORM_LINUX, cmdList);
                             taskInfo.commands.insert(PLATFORM_WINDOWS, cmdList);
+                            taskInfo.commands.insert(PLATFORM_MACOS, cmdList);
                         } else {
                             parsePlatformCommands(commandsObj, taskInfo);
                         }
