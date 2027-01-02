@@ -24,6 +24,7 @@ Download the build : https://github.com/codepointerapp/codepointer/releases/tag/
     1. Restore cursor position, and selected text.
     1. Syntax can be updated from online repos.
     1. Completion (from language keywords+words in file - LSP will come soon)
+    1. Complex splites (sideways, bottom-up - with nesting).
 3. Inline preview: can preview markdown, toml/json/xml are previewed as trees.
 4. Search in files.
 5. Project mangement:
@@ -34,9 +35,15 @@ Download the build : https://github.com/codepointerapp/codepointer/releases/tag/
 6. Built in terminal.
 7. Git support
     1. Show log current file or project .
-    2. Commit, with visible diff.
-    3. Create, delete and modify branche.
-    4. push/pull to remotes.
+    1. Commit, with visible diff.
+    1. Create, delete and modify branche.
+    1. push/pull to remotes.
+8. LSP support
+    1. Completion
+    1. Callbacks
+    1. Tooltips
+    1. References
+    1. Rename
 
 ## Problems with the language
 
