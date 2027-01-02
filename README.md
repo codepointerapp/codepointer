@@ -155,6 +155,10 @@ The menus show the shortcuts. Those of Git are two keys, Ctrl+G and then a lette
 shows the changes of the file, F its log and L that of the project, and R reverts the file. After Ctrl+G a list shows
 them, and Escape leaves it. Ctrl+L goes to a line.
 
+Ctrl+Shift+P opens the command palette, which lists every command of the menus with its shortcuts. Type a part of a
+name, as "save as", the first letters of its words, or a shortcut, as "alt+left", and press Enter.
+"+r" is short for "ctrl+r".
+
 ## Keys on a Mac
 
 Where this page says Ctrl, a Mac has Cmd, and Option is its Alt. macOS keeps some keys to itself, so these differ there:
