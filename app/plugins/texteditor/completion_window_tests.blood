@@ -137,6 +137,114 @@ test "a language server offers words" {
     }
 }
 
+/// Lets the mouse rest where it is, as the clock of the window does.
+fn rest(mut w: Win) needs { std.sys.Fs, std.sys.Env, scintilla.Sys, codepointer.app.Plugins, Screen } {
+    codepointer.update.update(mut w.a, .Rest)
+    w.code.sync(mut w.a)
+    show(mut w)
+}
+
+fn reply(mut w: Win, id: u64, result: str) needs { std.sys.Fs, std.sys.Env, scintilla.Sys, codepointer.app.Plugins, Screen } {
+    codepointer.lsp.received(mut w.a, 1, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+    w.code.sync(mut w.a)
+    codepointer.lsp.sync(mut w.a)
+    show(mut w)
+}
+
+test "a word tells what it is, and where it comes from" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+        for dir in ["/home/x/.config/codepointer", "/p", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+        codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n")?
+        codepointer.files.write("/bin/fake", "")?
+        codepointer.files.write("/p/a.c", "int one;\nint two = one;\n")?
+        codepointer.files.write("/p/b.c", "\n\nint é, far;\n")?
+        for coded in [true, false] {
+            let w = open()
+            open_code(mut w, "/p/a.c")
+            if w.a.own.editor.texts[0].ed.coded != coded { codepointer.update.run(mut w.a, codepointer.code.cmd(.SwitchEditor)) }
+            show(mut w)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            let l = codepointer.layout.of(w.a)
+            let cell = w.a.own.editor.texts[0].ed.cell
+            let left = l.x + (if coded { w.a.own.editor.texts[0].ed.code.gutter } else { 0.0 })
+            let top = l.y + codepointer.layout.TABS
+            // The middle of "one" in the second line.
+            let x = left + cell.w * 12.0
+            let y = top + cell.h * 1.5
+            // Before the server is ready nothing is asked, and the mouse costs nothing.
+            send(mut w, .Move { x, y })
+            assert w.a.resting.is_none()
+            codepointer.lsp.received(mut w.a, 1, codepointer.lsp_tests.READY.replace("\"positionEncoding\"", "\"hoverProvider\":true,\"definitionProvider\":{},\"positionEncoding\""))
+            codepointer.lsp.sync(mut w.a)
+            show(mut w)
+            let _ = told(mut w)
+            send(mut w, .Move { x, y: y - cell.h })
+            send(mut w, .Move { x, y })
+            assert w.a.resting.is_some() && w.a.hint.is_empty()
+            rest(mut w)
+            let q = told(mut w)
+            assert q.0 == "hover"
+            reply(mut w, q.1, "{\"contents\":{\"kind\":\"plaintext\",\"value\":\"```c\\nint one\\n```\\n\\n\\nThe first.\"}}")
+            assert w.a.hint == "int one\n\nThe first." && w.a.tip
+            // It stays over the word, and goes with the next one.
+            send(mut w, .Move { x: x + cell.w, y })
+            assert w.a.tip
+            send(mut w, .Move { x: x - cell.w * 5.0, y })
+            assert !w.a.tip && w.a.hint.is_empty()
+            // An answer that comes after the mouse went on, or after a key, is not shown.
+            rest(mut w)
+            let late = told(mut w)
+            assert late.0 == "hover"
+            press(mut w, .Escape)
+            reply(mut w, late.1, "{\"contents\":\"late\"}")
+            assert w.a.hint.is_empty()
+            // F12 asks for the place of the word at the cursor.
+            w.a.own.editor.texts[0].ed.go_to(1, 10)
+            w.code.sync(mut w.a)
+            press(mut w, .F { n: 12 })
+            codepointer.lsp.sync(mut w.a)
+            let here = told(mut w)
+            assert here.0 == "definition"
+            reply(mut w, here.1, "[{\"uri\":\"file:///p/a.c\",\"range\":{\"start\":{\"line\":0,\"character\":4}}}]")
+            assert w.a.own.editor.texts[0].ed.buf.caret == codepointer.text.Pos { line: 0, col: 4 }
+            // So does a click with Ctrl, also into another file.
+            send(mut w, .Move { x, y })
+            for kind in [ui.InputKind.Down { button: .Left, clicks: 1 }, .Up { button: .Left }] {
+                let ev = ui.InputEvent { kind: kind.clone(), x: x - l.x, y: y - top, rect: ui.Rect.new(l.x, top, w.a.own.editor.texts[0].ed.w, w.a.own.editor.texts[0].ed.h), mods: ui.Mods { cmd: true }, time_ns: 0 }
+                codepointer.update.update(mut w.a, .Edit { id: .Editor, ev, cell })
+            }
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            let at = w.a.own.editor.texts[0].ed.buf.caret
+            assert at.line == 1 && at.col >= 10 && at.col <= 13 && w.a.own.editor.texts[0].ed.buf.selection().is_empty()
+            let there = told(mut w)
+            assert there.0 == "definition"
+            reply(mut w, there.1, "{\"uri\":\"file:///p/b.c\",\"range\":{\"start\":{\"line\":2,\"character\":7}}}")
+            assert w.a.current_file() == "/p/b.c"
+            let bytes = w.a.own.lsp.servers[0].bytes
+            assert w.a.own.editor.texts[1].ed.buf.caret == codepointer.text.Pos { line: 2, col: if bytes { 7 } else { 8 } }
+            // When there is none, that is told at the cursor.
+            let _ = told(mut w)
+            press(mut w, .F { n: 12 })
+            codepointer.lsp.sync(mut w.a)
+            reply(mut w, told(mut w).1, "[]")
+            assert w.a.tip && w.a.hint == "No definition is known here"
+            press(mut w, .Left)
+            assert w.a.hint.is_empty()
+            w.code.close()
+        }
+    }
+}
+
+test "a long text is cut for a tip" {
+    let long: Vec<str> = []
+    for i in 0..40 { long.push("line $i") }
+    let cut = codepointer.texteditor.tip_text(std.text.join(long, "\n"))
+    assert cut.split("\n").len() == 21 && cut.ends_with("…")
+    assert codepointer.texteditor.tip_text("\n\n") == ""
+}
+
 test "the list goes away, and can be asked for" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
         std.sys.Fs.make_dir_all("/home/x")?

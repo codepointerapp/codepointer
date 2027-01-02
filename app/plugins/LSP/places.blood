@@ -1,0 +1,111 @@
+/// What a name is, and where it comes from.
+namespace codepointer.lsp
+
+/// The server that is ready and has a file, and the place of the file there.
+fn holder(s: State, path: str) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..s.servers.len() {
+        if s.servers[i].phase is .Ready && s.servers[i].docs.find_index({ d => d.path == path }) is .Some(n) { found = .Some((i, n)) }
+    }
+    found
+}
+
+/// The file and a place in it, as a server wants it. It gets the newest text first.
+fn place(mut a: codepointer.app.App, i: u64, n: u64, text: u64, line: u64, col: u64) -> str {
+    let d = a.own.lsp.servers[i].docs[n].clone()
+    if d.tab != a.own.editor.texts[text].id || d.rev != a.own.editor.texts[text].ed.buf.rev { catch_up(mut a, i, n, text) }
+    let column = if a.own.lsp.servers[i].bytes { col } else { unit_column(a.own.editor.texts[text].ed.buf.line(line), col) }
+    "\"textDocument\":{\"uri\":${quoted(uri_of(d.path))}},\"position\":{\"line\":$line,\"character\":$column}"
+}
+
+/// Whether the server of the current file can tell where a name comes from.
+pub fn follows(a: codepointer.app.App) -> bool {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return false }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return false }
+    a.enabled("lsp") && a.own.lsp.servers[h.0].defines
+}
+
+/// Tells the editors what can be asked for them.
+fn offer_help(mut a: codepointer.app.App) {
+    for t in 0..a.own.editor.texts.len() {
+        let h: Option<(u64, u64)> = if a.own.editor.texts[t].what is .File { holder(a.own.lsp, a.own.editor.texts[t].doc.path) } else { .None }
+        a.own.editor.texts[t].ed.tells = if h is .Some(at) { a.own.lsp.servers[at.0].explains } else { false }
+        a.own.editor.texts[t].ed.follows = if h is .Some(at) { a.own.lsp.servers[at.0].defines } else { false }
+    }
+}
+
+/// Asks what is at a place.
+fn ask_about(mut a: codepointer.app.App, tab: u64, path: str, line: u64, col: u64) {
+    let .Some(t) = a.own.editor.texts.find_index({ x => x.id == tab }) else { return }
+    let .Some(h) = holder(a.own.lsp, path) else { return }
+    let i = h.0
+    if !a.own.lsp.servers[i].explains || line >= a.own.editor.texts[t].ed.buf.line_count() { return }
+    // The mouse is no more where it was.
+    drop_asked(mut a, i) { q => q is .About { .. } }
+    let params = place(mut a, i, h.1, t, line, col)
+    ask(mut a, i, .About { tab, line, col }, "textDocument/hover", "{$params}")
+}
+
+/// Asks where the name at the cursor comes from.
+fn ask_origin(mut a: codepointer.app.App) {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    let .Some(h) = holder(a.own.lsp, a.own.editor.texts[t].doc.path) else { return }
+    let i = h.0
+    if !a.own.lsp.servers[i].defines { return }
+    drop_asked(mut a, i) { q => q is .Origin { .. } }
+    let at = a.own.editor.texts[t].ed.buf.caret
+    let params = place(mut a, i, h.1, t, at.line, at.col)
+    ask(mut a, i, .Origin { tab: a.own.editor.texts[t].id, rev: a.own.editor.texts[t].ed.buf.rev }, "textDocument/definition", "{$params}")
+}
+
+/// Takes questions back whose answers nobody waits for any more.
+fn drop_asked(mut a: codepointer.app.App, i: u64, which: Ask -> bool) {
+    let old: Vec<u64> = []
+    for q in a.own.lsp.servers[i].asked { if which(q.1) { old.push(q.0) } }
+    for id in old {
+        send(mut a, i, notice("$/cancelRequest", "{\"id\":$id}"))
+        a.own.lsp.servers[i].asked.retain { q => q.0 != id }
+    }
+}
+
+/// The text of an answer: a text, one with its kind or language, or a list of them.
+fn told_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(t) { return t.clone() }
+    if v.is_object() { return text_of(v, "value") }
+    let out: Vec<str> = []
+    for n in 0..v.len() { if v.at_view(n) is .Some(one) { out.push(told_text(one.to_owned())) } }
+    std.text.join(out, "\n\n")
+}
+
+/// What is at a place has come.
+fn about_came(mut a: codepointer.app.App, tab: u64, line: u64, col: u64, m: std.json.Value) {
+    if m.get_view("result") is .Some(r) && r.is_object() && r.get_view("contents") is .Some(c) { codepointer.texteditor.explain(mut a, tab, line, col, told_text(c.to_owned())) }
+}
+
+/// Goes where a name comes from, unless the user does something else by now.
+fn origin_came(mut a: codepointer.app.App, i: u64, tab: u64, rev: u64, m: std.json.Value) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let .Some(t) = codepointer.texteditor.current_file(a) else { return }
+    if a.own.editor.texts[t].id != tab || a.own.editor.texts[t].ed.buf.rev != rev || a.dialog.is_some() { return }
+    let bytes = a.own.lsp.servers[i].bytes
+    if m.get_view("error") is .Some(e) { return codepointer.texteditor.note(mut a, tab, text_of(e, "message")) }
+    let .Some(r) = m.get_view("result") else { return }
+    // One place, or a list of which the first one fits best.
+    let one: Option<std.json.Value> = if r.is_object() { .Some(r.to_owned()) } else if r.is_null() { .None } else if r.at_view(0) is .Some(f) { .Some(f.to_owned()) } else { .None }
+    let .Some(to) = one else { return codepointer.texteditor.note(mut a, tab, "No definition is known here") }
+    let uri = text_of(to, "uri")
+    if uri.is_empty() { uri = text_of(to, "targetUri") }
+    let path = path_of(uri)
+    if path.is_empty() { return codepointer.texteditor.note(mut a, tab, "The definition is in no file: $uri") }
+    let line: u64 = 0
+    let col: u64 = 0
+    for key in ["range", "targetSelectionRange"] { if to.get_view(key) is .Some(range) && range.get_view("start") is .Some(start) {
+        line = number(start, "line")
+        col = number(start, "character")
+    } }
+    codepointer.tabs.open_at(mut a, path, line, 0, 0)
+    let .Some(n) = codepointer.texteditor.current_file(a) else { return }
+    if a.own.editor.texts[n].doc.path != ((try codepointer.files.resolve(path)).ok() ?? path.clone()) || line >= a.own.editor.texts[n].ed.buf.line_count() { return }
+    if !bytes { col = byte_column(a.own.editor.texts[n].ed.buf.line(line), col) }
+    codepointer.app.Plugins.show_place(mut a, line, col, col)
+    a.focus = .Edit { id: .Editor }
+}
