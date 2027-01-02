@@ -312,6 +312,134 @@ test "every place where a name is used is listed" {
     }
 }
 
+/// What a server wants to put in a place of a line.
+fn put_there(line: u64, from: u64, to: u64, text: str) -> str { "{\"range\":{\"start\":{\"line\":$line,\"character\":$from},\"end\":{\"line\":$line,\"character\":$to}},\"newText\":\"$text\"}" }
+
+/// Gives the name at the cursor another one, and returns the number of the question.
+fn ask_for(mut w: Win, to: str) -> u64 needs { std.sys.Fs, std.sys.Env, scintilla.Sys, codepointer.app.Plugins, Screen } {
+    press(mut w, .F { n: 2 })
+    codepointer.lsp.sync(mut w.a)
+    write(mut w, to)
+    press(mut w, .Enter)
+    let q = told(mut w)
+    assert q.0.ends_with("rename")
+    q.1
+}
+
+/// The changes of a file.
+fn in_file(path: str, edits: Vec<str>) -> str { "{\"textDocument\":{\"uri\":\"file://$path\",\"version\":null},\"edits\":[${std.text.join(edits, ",")}]}" }
+
+test "a name gets another one everywhere at once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(home()), std.os.Libc, scintilla.Sys, codepointer.plugins.Live, Unseen } {
+        for coded in [true, false] {
+            for dir in ["/home/x/.config/codepointer", "/p", "/bin"] { std.sys.Fs.make_dir_all(dir)? }
+            codepointer.files.write("/home/x/.config/codepointer/lsp-servers.ini", "[fake]\nprogram = \"/bin/fake\"\n[fake.languages]\nc = \"c\"\n")?
+            codepointer.files.write("/bin/fake", "")?
+            codepointer.files.write("/p/a.c", "int one;\nint x = one + one;\n")?
+            codepointer.files.write("/p/b.c", "one();\n")?
+            codepointer.files.write("/p/c.c", "/* é */ one;\r\none;\r\n")?
+            codepointer.files.remove("/p/new.c")
+            let w = open()
+            open_code(mut w, "/p/a.c")
+            open_code(mut w, "/p/b.c")
+            if w.a.own.editor.texts[1].ed.coded != coded { codepointer.update.run(mut w.a, codepointer.code.cmd(.SwitchEditor)) }
+            codepointer.tabs.select(mut w.a, 0)
+            if w.a.own.editor.texts[0].ed.coded != coded { codepointer.update.run(mut w.a, codepointer.code.cmd(.SwitchEditor)) }
+            show(mut w)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            // This one counts in the units of UTF-16.
+            codepointer.lsp.received(mut w.a, 1, codepointer.lsp_tests.READY.replace("\"positionEncoding\":\"utf-8\"", "\"renameProvider\":{\"prepareProvider\":true}"))
+            codepointer.lsp.sync(mut w.a)
+            w.a.own.editor.texts[0].ed.go_to(1, 9)
+            w.code.sync(mut w.a)
+            let _ = told(mut w)
+
+            // F2 opens a line with the name, and Escape closes it.
+            press(mut w, .F { n: 2 })
+            codepointer.lsp.sync(mut w.a)
+            show(mut w)
+            assert codepointer.lsp.naming(w.a) == .Some(0) && w.a.own.lsp.rename.line.selected() == "one"
+            press(mut w, .Escape)
+            assert codepointer.lsp.naming(w.a).is_none() && w.a.focus == (.Edit { id: .Editor })
+            press(mut w, .F { n: 2 })
+            codepointer.lsp.sync(mut w.a)
+            // No language has such names. The same name changes nothing.
+            write(mut w, "a b")
+            press(mut w, .Enter)
+            show(mut w)
+            assert codepointer.lsp.naming(w.a) == .Some(0) && !w.a.own.lsp.rename.refused.is_empty()
+            w.a.own.lsp.rename.line.select_all()
+            write(mut w, "one")
+            press(mut w, .Enter)
+            assert codepointer.lsp.naming(w.a).is_none() && told(mut w).0 == ""
+
+            let here = in_file("/p/a.c", [put_there(1, 14, 17, "total"), put_there(0, 4, 7, "total"), put_there(1, 8, 11, "total")])
+            let there = in_file("/p/b.c", [put_there(0, 0, 3, "total")])
+            let closed = in_file("/p/c.c", [put_there(0, 8, 11, "total"), put_there(1, 0, 3, "total")])
+
+            // One wrong place, and nothing is changed.
+            for bad in [in_file("/p/c.c", [put_there(0, 7, 10, "total")]), in_file("/p/c.c", [put_there(9, 0, 3, "total")]), in_file("/p/none.c", [put_there(0, 0, 3, "total")]), "{\"kind\":\"delete\",\"uri\":\"file:///p/b.c\"}", in_file("/p/b.c", [put_there(0, 0, 3, "x"), put_there(0, 0, 4, "y")])] {
+                let n = ask_for(mut w, "total")
+                reply(mut w, n, "{\"documentChanges\":[$here,$bad]}")
+                assert w.a.hint.starts_with("one was not renamed: ")
+                assert w.a.own.editor.texts[0].ed.buf.text() == "int one;\nint x = one + one;\n" && w.a.own.editor.texts[1].ed.buf.text() == "one();\n"
+                assert codepointer.files.read("/p/c.c") == .Some("/* é */ one;\r\none;\r\n")
+            }
+            // So it is when the text has changed since, and when the server does not want to.
+            let late = ask_for(mut w, "total")
+            write(mut w, "z")
+            reply(mut w, late, "{\"documentChanges\":[$here]}")
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int one;\nint x = ozne + one;\n"
+            ctrl(mut w, 122)
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int one;\nint x = one + one;\n"
+            w.a.own.editor.texts[0].ed.go_to(1, 9)
+            w.code.sync(mut w.a)
+            let n = ask_for(mut w, "9")
+            codepointer.lsp.received(mut w.a, 1, "{\"jsonrpc\":\"2.0\",\"id\":$n,\"error\":{\"code\":-32602,\"message\":\"no such name\"}}")
+            assert w.a.hint == "one was not renamed: no such name"
+
+            // All of them, with a file that gets another name, and one that is not open and keeps the ends of its lines.
+            let n = ask_for(mut w, "total")
+            reply(mut w, n, "{\"documentChanges\":[$here,$there,$closed,{\"kind\":\"rename\",\"oldUri\":\"file:///p/b.c\",\"newUri\":\"file:///p/new.c\"}]}")
+            w.code.sync(mut w.a)
+            show(mut w)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int total;\nint x = total + total;\n"
+            assert "${w.a.own.editor.texts[0].ed.buf.caret}" == "${codepointer.text.Pos { line: 1, col: 9 }}"
+            assert w.a.own.editor.texts[1].ed.buf.text() == "total();\n" && w.a.own.editor.texts[1].doc.path == "/p/new.c"
+            assert codepointer.files.is_file("/p/new.c") && !codepointer.files.is_file("/p/b.c")
+            assert codepointer.files.read("/p/c.c") == .Some("/* é */ total;\r\ntotal;\r\n")
+            assert w.a.hint == "one is now total: 6 places in 3 files, and b.c is now new.c"
+            // The server is shown what was written, until it is opened here or some time has passed.
+            assert told(mut w).0 == "workspace/didChangeWatchedFiles didOpen didClose didChange didSave didOpen"
+            codepointer.tabs.open(mut w.a, "/p/c.c")
+            codepointer.lsp.sync(mut w.a)
+            assert told(mut w).0.starts_with("didClose didOpen")
+            codepointer.tabs.select(mut w.a, 0)
+            show(mut w)
+            focus(mut w)
+            // The open ones are saved too, as nothing else was changed there. They go back in one step.
+            assert codepointer.files.read("/p/a.c") == .Some("int total;\nint x = total + total;\n") && codepointer.files.read("/p/new.c") == .Some("total();\n")
+            assert !codepointer.texteditor.is_modified(w.a, w.a.tabs[0].id)
+            ctrl(mut w, 122)
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int one;\nint x = one + one;\n"
+
+            // Other servers answer with another shape.
+            w.a.own.editor.texts[0].ed.go_to(0, 7)
+            w.code.sync(mut w.a)
+            codepointer.lsp.sync(mut w.a)
+            let n = ask_for(mut w, "by")
+            reply(mut w, n, "{\"changes\":{\"file:///p/a.c\":[${put_there(0, 4, 7, "by")}]}}")
+            w.code.sync(mut w.a)
+            assert w.a.own.editor.texts[0].ed.buf.text() == "int by;\nint x = one + one;\n" && w.a.own.editor.texts[0].ed.buf.caret.col == 6
+            assert w.a.hint == "one is now by: 1 place in 1 file. Still to be saved, with what was changed there before: a.c" && codepointer.files.read("/p/a.c") == .Some("int total;\nint x = total + total;\n")
+            w.code.close()
+        }
+    }
+}
+
 /// The functions that are shown, each with its parameter of now in brackets.
 fn called(w: Win) -> str needs { codepointer.app.Plugins } {
     if codepointer.texteditor.calling(w.a).is_none() { return "" }

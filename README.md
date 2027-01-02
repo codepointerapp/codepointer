@@ -145,6 +145,8 @@ underlined, marked beside the line numbers and listed in the Issues panel; the m
 text. They are asked while you type, so the file need not be saved. What they know also completes words, and the members
 after `.`, `->` or `::`. The mouse on a name shows what it is, and F12 or a click with Ctrl goes where it is defined.
 Shift+F12 lists every place where it is used.
+F2 gives it another name everywhere in the project at once, also in files that are not open. The changed files are saved,
+except for open ones that had other unsaved changes.
 While the arguments of a function are typed, its parameters are shown above the line; Ctrl+Shift+Space shows them again.
 The Project panel tells what a server is doing: `rust-analyzer` may load a big project for a minute before it
 finds anything. All that they say is in "View > Language Server Log". Others, or other arguments, go into
