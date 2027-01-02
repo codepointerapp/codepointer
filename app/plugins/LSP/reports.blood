@@ -12,6 +12,8 @@ pub struct Mark {
     pub to_line: u64
     pub to_col: u64
     pub message: str
+    /// As "E0308", or nothing.
+    pub code: str = ""
 }
 
 pub struct Report {
@@ -20,7 +22,10 @@ pub struct Report {
     pub path: str
     /// Tells it from the one before.
     pub stamp: u64
-    pub marks: Vec<Mark>
+    pub marks: Vec<Mark> = []
+    /// Where they are from: what it told by itself, and what it answered.
+    pub pushed: Vec<Mark> = []
+    pub pulled: Vec<Mark> = []
 }
 
 /// The path of a URI, as the app has it, or an empty text for what is no file.
@@ -54,13 +59,18 @@ pub fn byte_column(line: str, units: u64) -> u64 {
 
 fn number(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
 
-/// Takes what a server says of a file, in place of what it said before.
+/// Takes what a server says of a file by itself, in place of what it said before.
 fn report(mut a: codepointer.app.App, i: u64, p: std.json.Value) {
     let path = path_of(text_of(p, "uri"))
     if path.is_empty() { return }
     let .Some(list) = p.get_view("diagnostics") else { return }
     // Windows makes no difference between capital and small letters.
     if std.os.windows() { for d in a.own.lsp.servers[i].docs { if d.path.ascii_lower_str() == path.ascii_lower_str() { path = d.path.clone() } } }
+    keep(mut a, i, path, false, marks_in(a, i, path, list))
+}
+
+/// Reads a list of errors and warnings.
+fn marks_in(a: codepointer.app.App, i: u64, path: str, list: std.json.Value) -> Vec<Mark> {
     let text: Option<u64> = if a.own.lsp.servers[i].bytes { .None } else { a.own.editor.texts.find_index({ t => t.doc.path == path }) }
     let marks: Vec<Mark> = []
     for n in 0..std.num.min(list.len(), MOST_MARKS) {
@@ -77,16 +87,30 @@ fn report(mut a: codepointer.app.App, i: u64, p: std.json.Value) {
         if places.len() != 2 { continue }
         // Without a word about it, it is an error.
         let severity: codepointer.issues.Severity = match number(d, "severity") { 0 | 1 => .Error, 2 => .Warning, _ => .Other }
-        marks.push(Mark { severity, line: places[0].0, col: places[0].1, to_line: places[1].0, to_col: places[1].1, message: text_of(d, "message").trim().clone() })
+        marks.push(Mark { severity, line: places[0].0, col: places[0].1, to_line: places[1].0, to_col: places[1].1, message: text_of(d, "message").trim().clone(), code: text_of(d, "code") })
     }
-    marks.sort_by { x, y => if x.line != y.line { x.line.cmp(y.line) } else if x.severity != y.severity { x.severity.cmp(y.severity) } else { x.col.cmp(y.col) } }
-    let known = a.own.lsp.reports.any({ r => r.path == path })
-    if marks.is_empty() && !known { return }
+    marks
+}
+
+/// Puts what a server told and what it answered together. Each takes the place of the one before of its kind.
+fn keep(mut a: codepointer.app.App, i: u64, path: str, asked: bool, move marks: Vec<Mark>) {
     let server = a.own.lsp.servers[i].id
+    let now = Report { server, path: path.clone(), stamp: 0 }
+    for r in a.own.lsp.reports { if r.path == path && r.server == server { now = r.clone() } }
+    if now.stamp == 0 && marks.is_empty() { return }
+    if asked { now.pulled = move marks } else { now.pushed = move marks }
+    let all = now.pushed.clone()
+    for m in now.pulled {
+        // The compiler and the server itself may find the same one, and the compiler tells more about it.
+        if m.code.is_empty() || !now.pushed.any({ o => o.line == m.line && o.code == m.code }) { all.push(m.clone()) }
+    }
+    all.sort_by { x, y => if x.line != y.line { x.line.cmp(y.line) } else if x.severity != y.severity { x.severity.cmp(y.severity) } else { x.col.cmp(y.col) } }
     a.own.lsp.reports.retain { r => r.path != path }
-    if !marks.is_empty() {
+    if !all.is_empty() {
         a.own.lsp.stamp += 1
-        a.own.lsp.reports.push(Report { server, path, stamp: a.own.lsp.stamp, marks: move marks })
+        now.stamp = a.own.lsp.stamp
+        now.marks = move all
+        a.own.lsp.reports.push(move now)
     }
     tell_issues(mut a)
 }

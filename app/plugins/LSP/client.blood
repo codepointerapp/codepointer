@@ -24,8 +24,12 @@ pub enum Phase {
 }
 
 /// What is asked of a server.
-@derive(Copy, Eq)
-pub enum Ask { Initialize }
+@derive(Eq)
+pub enum Ask {
+    Initialize
+    /// The errors of a file, for this version of its text.
+    Reports { path: str, version: u64 }
+}
 
 /// A file that the server knows.
 pub struct Doc {
@@ -38,6 +42,8 @@ pub struct Doc {
     pub next: u64 = 0
     pub due: u64 = 0
     pub saved: bool = false
+    /// When to ask for its errors, or 0.
+    pub ask_at: u64 = 0
 }
 
 pub struct Server {
@@ -59,6 +65,8 @@ pub struct Server {
     /// It wants to know of changes, and of saved files.
     pub changes: bool = true
     pub saves: bool = false
+    /// It tells the errors of a file when it is asked. rust-analyzer finds most of them only then, before a file is saved.
+    pub pulls: bool = false
     /// What it is busy with, by its tokens. Until that is done it may not tell of errors.
     pub work: Vec<(str, str)> = []
 }
@@ -109,7 +117,7 @@ fn send(mut a: codepointer.app.App, i: u64, text: str) {
     a.own.lsp.busy_until = std.perf.now_ns() + BUSY_NS
 }
 
-fn ask(mut a: codepointer.app.App, i: u64, what: Ask, method: str, params: str) {
+fn ask(mut a: codepointer.app.App, i: u64, move what: Ask, method: str, params: str) {
     a.own.lsp.servers[i].last += 1
     let n = a.own.lsp.servers[i].last
     a.own.lsp.servers[i].asked.push((n, what))
@@ -149,7 +157,7 @@ fn launch(mut a: codepointer.app.App, i: u64) needs { std.sys.Fs, std.sys.Env } 
     let arguments = arguments_for(a, d, root)
     a.own.lsp.log.add("${d.name}: $program ${std.text.join(arguments, " ")}")
     a.own.lsp.wants.push(.Start { id, program, arguments, dir: root.clone() })
-    ask(mut a, i, .Initialize, "initialize", hello(root))
+    ask(mut a, i, .Initialize, "initialize", hello(root, d.options))
 }
 
 /// The folder whose server a file belongs to: the project it is in. A file outside of them stays with the server that
@@ -243,6 +251,7 @@ fn tell(mut a: codepointer.app.App, i: u64, open: Vec<Open>, now: u64) -> u64 {
             continue
         }
         send(mut a, i, closed(path))
+        keep(mut a, i, path, true, [])
         a.own.lsp.servers[i].docs.retain { d => d.path != path }
     }
     let wake: u64 = 0
@@ -252,7 +261,8 @@ fn tell(mut a: codepointer.app.App, i: u64, open: Vec<Open>, now: u64) -> u64 {
         let rev = a.own.editor.texts[o.text].ed.buf.rev
         let .Some(n) = a.own.lsp.servers[i].docs.find_index({ d => d.path == o.path }) else {
             send(mut a, i, opened(o.path, o.language, 1, a.own.editor.texts[o.text].ed.buf.text()))
-            a.own.lsp.servers[i].docs.push(Doc { path: o.path.clone(), tab, rev })
+            a.own.lsp.servers[i].docs.push(Doc { path: o.path.clone(), tab, rev, ask_at: if a.own.lsp.servers[i].pulls { 1 } else { 0 } })
+            wake = sooner(wake, now + SOON_NS)
             continue
         }
         let d = a.own.lsp.servers[i].docs[n].clone()
@@ -269,8 +279,36 @@ fn tell(mut a: codepointer.app.App, i: u64, open: Vec<Open>, now: u64) -> u64 {
             a.own.lsp.servers[i].docs[n].saved = false
             if a.own.lsp.servers[i].saves { send(mut a, i, saved(o.path)) }
         }
+        wake = sooner(wake, ask_reports(mut a, i, n, now))
     }
     wake
+}
+
+/// Asks for the errors of a file when it is time, and once at a time. Returns when to come back, or 0.
+fn ask_reports(mut a: codepointer.app.App, i: u64, n: u64, now: u64) -> u64 {
+    let d = a.own.lsp.servers[i].docs[n].clone()
+    // A newer text is sent first, and then it is asked about that.
+    if d.ask_at == 0 || d.next != 0 { return 0 }
+    if d.ask_at > now { return d.ask_at }
+    for q in a.own.lsp.servers[i].asked { if q.1 is .Reports { path, .. } && path == d.path { return now + SOON_NS } }
+    a.own.lsp.servers[i].docs[n].ask_at = 0
+    ask(mut a, i, .Reports { path: d.path.clone(), version: d.version }, "textDocument/diagnostic", "{\"textDocument\":{\"uri\":${quoted(uri_of(d.path))}}}")
+    0
+}
+
+/// The errors that were asked for. Those of an older text are left out, as it was or will be asked again.
+fn reports_came(mut a: codepointer.app.App, i: u64, path: str, version: u64, m: std.json.Value) {
+    let .Some(n) = a.own.lsp.servers[i].docs.find_index({ d => d.path == path }) else { return }
+    if m.get_view("error") is .Some(e) {
+        // It was busy with something newer. Other errors will not get better.
+        let code = if e.get_view("code") is .Some(c) { c.encode() } else { "" }
+        if code == "-32800" || code == "-32801" || code == "-32802" { a.own.lsp.servers[i].docs[n].ask_at = std.perf.now_ns() + QUIET_NS }
+        return
+    }
+    let d = a.own.lsp.servers[i].docs[n].clone()
+    if d.version != version || d.next != 0 { return }
+    let .Some(r) = m.get_view("result") else { return }
+    if r.get_view("items") is .Some(list) { keep(mut a, i, path, true, marks_in(a, i, path, list)) }
 }
 
 /// Gives a server the text as it is now.
@@ -279,6 +317,7 @@ fn catch_up(mut a: codepointer.app.App, i: u64, n: u64, text: u64) {
     a.own.lsp.servers[i].docs[n].tab = a.own.editor.texts[text].id
     a.own.lsp.servers[i].docs[n].rev = a.own.editor.texts[text].ed.buf.rev
     a.own.lsp.servers[i].docs[n].next = 0
+    if a.own.lsp.servers[i].pulls { a.own.lsp.servers[i].docs[n].ask_at = 1 }
     let d = a.own.lsp.servers[i].docs[n].clone()
     if a.own.lsp.servers[i].changes { send(mut a, i, changed(d.path, d.version, a.own.editor.texts[text].ed.buf.text())) }
 }
@@ -306,6 +345,7 @@ fn meet(mut a: codepointer.app.App, i: u64, result: std.json.Value) {
     if result.get_view("capabilities") is .Some(can) {
         a.own.lsp.servers[i].can = can.encode()
         a.own.lsp.servers[i].bytes = text_of(can, "positionEncoding") == "utf-8"
+        a.own.lsp.servers[i].pulls = if can.get_view("diagnosticProvider") is .Some(p) { p.is_object() } else { false }
         if can.get_view("textDocumentSync") is .Some(how) {
             // A number, or more than that.
             let kind = if how.is_number() { how.as_u64() ?? 0 } else if how.get_view("change") is .Some(c) { c.as_u64() ?? 0 } else { 0 }
@@ -358,17 +398,18 @@ pub fn received(mut a: codepointer.app.App, id: u64, text: str) {
     if !method.is_empty() {
         // A server waits for the answer, also to what is not known here.
         if number is .Some(n) { send(mut a, i, match method {
-            "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => answer(n, "null")
+            "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" | "workspace/diagnostic/refresh" => answer(n, "null")
             _ => refusal(n, method)
         }) }
         if method == "textDocument/publishDiagnostics" && m.get_view("params") is .Some(p) { report(mut a, i, p) }
+        if method == "workspace/diagnostic/refresh" && a.own.lsp.servers[i].pulls { for n in 0..a.own.lsp.servers[i].docs.len() { a.own.lsp.servers[i].docs[n].ask_at = 1 } }
         if method == "$/progress" && m.get_view("params") is .Some(p) { progress(mut a, i, p) }
         if method == "window/showMessage" && m.get_view("params") is .Some(p) { a.say("${a.own.lsp.servers[i].of.name}: ${text_of(p, "message")}") }
         return
     }
     let answers = number ?? ""
     let .Some(k) = a.own.lsp.servers[i].asked.find_index({ q => "${q.0}" == answers }) else { return }
-    let what = a.own.lsp.servers[i].asked[k].1
+    let what = a.own.lsp.servers[i].asked[k].1.clone()
     a.own.lsp.servers[i].asked.retain { q => "${q.0}" != answers }
     match what {
         .Initialize => if m.get_view("result") is .Some(r) {
@@ -380,6 +421,7 @@ pub fn received(mut a: codepointer.app.App, id: u64, text: str) {
             a.own.lsp.wants.push(.Stop { id })
             a.own.lsp.servers[i].phase = .Failed
         }
+        .Reports { path, version } => reports_came(mut a, i, path, version, m)
     }
 }
 
