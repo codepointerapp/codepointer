@@ -27,7 +27,9 @@ pub struct OpenProject {
 pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) needs { std.sys.Fs, std.sys.Env } {
     if e is .Saved { path } && a.own.projects.current is .Some(i) {
         // The project file, or a file of the build system, was edited here.
-        if codepointer.files.folder_of(path) == a.own.projects.all[i].saved.root { reload(mut a) }
+        // A Blood file anywhere may have got a `main`.
+        let root = a.own.projects.all[i].saved.root.clone()
+        if codepointer.files.folder_of(path) == root || path.ends_with(".blood") && path.starts_with("$root/") { reload(mut a) }
     }
     if e is .Renamed { from, to } {
         for i in 0..a.own.projects.all.len() { if codepointer.files.moved(a.own.projects.all[i].saved.root, from, to) is .Some(root) {
@@ -368,9 +370,10 @@ pub fn start(mut a: codepointer.app.App, role: Role, n: u64) needs { std.sys.Fs,
     }
     match line {
         .Ok(command) => {
+            let needs_blood = command.text.starts_with("blood ")
             let chosen = a.settings.text("build", "kit")
             if chosen.is_empty() {
-                if p.kind == .Blood && offer_blood(mut a, role, n) { return }
+                if needs_blood && offer_blood(mut a, role, n) { return }
                 return launch(mut a, role, command)
             }
             let .Some(k) = current_kit(a) else {
@@ -378,7 +381,7 @@ pub fn start(mut a: codepointer.app.App, role: Role, n: u64) needs { std.sys.Fs,
                 return
             }
             // The kit of the system does not know where Blood is either.
-            if p.kind == .Blood && a.own.projects.kits[k].name == codepointer.kits.SYSTEM && offer_blood(mut a, role, n) { return }
+            if needs_blood && a.own.projects.kits[k].name == codepointer.kits.SYSTEM && offer_blood(mut a, role, n) { return }
             launch(mut a, role, codepointer.kits.wrap(a.own.projects.kits[k], p, command))
         }
         .Err(e) => a.message(role.title(), e, true)
@@ -458,17 +461,21 @@ pub fn run_script(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env, c
 pub fn ask_programs(mut a: codepointer.app.App) needs { std.sys.Fs } {
     let .Some(i) = a.own.projects.current else { return }
     if !a.enabled("build") { return }
-    if a.own.projects.all[i].project.executables_question() is .Some(q) {
+    for part in a.own.projects.all[i].project.parts.clone() {
+        let .Some(q) = a.own.projects.all[i].project.executables_question(part) else {
+            a.own.projects.all[i].project.find_executables(part.kind, "")
+            continue
+        }
         let root = a.own.projects.all[i].saved.root.clone()
         let request = codepointer.proc.Request { program: q.program.clone(), args: q.args.clone(), dir: q.dir.clone() }
-        let key = "programs $root"
-        let n = a.own.projects.asked.add(key, .Programs { root: root.clone() })
+        let key = "programs ${q.program} $root"
+        let n = a.own.projects.asked.add(key, .Programs { root: root.clone(), kind: part.kind })
         a.wants.push(.Run { tag: .Plugin { id: "projects", n }, key, request: move request, apart: false })
-    } else { a.own.projects.all[i].project.find_executables("") }
+    }
 }
 
-pub fn programs_found(mut a: codepointer.app.App, root: str, answer: str) needs { std.sys.Fs } {
-    if a.own.projects.all.find_index({ p => p.saved.root == root }) is .Some(i) { a.own.projects.all[i].project.find_executables(answer) }
+pub fn programs_found(mut a: codepointer.app.App, root: str, kind: codepointer.project.Kind, answer: str) needs { std.sys.Fs } {
+    if a.own.projects.all.find_index({ p => p.saved.root == root }) is .Some(i) { a.own.projects.all[i].project.find_executables(kind, answer) }
 }
 
 fn ended(mut a: codepointer.app.App, line: codepointer.project.CommandLine, code: Option<u64>, seconds: u64) needs { std.sys.Fs, std.sys.Env } {
@@ -494,7 +501,7 @@ pub fn read_issues(mut a: codepointer.app.App, now: bool) needs { std.sys.Fs } {
     if a.own.terminal.all[t].line is .Some(line) { folders.push(line.dir.clone()) }
     if a.own.projects.current is .Some(i) {
         folders.push(a.own.projects.all[i].saved.root.clone())
-        folders.push(a.own.projects.all[i].project.build_dir())
+        for dir in a.own.projects.all[i].project.build_dirs() { folders.push(dir.clone()) }
     }
     a.own.projects.issues.built = []
     if a.own.projects.decoder is .Some(d) { a.own.projects.issues.built = d.decode(a.own.terminal.all[t].plain, folders) }
@@ -542,7 +549,8 @@ pub fn edit_project(mut a: codepointer.app.App) needs { std.sys.Fs, std.sys.Env,
 
 pub fn delete_build(mut a: codepointer.app.App) needs { std.sys.Fs } {
     let .Some(i) = a.own.projects.current else { return }
-    let .Some(folder) = a.own.projects.all[i].project.build_dir_to_clear() else {
+    let folders = a.own.projects.all[i].project.build_dirs_to_clear()
+    if folders.is_empty() {
         a.message("Delete Build Folder", "There is no build folder inside the project.", false)
         return
     }
@@ -550,15 +558,15 @@ pub fn delete_build(mut a: codepointer.app.App) needs { std.sys.Fs } {
         a.message("Delete Build Folder", "Something of the project is still running. Stop it first.", false)
         return
     }
-    ask(mut a, "Delete Build Folder", "Delete this folder and everything in it?\n\n$folder", "Delete", true, .DeleteFolder { path: folder.clone() })
+    ask(mut a, "Delete Build Folder", "${if folders.len() == 1 { "Delete this folder and everything in it?" } else { "Delete these ${folders.len()} folders and everything in them?" }}\n\n${std.text.join(folders, "\n")}", "Delete", true, .DeleteFolders { paths: folders.clone() })
 }
 
-/// After the question. The folder is looked at once more: it may be another one by now.
-pub fn delete_folder(mut a: codepointer.app.App, path: str) needs { std.sys.Fs, std.sys.Env } {
+/// After the question. The folders are looked at once more: they may be other ones by now.
+pub fn delete_folders(mut a: codepointer.app.App, paths: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
     let .Some(i) = a.own.projects.current else { return }
-    if a.own.projects.all[i].project.build_dir_to_clear() != .Some(path.clone()) { return }
-    let text = "The build folder is deleted."
-    std.sys.Fs.remove_tree(path) catch { e => text = "The build folder is not deleted: ${codepointer.files.why(e)}" }
+    if a.own.projects.all[i].project.build_dirs_to_clear() != paths { return }
+    let text = if paths.len() == 1 { "The build folder is deleted." } else { "The build folders are deleted." }
+    for path in paths { std.sys.Fs.remove_tree(path) catch { e => text = "Not deleted: $path: ${codepointer.files.why(e)}" } }
     a.say(text)
     a.own.projects.all[i].status = text.clone()
     list_files(mut a)

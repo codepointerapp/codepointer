@@ -157,6 +157,8 @@ pub struct PlatformCommands {
 
 pub struct Task {
     pub name: str
+    /// The build system it belongs to, or the project file.
+    pub of: Kind = Kind.File
     pub tooltip: str = ""
     pub commands: Vec<PlatformCommands> = []
     pub run_dir: str = ""
@@ -165,12 +167,24 @@ pub struct Task {
 
 pub struct Executable {
     pub name: str
+    /// The build system that makes it, or the project file.
+    pub of: Kind = Kind.File
     pub commands: Vec<PlatformCommands> = []
     pub run_dir: str = ""
 }
 
+/// A build system of the folder. There can be several, such as CMake and Cargo, each with a build folder of its own.
+pub struct Part {
+    pub kind: Kind
+    /// As in the project file, with its variables.
+    pub build: str
+}
+
 pub struct Project {
+    /// The project file, or else the first build system.
     pub kind: Kind = Kind.Bare
+    /// The build systems that were found, without those the project file has tasks for.
+    pub parts: Vec<Part> = []
     pub name: str = ""
     pub source_dir: str = ""
     pub build_dir_text: str = ""
@@ -216,21 +230,28 @@ pub fn project_file(root: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-fn detect(root: str) -> (Kind, str) needs { std.sys.Fs } {
+/// The build systems of a folder, each with the file that tells it.
+fn detect(root: str) -> Vec<(Kind, str)> needs { std.sys.Fs } {
+    let out: Vec<(Kind, str)> = []
     for d in [("CMakeLists.txt", Kind.CMake), ("meson.build", Kind.Meson), ("Cargo.toml", Kind.Cargo), ("go.mod", Kind.Go), ("workspace.blood", Kind.Blood), ("package.blood", Kind.Blood)] {
         let path = codepointer.files.join(root, d.0)
-        if codepointer.files.is_file(path) { return (d.1, move path) }
+        // Blood has two files, and a workspace may have both.
+        if !out.any({ o => o.0 == d.1 }) && codepointer.files.is_file(path) { out.push((d.1, move path)) }
     }
-    (.Bare, "")
+    out
 }
 
 /// Changes when one of the files that describe the project does.
 pub fn stamp(root: str) -> str needs { std.sys.Fs } {
     let file = project_file(root) ?? ""
-    let other = detect(root)
-    let out = "$file ${codepointer.files.changed_at(file)} ${other.1} ${codepointer.files.changed_at(other.1)}"
+    let all = detect(root)
+    let out = "$file ${codepointer.files.changed_at(file)}"
+    for d in all { out.push(" ${d.1} ${codepointer.files.changed_at(d.1)}") }
     // Every package of a workspace has its own file.
-    if other.0 == .Blood { for b in blood_packages(root) { out.push(" ${b.name} ${b.entry} ${b.dir}") } }
+    if all.any({ d => d.0 == .Blood }) {
+        for b in blood_packages(root) { out.push(" ${b.name} ${b.dir}") }
+        for t in blood_targets(root, blood_packages(root)) { out.push(" ${t.entry}") }
+    }
     out
 }
 
@@ -241,12 +262,22 @@ pub fn load(root: str) -> (Project, str) needs { std.sys.Fs } {
         match codepointer.document.read_text(path) {
             .Err(e) => problem = e.clone()
             .Ok(text) => match try std.json.decode<ProjectFile>(text) {
-                .Ok(file) => return (from_file(root, file), "")
+                .Ok(file) => {
+                    let p = from_file(root, file)
+                    // What the file has tasks for is as the user wants it. It does not hide the others.
+                    for d in detect(root) { if !p.knows(d.0) { p.join(detected(root, d.0)) } }
+                    return (move p, "")
+                }
                 .Err(e) => problem = "$path: line ${e.location(std.bytes.of_str(text).view_of()).line}: ${e.expected} is expected${if e.field is .Some(f) { " in $f" } else { "" }}"
             }
         }
     }
-    (detected(root, detect(root).0), move problem)
+    let all = detect(root)
+    let p = detected(root, if all.is_empty() { Kind.Bare } else { all[0].0 })
+    for i in 0..p.tasks.len() { p.tasks[i].of = p.kind }
+    for d in all { if d.0 != p.kind { p.join(detected(root, d.0)) } }
+    if p.parts.len() > 1 { p.name = "${codepointer.files.name_of(root)} (${std.text.join(p.parts.map({ one => one.kind.title() }), ", ")})" }
+    (move p, move problem)
 }
 
 /// `codepointer.json`, as it is written.
@@ -424,6 +455,125 @@ fn blood_packages(root: str) -> Vec<BloodPackage> needs { std.sys.Fs } {
     out
 }
 
+/// A program of a Blood project: every `pub fn main()` is one.
+struct BloodTarget {
+    /// That of the package for its `entry`, and else the namespace.
+    name: str
+    entry: str
+    /// The folder of the package when this is its `entry`, or an empty text.
+    dir: str = ""
+}
+
+/// Folders that have no sources of the package.
+const NO_SOURCES: [str; 5] = ["build", "cbuild", "dist", "target", "node_modules"]
+
+/// The Blood files of a package, without those of the packages inside it.
+fn blood_files(root: str, dir: str, packages: Vec<BloodPackage>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let none = NO_SOURCES.to_vec()
+    let folders: Vec<str> = [dir.clone()]
+    while (try folders.pop()).ok() is .Some(folder) {
+        let entries = std.sys.Fs.list(if folder == "." { root.clone() } else { codepointer.files.join(root, folder) }) catch { _ => continue }
+        for e in entries {
+            let rel = if folder == "." { e.name.clone() } else { "$folder/${e.name}" }
+            if e.kind is .File && e.name.ends_with(".blood") { out.push(move rel) } else if e.kind is .Dir && !e.name.starts_with(".") && !none.contains(e.name) && !packages.any({ p => p.dir == rel }) { folders.push(move rel) }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn before(text: str, mark: str) -> str { if (try text.find(mark)).ok() is .Some(i) { text[..i].clone() } else { text.clone() } }
+
+/// The namespace of a file with a `pub fn main()`. Both stand at the start of a line, so a text or a comment is none.
+pub fn blood_main(text: str) -> Option<str> {
+    if !text.contains("pub fn main(") { return .None }
+    let space = ""
+    let found = false
+    for line in text.split("\n") {
+        if line.starts_with("namespace ") && space.is_empty() { space = codepointer.project.before(line["namespace ".len()..].clone(), "//") }
+        if line.starts_with("pub fn main(") { found = true }
+    }
+    space = space.replace(";", "").trim().clone()
+    if found && !space.is_empty() { .Some(space) } else { .None }
+}
+
+fn blood_targets(root: str, packages: Vec<BloodPackage>) -> Vec<BloodTarget> needs { std.sys.Fs } {
+    let out: Vec<BloodTarget> = []
+    for b in packages {
+        if b.entry.is_empty() { continue }
+        // The package of a workspace may name the program of a member. That one is the better name.
+        if out.find_index({ t => t.entry == b.entry }) is .Some(i) {
+            if b.entry == "${b.name}.main" { out[i] = BloodTarget { name: b.name.clone(), entry: b.entry.clone(), dir: b.dir.clone() } }
+            continue
+        }
+        out.push(BloodTarget { name: b.name.clone(), entry: b.entry.clone(), dir: b.dir.clone() })
+    }
+    for b in packages {
+        for f in blood_files(root, b.dir, packages) {
+            if f.ends_with("_tests.blood") || f.ends_with("_spec.blood") { continue }
+            let .Some(text) = codepointer.files.read(codepointer.files.join(root, f)) else { continue }
+            if blood_main(text) is .Some(space) {
+                let entry = "$space.main"
+                if !out.any({ t => t.entry == entry }) { out.push(BloodTarget { name: space, entry }) }
+            }
+        }
+    }
+    out
+}
+
+/// The project file and the build systems that have tasks or programs, in the order of the lists.
+pub fn Project.systems(p: Project) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for t in p.tasks { if !out.contains(t.of) { out.push(t.of) } }
+    for e in p.executables { if !out.contains(e.of) { out.push(e.of) } }
+    out
+}
+
+pub fn Kind.title(k: Kind) -> str {
+    match k { .File => "Project File", .CMake => "CMake", .Meson => "Meson", .Cargo => "Cargo", .Go => "Go", .Blood => "Blood", _ => "" }
+}
+
+/// Whether a task calls the program of this build system.
+fn Project.knows(p: Project, kind: Kind) -> bool {
+    let call = "${kind.title().ascii_lower_str()} "
+    p.tasks.any { t => t.commands.any({ c => c.commands.any({ text => text.starts_with(call) }) }) }
+}
+
+/// A name that no other has. The same one of another build system gets that behind it.
+fn apart(name: str, kind: Kind, taken: bool) -> str { if taken { "$name (${kind.title()})" } else { name.clone() } }
+
+const BUILD: str = r"${build_directory}"
+
+/// The commands with a build folder in place of that of the project.
+fn in_folder(all: Vec<PlatformCommands>, build: str) -> Vec<PlatformCommands> {
+    let out: Vec<PlatformCommands> = []
+    for c in all {
+        let commands: Vec<str> = []
+        for text in c.commands { commands.push(text.replace(BUILD, build)) }
+        out.push(PlatformCommands { platform: c.platform.clone(), commands: move commands })
+    }
+    out
+}
+
+/// Takes another build system in. Its build folder is not that of the project, so its commands name it.
+fn Project.join(mut p: Project, q: Project) {
+    let own = BUILD
+    for t in q.tasks {
+        p.tasks.push(Task { name: apart(t.name, q.kind, p.tasks.any({ o => o.name == t.name })), of: q.kind, tooltip: t.tooltip.clone(), commands: in_folder(t.commands, q.build_dir_text), run_dir: t.run_dir.replace(own, q.build_dir_text), is_build: t.is_build })
+    }
+    for e in q.executables {
+        p.executables.push(Executable { name: apart(e.name, q.kind, p.executables.any({ o => o.name == e.name })), of: q.kind, commands: in_folder(e.commands, q.build_dir_text), run_dir: e.run_dir.replace(own, q.build_dir_text) })
+    }
+    for one in q.parts { p.parts.push(one.clone()) }
+    // The list in a project file is that of the user.
+    if p.kind != .File && p.hide is .Some(mine) {
+        let all = split_items(mine)
+        for item in split_items(q.hide ?? "") { if !all.contains(item) { all.push(item.clone()) } }
+        p.hide = .Some(std.text.join(all, ";"))
+    }
+}
+
 /// A command with a program that has another name on Windows, where `@` stands for its ending.
 fn with_program(command: str) -> Vec<PlatformCommands> {
     let out: Vec<PlatformCommands> = []
@@ -433,9 +583,8 @@ fn with_program(command: str) -> Vec<PlatformCommands> {
 
 fn Project.add_blood(mut p: Project) needs { std.sys.Fs } {
     let all = blood_packages(p.source_dir)
-    let programs: Vec<BloodPackage> = []
-    for b in all { if !b.entry.is_empty() { programs.push(b.clone()) } }
-    let many = all.len() > 1
+    let programs = blood_targets(p.source_dir, all)
+    let many = all.len() > 1 || programs.len() > 1
     let source = r"${source_directory}"
     for b in programs {
         let which = if many { " ${b.name}" } else { "" }
@@ -443,9 +592,9 @@ fn Project.add_blood(mut p: Project) needs { std.sys.Fs } {
             let command = "blood build ${b.entry} --$mode -o \"${r"${build_directory}"}/${b.name}@\""
             p.tasks.push(Task { name: "blood build$which${if mode == "dev" { "" } else { " (release)" }}", commands: with_program(command), run_dir: source.clone(), is_build: true })
         }
-        if many { p.tasks.push(task("blood test$which", true, ["blood test \"${b.dir}\""])) }
-        p.executables.push(Executable { name: "blood run$which", commands: everywhere(["blood run ${b.entry}"]), run_dir: source.clone() })
-        p.executables.push(Executable { name: b.name.clone(), commands: with_program("${r"${build_directory}"}/${b.name}@"), run_dir: source.clone() })
+        if many && !b.dir.is_empty() { p.tasks.push(task("blood test$which", true, ["blood test \"${b.dir}\""])) }
+        p.executables.push(Executable { name: "blood run$which", of: .Blood, commands: everywhere(["blood run ${b.entry}"]), run_dir: source.clone() })
+        p.executables.push(Executable { name: b.name.clone(), of: .Blood, commands: with_program("${r"${build_directory}"}/${b.name}@"), run_dir: source.clone() })
     }
     // These find mistakes too, so they are read like a build.
     for verb in ["check", "test", "lint"] { p.tasks.push(task("blood $verb", true, ["blood $verb"])) }
@@ -497,11 +646,13 @@ fn detected(root: str, kind: Kind) -> Project needs { std.sys.Fs } {
             p.build_dir_text = r"${source_directory}/build"
             p.hide = .Some(".git;.vscode;.blood;build")
             p.add_blood()
+            p.parts = [Part { kind, build: p.build_dir_text.clone() }]
             return p
         }
         _ => p.name = move name
     }
-    p.executables = p.run_commands()
+    if !(kind is .Bare) { p.parts = [Part { kind, build: p.build_dir_text.clone() }] }
+    p.executables = run_commands(kind)
     p
 }
 
@@ -554,13 +705,29 @@ fn Project.variable(p: Project, name: str) -> str {
     }
 }
 
-pub fn Project.build_dir(p: Project) -> str { codepointer.files.normalize(codepointer.files.join(p.source_dir, p.expand(p.build_dir_text))) }
+pub fn Project.build_dir(p: Project) -> str { p.place(p.build_dir_text) }
 
-/// The build folder that may be deleted: one that is there, inside the project, and not the project.
-pub fn Project.build_dir_to_clear(p: Project) -> Option<str> needs { std.sys.Fs } {
-    let folder = codepointer.files.resolve(p.build_dir()) catch { _ => return .None }
-    let root = codepointer.files.resolve(p.source_dir) catch { _ => return .None }
-    if codepointer.files.is_dir(folder) && folder.starts_with("$root/") { .Some(folder) } else { .None }
+fn Project.place(p: Project, text: str) -> str { codepointer.files.normalize(codepointer.files.join(p.source_dir, p.expand(text))) }
+
+/// The build folders of all its build systems, that of the project first.
+pub fn Project.build_dirs(p: Project) -> Vec<str> {
+    let out: Vec<str> = [p.build_dir()]
+    for one in p.parts {
+        let dir = p.place(one.build)
+        if !out.contains(dir) { out.push(move dir) }
+    }
+    out
+}
+
+/// The build folders that may be deleted: those that are there, inside the project, and not the project.
+pub fn Project.build_dirs_to_clear(p: Project) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = codepointer.files.resolve(p.source_dir) catch { _ => return out }
+    for dir in p.build_dirs() {
+        let folder = codepointer.files.resolve(dir) catch { _ => continue }
+        if codepointer.files.is_dir(folder) && folder.starts_with("$root/") && !out.contains(folder) { out.push(move folder) }
+    }
+    out
 }
 
 pub fn Project.filters(p: Project, show: Option<str>, hide: Option<str>) -> Filters {
@@ -605,20 +772,20 @@ pub fn shell(text: str, dir: str) -> CommandLine {
     CommandLine { text: text.clone(), program: "/bin/sh", args: ["-c", text.clone()], dir: dir.clone() }
 }
 
-fn Project.run_commands(p: Project) -> Vec<Executable> {
-    let command = match p.kind {
+fn run_commands(kind: Kind) -> Vec<Executable> {
+    let command = match kind {
         .Cargo => "cargo run"
         .Go => "go run ."
         _ => return []
     }
-    let name = if p.kind is .Go { "go run" } else { "cargo run" }
-    [Executable { name, commands: everywhere([command]), run_dir: r"${source_directory}" }]
+    let name = if kind is .Go { "go run" } else { "cargo run" }
+    [Executable { name, of: kind, commands: everywhere([command]), run_dir: r"${source_directory}" }]
 }
 
-/// The program that knows the executables of a detected project, or nothing when files tell them.
-pub fn Project.executables_question(p: Project) -> Option<CommandLine> needs { std.sys.Fs } {
-    let build = p.build_dir()
-    match p.kind {
+/// The program that knows the executables of a build system, or nothing when files tell them.
+pub fn Project.executables_question(p: Project, part: Part) -> Option<CommandLine> needs { std.sys.Fs } {
+    let build = p.place(part.build)
+    match part.kind {
         .Meson => {
             if !codepointer.files.is_dir(build) { return .None }
             .Some(CommandLine { text: "", program: "meson", args: ["introspect", build, "--targets"], dir: p.source_dir.clone() })
@@ -662,10 +829,12 @@ struct CMakeTarget { type: str = "", artifacts: Vec<CMakeArtifact> = [] }
 struct CMakeArtifact { path: str = "" }
 
 /// Reads the executables from the answer to `executables_question`, or from the files of CMake.
-pub fn Project.find_executables(mut p: Project, answer: str) needs { std.sys.Fs } {
+pub fn Project.find_executables(mut p: Project, kind: Kind, answer: str) needs { std.sys.Fs } {
+    let .Some(n) = p.parts.find_index({ one => one.kind == kind }) else { return }
+    let part = p.parts[n].clone()
     let found: Vec<(str, str)> = []
-    match p.kind {
-        .CMake => found = cmake_programs(p.build_dir())
+    match kind {
+        .CMake => found = cmake_programs(p.place(part.build))
         .Meson => {
             let targets: Vec<MesonTarget> = std.json.decode<Vec<MesonTarget>>(answer) ?? []
             for t in targets { if t.type == "executable" && !t.filename.is_empty() { found.push((t.name.clone(), t.filename[0].clone())) } }
@@ -682,14 +851,25 @@ pub fn Project.find_executables(mut p: Project, answer: str) needs { std.sys.Fs 
         _ => return
     }
     found.sort_by { a, b => a.0.cmp(b.0) }
-    let all = p.run_commands()
-    let build = "${p.build_dir()}/"
+    let all = run_commands(kind)
+    let build = "${p.place(part.build)}/"
+    let text = if part.build == p.build_dir_text { r"${build_directory}" } else { part.build.clone() }
     for f in found {
         if f.1.is_empty() { continue }
-        let path = if f.1.starts_with(build) { "${r"${build_directory}/"}${f.1[build.len()..]}" } else { f.1.clone() }
-        all.push(Executable { name: f.0.clone(), commands: everywhere([path]), run_dir: r"${source_directory}" })
+        let path = if f.1.starts_with(build) { "$text/${f.1[build.len()..]}" } else { f.1.clone() }
+        all.push(Executable { name: f.0.clone(), of: kind, commands: everywhere([path]), run_dir: r"${source_directory}" })
     }
-    p.executables = move all
+    // Those of the others stay, in the order of the build systems.
+    let out: Vec<Executable> = []
+    for e in p.executables { if e.of == .File { out.push(e.clone()) } }
+    for one in p.parts {
+        for e in if one.kind == kind { all.clone() } else { p.executables.clone() } {
+            if e.of != one.kind { continue }
+            let clash = one.kind == kind && p.executables.any({ o => o.of != kind && o.name == e.name })
+            out.push(Executable { name: apart(e.name, kind, clash), ..e.clone() })
+        }
+    }
+    p.executables = move out
 }
 
 fn cmake_programs(build: str) -> Vec<(str, str)> needs { std.sys.Fs } {

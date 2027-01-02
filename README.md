@@ -230,7 +230,9 @@ desktop.
   parts (buttons, lines to type in, drop-downs, the head of a panel). No folder is a part of a name here either.
 - `app/native/window.c`: what Blood cannot do yet on Windows, such as the Recycle Bin and the closed hand that moves a
   picture. Its first comment tells why each call is there, with the issue upstream where there is one.
-- Blood projects (`package.blood`, `workspace.blood`) are detected, with their tasks and programs.
+- Blood projects (`package.blood`, `workspace.blood`) are detected. Every `pub fn main()` can be built and run.
+- A folder can have several build systems. Each then has its own submenu. Those that a project file has no tasks for
+  are added to what is in the file.
 - Kits: scripts that set up a toolchain, in `~/.codepointer-dev/kits/`. Tasks and programs run through the chosen one.
   "Recreate Kits", in the Project menu and in the list of kits in the Project panel, looks for the toolchains and writes
   one kit for the system, one for Rust, one for Blood, and one for each C++ compiler with each Qt that was made with it.
