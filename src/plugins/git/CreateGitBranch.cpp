@@ -3,14 +3,15 @@
 #include "ui_CreateGitBranch.h"
 
 #include <QAbstractButton>
-#include <QApplication>
 #include <QLineEdit>
 #include <QStyle>
 
-auto static isLightPalette() -> bool {
-    QPalette palette = QApplication::palette();
-    QColor windowColor = palette.color(QPalette::Window);
-    return windowColor.lightness() > 128;
+// Tint the background with red, so the error color follows light and dark palettes
+auto static errorBackground(const QColor &base) -> QColor {
+    constexpr auto redAmount = 0.35f;
+    constexpr auto baseAmount = 1.0f - redAmount;
+    return QColor::fromRgbF(base.redF() * baseAmount + redAmount, base.greenF() * baseAmount,
+                            base.blueF() * baseAmount);
 }
 
 CreateGitBranch::CreateGitBranch(QWidget *parent, GitPlugin *p)
@@ -39,17 +40,9 @@ void CreateGitBranch::changeEvent(QEvent *e) {
 }
 
 void CreateGitBranch::verifyBranchName(const QString &newText) {
-    QColor searchNotFoundBackgroundColor;
-    // FIXME: use colors from theme
-    if (isLightPalette()) {
-        searchNotFoundBackgroundColor = QColor(0xFFAAAA);
-    } else {
-        searchNotFoundBackgroundColor = QColor(0xFF6A6A);
-    }
-
     auto p = palette();
     if (this->availableBranches.contains(newText)) {
-        p.setColor(QPalette::Base, searchNotFoundBackgroundColor);
+        p.setColor(QPalette::Base, errorBackground(p.color(QPalette::Base)));
         ui->createAndCheckoutButton->setEnabled(false);
         ui->createBranchButton->setEnabled(false);
     } else {
