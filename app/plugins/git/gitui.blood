@@ -24,6 +24,8 @@ pub struct Panel {
     pub message: codepointer.editor.Editor = codepointer.editor.Editor.view("")
     /// What is in the tabs to commit in.
     pub pages: Vec<CommitPage> = []
+    /// The tabs with changes, each with its repository.
+    pub views: Vec<(u64, str)> = []
     pub commits: codepointer.lists.List = codepointer.lists.List {}
     pub commit_files: codepointer.lists.List = codepointer.lists.List {}
 }
@@ -161,10 +163,22 @@ fn root_found(mut a: codepointer.app.App, root: str, command: Command, file: str
 
 // The panel
 
-pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) {
+pub fn event(mut a: codepointer.app.App, e: codepointer.app.Event) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    if e is .LineOpened { tab, line } { return open_changed(mut a, tab, line) }
     if !(e is .Saved { .. } | .CameBack) { return }
     // Also one that is beside the text that was saved.
     for n in a.seen() { if page_of(a, a.tabs[n].id) is .Some(i) { refresh_page(mut a, a.own.git.pages[i].root.clone()) } }
+}
+
+/// Opens the file that a line of a diff is about, as it is now.
+fn open_changed(mut a: codepointer.app.App, tab: u64, line: u64) needs { std.sys.Fs, std.sys.Env, codepointer.app.Plugins } {
+    let root = if page_of(a, tab) is .Some(i) { a.own.git.pages[i].root.clone() } else if a.own.git.views.find_index({ v => v.0 == tab }) is .Some(i) { a.own.git.views[i].1.clone() } else { return }
+    let .Some(t) = codepointer.texteditor.at(a, tab) else { return }
+    let .Some(to) = codepointer.git.place_in(a.own.editor.texts[t].ed.buf.text(), line) else { return }
+    let path = codepointer.files.join(root, to.0)
+    if !codepointer.files.is_file(path) { return a.message("Open File", "${to.0} is not there any more.", false) }
+    codepointer.tabs.open_at(mut a, path, to.1, 0, 0)
+    a.focus_tab()
 }
 
 pub fn toggle_panel(mut a: codepointer.app.App) needs { codepointer.app.Plugins } {
@@ -238,7 +252,7 @@ pub fn open_commit(mut a: codepointer.app.App, file: Option<u64>) {
         title = "${codepointer.files.name_of(a.own.git.details.files[i].path)} ${short(hash)}"
     }
     let root = a.own.git.root.clone()
-    let tag = Tag.Diff { key: "$root $hash ${std.text.join(names, " ")}", title: move title, tooltip: "Commit $hash in $root" }
+    let tag = Tag.Diff { root: root.clone(), key: "$root $hash ${std.text.join(names, " ")}", title: move title, tooltip: "Commit $hash in $root" }
     run(mut a, root, move tag, "diff", codepointer.git.show(hash, names))
 }
 
@@ -307,7 +321,7 @@ fn file_status(mut a: codepointer.app.App, root: str, file: str, command: Comman
             a.message("Diff", "Git does not know $file yet.", false)
             return
         }
-        let tag = Tag.Diff { key: "$root changes $file", title: "Diff: ${codepointer.files.name_of(file)}", tooltip: "Changes since the last commit: $root/$file" }
+        let tag = Tag.Diff { root: root.clone(), key: "$root changes $file", title: "Diff: ${codepointer.files.name_of(file)}", tooltip: "Changes since the last commit: $root/$file" }
         run(mut a, root, move tag, "diff", codepointer.git.diff(status.has_commits, change.names()))
     } else { ask_revert(mut a, root, status.has_commits, [change]) }
 }
@@ -480,7 +494,7 @@ fn show_change(mut a: codepointer.app.App, i: u64) {
     }
     // A new file has no diff: git compares it with nothing.
     let command: Vec<str> = if c.kind != .Untracked { codepointer.git.diff(has_commits, c.names()) } else if c.path.ends_with("/") { codepointer.git.untracked(c.path) } else {
-        ["diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", c.path.clone()]
+        ["diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-index", "--", "/dev/null", c.path.clone()]
     }
     run(mut a, root, .CommitDiff { root: root.clone(), path: c.path.clone() }, "changes $root", command)
 }
@@ -610,10 +624,16 @@ pub fn answered(mut a: codepointer.app.App, tag: Tag, o: codepointer.proc.Outcom
             if o.ok() { show_status(mut a, root, o.output) } else if page_at(a, root) is .Some(i) { a.own.git.pages[i].result = first_line(o.message()) }
         }
         .FileStatus { root, file, command } => if o.ok() { file_status(mut a, root, file, command, o.output) } else { a.message("Git", o.message(), true) }
-        .Diff { key, title, tooltip } => {
+        .Diff { root, key, title, tooltip } => {
             if !o.ok() && !o.truncated { a.message("Diff", o.message(), true) } else {
                 let text = "${o.output}${if o.truncated { "\n(cut)\n" } else { "" }}"
-                codepointer.texteditor.view(mut a, key, title, tooltip, text, codepointer.git.diff_tints(text))
+                let tints = codepointer.git.diff_tints(text)
+                // With more than one file, first only their names.
+                let many = tints.count({ t => t is .Block }) > 1
+                let id = codepointer.texteditor.view(mut a, key, title, tooltip, text, move tints, many)
+                let tabs = a.tabs.clone()
+                a.own.git.views.retain { v => v.0 != id && tabs.any({ t => t.id == v.0 }) }
+                a.own.git.views.push((id, root.clone()))
             }
         }
         // Comparing with nothing gives the code 1 when there is a difference.

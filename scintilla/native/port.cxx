@@ -650,7 +650,7 @@ char letter_of(const Language &l, ILexer5 *lexer, int style) {
     return '.';
 }
 
-enum Colour { Text, Base, Dim, Line, Select, Accent, Space, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, Guide, COLOURS };
+enum Colour { Text, Base, Dim, Line, Select, Accent, Space, Comment, Keyword, String, Number, Pre, Type, Error, Heading, Added, Removed, Changed, Same, Guide, AddedLine, RemovedLine, HeadingLine, COLOURS };
 
 struct Change {
     uint64_t from_line, from_col, to_line, to_col, len;
@@ -677,6 +677,9 @@ constexpr int FOLD_MARGIN = 3;
 // Errors, warnings and notes, in this order. A mark with a higher number covers the others of its line.
 constexpr int PROBLEMS = 3;
 constexpr int problem_mark(int kind) { return PROBLEMS - 1 - kind; }
+// What draws behind a whole line, in the order of the colours from `AddedLine` on.
+constexpr int LINE_MARK = PROBLEMS;
+constexpr int LINE_MARKS = 3;
 // The first indicator that no lexer uses.
 constexpr int SAME_WORD = INDICATOR_CONTAINER;
 constexpr int PROBLEM_LINE = SAME_WORD + 1;
@@ -724,7 +727,8 @@ public:
         Send(Message::SetMarginMaskN, PROBLEMS_MARGIN, (1 << PROBLEMS) - 1);
         Send(Message::SetMarginWidthN, PROBLEMS_MARGIN, 0);
         Send(Message::SetMarginTypeN, LINES_MARGIN, SC_MARGIN_NUMBER);
-        Send(Message::SetMarginMaskN, LINES_MARGIN, 0);
+        // What draws behind a line has to be in the mask of a margin. This one shows only numbers.
+        Send(Message::SetMarginMaskN, LINES_MARGIN, ((1 << LINE_MARKS) - 1) << LINE_MARK);
         Send(Message::SetMarginTypeN, CHANGES_MARGIN, SC_MARGIN_SYMBOL);
         Send(Message::SetMarginMaskN, CHANGES_MARGIN, SC_MASK_HISTORY);
         Send(Message::SetMarginTypeN, FOLD_MARGIN, SC_MARGIN_SYMBOL);
@@ -748,6 +752,9 @@ public:
         for (int kind = 0; kind < PROBLEMS; kind++) {
             Send(Message::MarkerDefine, problem_mark(kind), SC_MARK_CIRCLE);
             Send(Message::IndicSetStyle, PROBLEM_LINE + kind, INDIC_SQUIGGLE);
+        }
+        for (int m = LINE_MARK; m < LINE_MARK + LINE_MARKS; m++) {
+            Send(Message::MarkerDefine, m, SC_MARK_BACKGROUND);
         }
         Send(Message::IndicSetStyle, SAME_WORD, INDIC_STRAIGHTBOX);
         Send(Message::IndicSetUnder, SAME_WORD, 1);
@@ -1603,6 +1610,12 @@ public:
             Send(Message::MarkerSetBack, problem_mark(kind), colours[problems[kind]].OpaqueRGB());
             Send(Message::IndicSetFore, PROBLEM_LINE + kind, colours[problems[kind]].OpaqueRGB());
         }
+        for (int m = 0; m < LINE_MARKS; m++) {
+            const auto c = colours[AddedLine + m];
+            Send(Message::MarkerSetBack, LINE_MARK + m, c.OpaqueRGB());
+            Send(Message::MarkerSetAlpha, LINE_MARK + m, c.GetAlpha());
+            Send(Message::MarkerSetLayer, LINE_MARK + m, SC_LAYER_UNDER_TEXT);
+        }
         Send(Message::IndicSetFore, SAME_WORD, colours[Same].OpaqueRGB());
         Send(Message::IndicSetAlpha, SAME_WORD, colours[Same].GetAlpha());
         Send(Message::IndicSetOutlineAlpha, SAME_WORD, std::min(255u, colours[Same].GetAlpha() * 2u));
@@ -1643,6 +1656,29 @@ public:
     }
     bool numbers = false;
     bool marks = false;
+
+    // What each line of a text without a language is: 1 added, 2 removed, 3 a heading, 4 a heading that begins a block,
+    // 5 one that begins a part of a block, and 0 for the rest. All blocks are open then.
+    void Kinds(const uint8_t *kinds, size_t count) {
+        Send(Message::FoldAll, SC_FOLDACTION_EXPAND);
+        for (int m = LINE_MARK; m < LINE_MARK + LINE_MARKS; m++) {
+            Send(Message::MarkerDeleteAll, m);
+        }
+        int depth = 0;
+        for (Sci::Line l = 0; l < pdoc->LinesTotal(); l++) {
+            const int kind = static_cast<size_t>(l) < count ? kinds[l] : 0;
+            const bool begins = kind == 4 || kind == 5;
+            if (begins) {
+                depth = kind - 4;
+            }
+            pdoc->SetLevel(l, (SC_FOLDLEVELBASE + depth) | (begins ? SC_FOLDLEVELHEADERFLAG : 0));
+            depth += begins ? 1 : 0;
+            if (kind > 0) {
+                Send(Message::MarkerAdd, l, LINE_MARK + std::min(kind, LINE_MARKS) - 1);
+            }
+        }
+        canvas.dirty = true;
+    }
 
     void NoProblems() {
         for (int kind = 0; kind < PROBLEMS; kind++) {
@@ -1895,6 +1931,7 @@ uint32_t cp_sci_language(uint64_t h, const uint8_t *name, size_t n, uint32_t pre
 void cp_sci_words(uint64_t h, uint32_t list, const uint8_t *words, size_t n) { SAFE(port(h)->SendText(Message::SetKeyWords, list, std::string(view(words, n)));) }
 void cp_sci_colours(uint64_t h, const uint32_t *colours, size_t n) { SAFE(port(h)->SetColours(colours, n);) }
 void cp_sci_options(uint64_t h, uint32_t bits, uint32_t tab, uint32_t edge) { SAFE(port(h)->Options(bits, tab, edge);) }
+void cp_sci_kinds(uint64_t h, const uint8_t *kinds, size_t n) { SAFE(port(h)->Kinds(kinds, n);) }
 void cp_sci_no_problems(uint64_t h) { SAFE(port(h)->NoProblems();) }
 int64_t cp_sci_problem(uint64_t h, uint32_t kind, const Change *c) {
     SAFE(return port(h)->Problem(kind, *c);)

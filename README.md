@@ -165,6 +165,11 @@ the next line, Alt and a click adds one there or takes it away, and Shift+Alt wi
 copied from several cursors goes back to as many, a line for each. Escape leaves only the main one. Moving lines,
 comments and Replace are for the main one too.
 
+## Changes of Git
+
+Changes of Git are shown in the code editor. Those of a commit with several files show only the names of the files at
+first; Alt+0 folds them again, and Alt+Shift+0 unfolds all. Two clicks on a line open the file there, as it is now.
+
 ## Keys on a Mac
 
 Where this page says Ctrl, a Mac has Cmd, and Option is its Alt. macOS keeps some keys to itself, so these differ there:
@@ -267,8 +272,7 @@ desktop.
 - Files and projects are chosen in the dialogs of the system, unless "Use native dialogs" is off in the settings.
   The toolkit has none on Linux, so there the app shows its own. While a dialog of the system is open the app
   stands still, also what a terminal or a build writes.
-- The code editor has one cursor, and no completion or marks yet. A new file, and an empty one
-  whose name tells no language, opens in the plain editor; View > Code Editor changes it.
+- A new file, and an empty one whose name tells no language, opens in the plain editor; View > Code Editor changes it.
 - A picture that is larger than its tab is moved with the left button. The mouse is a closed hand meanwhile, but only on
   Windows: Blood has no such shape (https://github.com/anomalyco/blood/issues/3251), so elsewhere it is a pointing finger.
 - No fallback fonts: Chinese, for example, shows as boxes. No input method on Wayland.
