@@ -138,6 +138,12 @@ The script writes `scintilla/lib/cpscintilla.lib`. When it fails:
   `download/`, which is not in the repo.
 - To build all of it again, delete `scintilla/lib/stamp`. To download it again too, delete `scintilla/download/`.
 
+## Keys on a Mac
+
+Where this page says Ctrl, a Mac has Cmd, and Option is its Alt. macOS keeps some keys to itself, so these differ there:
+Control+Tab and Control+Shift+Tab change the tab, Control+Space opens the completion, and Cmd+Option+F replaces. In a
+terminal the Control key belongs to the program, and Cmd+C and Cmd+V copy and paste.
+
 ## Language servers
 
 The editor starts the language server of a file by itself when it is installed: `clangd`, `rust-analyzer`, `gopls`,
